@@ -8,6 +8,19 @@ release is also the text of its GitHub release.
 
 ### Added
 
+- **The release bench holds Aether to the native CLIs.** A model passes only
+  when the one-sided 95 % lower bound of Aether's paired pass rate minus the
+  plain CLI's is above -10 points on at least 200 paired trials. Anything
+  else, an inconclusive result included, fails the Aether release.
+  `make bench-release` now defaults to `REPEATS=2` and `BUDGET=40`, about
+  twice the run time and spend.
+
+- **Native-parity ablation.** Release-bench arms such as `new-no-mcp` run the
+  candidate with one of Aether's additions off, through the opt-in daemon
+  variable `AETHER_PARITY_ABLATE` (unset, nothing changes).
+  `evals/release_bench_parity.py` diffs what each engine is launched with and
+  tabulates the arms.
+
 - **One release bench for Aether and Archon.** `make bench-release` takes
   `ARCHON_OLD` and `ARCHON_NEW` and runs the native CLIs, Aether old and new,
   and Archon old and new on the same tasks in one parallel run, sized to the
