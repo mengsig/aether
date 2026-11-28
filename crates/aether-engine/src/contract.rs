@@ -123,9 +123,14 @@ fn lead(input: UserInput<'_>, brief_held: bool) -> String {
     }
 }
 
+fn is_line_break(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
 /// Mark every line of user content that looks like a harness marker (opens
 /// with `---` and names Aether) as quoted, so it cannot pass for the fence.
-/// Every other byte, line endings included, passes through unchanged.
+/// A lone CR, U+2028 and U+2029 end a line like LF does. Every other byte,
+/// line endings included, passes through unchanged.
 fn defang(text: &str) -> String {
     let looks_like_marker = |line: &str| {
         let line = line.trim_start();
@@ -133,7 +138,7 @@ fn defang(text: &str) -> String {
     };
     let mut out = String::with_capacity(text.len());
     let mut quoted = 0usize;
-    for line in text.split_inclusive('\n') {
+    for line in text.split_inclusive(is_line_break) {
         if looks_like_marker(line) {
             out.push_str("[quoted] ");
             quoted += 1;
@@ -141,7 +146,7 @@ fn defang(text: &str) -> String {
         out.push_str(line);
     }
     debug_assert_eq!(out.len(), text.len() + quoted * "[quoted] ".len());
-    debug_assert!(!out.lines().any(looks_like_marker));
+    debug_assert!(!out.split_inclusive(is_line_break).any(looks_like_marker));
     out
 }
 

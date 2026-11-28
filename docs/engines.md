@@ -971,7 +971,7 @@ now and then (delegation, schedules, provider usage, model list, the swarm
 playbook and fleet listings) are listed with `_meta["anthropic/alwaysLoad"] =
 false`, so Claude Code loads them on demand through its tool search. They
 stay listed and callable; the task, messaging, wait and state tools load up
-front. A leaf is not offered them at all.
+front. A leaf is not offered them at all, except `list_peers`, which it keeps.
 
 Retrieved memory is ranked on the task objective, not on each message, so the
 set stays stable across a session. Host feedback on a memory can move its rank

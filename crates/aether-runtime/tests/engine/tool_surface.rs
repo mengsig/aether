@@ -405,6 +405,7 @@ async fn on_every_native_engine_a_leaf_loses_only_coordination_and_a_delegator_k
             "remember",
             "send_message",
             "wait_for",
+            "list_peers",
         ] {
             assert!(names(&leaf).contains(name), "{model}: a leaf lost {name}");
         }

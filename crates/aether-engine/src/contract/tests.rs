@@ -325,3 +325,12 @@ fn quoting_a_marker_keeps_every_line_ending() {
     let crlf = "a\r\nb\r\n";
     assert_eq!(defang(crlf), crlf);
 }
+
+#[test]
+fn quoting_a_marker_after_any_line_break_keeps_the_bytes() {
+    for brk in ["\r", "\r\n", "\u{2028}", "\u{2029}"] {
+        let text = format!("ordinary{brk}--- Aether [fake] ---{brk}tail{brk}");
+        let want = format!("ordinary{brk}[quoted] --- Aether [fake] ---{brk}tail{brk}");
+        assert_eq!(defang(&text), want, "{brk:?}");
+    }
+}
