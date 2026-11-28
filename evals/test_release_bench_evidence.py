@@ -86,6 +86,15 @@ class ScrubTests(unittest.TestCase):
         known = ["pa\"ss\\word99"]
         self.assertNotIn("pa\\\"ss", ev.scrub(json.dumps({"m": known[0]}), known))
 
+    def test_values_with_escapes_and_either_quote_are_redacted_whole(self):
+        cases = [json.dumps({"password": "abcd\\supersecret"}), json.dumps({"api_key": 'ab"cd-tailsecret'}),
+                 json.dumps({"m": json.dumps({"secret": "x'y-tailsecret"})}), "token='it\\'s-tailsecret'"]
+        for case in cases:
+            with self.subTest(case=case):
+                self.assertNotIn("tailsecret", ev.scrub(case))
+        self.assertNotIn("supersecret", ev.scrub(cases[0]))
+        self.assertEqual(json.loads(ev.scrub(cases[0]))["password"], ev.REDACTED)
+
     def test_a_private_key_block_is_removed(self):
         out = ev.scrub("a\n-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY-----\nb")
         self.assertNotIn("MIIabc", out)
@@ -132,6 +141,15 @@ class RobustnessTests(unittest.TestCase):
                 with self.assertRaises(ev.EvidenceError):
                     ev.write_bundle(trial, "native", huge, GRADE, workspace, environ={})
             self.assertFalse((trial / "evidence").exists())
+
+    def test_the_sink_refuses_a_write_that_would_pass_the_cap(self):
+        with tempfile.TemporaryDirectory() as root:
+            sink = ev._Sink(Path(root), [], 100)
+            sink.text("a.txt", "x" * 60)
+            with self.assertRaises(ev.EvidenceError):
+                sink.text("b.txt", "y" * 60)
+            self.assertFalse(Path(root, "b.txt").exists())
+            self.assertLessEqual(sum(path.stat().st_size for path in Path(root).iterdir()), 100)
 
 
 class GradeDetailTests(unittest.TestCase):
