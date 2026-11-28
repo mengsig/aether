@@ -45,21 +45,13 @@ pub fn tree_position(agent: &Agent) -> String {
     }
 }
 
+/// The full assignment, objective included, as an API model's system prompt
+/// carries it.
 pub fn role_task(agent: &Agent, task: Option<&Task>, parent: Option<&Agent>) -> String {
-    let mut out = String::new();
-    let _ = writeln!(out, "{}", tree_position(agent));
-    let _ = writeln!(out, "Role: {}", agent.role);
-    let _ = writeln!(out, "Name: {}", agent.name);
-    let _ = writeln!(out, "Model: {}", agent.model);
+    let mut out = identity_lines(agent);
     match task {
         Some(t) => {
-            let _ = writeln!(
-                out,
-                "Task {} ({}, priority {:?}):",
-                t.id,
-                t.status.kind(),
-                t.priority
-            );
+            let _ = writeln!(out, "{}:", task_heading(t));
             let _ = writeln!(out, "{}", t.objective.trim());
             write_references(&mut out, &t.references);
         }
@@ -67,6 +59,75 @@ pub fn role_task(agent: &Agent, task: Option<&Task>, parent: Option<&Agent>) -> 
             let _ = writeln!(out, "Task: none assigned.");
         }
     }
+    write_delegation_policy(&mut out, agent);
+    write_parent_instructions(&mut out, agent);
+    write_scope_and_asking(&mut out, agent, parent);
+    out.trim_end().to_owned()
+}
+
+/// What a native engine's first user message opens with: the task's own
+/// words, then its references and the parent's instructions. Empty when the
+/// agent has neither a task objective nor instructions.
+pub fn task_brief(agent: &Agent, task: Option<&Task>) -> String {
+    let mut out = String::new();
+    if let Some(t) = task.filter(|t| !t.objective.trim().is_empty()) {
+        let _ = writeln!(out, "{}", t.objective.trim());
+        write_references(&mut out, &t.references);
+    }
+    write_parent_instructions(&mut out, agent);
+    let brief = out.trim().to_owned();
+    debug_assert!(
+        task.is_none_or(|t| brief.starts_with(t.objective.trim())),
+        "the objective opens the brief word for word"
+    );
+    brief
+}
+
+/// The assignment a native engine is sent after [`task_brief`]: who the agent
+/// is, its task's id and state, its limits and how to ask - not the brief again.
+pub fn engine_assignment(agent: &Agent, task: Option<&Task>, parent: Option<&Agent>) -> String {
+    let mut out = identity_lines(agent);
+    match task {
+        Some(t) => {
+            let _ = writeln!(
+                out,
+                "{}: the request this conversation opened with.",
+                task_heading(t)
+            );
+        }
+        None => {
+            let _ = writeln!(out, "Task: none assigned.");
+        }
+    }
+    write_delegation_policy(&mut out, agent);
+    write_scope_and_asking(&mut out, agent, parent);
+    let text = out.trim_end().to_owned();
+    debug_assert!(
+        text.starts_with("Parent:"),
+        "the assignment opens with its position"
+    );
+    text
+}
+
+fn identity_lines(agent: &Agent) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "{}", tree_position(agent));
+    let _ = writeln!(out, "Role: {}", agent.role);
+    let _ = writeln!(out, "Name: {}", agent.name);
+    let _ = writeln!(out, "Model: {}", agent.model);
+    out
+}
+
+fn task_heading(task: &Task) -> String {
+    format!(
+        "Task {} ({}, priority {:?})",
+        task.id,
+        task.status.kind(),
+        task.priority
+    )
+}
+
+fn write_delegation_policy(out: &mut String, agent: &Agent) {
     if let Some(policy) = &agent.config.delegation_policy {
         let _ = writeln!(
             out,
@@ -74,27 +135,40 @@ pub fn role_task(agent: &Agent, task: Option<&Task>, parent: Option<&Agent>) -> 
             policy.describe()
         );
     }
-    if let Some(instructions) = agent
+}
+
+fn write_parent_instructions(out: &mut String, agent: &Agent) {
+    let Some(instructions) = agent
         .config
         .instructions
         .as_deref()
         .filter(|s| !s.trim().is_empty())
-    {
-        // Written by the parent at delegate time, not by the operator: label
-        // it so a compromised parent cannot borrow operator authority.
-        let _ = writeln!(
-            out,
-            "\nInstructions from your parent agent (not the operator):\n{}",
-            instructions.trim()
-        );
-    }
-    let scope = &agent.scope;
-    let mut scope_line = String::from("Scope:");
+    else {
+        return;
+    };
+    // Written by the parent at delegate time, not by the operator: label
+    // it so a compromised parent cannot borrow operator authority.
+    let _ = writeln!(
+        out,
+        "\nInstructions from your parent agent (not the operator):\n{}",
+        instructions.trim()
+    );
+}
+
+fn write_scope_and_asking(out: &mut String, agent: &Agent, parent: Option<&Agent>) {
+    let _ = writeln!(out, "\n{}", scope_line(&agent.scope));
+    let _ = writeln!(out, "\n{}", asking_guidance(agent, parent));
+}
+
+/// The harness's limits, worded as limits: the network clause says what the
+/// harness permits, never that the task may use the network.
+pub fn scope_line(scope: &aether_core::agent::Scope) -> String {
+    let mut line = String::from("Scope:");
     if let Some(root) = &scope.workspace_root {
-        let _ = write!(scope_line, " workspace {}", root.display());
+        let _ = write!(line, " workspace {}", root.display());
     }
     if let Some(repo) = &scope.repository {
-        let _ = write!(scope_line, "; repository {repo}");
+        let _ = write!(line, "; repository {repo}");
     }
     if !scope.allowed_paths.is_empty() {
         let paths: Vec<String> = scope
@@ -102,19 +176,14 @@ pub fn role_task(agent: &Agent, task: Option<&Task>, parent: Option<&Agent>) -> 
             .iter()
             .map(|p| p.display().to_string())
             .collect();
-        let _ = write!(scope_line, "; also allowed {}", paths.join(", "));
+        let _ = write!(line, "; also allowed {}", paths.join(", "));
     }
-    let _ = write!(
-        scope_line,
-        "; network {}",
-        match scope.network {
-            NetworkPolicy::Allowed => "allowed",
-            NetworkPolicy::Denied => "denied",
-        }
-    );
-    let _ = writeln!(out, "\n{scope_line}");
-    let _ = writeln!(out, "\n{}", asking_guidance(agent, parent));
-    out.trim_end().to_owned()
+    let network = match scope.network {
+        NetworkPolicy::Allowed => "permitted by the harness",
+        NetworkPolicy::Denied => "blocked by the harness",
+    };
+    let _ = write!(line, "; network: {network}");
+    line
 }
 
 /// Shared by both positions: what decides whether a question is worth asking.
@@ -125,10 +194,23 @@ const WHEN_TO_ASK: &str = "Ask whenever the answer changes what gets built and i
      an agent you started asks you something, answer from what you know or ask upward and \
      relay the answer.";
 
+/// A headless root that ends with its task: no person watches its tree and no
+/// parent sits above it, so nobody answers a conversational opener.
+fn is_unattended_root(agent: &Agent) -> bool {
+    agent.parent.is_none() && agent.config.interactive == Some(false) && !agent.config.long_lived
+}
+
+const UNATTENDED_ROOT_ASKING: &str = "Asking: this run is unattended, so nobody answers a \
+     question while it runs. Keep acting on the request: pick the most reasonable option, state \
+     the assumption visibly, and finish with `complete_task` or give up with `fail_task`.";
+
 /// When and how to ask. A root talks to a person; a delegated agent asks
 /// its parent, which answers or forwards the question upward.
 pub fn asking_guidance(agent: &Agent, parent_record: Option<&Agent>) -> String {
     let Some(parent) = agent.parent else {
+        if is_unattended_root(agent) {
+            return UNATTENDED_ROOT_ASKING.to_owned();
+        }
         return format!(
             "Asking: when a message opens a conversation or ends in a check-in (\"Ok?\", \
              \"sound good?\", \"what do you think?\") and its central choice (what to build, \
@@ -869,6 +951,68 @@ mod tests {
             assert!(!text.contains("send_message to"), "{text}");
             assert!(!text.contains("message_from"), "{text}");
         }
+    }
+
+    #[test]
+    fn the_engine_brief_opens_with_the_objective_and_the_assignment_omits_it() {
+        let mut worker = agent(Some(AgentId::new()), "worker");
+        worker.config.instructions = Some("Do not push.".into());
+        let task = Task::new(
+            "  Fix the parser bug.\n",
+            aether_core::event::Actor::user(),
+            RunId::new(),
+            now(),
+        );
+        let brief = task_brief(&worker, Some(&task));
+        assert!(brief.starts_with("Fix the parser bug.\n"), "{brief}");
+        assert!(
+            brief.ends_with("(not the operator):\nDo not push."),
+            "{brief}"
+        );
+        let assignment = engine_assignment(&worker, Some(&task), None);
+        assert!(!assignment.contains("Fix the parser bug"), "{assignment}");
+        assert!(!assignment.contains("Do not push"), "{assignment}");
+        assert!(assignment.contains(&task.id.to_string()), "{assignment}");
+        assert!(assignment.contains("Scope:") && assignment.contains("Asking:"));
+        assert!(task_brief(&agent(None, "assistant"), None).is_empty());
+    }
+
+    #[test]
+    fn the_scope_line_states_network_as_the_harness_limit() {
+        let mut scope = aether_core::agent::Scope {
+            network: NetworkPolicy::Allowed,
+            ..Default::default()
+        };
+        let allowed = scope_line(&scope);
+        assert!(
+            allowed.ends_with("; network: permitted by the harness"),
+            "{allowed}"
+        );
+        assert!(!allowed.contains("network allowed"));
+        scope.network = NetworkPolicy::Denied;
+        assert!(scope_line(&scope).ends_with("; network: blocked by the harness"));
+    }
+
+    #[test]
+    fn only_an_unattended_root_loses_the_conversational_opener() {
+        let mut headless = agent(None, "assistant");
+        headless.config.interactive = Some(false);
+        let text = asking_guidance(&headless, None);
+        assert!(!text.contains("2-4 concrete options"), "{text}");
+        assert!(text.contains("unattended") && text.contains("`complete_task`"));
+
+        let mut watched = headless.clone();
+        watched.config.interactive = Some(true);
+        let mut operator_facing = headless.clone();
+        operator_facing.config.long_lived = true;
+        let legacy = agent(None, "assistant");
+        for root in [watched, operator_facing, legacy] {
+            let text = asking_guidance(&root, None);
+            assert!(text.contains("2-4 concrete options"), "{text}");
+        }
+        let mut child = agent(Some(AgentId::new()), "worker");
+        child.config.interactive = Some(false);
+        assert!(!asking_guidance(&child, None).contains("unattended"));
     }
 
     #[test]

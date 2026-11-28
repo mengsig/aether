@@ -165,25 +165,23 @@ pub(crate) async fn execute(
         .provider
         .protocol
         .effective_effort(&resolved.model.capabilities, snapshot.params.effort);
-    if let Some(layer) = snapshot
-        .layers
-        .iter_mut()
-        .find(|layer| layer.kind == aether_core::snapshot::LayerKind::RuntimeState)
-    {
-        layer.text = Some(status);
-    }
-    let message = if assembled.synthesized_task_message {
-        // The hoisted assignment already carries the complete objective.
-        // Use provenance, never text matching, to distinguish real user input.
-        String::new()
-    } else {
-        assembled
+    let assignment = aether_context::render::engine_assignment(
+        &agent_for_link,
+        ctx.task.as_ref(),
+        parent.as_ref(),
+    );
+    set_engine_layers(&mut snapshot, status, assignment);
+    // A first turn's synthesized message is the task objective, which the
+    // brief already opens with; provenance, never text matching, says so.
+    let message = match assembled.synthesized_task_message {
+        true => String::new(),
+        false => assembled
             .new_user_message
             .as_ref()
             .map(|m| m.text())
-            .filter(|text| !text.trim().is_empty())
-            .unwrap_or_else(|| "Continue with your task.".into())
+            .unwrap_or_default(),
     };
+    let brief = aether_context::render::task_brief(&agent_for_link, ctx.task.as_ref());
     let message_images = assembled
         .new_user_message
         .as_ref()
@@ -195,7 +193,10 @@ pub(crate) async fn execute(
     let nonce = ulid::Ulid::generate().to_string();
     let prepared = contract::prepare_user_prompt(
         &mut snapshot,
-        &message,
+        contract::UserInput {
+            brief: &brief,
+            message: &message,
+        },
         contract::HoistPlan {
             retained: ctx.agent.engine_sent_layers(),
             nonce: &nonce,
@@ -1024,6 +1025,27 @@ fn closing_shortfall_description(
     } else {
         "the missing part is left out of the billed cost"
     }
+}
+
+/// Replace the assembled status and assignment with their engine forms: the
+/// fleet summary, and the assignment without the brief the user turn opens with.
+fn set_engine_layers(
+    snapshot: &mut aether_core::snapshot::InvocationSnapshot,
+    status: String,
+    assignment: String,
+) {
+    use aether_core::snapshot::LayerKind;
+    let mut replaced = 0;
+    for layer in &mut snapshot.layers {
+        let text = match layer.kind {
+            LayerKind::RuntimeState => status.clone(),
+            LayerKind::RoleTask => assignment.clone(),
+            _ => continue,
+        };
+        layer.text = Some(text);
+        replaced += 1;
+    }
+    debug_assert_eq!(replaced, 2, "the assembler renders both layers every turn");
 }
 
 #[cfg(test)]
