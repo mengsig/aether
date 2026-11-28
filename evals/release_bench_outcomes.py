@@ -1,4 +1,4 @@
-"""Archon parity and the failure digest of a release-bench run.
+"""Archon parity, Aether's native parity and the failure digest of a release-bench run.
 
 Parity holds Archon to the operator's standing rule: on every model tier, the
 Archon candidate (`archon-new`) passes at least as often as the plain Aether
@@ -13,7 +13,7 @@ flag on the harness, never a change to the trial's verdict.
 import re
 from collections import Counter
 
-from release_bench_stats import paired_cells
+from release_bench_stats import compare, paired_cells
 
 REVIEW_CAP = re.compile(r"review round cap", re.IGNORECASE)
 # An Archon stage that hands the work back (ESCALATE:) or names a missing prerequisite (BLOCKED:).
@@ -63,6 +63,34 @@ def parity_line(result):
     if result["status"] == "MET":
         return f"- **{model}: PARITY MET**: {rates}"
     return f"- **{model}: PARITY MISSED**: {rates}; new passed more often on: {', '.join(result['behind'])}"
+
+
+def native_parity(records, model, confidence=0.95, seed=0):
+    """Aether against the plain CLI on one tier: {"status": MET, BELOW or UNKNOWN, "comparison"}.
+
+    The operator's rule is that Aether is never less accurate than the native CLI it runs. BELOW
+    when the one-sided upper bound of the paired-by-task pass difference new - native is under 0."""
+    assert 0.5 < confidence < 1, "a one-sided bound needs a confidence above one half"
+    comparison = compare(records, f"{model}/native", f"{model}/new", 2 * confidence - 1, seed)
+    result = {"model": model, "confidence": confidence, "comparison": comparison}
+    if comparison["pass"] is None:
+        return {**result, "status": "UNKNOWN"}
+    point, _, high = comparison["pass"]
+    assert high >= point, "the upper bound is at or above the point estimate"
+    return {**result, "status": "BELOW" if high < 0 else "MET"}
+
+
+def native_parity_line(result):
+    """The tier's "Aether >= native within noise" line: PASS, FAIL or UNKNOWN, with its paired evidence."""
+    model, comparison = result["model"], result["comparison"]
+    if result["status"] == "UNKNOWN":
+        return f"- **{model}: Aether >= native within noise: UNKNOWN**: no task was counted on both native and new"
+    point, low, high = comparison["pass"]
+    outcome = "FAIL" if result["status"] == "BELOW" else "PASS"
+    return (f"- **{model}: Aether >= native within noise: {outcome}**: new - native {point:+.1%} "
+            f"[{low:+.1%}, {high:+.1%}] over {comparison['tasks']} tasks ({comparison['pairs']} paired trials), "
+            f"one-sided {result['confidence']:.0%} upper bound {high:+.1%}; McNemar native-only "
+            f"{comparison['old_only']} / new-only {comparison['new_only']}, p = {comparison['mcnemar_p']:.3f}")
 
 
 def failure_category(item):

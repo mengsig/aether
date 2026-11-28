@@ -28,6 +28,10 @@ LUNA_TOKEN_CAP = 4_000_000
 CONDITION_KEYS = {"haiku": ("native-haiku-low", "aether-single-haiku-low"),
                   "luna": ("native-luna-low", "aether-single-luna-low")}
 RELEASE_LABEL = re.compile(r"v\d+\.\d+\.\d+")
+# The candidate with Aether's own additions switched off (AETHER_PARITY_ABLATE), for the native-parity ablation.
+ABLATION_ENV = "AETHER_PARITY_ABLATE"
+ABLATIONS = {"new-no-sysprompt": ("system_prompt",), "new-no-envelope": ("envelope",), "new-no-mcp": ("mcp",),
+             "new-no-compact": ("compaction",), "new-bare": ("system_prompt", "envelope", "mcp", "compaction")}
 ARCHON_REVIEWS = ("none", "standard", "strict")
 # Archon runs its own reviewers on the arm's model; budget_factor scales the arm's spend allowance to pay for them.
 # `adaptive` by default: `direct` escalates risky work (migrations, concurrency) rather than doing it.
@@ -45,6 +49,11 @@ def is_release_label(harness):
     return RELEASE_LABEL.fullmatch(harness) is not None
 
 
+def is_ablation(harness):
+    """Whether `harness` runs the candidate binary with some of Aether's additions switched off."""
+    return harness in ABLATIONS
+
+
 def is_archon(harness):
     """Whether `harness` runs the task through Archon (either side, or a legacy record's `archon`)."""
     return harness in ARCHON_HARNESSES or harness == LEGACY_ARCHON
@@ -57,7 +66,7 @@ def archon_side(harness):
 
 
 def known_harness(harness):
-    return harness in HARNESSES or is_archon(harness) or is_release_label(harness)
+    return harness in HARNESSES or is_archon(harness) or is_release_label(harness) or is_ablation(harness)
 
 
 def arm_key(model, harness):
@@ -135,6 +144,9 @@ def build_arm(model, harness, allow_delegation=False, archon_options=None):
     condition = _condition(model, harness, allow_delegation)
     assert condition["effort"] == "low", "every arm of the release bench runs at low effort"
     binary_role = None if harness == "native" else harness
+    if is_ablation(harness):
+        condition["ablate"] = list(ABLATIONS[harness])
+        binary_role = "new"
     assert (binary_role is None) == condition["kind"].startswith("native-"), "only Aether arms name a binary"
     return {"key": key, "model": model, "harness": harness, "binary_role": binary_role,
             "max_agents": agent_cap(harness, allow_delegation), "allowance_usd": ALLOWANCE_USD[model],

@@ -18,8 +18,9 @@ from harness_bench import run_aether_trial, run_native_trial, save_json
 from harness_bench_report import trial_summary
 from harness_bench_reprice import rebuild_trial_usage
 from release_bench_archon import run_archon_trial
+from release_bench_arms import ABLATION_ENV, archon_side, is_ablation, is_archon, is_release_label, known_harness
+from release_bench_capture import capture_env, wants_capture
 from release_bench_evidence import secret_values, write_bundle
-from release_bench_arms import archon_side, is_archon, is_release_label, known_harness
 from release_bench_grade import grade
 from release_bench_spend import (
     ALLOWANCE_USD,
@@ -105,6 +106,11 @@ def _solve_in(arm, task_text, workspace, trial_dir, context, result, marker, env
 
 def _guarded_solve(arm, task_text, workspace, trial_dir, context, result, marker, env):
     condition, timeout = arm["condition"], context["timeout"]
+    real_claude = context.get("real_claude")
+    if wants_capture(trial_dir):
+        env, real_claude = capture_env(env, trial_dir, real_claude)
+    if condition.get("ablate"):
+        env = {**env, ABLATION_ENV: ",".join(condition["ablate"])}
     with _guard(arm, trial_dir, context, marker) as guard:
         if arm["harness"] == "native":
             run_native_trial(condition, task_text, workspace, timeout, trial_dir, result, extra_env=env)
@@ -115,7 +121,7 @@ def _guarded_solve(arm, task_text, workspace, trial_dir, context, result, marker
                              workspace, timeout, trial_dir, result, env, price)
         else:
             binary = context["binaries"][arm["binary_role"]]
-            run_aether_trial(binary, condition, task_text, workspace, timeout, trial_dir, context["real_claude"],
+            run_aether_trial(binary, condition, task_text, workspace, timeout, trial_dir, real_claude,
                              result, extra_env=env)
     result["spend_guard"] = {"allowance_usd": guard.allowance_usd, "peak_usd": round(guard.peak_usd, 6)}
     if guard.tripped:
@@ -134,7 +140,7 @@ def _price(row, arm, context):
         return _with_codex_descendants(row, arm, context, summary)
     if summary["cost_priced"]:
         return summary["api_equivalent_usd"], summary["tokens"]
-    if arm["harness"] in ("old", "new") or is_release_label(arm["harness"]):
+    if arm["harness"] in ("old", "new") or is_release_label(arm["harness"]) or is_ablation(arm["harness"]):
         return _price_from_store(row, arm, context), summary["tokens"]
     return None, summary["tokens"]
 

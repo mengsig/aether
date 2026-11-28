@@ -296,6 +296,12 @@ pub(crate) async fn execute(
         build_env: Vec::new(),
         mcp: None,
     };
+    let ablation = super::parity_ablation::Ablation::from_env();
+    let first_objective = assembled
+        .synthesized_task_message
+        .then(|| ctx.task.as_ref().map(|task| task.objective.as_str()))
+        .flatten();
+    ablation.apply(&mut turn, first_objective);
 
     let mut effects = ToolEffects::default();
     // The last context size the engine reported, from the turn before this
@@ -330,7 +336,7 @@ pub(crate) async fn execute(
             return Ok(EngineLink::Done(Next::Cancelled(Some("cancelled".into()))));
         }
         let token = crate::engine_access::mint_engine_token();
-        turn.mcp = Some(McpBridge {
+        turn.mcp = ablation.keeps_mcp().then(|| McpBridge {
             command: bridge.command.clone(),
             args: vec![
                 "--socket".into(),

@@ -2,7 +2,14 @@
 import statistics
 from collections import defaultdict
 
-from release_bench_outcomes import digest_lines, failure_digest, parity, parity_line
+from release_bench_outcomes import (
+    digest_lines,
+    failure_digest,
+    native_parity,
+    native_parity_line,
+    parity,
+    parity_line,
+)
 
 from release_bench_stats import (
     bootstrap,
@@ -105,6 +112,19 @@ def gate_verdicts(records, models, settings, expected, seed=0, old="old", new="n
     assert {item["arm"] for item in records} <= planned, "every record belongs to a planned arm"
     return {model: gate(records, f"{model}/{old}", f"{model}/{new}", settings, seed, expected)
             for model in models if {f"{model}/{old}", f"{model}/{new}"} <= planned}
+
+
+def aether_verdict(verdicts, native_parities, gaps=()):
+    """The Aether release: FAIL on a failed gate or on any tier below native beyond noise; else the
+    gate's verdict, INCONCLUSIVE when only the native parity was planned; None when neither was."""
+    statuses = {result["status"] for result in native_parities.values()}
+    assert statuses <= {"MET", "BELOW", "UNKNOWN"}, f"unknown native parity statuses: {statuses}"
+    if "BELOW" in statuses:
+        return "FAIL"
+    if not verdicts:
+        return "INCONCLUSIVE" if native_parities else None
+    passed = overall_verdict(verdicts, gaps)
+    return "INCONCLUSIVE" if passed == "PASS" and "UNKNOWN" in statuses else passed
 
 
 def overall_verdict(verdicts, gaps=()):
@@ -239,7 +259,9 @@ def render(records, header, models, settings, expected, seed=0, load_control=Non
     gaps = matrix_gaps(records, expected)
     archon_lines, archon_passed, archon_gates, parities = _archon_sections(records, models, settings, expected,
                                                                            seed, gaps, on_target)
-    gated = {"aether": overall_verdict(verdicts, gaps) if verdicts else None, "archon": archon_passed}
+    native_parities = {model: native_parity(records, model, (settings or {}).get("confidence", 0.95), seed)
+                       for model in models if {f"{model}/native", f"{model}/new"} <= set(arms)}
+    gated = {"aether": aether_verdict(verdicts, native_parities, gaps), "archon": archon_passed}
     products = {name: on_target_verdict(verdict, on_target) for name, verdict in gated.items()}
     overall, aether = combined_verdict(products), products["aether"]
     title_note = OFF_TARGET_NOTE if products != gated and overall == "INCONCLUSIVE" else ""
@@ -259,6 +281,12 @@ def render(records, header, models, settings, expected, seed=0, load_control=Non
         lines += ["No model tier ran both an old and a candidate arm, so there is no verdict.", ""]
     for model, verdict in verdicts.items():
         lines += _gate_lines(model, verdict) + [""]
+    lines += ["### Aether against native", "",
+              "Aether runs the native CLIs, so on every tier it must pass at least as often as the plain CLI; "
+              "a tier below native beyond noise fails the Aether release.", ""]
+    lines += [native_parity_line(result) for result in native_parities.values()] or \
+        ["- no tier ran both native and new"]
+    lines += [""]
     lines += archon_lines
     lines += _drift_lines(records, models, arms, seed)
     lines += ["## Failure digest", "", "Why trials did not pass, by category; it names no task, so it can go "
@@ -270,7 +298,8 @@ def render(records, header, models, settings, expected, seed=0, load_control=Non
             lines += [f"## Per task: {model}", "", "Each cell: passes / counted trials · mean cost · median wall.",
                       "", *_per_task_table(records, model, arms), ""]
     return {"text": "\n".join(lines), "overall": overall, "products": products, "verdicts": verdicts,
-            "archon_verdicts": archon_gates, "parity": parities, "gaps": gaps, "digest": digest}
+            "archon_verdicts": archon_gates, "parity": parities, "native_parity": native_parities, "gaps": gaps,
+            "digest": digest}
 
 
 def _drift_lines(records, models, arms, seed):

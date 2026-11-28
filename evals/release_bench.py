@@ -525,7 +525,10 @@ def _verdict_json(report, overall, stop_reason):
             "incomplete": report["gaps"], "models": tiers(report["verdicts"]),
             "archon_models": tiers(report["archon_verdicts"]),
             "parity": {model: {key: result[key] for key in ("status", "new", "archon_new", "pairs", "behind")}
-                       for model, result in report["parity"].items()}}
+                       for model, result in report["parity"].items()},
+            "native_parity": {model: {"status": result["status"], "pass": result["comparison"]["pass"],
+                                      "tasks": result["comparison"]["tasks"]}
+                              for model, result in report["native_parity"].items()}}
 
 
 def command_report(args):
