@@ -25,6 +25,18 @@ release is also the text of its GitHub release.
 
 ### Fixed
 
+- **A native engine is handed the task as the user's own request.** Claude
+  Code and Codex agents now receive the task objective word for word as the
+  start of their first user message, followed by the parent's instructions,
+  with the assignment, runtime status and memory in a compact fenced block
+  after it. Before, the objective sat inside the fenced harness block and
+  the message after it was empty. No engine is sent an empty user message.
+  The scope line says `network: permitted by the harness` (or `blocked`)
+  instead of a bare `network allowed`, and a headless root that ends with
+  its task is no longer told to answer with options and a question, since
+  nobody is there to choose. On Claude Code, delegation, schedule,
+  provider-usage, model-list, swarm and fleet tools load on demand through
+  tool search instead of into every prompt; they remain listed and callable.
 - **A teardown error no longer fails a graded release-bench trial.** A
   trial whose workspace passed every hidden check counted as failed when its
   daemon's stop timed out. The workspace is now graded whatever teardown did,

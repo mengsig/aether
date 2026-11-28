@@ -335,3 +335,80 @@ async fn minimal_solo_exposure_shows_only_task_terminal_and_asking_tools() {
     );
     h.runtime.shutdown().await;
 }
+
+/// An agent on `model`, shaped like Archon's: a long-lived root orchestrator
+/// or a stage under it, each with a delegation policy, or a leaf worker.
+fn archon_shaped(
+    h: &Harness,
+    model: &ModelRef,
+    parent: Option<AgentId>,
+    leaf: bool,
+) -> aether_core::agent::Agent {
+    let (agent, _) = h
+        .runtime
+        .create_agent(
+            CreateAgentSpec {
+                role: "stage".into(),
+                model: Some(model.clone()),
+                start: false,
+                parent,
+                config: Some(AgentConfig {
+                    leaf,
+                    long_lived: parent.is_none(),
+                    effort: parent.map(|_| Effort::Low),
+                    delegation_policy: (!leaf)
+                        .then(aether_core::delegation::DelegationPolicy::default),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            Actor::user(),
+        )
+        .unwrap();
+    assert_eq!(&agent.model, model);
+    assert_eq!(agent.config.leaf, leaf);
+    agent
+}
+
+#[tokio::test]
+async fn on_every_native_engine_a_leaf_loses_only_coordination_and_a_delegator_keeps_its_tools() {
+    let h = harness(Reply::OneTurn).await;
+    for model in [
+        ModelRef::new("claude-code", "haiku"),
+        ModelRef::new("codex", "gpt-6.1-sol"),
+    ] {
+        let orchestrator = archon_shaped(&h, &model, None, false);
+        let stage = archon_shaped(&h, &model, Some(orchestrator.id), false);
+        let worker = archon_shaped(&h, &model, Some(stage.id), true);
+
+        let mut root_expected = BTreeSet::from(V1_1_0_ROOT_TOOLS);
+        root_expected.extend(["swarm_playbook", "notify"]);
+        let root_tools = h.runtime.engine_tool_specs(&orchestrator);
+        assert_eq!(names(&root_tools), root_expected, "{model}");
+        let mut stage_expected = root_expected.clone();
+        stage_expected.insert("list_peers");
+        let stage_tools = h.runtime.engine_tool_specs(&stage);
+        assert_eq!(names(&stage_tools), stage_expected, "{model}");
+
+        let leaf = h.runtime.engine_tool_specs(&worker);
+        for name in LEAF_REMOVED {
+            assert!(
+                !names(&leaf).contains(name),
+                "{model}: a leaf is offered {name}"
+            );
+        }
+        for name in [
+            "complete_task",
+            "fail_task",
+            "inspect_state",
+            "read_artifact",
+            "remember",
+            "send_message",
+            "wait_for",
+            "list_peers",
+        ] {
+            assert!(names(&leaf).contains(name), "{model}: a leaf lost {name}");
+        }
+    }
+    h.runtime.shutdown().await;
+}
