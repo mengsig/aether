@@ -61,7 +61,7 @@ pub fn role_task(agent: &Agent, task: Option<&Task>, parent: Option<&Agent>) -> 
     }
     write_delegation_policy(&mut out, agent);
     write_parent_instructions(&mut out, agent);
-    write_scope_and_asking(&mut out, agent, parent);
+    write_scope_and_asking(&mut out, agent, task, parent);
     out.trim_end().to_owned()
 }
 
@@ -89,18 +89,14 @@ pub fn engine_assignment(agent: &Agent, task: Option<&Task>, parent: Option<&Age
     let mut out = identity_lines(agent);
     match task {
         Some(t) => {
-            let _ = writeln!(
-                out,
-                "{}: the request this conversation opened with.",
-                task_heading(t)
-            );
+            let _ = writeln!(out, "{}: the request you are working on.", task_heading(t));
         }
         None => {
             let _ = writeln!(out, "Task: none assigned.");
         }
     }
     write_delegation_policy(&mut out, agent);
-    write_scope_and_asking(&mut out, agent, parent);
+    write_scope_and_asking(&mut out, agent, task, parent);
     let text = out.trim_end().to_owned();
     debug_assert!(
         text.starts_with("Parent:"),
@@ -155,9 +151,14 @@ fn write_parent_instructions(out: &mut String, agent: &Agent) {
     );
 }
 
-fn write_scope_and_asking(out: &mut String, agent: &Agent, parent: Option<&Agent>) {
+fn write_scope_and_asking(
+    out: &mut String,
+    agent: &Agent,
+    task: Option<&Task>,
+    parent: Option<&Agent>,
+) {
     let _ = writeln!(out, "\n{}", scope_line(&agent.scope));
-    let _ = writeln!(out, "\n{}", asking_guidance(agent, parent));
+    let _ = writeln!(out, "\n{}", asking_guidance(agent, task, parent));
 }
 
 /// The harness's limits, worded as limits: the network clause says what the
@@ -204,12 +205,26 @@ const UNATTENDED_ROOT_ASKING: &str = "Asking: this run is unattended, so nobody 
      question while it runs. Keep acting on the request: pick the most reasonable option, state \
      the assumption visibly, and finish with `complete_task` or give up with `fail_task`.";
 
+/// Without an active task `complete_task` and `fail_task` are refused.
+const UNATTENDED_TASKLESS_ROOT_ASKING: &str = "Asking: this run is unattended, so nobody \
+     answers a question while it runs. Keep acting: pick the most reasonable option and state \
+     the assumption visibly.";
+
 /// When and how to ask. A root talks to a person; a delegated agent asks
 /// its parent, which answers or forwards the question upward.
-pub fn asking_guidance(agent: &Agent, parent_record: Option<&Agent>) -> String {
+pub fn asking_guidance(
+    agent: &Agent,
+    task: Option<&Task>,
+    parent_record: Option<&Agent>,
+) -> String {
     let Some(parent) = agent.parent else {
         if is_unattended_root(agent) {
-            return UNATTENDED_ROOT_ASKING.to_owned();
+            let active = task.is_some_and(|t| !t.status.is_terminal());
+            let text = match active {
+                true => UNATTENDED_ROOT_ASKING,
+                false => UNATTENDED_TASKLESS_ROOT_ASKING,
+            };
+            return text.to_owned();
         }
         return format!(
             "Asking: when a message opens a conversation or ends in a check-in (\"Ok?\", \
@@ -997,7 +1012,13 @@ mod tests {
     fn only_an_unattended_root_loses_the_conversational_opener() {
         let mut headless = agent(None, "assistant");
         headless.config.interactive = Some(false);
-        let text = asking_guidance(&headless, None);
+        let task = Task::new(
+            "Fix it.",
+            aether_core::event::Actor::user(),
+            RunId::new(),
+            now(),
+        );
+        let text = asking_guidance(&headless, Some(&task), None);
         assert!(!text.contains("2-4 concrete options"), "{text}");
         assert!(text.contains("unattended") && text.contains("`complete_task`"));
 
@@ -1007,20 +1028,50 @@ mod tests {
         operator_facing.config.long_lived = true;
         let legacy = agent(None, "assistant");
         for root in [watched, operator_facing, legacy] {
-            let text = asking_guidance(&root, None);
+            let text = asking_guidance(&root, None, None);
             assert!(text.contains("2-4 concrete options"), "{text}");
         }
         let mut child = agent(Some(AgentId::new()), "worker");
         child.config.interactive = Some(false);
-        assert!(!asking_guidance(&child, None).contains("unattended"));
+        assert!(!asking_guidance(&child, None, None).contains("unattended"));
 
         // The API system prompt and the engine assignment say the same.
+        for text in [
+            role_task(&headless, Some(&task), None),
+            engine_assignment(&headless, Some(&task), None),
+        ] {
+            assert!(text.ends_with(UNATTENDED_ROOT_ASKING), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_unattended_root_without_a_task_is_not_told_to_finish_one() {
+        let mut headless = agent(None, "assistant");
+        headless.config.interactive = Some(false);
         for text in [
             role_task(&headless, None, None),
             engine_assignment(&headless, None, None),
         ] {
-            assert!(text.ends_with(UNATTENDED_ROOT_ASKING), "{text}");
+            assert!(text.contains("unattended"), "{text}");
+            assert!(!text.contains("complete_task"), "{text}");
+            assert!(!text.contains("fail_task"), "{text}");
         }
+    }
+
+    #[test]
+    fn the_assignment_names_a_task_given_after_an_earlier_chat_turn() {
+        let root = agent(None, "assistant");
+        assert!(engine_assignment(&root, None, None).contains("Task: none assigned."));
+        let task = Task::new(
+            "Now fix the parser.",
+            aether_core::event::Actor::user(),
+            RunId::new(),
+            now(),
+        );
+        let text = engine_assignment(&root, Some(&task), None);
+        assert!(text.contains(&task.id.to_string()), "{text}");
+        assert!(text.contains("the request you are working on"), "{text}");
+        assert!(!text.contains("opened with"), "{text}");
     }
 
     #[test]

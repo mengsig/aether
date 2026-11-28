@@ -956,15 +956,17 @@ The user input opens with the request itself: the task objective word for
 word, its references and the parent's instructions, then any new message.
 The harness state follows it, fenced: the compact assignment (position,
 task id and state, delegation policy, scope, how to ask), runtime status,
-checkpoint and memory. A line of the request or message that looks like a
-harness marker (opens with `---` and names Aether) is sent prefixed with
-`[quoted]`, so the harness's own markers are the only ones in the turn and
-its closing marker ends it. The scope line states the network as the harness's
+checkpoint and memory. A resumed turn that carries only runtime status is not
+fenced. In the request or message (the user lead, nothing else), a line that
+looks like a harness marker (opens with `---` and names Aether) gets
+`[quoted] ` after its first dash, so the harness's own markers are the only
+ones in the turn and its closing marker ends it. The scope line states the network as the harness's
 limit (`network: permitted by the harness`), not as permission for the task.
 A turn with nothing new to say sends `Continue with your task.`, never an
 empty message. A headless root that ends with its task (not interactive, not
 long-lived) is told nobody answers questions during the run instead of the
-conversational "offer 2-4 options" rule.
+conversational "offer 2-4 options" rule; it is told to finish with
+`complete_task` or `fail_task` only while it has an active task.
 
 On Claude Code, the coordination tools an agent that can delegate uses only
 now and then (delegation, schedules, provider usage, model list, the swarm
