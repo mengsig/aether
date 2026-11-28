@@ -207,9 +207,13 @@ pub(crate) struct Cleanup {
     pub problems: Vec<String>,
 }
 
+/// Stands in the provisional record until the pid file is gone.
+const PID_FILE_PENDING: &str = "the daemon's pid file was not removed";
+
 impl Cleanup {
-    /// The pid file goes last, after the stop record, so a stop arriving
-    /// during cleanup still learns which daemon to wait for and read.
+    /// The pid file goes last, after an unclean provisional record, so a
+    /// stop arriving during cleanup still learns which daemon to wait for,
+    /// and a final record that cannot be written leaves the stop unclean.
     fn run(self) -> anyhow::Result<()> {
         let socket = self.socket_published.map_or(Ok(()), |identity| {
             crate::remove_daemon_file(&self.socket, &identity)
@@ -225,7 +229,9 @@ impl Cleanup {
                 "removing the daemon's socket or bridge failed: {error:#}"
             ));
         }
-        record_stop(&self.socket, problems.clone());
+        let mut provisional = problems.clone();
+        provisional.push(PID_FILE_PENDING.into());
+        record_stop(&self.socket, provisional);
         let pid = self.pid_published.map_or(Ok(()), |file| {
             file.metadata()
                 .map_err(anyhow::Error::new)
@@ -233,8 +239,8 @@ impl Cleanup {
         });
         if let Err(error) = &pid {
             problems.push(format!("removing the daemon's pid file failed: {error:#}"));
-            record_stop(&self.socket, problems);
         }
+        record_stop(&self.socket, problems);
         result.and(pid)
     }
 }
@@ -434,5 +440,52 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    fn cleanup_in(dir: &std::path::Path, pid_published: Option<std::fs::File>) -> Cleanup {
+        Cleanup {
+            socket: dir.join("aetherd.sock"),
+            socket_published: None,
+            pid_path: dir.join("aetherd.pid"),
+            pid_published,
+            bridge: None,
+            store_path: dir.join("store"),
+            clear_crash_marker: false,
+            problems: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn cleanup_records_a_clean_stop_once_its_pid_file_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_path = dir.path().join("aetherd.pid");
+        let file = std::fs::File::create(&pid_path).unwrap();
+        cleanup_in(dir.path(), Some(file)).run().unwrap();
+        assert!(!pid_path.exists(), "the pid file is removed");
+        let socket = dir.path().join("aetherd.sock");
+        let record = crate::stop_record::read(&socket, std::process::id()).unwrap();
+        assert!(record.unwrap().clean, "the provisional record is replaced");
+    }
+
+    #[test]
+    fn cleanup_that_cannot_remove_its_pid_file_records_an_unclean_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_path = dir.path().join("aetherd.pid");
+        let file = std::fs::File::create(&pid_path).unwrap();
+        std::fs::remove_file(&pid_path).unwrap();
+        std::fs::write(&pid_path, b"another daemon").unwrap();
+        assert!(cleanup_in(dir.path(), Some(file)).run().is_err());
+        assert!(pid_path.exists(), "a replaced pid file is left intact");
+        let socket = dir.path().join("aetherd.sock");
+        let record = crate::stop_record::read(&socket, std::process::id()).unwrap();
+        let record = record.unwrap();
+        assert!(!record.clean, "{record:?}");
+        assert!(
+            record
+                .problems
+                .iter()
+                .any(|problem| problem.contains("pid file")),
+            "{record:?}"
+        );
     }
 }

@@ -118,10 +118,9 @@ pub(crate) fn clear_stale(socket: &Path) -> std::io::Result<()> {
 /// The pid in a record's file name `<prefix><pid>.json`, if it is one.
 fn record_pid(prefix: &str, name: &str) -> Option<u32> {
     let digits = name.strip_prefix(prefix)?.strip_suffix(".json")?;
-    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    digits.parse().ok().filter(|pid| *pid > 0)
+    let pid: u32 = digits.parse().ok().filter(|pid| *pid > 0)?;
+    // Only the canonical name, so the file checked is the file removed.
+    (pid.to_string() == digits).then_some(pid)
 }
 
 #[cfg(test)]
@@ -168,9 +167,15 @@ mod tests {
             format!(r#"{{"pid":{other},"clean":true,"problems":[]}}"#),
         )
         .unwrap();
+        let alias = dir.path().join(format!("aetherd.sock.stop.0{other}.json"));
+        std::fs::write(&alias, b"{}").unwrap();
+        let old = std::time::SystemTime::now() - STALE_AFTER - Duration::from_secs(60);
+        let file = std::fs::File::options().write(true).open(&alias).unwrap();
+        file.set_modified(old).unwrap();
         write(&socket, Vec::new()).unwrap();
         clear_stale(&socket).unwrap();
         assert_eq!(read(&socket, std::process::id()).unwrap(), None);
+        assert!(alias.exists(), "a stale alias is not a record");
         assert!(
             read(&socket, other).unwrap().is_some(),
             "a replacement keeps it"
@@ -206,5 +211,6 @@ mod tests {
         }
         assert_eq!(record_pid("a.stop.", "a.stop.12.json"), Some(12));
         assert_eq!(record_pid("a.stop.", "a.stop.+12.json"), None);
+        assert_eq!(record_pid("a.stop.", "a.stop.012.json"), None);
     }
 }
