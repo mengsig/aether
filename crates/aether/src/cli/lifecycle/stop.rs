@@ -128,9 +128,10 @@ impl Stopping {
 /// only a confirmed refusal allows a safe signal.
 pub async fn stop(socket: PathBuf, json: bool, limit: Duration) -> anyhow::Result<i32> {
     let budget = StopBudget::start(limit);
-    let connected = tokio::time::timeout(budget.cap(HANDSHAKE_LIMIT), connect(&socket))
-        .await
-        .context("timed out stopping the daemon during its handshake; no stop was requested and no signal sent")?;
+    let Ok(connected) = tokio::time::timeout(budget.cap(HANDSHAKE_LIMIT), connect(&socket)).await
+    else {
+        return handshake_timed_out(json, &budget);
+    };
     match connected {
         Ok(client) => ask_to_stop(&socket, json, &budget, client).await,
         Err(refused) if is_version_skew(&refused) => {
@@ -144,6 +145,15 @@ pub async fn stop(socket: PathBuf, json: bool, limit: Duration) -> anyhow::Resul
         Err(e) if is_connection_failure(&e) => stop_unreachable(&socket, json, &budget, e).await,
         Err(e) => Err(e),
     }
+}
+
+/// A handshake that ran out the stop's limit timed out (124); one that ran
+/// out only its own limit, within a longer stop, failed.
+fn handshake_timed_out(json: bool, budget: &StopBudget) -> anyhow::Result<i32> {
+    let line = "timed out stopping the daemon during its handshake; no stop was requested and no signal sent";
+    anyhow::ensure!(budget.waits() && budget.remaining().is_zero(), "{line}");
+    let value = serde_json::json!({"stopping": false, "confirmed": false, "stopped": false});
+    report_timed_out(json, line, value, budget)
 }
 
 /// Send the stop and wait for the daemon that answered it to exit. The

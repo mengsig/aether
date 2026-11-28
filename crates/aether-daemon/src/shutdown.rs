@@ -229,25 +229,50 @@ impl Cleanup {
                 "removing the daemon's socket or bridge failed: {error:#}"
             ));
         }
-        let mut provisional = problems.clone();
-        provisional.push(PID_FILE_PENDING.into());
-        record_stop(&self.socket, provisional);
-        let pid = self.pid_published.map_or(Ok(()), |file| {
-            file.metadata()
-                .map_err(anyhow::Error::new)
-                .and_then(|identity| crate::remove_daemon_file(&self.pid_path, &identity))
-        });
-        if let Err(error) = &pid {
-            problems.push(format!("removing the daemon's pid file failed: {error:#}"));
-        }
-        record_stop(&self.socket, problems);
+        let (pid_path, pid_published) = (self.pid_path, self.pid_published);
+        let remove_pid_file = || {
+            pid_published.map_or(Ok(()), |file| {
+                file.metadata()
+                    .map_err(anyhow::Error::new)
+                    .and_then(|identity| crate::remove_daemon_file(&pid_path, &identity))
+            })
+        };
+        let pid = record_around_pid_removal(
+            &self.socket,
+            problems,
+            remove_pid_file,
+            crate::stop_record::write,
+        );
         result.and(pid)
     }
 }
 
+/// Record the stop unclean, remove the pid file, then record how it went:
+/// a final `write` that fails leaves the unclean provisional record.
+fn record_around_pid_removal(
+    socket: &std::path::Path,
+    mut problems: Vec<String>,
+    remove_pid_file: impl FnOnce() -> anyhow::Result<()>,
+    mut write: impl FnMut(&std::path::Path, Vec<String>) -> std::io::Result<()>,
+) -> anyhow::Result<()> {
+    let mut provisional = problems.clone();
+    provisional.push(PID_FILE_PENDING.into());
+    record_stop(socket, provisional, &mut write);
+    let pid = remove_pid_file();
+    if let Err(error) = &pid {
+        problems.push(format!("removing the daemon's pid file failed: {error:#}"));
+    }
+    record_stop(socket, problems, &mut write);
+    pid
+}
+
 /// While the locks are still held: `aether stop` reads it once they go.
-fn record_stop(socket: &std::path::Path, problems: Vec<String>) {
-    if let Err(error) = crate::stop_record::write(socket, problems) {
+fn record_stop(
+    socket: &std::path::Path,
+    problems: Vec<String>,
+    write: &mut impl FnMut(&std::path::Path, Vec<String>) -> std::io::Result<()>,
+) {
+    if let Err(error) = write(socket, problems) {
         tracing::error!(%error, "cannot record how the daemon stopped; `aether stop` will report it as unclean");
     }
 }
@@ -487,5 +512,32 @@ mod tests {
                 .any(|problem| problem.contains("pid file")),
             "{record:?}"
         );
+    }
+
+    #[test]
+    fn a_final_record_that_cannot_be_written_leaves_the_stop_unclean() {
+        for pid_removal_fails in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("aetherd.sock");
+            let mut writes = 0;
+            let write = |socket: &std::path::Path, problems: Vec<String>| {
+                writes += 1;
+                if writes > 1 {
+                    return Err(std::io::Error::other("disk full"));
+                }
+                crate::stop_record::write(socket, problems)
+            };
+            let remove = || {
+                anyhow::ensure!(!pid_removal_fails, "pid file replaced");
+                Ok(())
+            };
+            let removed = record_around_pid_removal(&socket, Vec::new(), remove, write);
+            assert_eq!(removed.is_err(), pid_removal_fails);
+            assert_eq!(writes, 2, "provisional and final");
+            let record = crate::stop_record::read(&socket, std::process::id()).unwrap();
+            let record = record.unwrap();
+            assert!(!record.clean, "{record:?}");
+            assert_eq!(record.problems, vec![PID_FILE_PENDING.to_string()]);
+        }
     }
 }

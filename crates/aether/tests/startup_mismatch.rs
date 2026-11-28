@@ -150,6 +150,28 @@ fn silent_peer_times_out_without_being_signalled() {
     assert!(fixture.child.try_wait().unwrap().is_none());
 }
 
+/// A handshake that runs out the whole limit is a timed-out stop.
+#[test]
+fn a_silent_handshake_times_out_within_its_limit() {
+    let mut fixture = Fixture::new("silent");
+    let start = Instant::now();
+    let output = fixture.cli(&["stop", "--timeout", "1"]);
+    let took = start.elapsed();
+    assert_eq!(output.status.code(), Some(124), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("during its handshake"),
+        "{output:?}"
+    );
+    assert!(
+        took < Duration::from_secs(4),
+        "bounded by --timeout: {took:?}"
+    );
+    assert!(
+        fixture.child.try_wait().unwrap().is_none(),
+        "never signalled"
+    );
+}
+
 /// A daemon that welcomes the stop but never answers it costs the limit,
 /// not the client's minute-long request timeout, and is never signalled.
 #[test]
