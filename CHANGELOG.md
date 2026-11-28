@@ -19,11 +19,13 @@ release is also the text of its GitHub release.
 
 - **`aether stop` waits for the daemon to exit, quickly.** It returns once
   the daemon has exited (`"stopped": true` in `--json`), within `--timeout`
-  seconds (10 by default; 0 returns once the stop is accepted, as before). A
-  stop still running at its limit exits with 124, not 1, and the daemon
-  still ends its agents' processes before it exits. The limit covers the
-  whole stop, handshake and request included, and the stop waits for the
-  very process that accepted it, so a replacement daemon does not hold it
+  seconds (10 by default; 0 returns once the stop is accepted, as before,
+  and gives the daemon 10 seconds to accept it). The limit covers the whole
+  stop: a stop that runs past it while connecting, in the handshake, the
+  request, confirming a refusal or waiting for the exit exits with 124, not
+  1, and says how far it got. A daemon that accepted the stop still ends
+  its agents' processes before it exits. The stop waits for the very
+  process that accepted it, so a replacement daemon does not hold it
   up. A daemon that exits but records that its stop left agent processes,
   connections or store writes unfinished fails the stop with exit 1 and
   names what was left. The daemon writes that record, per process, to

@@ -110,6 +110,94 @@ fn stop_uses_the_refusing_socket_peer_not_a_stale_pid_file() {
     );
 }
 
+/// One limit covers the whole stop: whichever step stalls, it exits 124
+/// within `--timeout`, says what was done, and never kills the peer.
+#[test]
+fn a_stall_at_any_step_of_a_stop_times_out_within_its_limit() {
+    const UNASKED: &str = "before a stop was requested; no signal sent";
+    // (step, fixture mode, what the report says)
+    const STEPS: [(&str, &str, &[&str]); 5] = [
+        ("handshake", "silent", &[UNASKED]),
+        ("confirmation", "stall-confirm", &[UNASKED]),
+        ("request", "stall", &["did not answer the stop within 1s"]),
+        ("wait", "linger", &["had not exited after 1s"]),
+        (
+            "signal",
+            "ignore-term",
+            &["SIGTERM was sent", "fixture speaks protocol 1"],
+        ),
+    ];
+    assert_connect_stall_times_out(&[UNASKED]);
+    for (step, mode, says) in STEPS {
+        // Only Linux can pin the refusing daemon well enough to signal it.
+        if mode == "ignore-term" && !cfg!(target_os = "linux") {
+            continue;
+        }
+        let mut fixture = Fixture::new(mode);
+        let start = Instant::now();
+        let output = fixture.cli(&["stop", "--timeout", "1"]);
+        assert_timed_out(step, &output, start.elapsed(), says);
+        assert!(
+            fixture.child.try_wait().unwrap().is_none(),
+            "{step}: never killed"
+        );
+        assert!(fixture.socket.exists(), "{step}: never unlinked");
+    }
+}
+
+fn assert_timed_out(step: &str, output: &Output, took: Duration, says: &[&str]) {
+    assert_eq!(output.status.code(), Some(124), "{step}: {output:?}");
+    let error = String::from_utf8_lossy(&output.stderr);
+    for phrase in says {
+        assert!(error.contains(phrase), "{step}: {error}");
+    }
+    assert!(
+        took < Duration::from_secs(4),
+        "{step}: bounded by --timeout: {took:?}"
+    );
+}
+
+/// A Unix connect cannot stall, so this one is an SSH that never connects.
+/// The stop must not leave that SSH process running.
+fn assert_connect_stall_times_out(says: &[&str]) {
+    let dir = tempfile::tempdir().expect("fixture dir");
+    let fake = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/stalled_ssh");
+    std::os::unix::fs::symlink(fake, dir.path().join("ssh")).expect("fake SSH on PATH");
+    std::fs::write(
+        dir.path().join("remotes.toml"),
+        "[remotes.box]\nssh = \"me@box\"\nexecutable = \"/bin/false\"\nsocket = \"/nowhere\"\n",
+    )
+    .expect("profile");
+    let path = std::env::var("PATH").expect("PATH");
+    let start = Instant::now();
+    let output = Command::new(env!("CARGO_BIN_EXE_aether"))
+        .args(["--remote", "box", "stop", "--timeout", "1"])
+        .env("AETHER_CONFIG_DIR", dir.path())
+        .env("AETHER_DATA_DIR", dir.path().join("data"))
+        .env("PATH", format!("{}:{path}", dir.path().display()))
+        .output()
+        .expect("CLI output");
+    assert_timed_out("connect", &output, start.elapsed(), says);
+    let written = std::fs::read_to_string(dir.path().join("ssh.pid")).expect("SSH ran");
+    let pid = written.trim().parse::<u32>().expect("SSH pid");
+    wait_until_gone(pid);
+}
+
+/// Wait for a process the CLI killed to be gone or a zombie awaiting reaping.
+fn wait_until_gone(pid: u32) {
+    assert!(pid > 1, "a real process: {pid}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
+        let running = stat.is_ok_and(|stat| !stat.contains(") Z "));
+        if !running {
+            return;
+        }
+        assert!(Instant::now() < deadline, "SSH {pid} was left running");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn invalid_reply_never_signals_the_peer() {
     let mut fixture = Fixture::new("invalid");
@@ -117,83 +205,6 @@ fn invalid_reply_never_signals_the_peer() {
     assert!(!output.status.success(), "{output:?}");
     assert!(fixture.child.try_wait().unwrap().is_none());
     assert!(fixture.socket.exists());
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn ignored_sigterm_times_out_without_killing_or_unlinking() {
-    let mut fixture = Fixture::new("ignore-term");
-    let output = fixture.cli(&["stop"]);
-    let error = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(
-        output.status.code(),
-        Some(124),
-        "a stop past its limit: {output:?}"
-    );
-    assert!(error.contains("SIGTERM was sent"), "{error}");
-    assert!(
-        error.contains("fixture speaks protocol 1"),
-        "original refusal survives: {error}"
-    );
-    assert!(fixture.child.try_wait().unwrap().is_none());
-    assert!(fixture.socket.exists());
-}
-
-#[test]
-fn silent_peer_times_out_without_being_signalled() {
-    let mut fixture = Fixture::new("silent");
-    let start = Instant::now();
-    let output = fixture.cli(&["stop"]);
-    assert!(!output.status.success(), "{output:?}");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("timed out stopping"));
-    assert!(start.elapsed() < Duration::from_secs(15));
-    assert!(fixture.child.try_wait().unwrap().is_none());
-}
-
-/// A handshake that runs out the whole limit is a timed-out stop.
-#[test]
-fn a_silent_handshake_times_out_within_its_limit() {
-    let mut fixture = Fixture::new("silent");
-    let start = Instant::now();
-    let output = fixture.cli(&["stop", "--timeout", "1"]);
-    let took = start.elapsed();
-    assert_eq!(output.status.code(), Some(124), "{output:?}");
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("during its handshake"),
-        "{output:?}"
-    );
-    assert!(
-        took < Duration::from_secs(4),
-        "bounded by --timeout: {took:?}"
-    );
-    assert!(
-        fixture.child.try_wait().unwrap().is_none(),
-        "never signalled"
-    );
-}
-
-/// A daemon that welcomes the stop but never answers it costs the limit,
-/// not the client's minute-long request timeout, and is never signalled.
-#[test]
-fn a_stop_that_is_never_answered_times_out_within_its_limit() {
-    let mut fixture = Fixture::new("stall");
-    let start = Instant::now();
-    let output = fixture.cli(&["stop", "--timeout", "1"]);
-    let took = start.elapsed();
-    let error = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(124), "{output:?}");
-    assert!(
-        error.contains("did not answer the stop within 1s"),
-        "{error}"
-    );
-    assert!(
-        took < Duration::from_secs(4),
-        "bounded by --timeout: {took:?}"
-    );
-    assert!(
-        fixture.child.try_wait().unwrap().is_none(),
-        "never signalled"
-    );
 }
 
 /// A daemon that recorded a stop that left processes behind exited, but
@@ -408,11 +419,20 @@ async fn serve_welcoming(stream: tokio::net::UnixStream, socket: PathBuf, mode: 
         };
         let encoded = format!("{}\n", serde_json::to_string(&reply).expect("encode"));
         write.write_all(encoded.as_bytes()).await.expect("reply");
-        if is_shutdown {
+        if is_shutdown && mode != "linger" {
             write.flush().await.expect("flush");
             tokio::time::sleep(Duration::from_millis(200)).await;
             std::process::exit(0);
         }
+    }
+}
+
+/// A served window this build cannot speak, so the CLI asks only once.
+fn refusal_of(mode: &str) -> &'static str {
+    if mode == "stall-confirm" {
+        "fixture speaks protocol 1; this daemon speaks 999 to 999"
+    } else {
+        "fixture speaks protocol 1"
     }
 }
 
@@ -425,7 +445,8 @@ async fn fixture_peer() {
     let mode = std::env::var("AETHER_SKEW_FIXTURE_MODE").expect("fixture mode");
     let mut term =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
-    let welcoming = ["stall", "unclean", "replaced", "norecord"].contains(&mode.as_str());
+    let welcoming = ["stall", "linger", "unclean", "replaced", "norecord"].contains(&mode.as_str());
+    let mut confirming = false;
     let _lock = (welcoming && mode != "stall")
         .then(|| try_socket_lock(socket.as_ref()).expect("the fixture takes the lock"));
     let listener = tokio::net::UnixListener::bind(&socket).expect("bind fixture");
@@ -444,19 +465,22 @@ async fn fixture_peer() {
                     tokio::spawn(serve_welcoming(stream, PathBuf::from(&socket), mode));
                     continue;
                 }
+                // The first connection is the CLI's own; the next confirms its refusal.
+                let silent = mode == "silent" || (mode == "stall-confirm" && confirming);
+                confirming = true;
                 tokio::spawn(async move {
                     let (read, mut write) = stream.into_split();
                     let mut lines = BufReader::new(read).lines();
                     let line = lines.next_line().await.unwrap().expect("hello");
                     let frame: aether_protocol::ClientFrame = serde_json::from_str(&line).unwrap();
-                    if mode == "silent" {
+                    if silent {
                         std::future::pending::<()>().await;
                     }
                     let reply = if mode == "invalid" {
                         "invalid JSON\n".to_owned()
                     } else {
                         let reply = ServerFrame::Reply { id: frame.id, result: Err(ErrorReply::new(
-                            ErrorCode::Incompatible, "fixture speaks protocol 1",
+                            ErrorCode::Incompatible, refusal_of(&mode),
                         )) };
                         format!("{}\n", serde_json::to_string(&reply).unwrap())
                     };

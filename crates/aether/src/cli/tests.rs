@@ -117,7 +117,7 @@ async fn a_refusing_daemon_is_signalled_by_the_pid_holding_the_socket() {
     let error = stop_unaskable_daemon(
         &socket,
         true,
-        &StopBudget::start(std::time::Duration::from_secs(10)),
+        &mut StopBudget::start(std::time::Duration::from_secs(10)),
         "refused",
     )
     .await
@@ -144,7 +144,7 @@ async fn a_daemon_that_can_be_asked_to_stop_is_not_signalled() {
     stop_unaskable_daemon(
         &socket,
         true,
-        &StopBudget::start(std::time::Duration::from_secs(10)),
+        &mut StopBudget::start(std::time::Duration::from_secs(10)),
         "refused",
     )
     .await

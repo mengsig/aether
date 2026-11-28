@@ -37,11 +37,10 @@ impl Peer {
         unreachable!("identification is unsupported on this platform")
     }
 
-    /// SIGTERM the pinned daemon; whether it exited within `patience`, which
-    /// may be zero to signal only. It is never killed: a daemon that has not
-    /// exited may still be stopping.
+    /// SIGTERM the pinned daemon and return its exit to wait for. It is
+    /// never killed: a daemon that has not exited may still be stopping.
     #[cfg(target_os = "linux")]
-    pub async fn terminate(self, patience: std::time::Duration) -> anyhow::Result<bool> {
+    pub fn terminate(self) -> anyhow::Result<Exit> {
         assert!(
             self.pid > 1,
             "an identified peer is neither init nor invalid"
@@ -53,20 +52,11 @@ impl Peer {
             .context("watching the pinned daemon for exit before signalling")?;
         rustix::process::pidfd_send_signal(pidfd.get_ref(), rustix::process::Signal::TERM)
             .with_context(|| format!("sending SIGTERM to the pinned daemon (pid {})", self.pid))?;
-        if patience.is_zero() {
-            return Ok(false);
-        }
-        match tokio::time::timeout(patience, pidfd.readable()).await {
-            Ok(ready) => {
-                let _ready = ready.context("waiting for the signalled daemon to exit")?;
-                Ok(true)
-            }
-            Err(_) => Ok(false),
-        }
+        Ok(Exit { pidfd })
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub async fn terminate(self, _patience: std::time::Duration) -> anyhow::Result<bool> {
+    pub fn terminate(self) -> anyhow::Result<Exit> {
         anyhow::bail!("race-free signalling is unsupported on this platform")
     }
 }
@@ -184,12 +174,13 @@ mod tests {
     #[tokio::test]
     async fn a_pinned_process_receives_sigterm() {
         let (mut child, peer) = owned_child();
-        let result = peer.terminate(std::time::Duration::from_secs(5)).await;
-        if !matches!(result, Ok(true)) && child.try_wait().expect("status").is_none() {
+        let exit = peer.terminate().expect("SIGTERM");
+        let seen = tokio::time::timeout(std::time::Duration::from_secs(5), exit.exited()).await;
+        if seen.is_err() && child.try_wait().expect("status").is_none() {
             child.kill().expect("clean up child");
         }
         let status = child.wait().expect("reap child");
-        assert!(result.expect("SIGTERM"), "the child exits on SIGTERM");
+        seen.expect("the child exits on SIGTERM").expect("readable");
         assert_eq!(
             std::os::unix::process::ExitStatusExt::signal(&status),
             Some(15)
@@ -202,9 +193,9 @@ mod tests {
         child.kill().expect("stop owned child");
         child.wait().expect("reap owned child");
         let error = peer
-            .terminate(std::time::Duration::from_secs(5))
-            .await
-            .expect_err("cannot signal an exited peer");
+            .terminate()
+            .err()
+            .expect("cannot signal an exited peer");
         assert_eq!(
             error.downcast_ref::<rustix::io::Errno>(),
             Some(&rustix::io::Errno::SRCH)
