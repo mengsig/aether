@@ -33,7 +33,7 @@ from release_bench_evidence import failure_details
 from release_bench_generate import verify
 from release_bench_pool import Gates, read_results, run_pool, schedule
 from release_bench_host import default_jobs, default_load_max, read_invocations, record_invocation
-from release_bench_outcomes import digest_document
+from release_bench_outcomes import digest_document, parity_shortfall
 from release_bench_report import render
 from release_bench_spend import reservation_usd
 from release_bench_stats import (
@@ -462,6 +462,8 @@ def command_run(args):
         config["releases"] = {label: {"sha256": sha} for label, (_, sha) in releases.items()}
     _config_check(run_dir, config)
     log(f"run directory {run_dir}")
+    for shortfall in parity_shortfall(arm_keys, len(specs), args.repeats):
+        log(shortfall)
     context = {"run_dir": str(run_dir), "work_dir": _work_dir(args.work_root, run_dir), "binaries": binaries,
                "timeout": args.timeout, "real_claude": shutil.which("claude"),
                "archon_bins": {side: str(path) for side, (path, _) in archons.items()},
@@ -526,8 +528,8 @@ def _verdict_json(report, overall, stop_reason):
             "archon_models": tiers(report["archon_verdicts"]),
             "parity": {model: {key: result[key] for key in ("status", "new", "archon_new", "pairs", "behind")}
                        for model, result in report["parity"].items()},
-            "native_parity": {model: {"status": result["status"], "pass": result["comparison"]["pass"],
-                                      "tasks": result["comparison"]["tasks"]}
+            "native_parity": {model: {"status": result["status"], "reasons": result["reasons"],
+                                      **{key: result["comparison"][key] for key in ("pass", "pairs", "tasks")}}
                               for model, result in report["native_parity"].items()}}
 
 

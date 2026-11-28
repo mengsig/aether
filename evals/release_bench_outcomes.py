@@ -65,32 +65,57 @@ def parity_line(result):
     return f"- **{model}: PARITY MISSED**: {rates}; new passed more often on: {', '.join(result['behind'])}"
 
 
-def native_parity(records, model, confidence=0.95, seed=0):
-    """Aether against the plain CLI on one tier: {"status": MET, BELOW or UNKNOWN, "comparison"}.
+# "Aether >= native within noise", the operator's release rule: non-inferiority, so too little evidence fails.
+PARITY_CONFIDENCE = 0.95
+PARITY_MARGIN = 0.10
+# Paired counted trials per tier; docs/release-bench.md derives it (an equal Aether then passes ~77% of the time).
+PARITY_MIN_TRIALS = 200
 
-    The operator's rule is that Aether is never less accurate than the native CLI it runs. BELOW
-    when the one-sided upper bound of the paired-by-task pass difference new - native is under 0."""
-    assert 0.5 < confidence < 1, "a one-sided bound needs a confidence above one half"
-    comparison = compare(records, f"{model}/native", f"{model}/new", 2 * confidence - 1, seed)
-    result = {"model": model, "confidence": confidence, "comparison": comparison}
+
+def native_parity(records, model, seed=0):
+    """Aether against the plain CLI on one tier: {"status": PASS or FAIL, "reasons", "comparison"}.
+
+    PASS only with at least PARITY_MIN_TRIALS paired trials and a one-sided lower bound of the
+    paired-by-task pass difference new - native above -PARITY_MARGIN. Anything else is FAIL."""
+    comparison = compare(records, f"{model}/native", f"{model}/new", 2 * PARITY_CONFIDENCE - 1, seed)
+    trials, reasons = comparison["pairs"], []
+    if trials < PARITY_MIN_TRIALS:
+        reasons.append(f"{trials} paired trials, needs at least {PARITY_MIN_TRIALS}")
     if comparison["pass"] is None:
-        return {**result, "status": "UNKNOWN"}
-    point, _, high = comparison["pass"]
-    assert high >= point, "the upper bound is at or above the point estimate"
-    return {**result, "status": "BELOW" if high < 0 else "MET"}
+        reasons.append("no task was counted on both native and new")
+    else:
+        point, low, _ = comparison["pass"]
+        assert low <= point, "the lower bound is at or below the point estimate"
+        if low <= -PARITY_MARGIN:
+            reasons.append(f"the lower bound is not above -{PARITY_MARGIN:.0%}")
+    assert reasons or trials >= PARITY_MIN_TRIALS, "a PASS rests on enough trials"
+    return {"model": model, "status": "FAIL" if reasons else "PASS", "reasons": reasons, "comparison": comparison}
 
 
 def native_parity_line(result):
-    """The tier's "Aether >= native within noise" line: PASS, FAIL or UNKNOWN, with its paired evidence."""
+    """The tier's "Aether >= native within noise" line: point difference, lower bound and trial count."""
+    assert (result["status"] == "FAIL") == bool(result["reasons"]), "a FAIL says why, a PASS has nothing to say"
     model, comparison = result["model"], result["comparison"]
-    if result["status"] == "UNKNOWN":
-        return f"- **{model}: Aether >= native within noise: UNKNOWN**: no task was counted on both native and new"
-    point, low, high = comparison["pass"]
-    outcome = "FAIL" if result["status"] == "BELOW" else "PASS"
-    return (f"- **{model}: Aether >= native within noise: {outcome}**: new - native {point:+.1%} "
-            f"[{low:+.1%}, {high:+.1%}] over {comparison['tasks']} tasks ({comparison['pairs']} paired trials), "
-            f"one-sided {result['confidence']:.0%} upper bound {high:+.1%}; McNemar native-only "
-            f"{comparison['old_only']} / new-only {comparison['new_only']}, p = {comparison['mcnemar_p']:.3f}")
+    line = f"- **{model}: Aether >= native within noise: {result['status']}**"
+    if comparison["pass"] is not None:
+        point, low, _ = comparison["pass"]
+        line += (f": new - native {point:+.1%}, one-sided {PARITY_CONFIDENCE:.0%} lower bound {low:+.1%} (must be "
+                 f"above -{PARITY_MARGIN:.0%}), {comparison['pairs']} paired trials over {comparison['tasks']} tasks; "
+                 f"McNemar native-only {comparison['old_only']} / new-only {comparison['new_only']}, "
+                 f"p = {comparison['mcnemar_p']:.3f}")
+    return line + (f". Failed: {'; '.join(result['reasons'])}" if result["reasons"] else "")
+
+
+def parity_shortfall(arm_keys, tasks, repeats):
+    """Why the planned matrix cannot pass the native rule, per tier with both arms; [] when it can."""
+    assert tasks > 0 and repeats > 0, "a matrix has tasks and repeats"
+    planned = tasks * repeats
+    tiers = sorted(model for model in {key.split("/")[0] for key in arm_keys}
+                   if {f"{model}/native", f"{model}/new"} <= set(arm_keys))
+    if planned >= PARITY_MIN_TRIALS:
+        return []
+    return [f"{model}: {planned} trials per arm planned; 'Aether >= native' needs {PARITY_MIN_TRIALS} paired "
+            f"trials and will FAIL (use --repeats {-(-PARITY_MIN_TRIALS // tasks)})" for model in tiers]
 
 
 def failure_category(item):

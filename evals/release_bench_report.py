@@ -5,6 +5,9 @@ from collections import defaultdict
 from release_bench_outcomes import (
     digest_lines,
     failure_digest,
+    PARITY_CONFIDENCE,
+    PARITY_MARGIN,
+    PARITY_MIN_TRIALS,
     native_parity,
     native_parity_line,
     parity,
@@ -115,16 +118,15 @@ def gate_verdicts(records, models, settings, expected, seed=0, old="old", new="n
 
 
 def aether_verdict(verdicts, native_parities, gaps=()):
-    """The Aether release: FAIL on a failed gate or on any tier below native beyond noise; else the
-    gate's verdict, INCONCLUSIVE when only the native parity was planned; None when neither was."""
+    """The Aether release: FAIL when the gate fails, when any tier fails "Aether >= native", or when a
+    gated tier has no native arm to compare with; INCONCLUSIVE with no gate at all; None when neither ran."""
     statuses = {result["status"] for result in native_parities.values()}
-    assert statuses <= {"MET", "BELOW", "UNKNOWN"}, f"unknown native parity statuses: {statuses}"
-    if "BELOW" in statuses:
+    assert statuses <= {"PASS", "FAIL"}, f"unknown native parity statuses: {statuses}"
+    if "FAIL" in statuses or set(verdicts) - set(native_parities):
         return "FAIL"
     if not verdicts:
         return "INCONCLUSIVE" if native_parities else None
-    passed = overall_verdict(verdicts, gaps)
-    return "INCONCLUSIVE" if passed == "PASS" and "UNKNOWN" in statuses else passed
+    return overall_verdict(verdicts, gaps)
 
 
 def overall_verdict(verdicts, gaps=()):
@@ -259,7 +261,7 @@ def render(records, header, models, settings, expected, seed=0, load_control=Non
     gaps = matrix_gaps(records, expected)
     archon_lines, archon_passed, archon_gates, parities = _archon_sections(records, models, settings, expected,
                                                                            seed, gaps, on_target)
-    native_parities = {model: native_parity(records, model, (settings or {}).get("confidence", 0.95), seed)
+    native_parities = {model: native_parity(records, model, seed)
                        for model in models if {f"{model}/native", f"{model}/new"} <= set(arms)}
     gated = {"aether": aether_verdict(verdicts, native_parities, gaps), "archon": archon_passed}
     products = {name: on_target_verdict(verdict, on_target) for name, verdict in gated.items()}
@@ -282,8 +284,10 @@ def render(records, header, models, settings, expected, seed=0, load_control=Non
     for model, verdict in verdicts.items():
         lines += _gate_lines(model, verdict) + [""]
     lines += ["### Aether against native", "",
-              "Aether runs the native CLIs, so on every tier it must pass at least as often as the plain CLI; "
-              "a tier below native beyond noise fails the Aether release.", ""]
+              "Aether runs the native CLIs, so it must not pass less often than the plain CLI. A tier passes only "
+              f"with a one-sided {PARITY_CONFIDENCE:.0%} lower bound of new - native above -{PARITY_MARGIN:.0%} on at "
+              f"least {PARITY_MIN_TRIALS} paired trials; anything else, an inconclusive result included, fails "
+              "the Aether release, and so does a gated tier without a native arm.", ""]
     lines += [native_parity_line(result) for result in native_parities.values()] or \
         ["- no tier ran both native and new"]
     lines += [""]

@@ -4,7 +4,7 @@
 candidate, and both with the plain native CLIs, on a frozen set of short coding
 tasks. Given `ARCHON_OLD` and `ARCHON_NEW`, the same run also compares the last
 Archon release with its candidate, so one run gates both products
-([bench/README.md](../bench/README.md) has the commands). It runs trials in parallel, stops starting them at `BUDGET` (USD 20
+([bench/README.md](../bench/README.md) has the commands). It runs trials in parallel, stops starting them at `BUDGET` (USD 40
 API-equivalent), and prints a Markdown report that ends in a PASS, FAIL or
 INCONCLUSIVE verdict.
 
@@ -35,9 +35,9 @@ The release bench is a release-time regression check, not a calibrated gate.
   stretch Haiku 5.5 at low effort ([set v1](#set-v1), [set v2](#set-v2)), so
   the Haiku tier can show a loss but hardly a gain. A family of deliberately
   hard tasks that brings Haiku near 50 % is future work.
-- **A run takes about two hours.** A full run of v2 needs at least 112
-  minutes at the default `JOBS=6`, before any wait, not the hour first aimed
-  for ([runtime](#aa-check-of-v2)).
+- **A run takes about four hours.** One repeat of v2 needs at least 112
+  minutes at `JOBS=6`, before any wait ([runtime](#aa-check-of-v2)), and the
+  default is two repeats, which [the native rule](#the-native-rule) needs.
 - **The best verdict is INCONCLUSIVE, by design.** The A/A run of v2, Aether
   1.1.0 against itself, passed the gate on both tiers, and its overall verdict
   was INCONCLUSIVE. An off-target set runs only with `ALLOW_OFF_TARGET=1` and
@@ -153,6 +153,37 @@ sees) run against the workspace in a separate, isolated Python process. A trial
 **passes** when every hidden check passes. The fraction of checks passed is
 reported too.
 
+## The native rule
+
+Aether runs the native CLIs and only adds to them, so it must not be less
+accurate than they are. `new` is paired with `native` by task, like the gate.
+Per model tier:
+
+- **PASS** only if the one-sided 95 % lower bound of the pass difference
+  `new - native` is above -10 points **and** at least 200 trials are paired.
+- **FAIL** otherwise. An inconclusive result is a FAIL.
+
+A FAIL fails the Aether release even when the gate against `old` passes, and
+so does a gated tier that ran no `native` arm.
+
+**Why 200 trials.** With two equal arms the difference has standard error
+`sqrt(q / n)`, where `q` is the share of (task, repeat) pairs the arms
+disagree on and `n` the pairs. On set v3, native against shipped Aether
+disagreed on 28 of 79 pairs (`q` = 0.35). At that `q`:
+
+| Paired trials per arm | Chance an equal Aether passes | Largest observed loss that still passes |
+|---:|---:|---:|
+| 40 | about 28 % | none: it needs a gain of 5.5 points (and is under the floor) |
+| 100 | about 50 % | 0.2 points (under the floor) |
+| 200 | about 77 % | 3.1 points |
+| 220 | about 80 % | 3.4 points |
+
+Plan at least 220 per arm, so a few infrastructure losses do not drop a tier
+under 200: `REPEATS=2` on v2 (110 tasks), `REPEATS=11` on v3 (20 tasks). The
+run prints a warning before it starts when its matrix cannot pass. A tier
+whose disagreement is lower than 0.35 passes more easily; a noisier one needs
+more repeats.
+
 ## Reading the report
 
 `target/release-bench/runs/<run-id>/report.md` (also printed) holds:
@@ -171,12 +202,10 @@ reported too.
 - **Per model:** pass rate, mean cost and mean wall time of every harness
   side by side (native, old, new, archon-old, archon-new).
 - **Aether against native**, per tier with both arms: the line
-  `Aether >= native within noise: PASS` or `FAIL`. It pairs `new` with
-  `native` by task, like the gate, and FAILs when the one-sided 95 % upper
-  bound of the pass difference new - native is below zero, that is when
-  Aether loses to the plain CLI beyond noise. A FAIL there fails the Aether
-  release even when the gate against `old` passes. Aether runs the native
-  CLIs and only adds to them, so it must never be less accurate than they are.
+  `Aether >= native within noise: PASS` or `FAIL`, with the point difference
+  `new - native`, its one-sided 95 % lower bound and the paired trial count.
+  It fails the Aether release on its own; see
+  [the native rule](#the-native-rule).
 - **Archon release gate** (with Archon arms): `archon-new` against
   `archon-old`, the same gate as Aether's, and the **parity** line per tier:
   `PARITY MET` when `archon-new` passes at least as often as `new` on the
@@ -331,8 +360,8 @@ mix the two.
 | `ARMS` | `all` | `all`, `haiku`, `luna`, or comma-separated arm keys |
 | `JOBS` | host: cores − 2, ≤ 1 per 1.2 GB, 2–10 | trials at once |
 | `LOAD_MAX` | host: 1.25 × cores | start no trial above this 1-minute load |
-| `BUDGET` | 20 | USD API-equivalent; stop starting trials beyond it |
-| `REPEATS` | 1 | runs of every (task, arm) |
+| `BUDGET` | 40 | USD API-equivalent; stop starting trials beyond it |
+| `REPEATS` | 2 | runs of every (task, arm) |
 | `ARCHON_OLD` | unset | `archon` of the last Archon release; adds `<model>/archon-old`, run over `OLD` |
 | `ARCHON_NEW` | `ARCHON_BIN` | the Archon candidate; adds `<model>/archon-new`, run over `NEW` |
 | `ARCHON_PIPELINE` | `adaptive` | the pipeline of the Archon arms (`adaptive` or `direct`) |
