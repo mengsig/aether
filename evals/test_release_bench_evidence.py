@@ -258,6 +258,15 @@ class BundleTests(unittest.TestCase):
             self.assertNotIn("efgh-multiline", text)
             self.assertEqual(json.loads(text), {"redacted_lines": 2}, "both lines the value touches")
 
+    def test_a_multi_line_value_holding_the_marker_still_keeps_the_bundle(self):
+        secret = f"abcd\n{ev.REDACTED}-multiline"
+        (self.trial / "native-stdout.jsonl").write_text('{"type":"result","result":"done"}\n')
+        (self.trial / "native-stderr.log").write_text(f"err {secret}\n")
+        ev.write_bundle(self.trial, "native", {}, GRADE, self.workspace, [secret])
+        stderr = "\n".join(read_gz(self.trial / "evidence" / "transcripts" / "stderr.jsonl.gz"))
+        self.assertEqual(json.loads(stderr), {"redacted_lines": 2})
+        self.assertEqual(json.loads((self.trial / "evidence" / "status.json").read_text())["last_message"], "done")
+
     def test_a_numeric_known_value_in_the_native_stream_keeps_its_lines_json(self):
         event = json.dumps({"type": "result", "result": "done", "count": int(NUMERIC)})
         (self.trial / "native-stdout.jsonl").write_text(event + "\n")

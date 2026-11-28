@@ -390,7 +390,7 @@ def _write_transcripts(sink, transcripts, budget):
 
 def _redact_spanning(text, value):
     """`text` with every line that a multi-line `value` touches replaced by one JSON marker line."""
-    assert "\n" in value and REDACTED not in value, "only a value spanning lines, never the marker"
+    assert "\n" in value, "only a value spanning lines"
     while (start := text.find(value)) != -1:
         line_start = text.rfind("\n", 0, start) + 1
         end = text.find("\n", start + len(value))
