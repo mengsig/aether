@@ -258,6 +258,14 @@ class BundleTests(unittest.TestCase):
             self.assertNotIn("efgh-multiline", text)
             self.assertIn(ev.REDACTED, text)
 
+    def test_a_numeric_known_value_in_the_native_stream_keeps_its_lines_json(self):
+        event = json.dumps({"type": "result", "result": "done", "count": int(NUMERIC)})
+        (self.trial / "native-stdout.jsonl").write_text(event + "\n")
+        ev.write_bundle(self.trial, "native", {}, GRADE, self.workspace, [NUMERIC, "abcd\nefgh-multiline"])
+        lines = read_gz(self.trial / "evidence" / "transcripts" / "stdout.jsonl.gz")
+        self.assertEqual(json.loads(lines[0])["count"], ev.REDACTED)
+        self.assertEqual(json.loads((self.trial / "evidence" / "status.json").read_text())["last_message"], "done")
+
     def test_a_huge_transcript_keeps_the_bundle_under_its_cap(self):
         rng = random.Random(0)
         noise = [json.dumps({"n": index, "p": rng.randbytes(300).hex()}) for index in range(12_000)]
