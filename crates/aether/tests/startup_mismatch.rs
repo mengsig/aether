@@ -203,6 +203,8 @@ fn assert_connect_stall_times_out(says: &[&str]) {
 #[allow(clippy::panic)]
 fn wait_until_gone(pid: i32) {
     assert!(pid > 1, "a real process: {pid}");
+    // ENOENT below proves a death only if procfs itself is readable.
+    std::fs::read_to_string("/proc/self/stat").expect("procfs must be readable to check SSH");
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
