@@ -32,7 +32,9 @@ SCRATCH = REPO_ROOT / "target" / "release-bench" / "verify"
 def _grade_twice(spec, workspace, scratch):
     first = grade(workspace, spec["hidden"], spec["checks"], scratch)
     second = grade(workspace, spec["hidden"], spec["checks"], scratch)
-    return first, first == second
+    # Failure output holds tracebacks with temporary paths, so determinism is judged on the verdict alone.
+    verdict = lambda result: {key: value for key, value in result.items() if key != "details"}
+    return first, verdict(first) == verdict(second)
 
 
 def verify(spec, scratch=SCRATCH):

@@ -18,6 +18,7 @@ from harness_bench import run_aether_trial, run_native_trial, save_json
 from harness_bench_report import trial_summary
 from harness_bench_reprice import rebuild_trial_usage
 from release_bench_archon import run_archon_trial
+from release_bench_evidence import secret_values, write_bundle
 from release_bench_arms import archon_side, is_archon, is_release_label, known_harness
 from release_bench_grade import grade
 from release_bench_spend import (
@@ -292,6 +293,7 @@ def _fresh_path(path):
 def run_release_trial(spec, arm, repeat, context):
     """Run, grade and price one (task, arm, repeat); a bench crash becomes an infra-error record."""
     name = trial_name(spec["id"], arm["key"], repeat)
+    known_secrets = secret_values()  # Redacted from the evidence bundle; never printed or logged.
     trial_dir = _fresh_path(Path(context["run_dir"], "trials", name).resolve())
     trial_dir.mkdir(parents=True, exist_ok=False)
     workspace = Path(context["work_dir"], name, "workspace")
@@ -315,8 +317,17 @@ def run_release_trial(spec, arm, repeat, context):
         # A trial whose usage cannot be priced stays unpriced; the cost gate counts unpriced trials.
         row["price_error"] = f"{type(error).__name__}: {error}"
     row["grade"] = grade_result
+    _keep_evidence(trial_dir, arm, row, grade_result, workspace, known_secrets)
     save_json(str(trial_dir / "result.json"), row)
     return record(spec, arm, repeat, row, grade_result, cost, tokens)
+
+
+def _keep_evidence(trial_dir, arm, row, grade_result, workspace, known_secrets):
+    """Write the trial's evidence bundle; a failure to write it is recorded on the row, never raised."""
+    try:
+        row["evidence_bytes"] = write_bundle(trial_dir, arm["harness"], row, grade_result, workspace, known_secrets)
+    except Exception as error:  # Whatever fails here is recorded on the row and must not change the trial's verdict.
+        row["evidence_error"] = f"{type(error).__name__}: {error}"
 
 
 def _grade_workspace(spec, workspace, trial_dir, row, ungraded):
