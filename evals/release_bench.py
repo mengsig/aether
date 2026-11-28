@@ -24,6 +24,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import release_bench_families as families
 from harness_bench import fetch_price_table, save_json
 from harness_bench_assets import native_cli_provenance, pin_binary, sha256_file
+from harness_bench_config import scrub_session_env
 from harness_bench_metadata import native_configured_defaults
 from release_bench_arms import ARCHON_DEFAULTS, ARCHON_REVIEWS, build_arm, is_release_label, parse_arms
 from release_bench_archon import PIPELINE_STAGES
@@ -670,6 +671,9 @@ def main(argv=None):
     if sys.version_info < (3, 11):
         raise SystemExit(f"the release bench needs Python 3.11 or newer, not {sys.version.split()[0]}")
     args = parse_args(sys.argv[1:] if argv is None else argv)
+    scrubbed = scrub_session_env(os.environ)
+    if scrubbed:
+        log(f"removed the launching session's variables: {', '.join(scrubbed)}")
     handlers = {"run": command_run, "calibrate": command_calibrate, "report": command_report}
     return handlers[args.command](args)
 

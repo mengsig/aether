@@ -21,6 +21,11 @@ release is also the text of its GitHub release.
   `evals/release_bench_parity.py` diffs what each engine is launched with and
   tabulates the arms.
 
+- **Launch-path ablation and a clean bench environment.** The arms
+  `new-launch-off`, `new-all-off` and `native-nobudget` bisect what Aether
+  changes when it starts Claude Code, and a bench started inside an agent
+  session no longer passes that session's variables to any arm.
+
 - **One release bench for Aether and Archon.** `make bench-release` takes
   `ARCHON_OLD` and `ARCHON_NEW` and runs the native CLIs, Aether old and new,
   and Archon old and new on the same tasks in one parallel run, sized to the

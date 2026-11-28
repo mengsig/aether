@@ -700,7 +700,10 @@ pub(super) async fn drive(
                     // Verified at runtime, not just at argv: a renamed or
                     // rejected `--disallowedTools` is a silent bypass otherwise - the runtime would never see a
                     // spawn the CLI ran natively.
-                    if let Some(bypassed) = disallowed_native_spawn_tool(engine.kind(), &tools) {
+                    // The parity bench's `native_tools` switch passes no disallow list to verify.
+                    let bypassed = disallowed_native_spawn_tool(engine.kind(), &tools)
+                        .filter(|_| !aether_engine::parity_ablated("native_tools"));
+                    if let Some(bypassed) = bypassed {
                         runtime.apply(Commit::new().event(ctx.draft(EventKind::Custom {
                             name: "engine.kill_switch_bypassed".into(),
                             payload: json!({ "engine": engine.kind().as_str(), "tool": bypassed }),

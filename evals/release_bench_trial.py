@@ -18,7 +18,15 @@ from harness_bench import run_aether_trial, run_native_trial, save_json
 from harness_bench_report import trial_summary
 from harness_bench_reprice import rebuild_trial_usage
 from release_bench_archon import run_archon_trial
-from release_bench_arms import ABLATION_ENV, archon_side, is_ablation, is_archon, is_release_label, known_harness
+from release_bench_arms import (
+    ABLATION_ENV,
+    archon_side,
+    is_ablation,
+    is_archon,
+    is_native,
+    is_release_label,
+    known_harness,
+)
 from release_bench_capture import capture_env, wants_capture
 from release_bench_evidence import secret_values, write_bundle
 from release_bench_grade import grade
@@ -70,7 +78,7 @@ def _guard(arm, trial_dir, context, marker):
     """The spend guard of one trial, reading whatever its harness writes as it runs."""
     model, harness = arm["model"], arm["harness"]
     price = price_of(context["price_manifest"]["price_table"], model)
-    if harness == "native":
+    if is_native(harness):
         stdout = Path(trial_dir, "native-stdout.jsonl")
         probe = ClaudeStreamProbe(stdout, price) if model == "haiku" else CodexRolloutProbe(stdout, price)
     elif is_archon(harness):
@@ -112,7 +120,7 @@ def _guarded_solve(arm, task_text, workspace, trial_dir, context, result, marker
     if condition.get("ablate"):
         env = {**env, ABLATION_ENV: ",".join(condition["ablate"])}
     with _guard(arm, trial_dir, context, marker) as guard:
-        if arm["harness"] == "native":
+        if is_native(arm["harness"]):
             run_native_trial(condition, task_text, workspace, timeout, trial_dir, result, extra_env=env)
         elif is_archon(arm["harness"]):
             side = archon_side(arm["harness"])
@@ -136,7 +144,7 @@ def _price(row, arm, context):
         return usage.get("api_equivalent_usd"), usage.get("total_tokens")
     rebuild_trial_usage(row, context["price_manifest"])
     summary = trial_summary(row)
-    if summary["cost_priced"] and arm["harness"] == "native" and arm["model"] == "luna":
+    if summary["cost_priced"] and is_native(arm["harness"]) and arm["model"] == "luna":
         return _with_codex_descendants(row, arm, context, summary)
     if summary["cost_priced"]:
         return summary["api_equivalent_usd"], summary["tokens"]
@@ -215,11 +223,11 @@ def infra_error(row, harness):
         return f"bench: {str(row['bench_error'])[:300]}"
     if row.get("spend_stop"):
         # The native reference cannot be blamed for a spend source the bench could not read.
-        return f"bench: {row['spend_stop']}" if harness == "native" and row.get("spend_unobserved") else None
+        return f"bench: {row['spend_stop']}" if is_native(harness) and row.get("spend_unobserved") else None
     outage = _outage(row)
     if outage:
         return outage
-    if harness != "native":
+    if not is_native(harness):
         return None
     if row.get("workflow_status") == "failed" and not _model_output(row):
         return f"no model output: {str(row.get('workflow_error') or row.get('exit_code'))[:300]}"
@@ -230,7 +238,7 @@ def harness_failure(row, harness):
     """Why the harness itself failed a trial (a counted failure whatever the grade), or None."""
     if row.get("spend_stop"):
         return f"spend guard: {row['spend_stop']}"
-    if harness == "native":
+    if is_native(harness):
         return None
     for key in HARNESS_FAILURE_KEYS:
         if row.get(key):

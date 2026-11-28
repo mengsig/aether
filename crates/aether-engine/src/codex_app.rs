@@ -243,8 +243,7 @@ pub fn thread_params(turn: &EngineTurn) -> (&'static str, Value) {
 /// The approval policy of a bypass turn with network: `on-request`, or `never`
 /// as `codex exec` runs, under the parity bench's opt-in `approval` switch.
 fn bypass_approval() -> &'static str {
-    let ablate = std::env::var("AETHER_PARITY_ABLATE").unwrap_or_default();
-    match ablate.split(',').any(|name| name.trim() == "approval") {
+    match crate::parity_ablated("approval") {
         true => "never",
         false => "on-request",
     }

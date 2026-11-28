@@ -9,7 +9,7 @@ and writes inputs.md: argv, appended instructions, first user message, tools,
 settings, env names and cwd per arm. The task's own text is never copied: it
 shows as its size. `ablation` merges the runs' results and writes
 ablation.md: per arm pass rate, cost and time, paired-by-task differences
-against native and against the shipped candidate, and the failures split into
+against each native arm and against the shipped candidate, and the failures split into
 timeouts, wrong answers and other failures with the 1-minute load at start.
 """
 import argparse
@@ -18,7 +18,8 @@ import statistics
 import sys
 from pathlib import Path
 
-from release_bench_outcomes import DIGEST_CATEGORIES, failure_category
+from release_bench_arms import NATIVE_NO_BUDGET
+from release_bench_outcomes import DIGEST_CATEGORIES, PARITY_CONFIDENCE, failure_category
 from release_bench_report import arm_summary
 from release_bench_stats import compare, counted, mean
 
@@ -254,32 +255,40 @@ def _records(run_dirs):
     return records
 
 
-def _diff_cell(result):
+def _diff_cell(records, reference, arm):
+    """arm - reference: difference, 95% interval, one-sided lower bound and the discordant pairs."""
+    if arm == reference:
+        return "–"
+    result = compare(records, reference, arm)
     if result["pass"] is None:
         return "–"
     point, low, high = result["pass"]
-    return (f"{point:+.1%} [{low:+.1%}, {high:+.1%}] · {result['old_only']}/{result['new_only']} "
-            f"· p={result['mcnemar_p']:.2f}")
+    bound = compare(records, reference, arm, 2 * PARITY_CONFIDENCE - 1)["pass"][1]
+    assert low <= bound <= point, "a one-sided bound lies between the two-sided bound and the estimate"
+    return (f"{point:+.1%} [{low:+.1%}, {high:+.1%}] · LB {bound:+.1%} · {result['old_only']}/{result['new_only']} "
+            f"of {result['pairs']} · p={result['mcnemar_p']:.2f}")
 
 
 def ablation_lines(records, model):
-    arms = sorted({item["arm"] for item in records if item["model"] == model},
-                  key=lambda arm: (arm.split("/")[1] != "native", arm.split("/")[1] != "new", arm))
-    native, shipped = f"{model}/native", f"{model}/new"
-    lines = [f"## {model}", "", "| Arm | Counted / trials | Pass rate [95% CI] | vs native: diff [95% CI] · "
-             "native-only/arm-only · McNemar p | vs shipped: diff [95% CI] · shipped-only/arm-only · p "
-             "| Cost / trial | Median s | Mean s |", "|---|---:|---|---|---|---:|---:|---:|"]
+    present = {item["arm"] for item in records if item["model"] == model}
+    # A user's own CLI (no budget note) is the parity reference where the run has it.
+    leading = [f"{model}/{name}" for name in (NATIVE_NO_BUDGET, "native", "new")]
+    arms = [arm for arm in leading if arm in present] + sorted(present - set(leading))
+    references = [arm for arm in leading if arm in present]
+    lines = [f"## {model}", "", f"Cells: arm - reference, 95% interval, one-sided {PARITY_CONFIDENCE:.0%} lower bound "
+             "(LB), reference-only/arm-only of paired trials, McNemar p.", "",
+             "| Arm | Counted / trials | Pass rate [95% CI] | " + " | ".join(f"vs {ref}" for ref in references)
+             + " | Cost / trial | Median s | Mean s |", "|---|---:|---|" + "---|" * len(references) + "---:|---:|---:|"]
     for arm in arms:
         row = arm_summary(records, arm)
         seconds = [item["seconds"] for item in counted(records) if item["arm"] == arm and item["seconds"]]
-        versus_native = _diff_cell(compare(records, native, arm)) if arm != native else "–"
-        versus_shipped = _diff_cell(compare(records, shipped, arm)) if arm not in (native, shipped) else "–"
+        cells = " | ".join(_diff_cell(records, ref, arm) for ref in references)
         rate = "–" if row["pass"] is None else f"{row['pass'][0]:.0%} [{row['pass'][1]:.0%}, {row['pass'][2]:.0%}]"
         median = f"{statistics.median(seconds):.0f}" if seconds else "–"
         cost = "–" if row["cost_mean"] is None else f"${row['cost_mean']:.4f}"
         average = "–" if not seconds else f"{mean(seconds):.0f}"
-        lines.append(f"| {arm} | {row['trials'] - row['infra']} / {row['trials']} | {rate} | {versus_native} "
-                     f"| {versus_shipped} | {cost} | {median} | {average} |")
+        lines.append(f"| {arm} | {row['trials'] - row['infra']} / {row['trials']} | {rate} | {cells} "
+                     f"| {cost} | {median} | {average} |")
     return lines + [""] + failure_lines(records, arms)
 
 

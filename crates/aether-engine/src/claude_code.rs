@@ -278,7 +278,28 @@ impl ClaudeCodeEngine {
             args.push("--add-dir".into());
             args.push(dir.to_string_lossy().into_owned());
         }
+        ablate_args(&mut args, turn, crate::parity_ablated);
         args
+    }
+}
+
+/// The parity bench's opt-in switches: `native_tools` drops the disallow list, `settings`
+/// drops `--settings`. Offline and toolless turns keep both, which their sandbox needs.
+fn ablate_args(args: &mut Vec<String>, turn: &EngineTurn, ablated: impl Fn(&str) -> bool) {
+    if !turn.network_access || turn.summary_only || turn.compact_session {
+        return;
+    }
+    for (switch, flag) in [
+        ("native_tools", "--disallowedTools"),
+        ("settings", "--settings"),
+    ] {
+        if !ablated(switch) {
+            continue;
+        }
+        let at = args.iter().position(|arg| arg == flag);
+        let at = at.expect("a networked turn passes every flag a switch drops");
+        assert!(at + 1 < args.len(), "{flag} takes a value");
+        args.drain(at..=at + 1);
     }
 }
 

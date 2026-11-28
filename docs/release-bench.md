@@ -280,17 +280,33 @@ the opt-in daemon variable `AETHER_PARITY_ABLATE` (unset, nothing changes):
 | `<model>/new-no-mcp` | the Aether MCP server and so every Aether tool |
 | `<model>/new-no-compact` | Aether's auto-compaction threshold; the CLI's own applies |
 | `<model>/new-approval-never` | Codex only: approval `never` on a bypass turn with network, as `codex exec` runs (read by the Codex adapter) |
-| `<model>/new-bare` | all five |
+| `<model>/new-bare` | all five above |
+| `<model>/new-launch-off` | Claude Code only: the `--disallowedTools` list (`native_tools`), `--settings` (`settings`) and the variables Aether sets only on its side (`engine_env`: `TMPDIR`, `TMP`, `TEMP`, the build cache, `AETHER_ENGINE_AGENT`, `AETHER_ENGINE_RUN`) |
+| `<model>/new-all-off` | the `new-launch-off` switches plus the appended system prompt, the envelope and the MCP server: only how Aether drives the CLI differs from `native` |
+
+`haiku/native-nobudget` is the plain CLI without the bench's
+`--max-budget-usd`. With that flag Claude Code tells the model its spend after
+every tool call, which neither Aether nor a user's own `claude` does; the spend
+guard caps the arm either way. `native_tools` and `settings` leave offline
+turns untouched, since their sandbox needs both flags.
+
+A run started from inside an agent session removes that session's
+`CLAUDE_CODE_*`, `CLAUDECODE`, `ARCHON_*` and `AETHER_*` variables (and the
+`CARGO_TARGET_DIR`, `TEMP`, `TMP` and `BASH_MAX_TIMEOUT_MS` it set) before any
+arm starts, and logs their names. `CLAUDE_CODE_OAUTH_TOKEN` stays.
 
 `RELEASE_BENCH_CAPTURE_TASK=<task id>` runs that task's first-repeat trials
 through a shim that records each `claude` and `codex` launch (argv, cwd,
 variable names but never values, the first stdin lines, Claude's `init`
 event; bridge tokens redacted). `python3 evals/release_bench_parity.py inputs
 <run dir> <task> <out dir>` turns the records into a side-by-side input diff,
-and `... ablation <out dir> <run dir>...` tabulates every arm against
-`native` and `new`, paired by task, and splits each arm's failures into
+and `... ablation <out dir> <run dir>...` tabulates every arm against both
+native arms and `new`, paired by task, and splits each arm's failures into
 timeouts, wrong answers and other failures beside the 1-minute load its
-trials started under.
+trials started under. `python3 evals/release_bench_wire.py <out dir>
+<run dir>...` reads every Haiku trial's Claude Code session file and reports
+what each arm really sent (tools, spend notes, envelope) and its tool calls
+and tokens.
 
 Trials end in one of three ways:
 

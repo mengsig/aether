@@ -917,3 +917,30 @@ async fn run_reports_a_missing_program_when_the_workspace_exists() {
     );
     assert!(error.to_string().contains("not installed or not on PATH"));
 }
+
+#[test]
+fn parity_switches_drop_only_their_own_flag_on_networked_turns() {
+    let engine = ClaudeCodeEngine::new("claude", "2.1.265");
+    let shipped = engine.args(&turn());
+    let unchanged = |t: &EngineTurn, ablated: fn(&str) -> bool| {
+        let mut args = engine.args(t);
+        ablate_args(&mut args, t, ablated);
+        args == engine.args(t)
+    };
+    assert!(unchanged(&turn(), |_| false));
+
+    let mut args = shipped.clone();
+    ablate_args(&mut args, &turn(), |_| true);
+    assert_eq!(args.len(), shipped.len() - 4);
+    assert!(
+        !args
+            .iter()
+            .any(|a| a == "--disallowedTools" || a == "--settings")
+    );
+    assert!(args.iter().any(|a| a == "--mcp-config"));
+
+    // An offline turn keeps its disallow list and sandbox settings whatever is set.
+    let mut offline = turn();
+    offline.network_access = false;
+    assert!(unchanged(&offline, |_| true));
+}

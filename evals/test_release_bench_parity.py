@@ -8,11 +8,14 @@ import unittest
 import unittest.mock
 from pathlib import Path
 
+from harness_bench_config import scrub_session_env
 from release_bench_arms import ABLATION_ENV, build_arm, parse_arms
 from release_bench_capture import CAPTURE_TASK_ENV, capture_env, wants_capture
 from release_bench_outcomes import PARITY_MIN_TRIALS, native_parity, native_parity_line, parity_shortfall
-from release_bench_parity import failure_lines
+from release_bench_parity import ablation_lines, failure_lines
 from release_bench_report import aether_verdict, render
+from release_bench_trial import infra_error
+from release_bench_wire import behaviour_table, session_dir, treatment_table, trial_wire
 from test_release_bench_shared import MODELS, matrix, plan, rec
 
 NATIVE_AND_NEW = ("haiku/native", "haiku/old", "haiku/new")
@@ -27,6 +30,24 @@ class AblationArmTests(unittest.TestCase):
         self.assertNotIn("ablate", build_arm("haiku", "new")["condition"])
         self.assertEqual(parse_arms("haiku/new-no-sysprompt"), ["haiku/new-no-sysprompt"])
         self.assertEqual(ABLATION_ENV, "AETHER_PARITY_ABLATE")
+
+    def test_the_launch_path_arms_name_their_switches(self):
+        launch = build_arm("haiku", "new-launch-off")["condition"]["ablate"]
+        self.assertEqual(launch, ["native_tools", "settings", "engine_env"])
+        every = build_arm("haiku", "new-all-off")["condition"]["ablate"]
+        self.assertEqual(sorted(set(every) - set(launch)), ["envelope", "mcp", "system_prompt"])
+
+    def test_the_budget_free_native_arm_differs_only_in_the_budget_flag(self):
+        native, bare = build_arm("haiku", "native"), build_arm("haiku", "native-nobudget")
+        self.assertIsNone(bare["binary_role"])
+        self.assertEqual((bare["allowance_usd"], bare["max_agents"]), (native["allowance_usd"], native["max_agents"]))
+        condition = dict(native["condition"])
+        del condition["max_budget_usd"]
+        self.assertEqual(bare["condition"], condition)
+        self.assertEqual(infra_error({"workflow_status": "failed"}, "native-nobudget"),
+                         infra_error({"workflow_status": "failed"}, "native"))
+        with self.assertRaises(AssertionError):
+            build_arm("luna", "native-nobudget")
 
     def test_an_unknown_ablation_is_refused(self):
         with self.assertRaises(AssertionError):
@@ -103,6 +124,63 @@ class FailureTableTests(unittest.TestCase):
                    rec("t-4", "haiku/new", False, infra_error="outage")]
         row = failure_lines(records, ["haiku/new"])[2]
         self.assertEqual(row, "| haiku/new | 3 | 1 | 1 | 1 | 16.0 [40.0] |")
+
+
+class AblationTableTests(unittest.TestCase):
+    def test_each_arm_is_compared_with_both_native_arms(self):
+        records = matrix({"haiku/native": lambda i: True, "haiku/native-nobudget": lambda i: i < 8,
+                          "haiku/new": lambda i: i < 6}, tasks=10)
+        lines = ablation_lines(records, "haiku")
+        self.assertIn("| vs haiku/native-nobudget | vs haiku/native | vs haiku/new |", "\n".join(lines))
+        shipped = next(line for line in lines if line.startswith("| haiku/new |"))
+        self.assertIn("-20.0%", shipped)
+        self.assertIn("-40.0%", shipped)
+        self.assertIn("LB ", shipped)
+
+
+class SessionScrubTests(unittest.TestCase):
+    SESSION = {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "s", "CLAUDE_EFFORT": "high", "ARCHON_SOCKET": "a",
+               "AETHER_ENGINE_AGENT": "agt", "CARGO_TARGET_DIR": "/t", "TMP": "/t", "BASH_MAX_TIMEOUT_MS": "1"}
+    USER = {"PATH": "/bin", "HOME": "/h", "CLAUDE_CONFIG_DIR": "/c", "CLAUDE_CODE_OAUTH_TOKEN": "keep",
+            "TMPDIR": "/var/tmp"}
+
+    def test_a_launching_sessions_variables_are_removed(self):
+        env = {**self.SESSION, **self.USER}
+        self.assertEqual(scrub_session_env(env), sorted(self.SESSION))
+        self.assertEqual(env, self.USER)
+
+    def test_outside_a_session_the_users_own_settings_stay(self):
+        env = {**self.USER, "CARGO_TARGET_DIR": "/t", "TMP": "/t", "BASH_MAX_TIMEOUT_MS": "1"}
+        before = dict(env)
+        self.assertEqual(scrub_session_env(env), [])
+        self.assertEqual(env, before)
+
+
+class WireTests(unittest.TestCase):
+    def test_a_session_file_gives_the_treatment_and_the_tool_calls(self):
+        shape = {"type": "api-request-shape",
+                 "shape": {"tools": [{"name": "Bash"}, {"name": "mcp__aether__delegate"}]}}
+        usage = {"input_tokens": 2, "output_tokens": 5}
+        reply = {"type": "assistant", "message": {"id": "m1", "usage": usage, "content": [
+            {"type": "tool_use", "id": "t1", "name": "Bash"}]}}
+        events = [shape, reply, reply,
+                  {"type": "attachment", "attachment": {"type": "budget_usd"}},
+                  {"type": "attachment", "attachment": {"type": "deferred_tools_delta", "addedNames": ["WebFetch"]}},
+                  {"type": "api-request-blob", "message": {"role": "user", "content": "--- Aether [X] ---"}}]
+        record = {**rec("t-0", "haiku/new", True), "seconds": 10.0}
+        with tempfile.TemporaryDirectory() as root, unittest.mock.patch("release_bench_wire.PROJECTS", Path(root)):
+            folder = session_dir("/w/a.b--r0")
+            self.assertEqual(folder.name, "-w-a-b--r0")
+            folder.mkdir()
+            (folder / "s.jsonl").write_text("".join(json.dumps(event) + "\n" for event in events))
+            line = trial_wire({**record, "cost_usd": 0.1}, "/w/a.b--r0")
+            missing = trial_wire(record, "/w/never-ran")
+        self.assertEqual((line["mcp_tools"], line["web_fetch"], line["budget_notes"], line["envelope"]),
+                         (1, True, 1, True))
+        self.assertEqual((line["responses"], line["tool_calls"], line["tools_used"]), (1, 1, {"Bash": 1}))
+        self.assertEqual(missing["sessions"], [])
+        self.assertIn("| haiku/new | 1/1 | 1/1 |", treatment_table([line], ["haiku/new"])[2])
+        self.assertIn("| haiku/new | 1 | 1.0 | 1.0 | 1.0 |", behaviour_table([line], ["haiku/new"])[2])
 
 
 class CaptureTests(unittest.TestCase):

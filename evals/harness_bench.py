@@ -67,7 +67,7 @@ from harness_bench_config import (
     TEAM_SUFFIX, DEFAULT_COORDINATOR_SUFFIX, CONDITIONS, DEFAULT_CONDITIONS,
     ALL_CONDITIONS, _AETHER_ISOLATED_ENV_KEYS, strip_live_routing_env,
     CLAUDE_PERMISSION_OVERRIDES, CODEX_PERMISSION_OVERRIDES, PROTOCOL_VERSION,
-    native_claude_command, native_codex_command, sanitized_native_env, scheduler_config_toml,
+    native_claude_command, native_codex_command, sanitized_native_env, scheduler_config_toml, scrub_session_env,
 )
 from harness_bench_process import (
     run_subprocess_capturing, _terminate_process_group, own_process_group, disown_process_group,
@@ -622,6 +622,9 @@ def build_manifest(argv, binary, binary_sha256, args):
 
 def main(argv=None):
     args = parse_args(sys.argv[1:] if argv is None else argv)
+    scrubbed = scrub_session_env(os.environ)
+    if scrubbed:
+        print(f"removed the launching session's variables: {', '.join(scrubbed)}", file=sys.stderr)
     conditions = _resolve_conditions(args.conditions)
     all_cases = {c["id"]: c for c in cases_module.cases()}
     assert all_cases, "harness_bench_cases.cases() returned no cases"

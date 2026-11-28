@@ -447,6 +447,13 @@ pub trait Engine: Send + Sync {
     }
 }
 
+/// Whether the parity bench's opt-in `AETHER_PARITY_ABLATE` names `switch`. Unset: false.
+pub fn parity_ablated(switch: &str) -> bool {
+    assert!(!switch.is_empty(), "a switch has a name");
+    let names = std::env::var("AETHER_PARITY_ABLATE").unwrap_or_default();
+    names.split(',').any(|name| name.trim() == switch)
+}
+
 /// Take the daemon's secrets and its own reach out of a child's environment.
 pub(crate) fn strip_hidden(command: &mut tokio::process::Command, hidden_env: &[String]) {
     for name in hidden_env {
@@ -691,9 +698,17 @@ where
     aether_spawn::reset_signals(command.as_std_mut());
     command.envs(extra_env.iter().cloned());
     strip_hidden(&mut command, hidden_env);
-    export_temp_dir(&mut command, temp_dir);
-    export_build_env(&mut command, build_env);
+    // The parity bench's `engine_env` switch launches with none of Aether's own variables.
+    let bare_env = parity_ablated("engine_env");
+    if !bare_env {
+        export_temp_dir(&mut command, temp_dir);
+        export_build_env(&mut command, build_env);
+    }
     let run_token = orphans::tag(&mut command);
+    if bare_env {
+        orphans::untag(&mut command);
+        command.env_remove(scope::AGENT_ENV);
+    }
     let (mut child, group_watch, adoption, engine_record) =
         spawn_gated(command, launch, &cancel, run_token.as_deref())
             .map_err(|e| spawn_error(program, &cwd, e))?;

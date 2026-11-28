@@ -73,6 +73,29 @@ def strip_live_routing_env(env, keep=()):
     return doomed
 
 
+# What an agent session (Claude Code, Aether, Archon) puts in the environment of a command it runs.
+_SESSION_PREFIXES = ("CLAUDE_CODE_", "ARCHON_", "AETHER_")
+_SESSION_NAMES = ("CLAUDECODE", "CLAUDE_EFFORT", "CLAUDE_PID")
+# Set by those sessions too, but also ordinary user settings: stripped only from inside a session.
+_SESSION_SHARED_NAMES = ("BASH_MAX_TIMEOUT_MS", "CARGO_TARGET_DIR", "TEMP", "TMP")
+# The login every arm needs alike.
+_SESSION_KEPT_NAMES = ("CLAUDE_CODE_OAUTH_TOKEN",)
+
+
+def scrub_session_env(env):
+    """Delete a launching agent session's variables from `env`, in place, so no arm inherits them.
+
+    Returns the sorted names removed (never values, so this is safe to log)."""
+    session = [name for name in env if name not in _SESSION_KEPT_NAMES
+               and (name in _SESSION_NAMES or name.startswith(_SESSION_PREFIXES))]
+    if session:
+        session += [name for name in _SESSION_SHARED_NAMES if name in env]
+    for name in session:
+        del env[name]
+    assert not any(name.startswith(("ARCHON_", "AETHER_")) for name in env), "no route to a live harness is left"
+    return sorted(session)
+
+
 def scheduler_config_toml(max_concurrent_turns):
     """An Aether config.toml whose daemon runs at most this many model turns at once, engine turns included."""
     assert isinstance(max_concurrent_turns, int) and max_concurrent_turns >= 1, \

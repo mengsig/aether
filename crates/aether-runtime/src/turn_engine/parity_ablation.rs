@@ -18,8 +18,9 @@ pub(super) struct Ablation {
     compaction: bool,
 }
 
-/// Read by the Codex adapter itself (`codex_app::bypass_approval`): approval `never`, as `codex exec` runs.
-const ENGINE_SWITCHES: [&str; 1] = ["approval"];
+/// Read by the engine adapters themselves (`aether_engine::parity_ablated`): Codex approval `never`;
+/// no Claude disallow list; no `--settings`; none of Aether's variables in the CLI's environment.
+const ENGINE_SWITCHES: [&str; 4] = ["approval", "native_tools", "settings", "engine_env"];
 
 impl Ablation {
     const NAMES: [&'static str; 4] = ["system_prompt", "envelope", "mcp", "compaction"];
@@ -80,7 +81,10 @@ mod tests {
     #[test]
     fn parses_every_switch_and_nothing_by_default() {
         assert_eq!(Ablation::parse(""), Ablation::default());
-        assert_eq!(Ablation::parse("approval"), Ablation::default());
+        assert_eq!(
+            Ablation::parse("approval,native_tools,settings,engine_env"),
+            Ablation::default()
+        );
         let all = Ablation::parse("system_prompt, envelope,mcp,compaction,approval");
         assert!(all.system_prompt && all.envelope && all.compaction && !all.keeps_mcp());
         assert!(Ablation::default().keeps_mcp());
