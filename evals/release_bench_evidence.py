@@ -12,6 +12,7 @@ import gzip
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 from contextlib import closing
@@ -21,6 +22,7 @@ BUNDLE_CAP_BYTES = 2 * 1024 * 1024
 CHECK_OUTPUT_BYTES = 4096
 DIFF_BYTES = 64 * 1024
 LINE_BYTES = 8 * 1024
+STATUS_STRING_BYTES = 256 * 1024
 TABLE_ROWS = 500
 REDACTED = "[REDACTED]"
 # Archon's store tables that explain a trial: runs, stages, agents, gates (review records) and transitions.
@@ -33,8 +35,10 @@ SECRET_PATTERNS = (
                 r"|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,})"), REDACTED),
     (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*"), REDACTED),
     (re.compile(r"(?i)\b(Bearer|Basic)(\s+)[A-Za-z0-9._~+/=-]{12,}"), r"\1\2" + REDACTED),
-    # NAME=value, "name": "value" and name: value, for any name that looks like a credential.
-    (re.compile(rf"(?i)(\b{_SECRET_NAME}[\"']?\s*[:=]\s*[\"']?)(?!\[REDACTED\])[^\s\"',}}\\]{{4,}}"),
+    # NAME=value, "name": "value" and name: value (also inside JSON-escaped strings), for credential-looking names.
+    (re.compile(rf"(?i)(\b{_SECRET_NAME}(?:\\*[\"'])?\s*[:=]\s*\\*[\"'])(?!\[REDACTED\])[^\"'\\]{{4,}}"),
+     r"\1" + REDACTED),
+    (re.compile(rf"(?i)(\b{_SECRET_NAME}(?:\\*[\"'])?\s*[:=]\s*)(?![\"'\\]|\[REDACTED\])[^\s\"',}}\\]{{4,}}"),
      r"\1" + REDACTED),
 )
 MIN_SECRET_VALUE = 8
@@ -56,7 +60,7 @@ def scrub(text, known=()):
     """`text` without credentials: known values, token shapes and the value of any secret-named setting."""
     assert isinstance(text, str), "only text is scrubbed"
     for value in known:
-        text = text.replace(value, REDACTED)
+        text = text.replace(value, REDACTED).replace(json.dumps(value)[1:-1], REDACTED)
     for pattern, replacement in SECRET_PATTERNS:
         text = pattern.sub(replacement, text)
     return text
@@ -92,10 +96,9 @@ def gzip_lines(lines, limit):
                                                  json.dumps({"dropped_lines": len(lines) - keep}),
                                                  *lines[len(lines) - keep // 2:]]
         data = gzip.compress(("\n".join(shown) + "\n").encode("utf-8", errors="replace"), 6, mtime=0)
-        if len(data) <= limit or keep <= 2:
-            assert len(data) <= limit or limit < 200, "a transcript reduced to two lines fits any real share"
+        if len(data) <= limit or keep == 0:
             return data, len(lines) - keep
-        keep = max(2, keep * 3 // 4)
+        keep = keep * 3 // 4 if keep > 2 else 0
 
 
 def _text(path):
@@ -320,12 +323,21 @@ def _transcripts_of(trial_dir, harness, row):
 def write_bundle(trial_dir, harness, row, grade_result, workspace, environ=None):
     """Write `<trial_dir>/evidence/` and return its on-disk size; raises EvidenceError past the cap."""
     assert harness and "/" not in harness, "a harness name, not an arm key"
-    known = secret_values(environ)
     directory = Path(trial_dir, "evidence")
     directory.mkdir(parents=True, exist_ok=False)
+    try:
+        size = _write_files(directory, trial_dir, harness, row, grade_result, workspace, secret_values(environ))
+    except BaseException:
+        shutil.rmtree(directory, ignore_errors=True)  # A partial bundle would pass for a whole one.
+        raise
+    assert size <= BUNDLE_CAP_BYTES, "a kept bundle is within its cap"
+    return size
+
+
+def _write_files(directory, trial_dir, harness, row, grade_result, workspace, known):
     transcripts, store, last = _transcripts_of(trial_dir, harness, row)
     _write_json(directory / "checks.json", check_records(grade_result), known)
-    _write_json(directory / "status.json", status_record(row, last), known)
+    _write_json(directory / "status.json", _shrink(status_record(row, last), STATUS_STRING_BYTES), known)
     _write_text(directory / "diff.patch", truncate(diff_text(workspace), DIFF_BYTES), known)
     if store is not None:
         _write_json(directory / "agents.json", _shrink(agent_summaries(store)), known)
@@ -365,7 +377,7 @@ def failure_details(records):
         lines += _failure_block(item)
     if not failed:
         lines.append("No counted trial failed.")
-    return "\n".join(lines) + "\n"
+    return scrub("\n".join(lines) + "\n", secret_values())
 
 
 def _failure_block(item):

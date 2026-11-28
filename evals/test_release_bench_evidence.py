@@ -6,6 +6,7 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
+import unittest.mock
 from contextlib import closing
 from pathlib import Path
 
@@ -77,6 +78,14 @@ class ScrubTests(unittest.TestCase):
         self.assertEqual(known, ["zzz-not-a-pattern-123"])
         self.assertNotIn("zzz-not-a-pattern-123", ev.scrub("saw zzz-not-a-pattern-123 here", known))
 
+    def test_credentials_inside_json_escaped_strings_and_quoted_spaces_are_redacted(self):
+        line = json.dumps({"message": 'config: {"access_token": "plainsecret12345"} and password: "two words here"'})
+        out = ev.scrub(line)
+        self.assertNotIn("plainsecret12345", out)
+        self.assertNotIn("two words", out)
+        known = ["pa\"ss\\word99"]
+        self.assertNotIn("pa\\\"ss", ev.scrub(json.dumps({"m": known[0]}), known))
+
     def test_a_private_key_block_is_removed(self):
         out = ev.scrub("a\n-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY-----\nb")
         self.assertNotIn("MIIabc", out)
@@ -103,6 +112,26 @@ class BoundTests(unittest.TestCase):
         line = ev.fit_line(json.dumps({"out": "x" * 100_000}))
         self.assertLess(len(line), ev.LINE_BYTES + 200)
         self.assertTrue(json.loads(line)["truncated_line"])
+
+
+class RobustnessTests(unittest.TestCase):
+    def test_two_incompressible_lines_over_a_tiny_share_still_return_within_it(self):
+        rng = random.Random(1)
+        lines = [json.dumps({"p": rng.randbytes(3500).hex()}) for _ in range(2)]
+        data, dropped = ev.gzip_lines(lines, 4096)
+        self.assertLessEqual(len(data), 4096)
+        self.assertGreaterEqual(dropped, 1)
+
+    def test_an_over_cap_bundle_is_removed_and_raises(self):
+        with tempfile.TemporaryDirectory() as root:
+            workspace = make_workspace(root)
+            trial = Path(root, "trial")
+            trial.mkdir()
+            huge = {"workflow_error": "".join(chr(33 + (i * 7919) % 90) for i in range(ev.STATUS_STRING_BYTES))}
+            with unittest.mock.patch.object(ev, "BUNDLE_CAP_BYTES", 10_000):
+                with self.assertRaises(ev.EvidenceError):
+                    ev.write_bundle(trial, "native", huge, GRADE, workspace, environ={})
+            self.assertFalse((trial / "evidence").exists())
 
 
 class GradeDetailTests(unittest.TestCase):
@@ -215,6 +244,8 @@ class FailureDetailsTests(unittest.TestCase):
         self.assertIn("failing: Checks.test_bad", text)
         self.assertIn("Last status message: gave up", text)
         self.assertNotIn("t2", text)
+        leaked = ev.failure_details([{**records[0], "workflow_error": "boom OPENAI_API_KEY=hunter2hunter2"}])
+        self.assertNotIn("hunter2hunter2", leaked)
         self.assertNotIn("t3", text)
 
 

@@ -9,7 +9,6 @@ Every process of a trial carries a marker, so its spend guard can stop them all.
 import os
 import re
 import shutil
-import subprocess
 import tempfile
 import time
 import traceback
@@ -19,7 +18,7 @@ from harness_bench import run_aether_trial, run_native_trial, save_json
 from harness_bench_report import trial_summary
 from harness_bench_reprice import rebuild_trial_usage
 from release_bench_archon import run_archon_trial
-from release_bench_evidence import EvidenceError, write_bundle
+from release_bench_evidence import write_bundle
 from release_bench_arms import archon_side, is_archon, is_release_label, known_harness
 from release_bench_grade import grade
 from release_bench_spend import (
@@ -326,7 +325,7 @@ def _keep_evidence(trial_dir, arm, row, grade_result, workspace):
     """Write the trial's evidence bundle; a failure to write it is recorded on the row, never raised."""
     try:
         row["evidence_bytes"] = write_bundle(trial_dir, arm["harness"], row, grade_result, workspace)
-    except (EvidenceError, OSError, ValueError, subprocess.SubprocessError) as error:
+    except Exception as error:  # Whatever fails here is recorded on the row and must not change the trial's verdict.
         row["evidence_error"] = f"{type(error).__name__}: {error}"
 
 
