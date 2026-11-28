@@ -388,14 +388,35 @@ def _write_transcripts(sink, transcripts, budget):
     return dropped
 
 
+def _redact_spanning(text, value):
+    """`text` with every line that a multi-line `value` touches replaced by one JSON marker line."""
+    assert "\n" in value and REDACTED not in value, "only a value spanning lines, never the marker"
+    while (start := text.find(value)) != -1:
+        line_start = text.rfind("\n", 0, start) + 1
+        end = text.find("\n", start + len(value))
+        end = len(text) if end == -1 else end
+        marker = json.dumps({"redacted_lines": text.count("\n", line_start, end) + 1})
+        text = text[:line_start] + marker + text[end:]
+    assert value not in text, "every occurrence is gone"
+    return text
+
+
+def _stream_lines(text, known):
+    """A native stream's lines; values spanning lines go first, whole lines at a time, so every JSON
+    record stays valid. The per-line pass in _write_transcripts takes the rest."""
+    for value in known:
+        if "\n" in value:
+            text = _redact_spanning(text, value)
+    return text.split("\n")[:-1] if text.endswith("\n") else text.split("\n") if text else []
+
+
 def _transcripts_of(trial_dir, harness, row, known):
     """(transcripts, store, last message) for the trial's harness: the native stream or the Aether stores."""
     if harness == "native":
-        # A value spanning lines is redacted before splitting; the rest per line, keeping JSON lines valid.
-        spanning = [value for value in known if value.splitlines() != [value]]
-        stdout = redact(_text(Path(trial_dir, "native-stdout.jsonl")), spanning)
-        stderr = redact(_text(Path(trial_dir, "native-stderr.log")), spanning)
-        return ({"stdout": stdout.splitlines(), "stderr": stderr.splitlines()[-200:]}, None,
+        # The final message is read before redaction; status.json redacts it when written.
+        stdout = _text(Path(trial_dir, "native-stdout.jsonl"))
+        stderr = _text(Path(trial_dir, "native-stderr.log"))
+        return ({"stdout": _stream_lines(stdout, known), "stderr": _stream_lines(stderr, known)[-200:]}, None,
                 last_native_message(stdout))
     data = Path(trial_dir, "archon", "data", "aether") if harness.startswith("archon") else Path(trial_dir, "data")
     store = read_store(data)

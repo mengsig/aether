@@ -256,7 +256,7 @@ class BundleTests(unittest.TestCase):
         for name in ("stdout", "stderr"):
             text = "\n".join(read_gz(self.trial / "evidence" / "transcripts" / f"{name}.jsonl.gz"))
             self.assertNotIn("efgh-multiline", text)
-            self.assertIn(ev.REDACTED, text)
+            self.assertEqual(json.loads(text), {"redacted_lines": 2}, "both lines the value touches")
 
     def test_a_numeric_known_value_in_the_native_stream_keeps_its_lines_json(self):
         event = json.dumps({"type": "result", "result": "done", "count": int(NUMERIC)})
@@ -264,6 +264,14 @@ class BundleTests(unittest.TestCase):
         ev.write_bundle(self.trial, "native", {}, GRADE, self.workspace, [NUMERIC, "abcd\nefgh-multiline"])
         lines = read_gz(self.trial / "evidence" / "transcripts" / "stdout.jsonl.gz")
         self.assertEqual(json.loads(lines[0])["count"], ev.REDACTED)
+        self.assertEqual(json.loads((self.trial / "evidence" / "status.json").read_text())["last_message"], "done")
+
+    def test_a_value_spanning_records_keeps_every_line_json_and_the_final_message(self):
+        secret = '}\n{"type"'
+        (self.trial / "native-stdout.jsonl").write_text('{"type":"x"}\n{"type":"result","result":"done"}\n')
+        ev.write_bundle(self.trial, "native", {}, GRADE, self.workspace, [secret])
+        lines = read_gz(self.trial / "evidence" / "transcripts" / "stdout.jsonl.gz")
+        self.assertEqual([json.loads(line) for line in lines], [{"redacted_lines": 2}])
         self.assertEqual(json.loads((self.trial / "evidence" / "status.json").read_text())["last_message"], "done")
 
     def test_a_huge_transcript_keeps_the_bundle_under_its_cap(self):

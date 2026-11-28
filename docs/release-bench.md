@@ -221,7 +221,8 @@ variables whose name has a word (split at `_`) such as `TOKEN`, `KEY`,
 `SECRET`, `PASSWORD`, `CREDENTIAL` or `AUTH`, for example `OPENAI_API_KEY`
 or `CLAUDE_CODE_OAUTH_TOKEN`. Every occurrence of each value of 8 characters
 or more, raw or JSON-escaped, becomes `[REDACTED]` in every evidence file and
-in `failure-details.md`. The harness hands engines no credential file of its
+in `failure-details.md`; in a native stream, the lines a multi-line value
+touches become one `{"redacted_lines": n}` record, so every line stays JSON. The harness hands engines no credential file of its
 own (each engine CLI keeps its login), so there is no file content to add.
 No pattern guesses at other secrets: a credential the harness does not know,
 such as one an agent read from disk and printed, stays in the transcript.
