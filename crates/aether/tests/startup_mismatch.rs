@@ -145,6 +145,17 @@ fn a_stall_at_any_step_of_a_stop_times_out_within_its_limit() {
     }
 }
 
+/// A stop that does not wait still has a limit to be accepted in: 10s.
+#[test]
+fn a_stop_that_does_not_wait_times_out_if_never_accepted() {
+    let mut fixture = Fixture::new("stall");
+    let start = Instant::now();
+    let output = fixture.cli(&["stop", "--timeout", "0"]);
+    let says = ["did not answer the stop within 10s"];
+    assert_timed_out("zero limit", &output, start.elapsed(), 10, &says);
+    assert!(fixture.child.try_wait().unwrap().is_none(), "never killed");
+}
+
 fn assert_timed_out(step: &str, output: &Output, took: Duration, limit: u64, says: &[&str]) {
     assert_eq!(output.status.code(), Some(124), "{step}: {output:?}");
     let error = String::from_utf8_lossy(&output.stderr);
@@ -180,19 +191,19 @@ fn assert_connect_stall_times_out(says: &[&str]) {
         .expect("CLI output");
     assert_timed_out("connect", &output, start.elapsed(), 17, says);
     let written = std::fs::read_to_string(dir.path().join("ssh.pid")).expect("SSH ran");
-    let pid = written.trim().parse::<u32>().expect("SSH pid");
+    let pid = written.trim().parse::<i32>().expect("SSH pid");
     wait_until_gone(pid);
 }
 
-/// Wait for a process the CLI killed to be gone or a zombie awaiting reaping.
-fn wait_until_gone(pid: u32) {
+/// Wait for a process the CLI killed to exit and be reaped.
+fn wait_until_gone(pid: i32) {
     assert!(pid > 1, "a real process: {pid}");
+    let probed = rustix::process::Pid::from_raw(pid).expect("positive pid");
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
-        let running = stat.is_ok_and(|stat| !stat.contains(") Z "));
-        if !running {
-            return;
+        match rustix::process::test_kill_process(probed) {
+            Err(rustix::io::Errno::SRCH) => return,
+            other => other.expect("probing SSH"),
         }
         assert!(Instant::now() < deadline, "SSH {pid} was left running");
         std::thread::sleep(Duration::from_millis(10));
