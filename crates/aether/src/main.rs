@@ -322,7 +322,10 @@ fn execute(args: Args, socket: PathBuf) -> anyhow::Result<i32> {
                 undo,
                 json,
             } => cli::archive(endpoint, target, all_finished, undo, json).await,
-            Cmd::Stop { json } => cli::stop_endpoint(endpoint, json).await,
+            Cmd::Stop { json, timeout } => {
+                let limit = std::time::Duration::from_secs(timeout);
+                return cli::stop_endpoint(endpoint, json, limit).await;
+            }
             Cmd::Run {
                 workspace,
                 objective,

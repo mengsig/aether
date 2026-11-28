@@ -324,20 +324,26 @@ pub(super) fn resolve_workspace(path: &Path) -> anyhow::Result<PathBuf> {
     Ok(resolved)
 }
 
-/// Ask a compatible daemon to stop; only a confirmed refusal allows a safe signal.
-pub async fn stop(socket: PathBuf, json: bool) -> anyhow::Result<()> {
+/// Exit status of a stop the daemon accepted but did not finish within its
+/// limit, distinct from 1 for a stop that failed.
+const STOP_TIMED_OUT_EXIT: i32 = 124;
+/// How often a stop checks whether the daemon has released its lock.
+const STOP_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Ask a compatible daemon to stop and wait up to `limit` for it to exit;
+/// only a confirmed refusal allows a safe signal.
+pub async fn stop(socket: PathBuf, json: bool, limit: std::time::Duration) -> anyhow::Result<i32> {
     let connected = tokio::time::timeout(std::time::Duration::from_secs(5), connect(&socket))
         .await
         .context("timed out stopping the daemon during its handshake; no signal sent")?;
     match connected {
         Ok(client) => match client.shutdown().await {
-            Ok(()) => acted(
-                json,
-                "aetherd stopping",
-                serde_json::json!({"stopping": true}),
-            ),
+            Ok(()) => {
+                drop(client);
+                await_exit(&socket, json, limit, false).await
+            }
             Err(error) if error.is_connection_failure() && daemon_is_alive(&socket)? => {
-                already_stopping(json)
+                await_exit(&socket, json, limit, true).await
             }
             Err(error) => Err(error.into()),
         },
@@ -352,28 +358,93 @@ pub async fn stop(socket: PathBuf, json: bool) -> anyhow::Result<()> {
             )?
         }
         .await
-        .with_context(|| format!("could not stop the daemon that refused this build: {refused:#}")),
-        Err(e) if is_connection_failure(&e) => {
-            if daemon_is_alive(&socket)? {
-                return already_stopping(json);
-            }
-            let absent = matches!(
-                e.downcast_ref::<ClientError>(),
-                Some(ClientError::Io(error)) if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-                )
-            );
-            if !absent {
-                return Err(e);
-            }
-            acted(
-                json,
-                "aetherd not running",
-                serde_json::json!({"stopping": false, "running": false}),
-            )
-        }
+        .with_context(|| format!("could not stop the daemon that refused this build: {refused:#}"))
+        .map(|()| 0),
+        Err(e) if is_connection_failure(&e) => stop_unreachable(&socket, json, limit, e).await,
         Err(e) => Err(e),
+    }
+}
+
+/// A daemon that cannot be reached is either already stopping or not running.
+async fn stop_unreachable(
+    socket: &Path,
+    json: bool,
+    limit: std::time::Duration,
+    error: anyhow::Error,
+) -> anyhow::Result<i32> {
+    if daemon_is_alive(socket)? {
+        return await_exit(socket, json, limit, true).await;
+    }
+    let absent = matches!(
+        error.downcast_ref::<ClientError>(),
+        Some(ClientError::Io(io)) if matches!(
+            io.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+        )
+    );
+    if !absent {
+        return Err(error);
+    }
+    acted(
+        json,
+        "aetherd not running",
+        serde_json::json!({"stopping": false, "running": false}),
+    )?;
+    Ok(0)
+}
+
+/// Report a stop the daemon accepted once it has exited, or once `limit`
+/// passed; a zero `limit` reports the acceptance alone, without waiting.
+async fn await_exit(
+    socket: &Path,
+    json: bool,
+    limit: std::time::Duration,
+    already: bool,
+) -> anyhow::Result<i32> {
+    let mut value = serde_json::json!({"stopping": true});
+    if already {
+        value["already"] = serde_json::json!(true);
+    }
+    if limit.is_zero() {
+        let line = if already {
+            "aetherd already stopping"
+        } else {
+            "aetherd stopping"
+        };
+        acted(json, line, value)?;
+        return Ok(0);
+    }
+    let started = tokio::time::Instant::now();
+    let exited = exited_within(socket, limit).await?;
+    value["stopped"] = serde_json::json!(exited);
+    value["waited_ms"] = serde_json::json!(started.elapsed().as_millis() as u64);
+    if exited {
+        acted(json, "aetherd stopped", value)?;
+        return Ok(0);
+    }
+    value["timed_out"] = serde_json::json!(true);
+    let line = format!(
+        "aetherd accepted the stop but had not exited after {}s; it ends its agents' processes before it exits (check with `aether status`)",
+        limit.as_secs_f64()
+    );
+    acted(json, &line, value)?;
+    Ok(STOP_TIMED_OUT_EXIT)
+}
+
+/// Whether the daemon on `socket` released its lock, which it holds until
+/// its shutdown has finished, within `limit`.
+async fn exited_within(socket: &Path, limit: std::time::Duration) -> anyhow::Result<bool> {
+    assert!(!limit.is_zero(), "a zero limit does not wait");
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        if !daemon_is_alive(socket)? {
+            return Ok(true);
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Ok(false);
+        }
+        tokio::time::sleep(STOP_POLL.min(deadline - now)).await;
     }
 }
 
@@ -390,24 +461,23 @@ fn is_connection_failure(error: &anyhow::Error) -> bool {
         .is_some_and(ClientError::is_connection_failure)
 }
 
-fn already_stopping(json: bool) -> anyhow::Result<()> {
-    acted(
-        json,
-        "aetherd already stopping",
-        serde_json::json!({"stopping": true, "already": true}),
-    )
-}
-
-pub async fn stop_endpoint(endpoint: aether_client::Endpoint, json: bool) -> anyhow::Result<()> {
+/// Stop the daemon at `endpoint`. A remote one is asked only: its lock is
+/// not visible from here, so `limit` applies to a local daemon alone.
+pub async fn stop_endpoint(
+    endpoint: aether_client::Endpoint,
+    json: bool,
+    limit: std::time::Duration,
+) -> anyhow::Result<i32> {
     if let Some(path) = endpoint.local_path() {
-        return stop(path.to_path_buf(), json).await;
+        return stop(path.to_path_buf(), json, limit).await;
     }
     connect(&endpoint).await?.shutdown().await?;
     acted(
         json,
         "remote daemon stopping",
         serde_json::json!({"stopping": true}),
-    )
+    )?;
+    Ok(0)
 }
 
 /// True when the daemon answered and refused this build's protocol. `connect`

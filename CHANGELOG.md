@@ -17,6 +17,15 @@ release is also the text of its GitHub release.
 
 ### Fixed
 
+- **`aether stop` waits for the daemon to exit, quickly.** It returns once
+  the daemon has exited (`"stopped": true` in `--json`), within `--timeout`
+  seconds (10 by default; 0 returns once the stop is accepted, as before). A
+  stop still running at its limit exits with 124, not 1, and the daemon
+  still ends its agents' processes before it exits. The daemon now gives
+  cancelled turns at most 5 seconds and its agents' processes at most 3
+  seconds between SIGTERM and SIGKILL. Before, `aether stop` returned at
+  once while the daemon could take over 10 seconds to exit after a run,
+  waiting out the 10-second grace of a process that ignored SIGTERM.
 - **`wait_for` refuses a wait on yourself.** A `tasks` list holding the
   caller's own task id, or a `message_from` of its own agent id, is refused at
   once with an error saying to finish the task with `complete_task` or wait on

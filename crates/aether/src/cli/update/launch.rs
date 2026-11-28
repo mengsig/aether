@@ -280,9 +280,14 @@ async fn stopping(socket: &Path) -> anyhow::Result<bool> {
 
 /// Ask the daemon to stop and wait, boundedly, until nothing listens.
 async fn stop_daemon(endpoint: aether_client::Endpoint, socket: &Path) -> anyhow::Result<()> {
-    super::super::stop_endpoint(endpoint, false)
+    // Waited for below, where a daemon still listening also counts.
+    let code = super::super::stop_endpoint(endpoint, false, Duration::ZERO)
         .await
         .context("could not stop the daemon")?;
+    ensure!(
+        code == 0,
+        "the daemon did not accept the stop (exit {code})"
+    );
     let deadline = tokio::time::Instant::now() + STOP_WAIT;
     while stopping(socket).await? {
         ensure!(

@@ -268,6 +268,10 @@ impl SchedulerState {
 /// produces. Shared with [`MemoryService`], which curates the same way.
 pub(crate) type CommitHold<'a> = aether_store::Hold<'a>;
 
+/// How long a daemon stop waits for cancelled turns to unwind: past an
+/// engine's interrupt drain and group stop, then the process sweep takes over.
+const SHUTDOWN_TURN_WAIT: Duration = Duration::from_secs(5);
+
 /// Coordination tools a leaf agent never sees: it cannot delegate, so
 /// the fleet, task, schedule and swarm-lead surfaces would only cost it prefix tokens.
 pub(crate) const LEAF_WITHHELD_TOOLS: &[&str] = &[
@@ -842,7 +846,7 @@ impl Runtime {
         for token in tokens {
             token.cancel();
         }
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + SHUTDOWN_TURN_WAIT;
         while !self.sched.lock().running.is_empty() && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }

@@ -687,7 +687,9 @@ engine, letting one already being started finish first, and it stops every
 background shell. It then sweeps processes carrying a tag or in an engine
 scope of any agent its store ran, including live agents and their completed
 children. Imported agents and other daemons' agents are spared. The grace is
-`reap_grace_secs` but at most 10 seconds. The daemon log records what it
+`reap_grace_secs` but at most 3 seconds, after a wait of at most 5 seconds
+for the cancelled turns to unwind, so a stop with hung processes still ends
+within `aether stop`'s default 10-second limit. The daemon log records what it
 stopped. A process is signalled only through a pidfd opened before its tag,
 or its scope, and the keep entry are checked again, so a pid reused meanwhile
 is never hit. Mark a server as kept if it must outlive a clean stop.

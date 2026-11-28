@@ -181,9 +181,15 @@ fn a_held_socket_lock_preserves_stop_behavior_and_has_a_distinct_start_exit() {
         .open(root.path().join("a.sock.lock"))
         .unwrap();
     lock.try_lock().unwrap();
-    let stopped = run_isolated(root.path(), &["stop"]);
+    let stopped = run_isolated(root.path(), &["stop", "--timeout", "0"]);
     assert!(stopped.status.success(), "{}", stderr(&stopped));
     assert_eq!(stdout(&stopped).trim(), "aetherd already stopping");
+    // Waiting on a lock that is never released is a stop past its limit.
+    let waited = run_isolated(root.path(), &["stop", "--timeout", "1", "--json"]);
+    assert_eq!(waited.status.code(), Some(124), "{}", stderr(&waited));
+    let report: serde_json::Value = serde_json::from_slice(&waited.stdout).unwrap();
+    assert_eq!(report["already"], true, "{report}");
+    assert_eq!(report["timed_out"], true, "{report}");
     let started = run_isolated(root.path(), &["daemon", "--foreground"]);
     assert_eq!(
         started.status.code(),

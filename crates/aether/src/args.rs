@@ -184,12 +184,20 @@ pub(crate) enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Stop the daemon. Agents resume when it starts again; a turn with uncertain
-    /// tool effects waits for `aether resume AGENT_ID`.
+    /// Stop the daemon and wait for it to exit. Agents resume when it starts
+    /// again; a turn with uncertain tool effects waits for `aether resume AGENT_ID`.
+    #[command(
+        after_help = "Exit codes: 0 = stopped, or no daemon was running; 1 = the stop failed; 124 = the daemon accepted the stop but had not exited within --timeout (it still ends its agents' processes before it exits)."
+    )]
     Stop {
         /// Print the result as JSON.
         #[arg(long)]
         json: bool,
+        /// Seconds to wait for the daemon to exit, at most 3600; 0 returns once
+        /// it accepted the stop.
+        #[arg(long, value_name = "SECS", default_value_t = 10,
+              value_parser = clap::value_parser!(u64).range(0..=3600))]
+        timeout: u64,
     },
     /// Create an agent with an objective and stream its work to stdout (starts
     /// the daemon if needed).
