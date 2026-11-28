@@ -8,8 +8,9 @@ repeat (and, for Codex, the session rollout whose cwd is the trial's workspace)
 and writes inputs.md: argv, appended instructions, first user message, tools,
 settings, env names and cwd per arm. The task's own text is never copied: it
 shows as its size. `ablation` merges the runs' results and writes
-ablation.md: per arm pass rate, cost and time, and paired-by-task differences
-against native and against the shipped candidate.
+ablation.md: per arm pass rate, cost and time, paired-by-task differences
+against native and against the shipped candidate, and the failures split into
+timeouts, wrong answers and other failures with the 1-minute load at start.
 """
 import argparse
 import json
@@ -17,6 +18,7 @@ import statistics
 import sys
 from pathlib import Path
 
+from release_bench_outcomes import DIGEST_CATEGORIES, failure_category
 from release_bench_report import arm_summary
 from release_bench_stats import compare, counted, mean
 
@@ -60,7 +62,8 @@ def _value_after(argv, flag):
 
 def claude_view(trial_dir, prompt_of_task):
     """The `claude -p` launch of a trial that ran the task: argv, appended prompt, first message, tools."""
-    launches = [record for record in _captures(trial_dir) if record["program"] == "claude"]
+    launches = [record for record in _captures(trial_dir) if record["program"] == "claude"
+                and ("-p" in record["argv"] or "--print" in record["argv"])]
     assert launches, f"{trial_dir} recorded no claude launch"
     record = launches[0]
     argv = record["argv"]
@@ -118,12 +121,14 @@ def _rollout_view(path, prompt_of_task):
             elif event.get("type") == "turn_context":
                 view["turn_context"] = {key: payload.get(key) for key in
                                         ("approval_policy", "sandbox_policy", "model", "effort", "cwd")}
+            elif payload.get("type") == "message" or payload.get("type", "").endswith("call"):
                 break
     return view
 
 
 def codex_view(trial_dir, prompt_of_task, workspace):
-    launches = [record for record in _captures(trial_dir) if record["program"] == "codex"]
+    launches = [record for record in _captures(trial_dir) if record["program"] == "codex"
+                and record["argv"][:1] in (["exec"], ["app-server"]) and "--help" not in record["argv"]]
     assert launches, f"{trial_dir} recorded no codex launch"
     record = launches[0]
     rollout = _rollout_for(workspace)
@@ -203,11 +208,17 @@ def codex_section(native, aether):
     lines += [f"- Tools only native: {', '.join(sorted(native_tools - aether_tools)) or 'none'}",
               f"- Tools only Aether: {', '.join(sorted(aether_tools - native_tools)) or 'none'}", ""]
     lines += _env_lines(native["env_names"], aether["env_names"])
-    if aether["rollout"]:
-        lines += ["", "Aether's developer and user message parts (the task masked):", ""]
-        for role, _, texts in aether["rollout"]["messages"][-3:]:
-            for text in texts:
-                lines += [f"{role}:", "", *_fence(text[:6000]), ""]
+    if aether["rollout"] and native["rollout"]:
+        shared = {text for _, _, texts in native["rollout"]["messages"] for text in texts}
+        lines += ["", "Aether's developer and user message parts that native does not have (the task masked):", ""]
+        for role, _, texts in aether["rollout"]["messages"]:
+            lines += [line for text in texts if text not in shared
+                      for line in (f"{role} ({len(text.encode())} bytes):", "", *_fence(text[:1500] + (" […]" if len(text) > 1500 else "")), "")]
+        aether_texts = {text for _, _, texts in aether["rollout"]["messages"] for text in texts}
+        lines += ["Native's message parts that Aether does not have:", ""]
+        for role, _, texts in native["rollout"]["messages"]:
+            lines += [line for text in texts if text not in aether_texts
+                      for line in (f"{role} ({len(text.encode())} bytes):", "", *_fence(text[:1500] + (" […]" if len(text) > 1500 else "")), "")]
     return lines
 
 
@@ -269,6 +280,24 @@ def ablation_lines(records, model):
         average = "–" if not seconds else f"{mean(seconds):.0f}"
         lines.append(f"| {arm} | {row['trials'] - row['infra']} / {row['trials']} | {rate} | {versus_native} "
                      f"| {versus_shipped} | {cost} | {median} | {average} |")
+    return lines + [""] + failure_lines(records, arms)
+
+
+def failure_lines(records, arms):
+    """Per arm: timeouts apart from wrong answers, and the load the arm's trials started under."""
+    timeout = DIGEST_CATEGORIES[2]
+    assert timeout == "timeout", "the digest's timeout category moved"
+    lines = ["| Arm | Failed | Timeouts | Wrong answers | Other failures | Load at start: median [max] |",
+             "|---|---:|---:|---:|---:|---|"]
+    for arm in arms:
+        trials = [item for item in records if item["arm"] == arm]
+        kinds = [failure_category(item) for item in trials]
+        failed = [kind for kind in kinds if kind is not None and kind != DIGEST_CATEGORIES[0]]
+        wrong = sum(kind.startswith("wrong result") for kind in failed)
+        timeouts = failed.count(timeout)
+        loads = [item["load_at_start"] for item in trials if item.get("load_at_start") is not None]
+        load = f"{statistics.median(loads):.1f} [{max(loads):.1f}]" if loads else "–"
+        lines.append(f"| {arm} | {len(failed)} | {timeouts} | {wrong} | {len(failed) - wrong - timeouts} | {load} |")
     return lines + [""]
 
 

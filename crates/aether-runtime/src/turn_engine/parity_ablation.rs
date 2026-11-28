@@ -18,6 +18,9 @@ pub(super) struct Ablation {
     compaction: bool,
 }
 
+/// Read by the Codex adapter itself (`codex_app::bypass_approval`): approval `never`, as `codex exec` runs.
+const ENGINE_SWITCHES: [&str; 1] = ["approval"];
+
 impl Ablation {
     const NAMES: [&'static str; 4] = ["system_prompt", "envelope", "mcp", "compaction"];
 
@@ -25,24 +28,23 @@ impl Ablation {
         std::env::var(ENV).map_or_else(|_| Self::default(), |value| Self::parse(&value))
     }
 
-    /// An unknown name panics: a misspelt switch must not run as the shipped arm.
+    /// An unknown name fails an assertion: a misspelt switch must not run as the shipped arm.
     fn parse(value: &str) -> Self {
         let mut ablation = Self::default();
-        for name in value
+        let names = value
             .split(',')
             .map(str::trim)
-            .filter(|name| !name.is_empty())
-        {
-            match name {
-                "system_prompt" => ablation.system_prompt = true,
-                "envelope" => ablation.envelope = true,
-                "mcp" => ablation.mcp = true,
-                "compaction" => ablation.compaction = true,
-                other => panic!(
-                    "{ENV}: unknown switch {other:?}, expected one of {:?}",
-                    Self::NAMES
-                ),
-            }
+            .filter(|name| !name.is_empty());
+        for name in names {
+            assert!(
+                Self::NAMES.contains(&name) || ENGINE_SWITCHES.contains(&name),
+                "{ENV}: unknown switch {name:?}, expected one of {:?} or {ENGINE_SWITCHES:?}",
+                Self::NAMES
+            );
+            ablation.system_prompt |= name == "system_prompt";
+            ablation.envelope |= name == "envelope";
+            ablation.mcp |= name == "mcp";
+            ablation.compaction |= name == "compaction";
         }
         ablation
     }
@@ -78,7 +80,8 @@ mod tests {
     #[test]
     fn parses_every_switch_and_nothing_by_default() {
         assert_eq!(Ablation::parse(""), Ablation::default());
-        let all = Ablation::parse("system_prompt, envelope,mcp,compaction");
+        assert_eq!(Ablation::parse("approval"), Ablation::default());
+        let all = Ablation::parse("system_prompt, envelope,mcp,compaction,approval");
         assert!(all.system_prompt && all.envelope && all.compaction && !all.keeps_mcp());
         assert!(Ablation::default().keeps_mcp());
     }

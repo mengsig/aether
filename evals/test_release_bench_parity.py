@@ -11,8 +11,9 @@ from pathlib import Path
 from release_bench_arms import ABLATION_ENV, build_arm, parse_arms
 from release_bench_capture import CAPTURE_TASK_ENV, capture_env, wants_capture
 from release_bench_outcomes import native_parity, native_parity_line
+from release_bench_parity import failure_lines
 from release_bench_report import aether_verdict, render
-from test_release_bench_shared import MODELS, matrix, plan
+from test_release_bench_shared import MODELS, matrix, plan, rec
 
 NATIVE_AND_NEW = ("haiku/native", "haiku/old", "haiku/new")
 
@@ -22,7 +23,7 @@ class AblationArmTests(unittest.TestCase):
         arm = build_arm("luna", "new-no-mcp")
         self.assertEqual((arm["binary_role"], arm["condition"]["ablate"]), ("new", ["mcp"]))
         self.assertEqual(build_arm("haiku", "new-bare")["condition"]["ablate"],
-                         ["system_prompt", "envelope", "mcp", "compaction"])
+                         ["system_prompt", "envelope", "mcp", "compaction", "approval"])
         self.assertNotIn("ablate", build_arm("haiku", "new")["condition"])
         self.assertEqual(parse_arms("haiku/new-no-sysprompt"), ["haiku/new-no-sysprompt"])
         self.assertEqual(ABLATION_ENV, "AETHER_PARITY_ABLATE")
@@ -66,6 +67,17 @@ class NativeParityTests(unittest.TestCase):
         self.assertEqual(aether_verdict(passed, {"haiku": unknown}), "INCONCLUSIVE")
         self.assertEqual(aether_verdict({}, {"haiku": met}), "INCONCLUSIVE")
         self.assertIsNone(aether_verdict({}, {}))
+
+
+class FailureTableTests(unittest.TestCase):
+    def test_timeouts_are_counted_apart_from_wrong_answers(self):
+        records = [rec("t-0", "haiku/new", False, load_at_start=12.0),
+                   rec("t-1", "haiku/new", False, workflow="timeout", load_at_start=40.0),
+                   rec("t-2", "haiku/new", False, harness_failure="crash", load_at_start=20.0),
+                   rec("t-3", "haiku/new", True, load_at_start=8.0),
+                   rec("t-4", "haiku/new", False, infra_error="outage")]
+        row = failure_lines(records, ["haiku/new"])[2]
+        self.assertEqual(row, "| haiku/new | 3 | 1 | 1 | 1 | 16.0 [40.0] |")
 
 
 class CaptureTests(unittest.TestCase):

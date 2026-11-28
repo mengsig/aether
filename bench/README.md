@@ -72,6 +72,9 @@ the budget held workers back.
 
 - **Aether release gate**: `new` against `old` per model, on accuracy and
   cost.
+- **Aether against native**: per model, `Aether >= native within noise:
+  PASS` or `FAIL`, from the paired-by-task difference `new - native` and its
+  one-sided 95 % bound. A FAIL stops the Aether release.
 - **Archon release gate**: `archon-new` against `archon-old` the same way,
   plus the parity rule, which is: on every model, `archon-new` passes at least
   as often as `new` on the same (task, repeat) trials. The report prints

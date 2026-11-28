@@ -31,7 +31,8 @@ RELEASE_LABEL = re.compile(r"v\d+\.\d+\.\d+")
 # The candidate with Aether's own additions switched off (AETHER_PARITY_ABLATE), for the native-parity ablation.
 ABLATION_ENV = "AETHER_PARITY_ABLATE"
 ABLATIONS = {"new-no-sysprompt": ("system_prompt",), "new-no-envelope": ("envelope",), "new-no-mcp": ("mcp",),
-             "new-no-compact": ("compaction",), "new-bare": ("system_prompt", "envelope", "mcp", "compaction")}
+             "new-no-compact": ("compaction",), "new-approval-never": ("approval",),
+             "new-bare": ("system_prompt", "envelope", "mcp", "compaction", "approval")}
 ARCHON_REVIEWS = ("none", "standard", "strict")
 # Archon runs its own reviewers on the arm's model; budget_factor scales the arm's spend allowance to pay for them.
 # `adaptive` by default: `direct` escalates risky work (migrations, concurrency) rather than doing it.

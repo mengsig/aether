@@ -170,6 +170,13 @@ reported too.
   - The cost ratio new/old, with its bound.
 - **Per model:** pass rate, mean cost and mean wall time of every harness
   side by side (native, old, new, archon-old, archon-new).
+- **Aether against native**, per tier with both arms: the line
+  `Aether >= native within noise: PASS` or `FAIL`. It pairs `new` with
+  `native` by task, like the gate, and FAILs when the one-sided 95 % upper
+  bound of the pass difference new - native is below zero, that is when
+  Aether loses to the plain CLI beyond noise. A FAIL there fails the Aether
+  release even when the gate against `old` passes. Aether runs the native
+  CLIs and only adds to them, so it must never be less accurate than they are.
 - **Archon release gate** (with Archon arms): `archon-new` against
   `archon-old`, the same gate as Aether's, and the **parity** line per tier:
   `PARITY MET` when `archon-new` passes at least as often as `new` on the
@@ -229,7 +236,32 @@ such as one an agent read from disk and printed, stays in the transcript.
 Keep report directories on the machine that ran them; do not publish them.
 
 `verdict.json` holds the overall verdict, the Aether and Archon verdicts, the
-per-tier gates and the parity results.
+per-tier gates, the parity results and the native parity (`native_parity`).
+
+### Native-parity ablation
+
+To find which of Aether's additions costs accuracy against the plain CLI, a
+run can add arms that run the candidate with some of them switched off, by
+the opt-in daemon variable `AETHER_PARITY_ABLATE` (unset, nothing changes):
+
+| Arm | Switched off |
+| --- | --- |
+| `<model>/new-no-sysprompt` | the appended system prompt (`--append-system-prompt`, Codex `developerInstructions`) |
+| `<model>/new-no-envelope` | Aether's harness blocks in the first user message; the task's objective is sent alone |
+| `<model>/new-no-mcp` | the Aether MCP server and so every Aether tool |
+| `<model>/new-no-compact` | Aether's auto-compaction threshold; the CLI's own applies |
+| `<model>/new-approval-never` | Codex only: approval `never` on a bypass turn with network, as `codex exec` runs (read by the Codex adapter) |
+| `<model>/new-bare` | all five |
+
+`RELEASE_BENCH_CAPTURE_TASK=<task id>` runs that task's first-repeat trials
+through a shim that records each `claude` and `codex` launch (argv, cwd,
+variable names but never values, the first stdin lines, Claude's `init`
+event; bridge tokens redacted). `python3 evals/release_bench_parity.py inputs
+<run dir> <task> <out dir>` turns the records into a side-by-side input diff,
+and `... ablation <out dir> <run dir>...` tabulates every arm against
+`native` and `new`, paired by task, and splits each arm's failures into
+timeouts, wrong answers and other failures beside the 1-minute load its
+trials started under.
 
 Trials end in one of three ways:
 
