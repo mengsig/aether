@@ -123,30 +123,64 @@ fn lead(input: UserInput<'_>, brief_held: bool) -> String {
     }
 }
 
-fn is_line_break(c: char) -> bool {
-    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+/// The opening and closing fence forms [`compose`] emits, case-folded.
+const FENCE_TOKENS: [&str; 2] = ["--- aether [", "--- end aether"];
+
+/// Unicode format (Cf) characters, which render as nothing or reorder text.
+fn is_ignorable(c: char) -> bool {
+    matches!(c,
+        '\u{AD}' | '\u{600}'..='\u{605}' | '\u{61C}' | '\u{6DD}' | '\u{70F}'
+        | '\u{890}'..='\u{891}' | '\u{8E2}' | '\u{180E}' | '\u{200B}'..='\u{200F}'
+        | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206F}'
+        | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}' | '\u{110BD}' | '\u{110CD}'
+        | '\u{13430}'..='\u{1343F}' | '\u{1BCA0}'..='\u{1BCA3}'
+        | '\u{1D173}'..='\u{1D17A}' | '\u{E0001}' | '\u{E0020}'..='\u{E007F}')
 }
 
-/// Mark every line of user content that looks like a harness marker (opens
-/// with `---` and names Aether) as quoted, so it cannot pass for the fence.
-/// A lone CR, U+2028 and U+2029 end a line like LF does. Every other byte,
-/// line endings included, passes through unchanged.
-fn defang(text: &str) -> String {
-    let looks_like_marker = |line: &str| {
-        let line = line.trim_start();
-        line.starts_with("---") && line.to_ascii_lowercase().contains("aether")
-    };
-    let mut out = String::with_capacity(text.len());
-    let mut quoted = 0usize;
-    for line in text.split_inclusive(is_line_break) {
-        if looks_like_marker(line) {
-            out.push_str("[quoted] ");
-            quoted += 1;
+/// Byte offsets, in `text`, just after the first dash of every fence token,
+/// found with ignorable characters removed and case folded.
+fn fence_breaks(text: &str) -> Vec<usize> {
+    let mut folded: Vec<char> = Vec::new();
+    let mut after_char: Vec<usize> = Vec::new();
+    for (start, c) in text.char_indices().filter(|(_, c)| !is_ignorable(*c)) {
+        for lower in c.to_lowercase() {
+            folded.push(lower);
+            after_char.push(start + c.len_utf8());
         }
-        out.push_str(line);
     }
-    debug_assert_eq!(out.len(), text.len() + quoted * "[quoted] ".len());
-    debug_assert!(!out.split_inclusive(is_line_break).any(looks_like_marker));
+    let tokens: Vec<Vec<char>> = FENCE_TOKENS.iter().map(|t| t.chars().collect()).collect();
+    let mut breaks = Vec::new();
+    let mut i = 0;
+    while i < folded.len() {
+        let hit = tokens.iter().find(|t| folded[i..].starts_with(t));
+        match hit {
+            Some(token) => {
+                breaks.push(after_char[i]);
+                i += token.len();
+            }
+            None => i += 1,
+        }
+    }
+    breaks
+}
+
+/// Neutralise every harness marker anywhere in user content, whatever
+/// precedes it (line break, mid-line text, invisible characters, any case):
+/// `[quoted] ` goes after the marker's first dash, so it can no longer equal
+/// a real fence line. Every other byte passes through unchanged.
+fn defang(text: &str) -> String {
+    const QUOTE: &str = "[quoted] ";
+    let breaks = fence_breaks(text);
+    let mut out = String::with_capacity(text.len() + breaks.len() * QUOTE.len());
+    let mut prev = 0;
+    for at in &breaks {
+        out.push_str(&text[prev..*at]);
+        out.push_str(QUOTE);
+        prev = *at;
+    }
+    out.push_str(&text[prev..]);
+    debug_assert_eq!(out.len(), text.len() + breaks.len() * QUOTE.len());
+    debug_assert!(fence_breaks(&out).is_empty());
     out
 }
 
