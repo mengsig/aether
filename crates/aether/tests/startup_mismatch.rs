@@ -192,23 +192,27 @@ fn assert_connect_stall_times_out(says: &[&str]) {
     assert_timed_out("connect", &output, start.elapsed(), 17, says);
     let written = std::fs::read_to_string(dir.path().join("ssh.pid")).expect("SSH ran");
     let pid = written.trim().parse::<i32>().expect("SSH pid");
+    // Only Linux's `/proc` tells a killed, unreaped SSH from a live one.
+    #[cfg(target_os = "linux")]
     wait_until_gone(pid);
+    assert!(pid > 1, "a real process: {pid}");
 }
 
 /// Wait for a process the CLI killed to exit, reaped or still a zombie.
+#[cfg(target_os = "linux")]
+#[allow(clippy::panic)]
 fn wait_until_gone(pid: i32) {
     assert!(pid > 1, "a real process: {pid}");
-    let probed = rustix::process::Pid::from_raw(pid).expect("positive pid");
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        match rustix::process::test_kill_process(probed) {
-            Err(rustix::io::Errno::SRCH) => return,
-            other => other.expect("probing SSH"),
-        }
-        // A zombie has exited even where nothing reaps it; only Linux has `/proc`.
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
-        if stat.is_ok_and(|stat| stat.contains(") Z ")) {
-            return;
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) if stat.contains(") Z ") => return,
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) if error.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error()) => {
+                return;
+            }
+            Err(error) => panic!("reading the state of SSH {pid}: {error}"),
         }
         assert!(Instant::now() < deadline, "SSH {pid} was left running");
         std::thread::sleep(Duration::from_millis(10));
