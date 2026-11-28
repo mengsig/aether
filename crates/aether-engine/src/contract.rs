@@ -85,11 +85,11 @@ fn short_nonce(nonce: &str) -> &str {
 /// The model reads the request first, as it would from a person, and the
 /// harness state after it. The blocks are authority the system prompt used
 /// to carry; in a user turn they sit in the same channel as relayed messages,
-/// which can reproduce any fixed preamble. The per-turn nonce is what tells
-/// the real markers apart from text written before this turn; it cannot stop
-/// content produced *during* this turn from echoing it, but the next turn
-/// draws a new one. A bundle with nothing but runtime status carries no
-/// authority to protect, so it goes out unfenced.
+/// which can reproduce any fixed preamble. So `lead` has passed through
+/// [`defang`]: the only lines in the turn that open with a marker are these,
+/// and the closing marker ends the turn. The per-turn nonce adds defence in
+/// depth. A bundle with nothing but runtime status carries no authority to
+/// protect, so it goes out unfenced.
 fn compose(lead: &str, blocks: &[&str], nonce: &str, authoritative: bool) -> String {
     assert!(
         !lead.trim().is_empty(),
@@ -119,8 +119,30 @@ fn lead(input: UserInput<'_>, brief_held: bool) -> String {
         .collect();
     match parts.is_empty() {
         true => CONTINUE.to_owned(),
-        false => parts.join("\n\n"),
+        false => defang(&parts.join("\n\n")),
     }
+}
+
+/// Mark every line of user content that looks like a harness marker (opens
+/// with `---` and names Aether) as quoted, so it cannot pass for the fence.
+fn defang(text: &str) -> String {
+    let looks_like_marker = |line: &str| {
+        let line = line.trim_start();
+        line.starts_with("---") && line.to_ascii_lowercase().contains("aether")
+    };
+    if !text.lines().any(looks_like_marker) {
+        return text.to_owned();
+    }
+    let quoted: Vec<String> = text
+        .lines()
+        .map(|line| match looks_like_marker(line) {
+            true => format!("[quoted] {line}"),
+            false => line.to_owned(),
+        })
+        .collect();
+    let defanged = quoted.join("\n");
+    debug_assert!(!defanged.lines().any(looks_like_marker));
+    defanged
 }
 
 /// A layer's digest; the assignment's covers the brief sent beside it, so a

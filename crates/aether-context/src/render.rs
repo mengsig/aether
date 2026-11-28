@@ -1013,6 +1013,14 @@ mod tests {
         let mut child = agent(Some(AgentId::new()), "worker");
         child.config.interactive = Some(false);
         assert!(!asking_guidance(&child, None).contains("unattended"));
+
+        // The API system prompt and the engine assignment say the same.
+        for text in [
+            role_task(&headless, None, None),
+            engine_assignment(&headless, None, None),
+        ] {
+            assert!(text.ends_with(UNATTENDED_ROOT_ASKING), "{text}");
+        }
     }
 
     #[test]
