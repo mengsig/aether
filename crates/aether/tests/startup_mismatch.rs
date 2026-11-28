@@ -195,7 +195,7 @@ fn assert_connect_stall_times_out(says: &[&str]) {
     wait_until_gone(pid);
 }
 
-/// Wait for a process the CLI killed to exit and be reaped.
+/// Wait for a process the CLI killed to exit, reaped or still a zombie.
 fn wait_until_gone(pid: i32) {
     assert!(pid > 1, "a real process: {pid}");
     let probed = rustix::process::Pid::from_raw(pid).expect("positive pid");
@@ -204,6 +204,11 @@ fn wait_until_gone(pid: i32) {
         match rustix::process::test_kill_process(probed) {
             Err(rustix::io::Errno::SRCH) => return,
             other => other.expect("probing SSH"),
+        }
+        // A zombie has exited even where nothing reaps it; only Linux has `/proc`.
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
+        if stat.is_ok_and(|stat| stat.contains(") Z ")) {
+            return;
         }
         assert!(Instant::now() < deadline, "SSH {pid} was left running");
         std::thread::sleep(Duration::from_millis(10));
