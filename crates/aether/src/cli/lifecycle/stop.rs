@@ -1,7 +1,7 @@
 //! `aether stop`: ask the daemon to stop, then wait, within one limit for
 //! the whole stop, for the very process that accepted to exit.
 
-use super::super::{Client, ClientError, Path, acted, connect, sane};
+use super::super::{Client, ClientError, Path, acted, connect_unbounded, sane};
 use crate::daemon_stop::{Exit, Peer};
 use anyhow::Context as _;
 use std::time::Duration;
@@ -163,7 +163,7 @@ async fn stop_remote(
     json: bool,
     budget: &mut StopBudget,
 ) -> anyhow::Result<i32> {
-    let client = connect(endpoint).await?;
+    let client = connect_unbounded(endpoint).await?;
     budget.reached = Reached::Requested;
     client.shutdown().await?;
     acted(
@@ -177,7 +177,7 @@ async fn stop_remote(
 /// Ask a compatible daemon to stop; only a confirmed refusal allows a safe
 /// signal.
 async fn stop_local(socket: &Path, json: bool, budget: &mut StopBudget) -> anyhow::Result<i32> {
-    match connect(socket).await {
+    match connect_unbounded(socket).await {
         Ok(client) => ask_to_stop(socket, json, budget, client).await,
         Err(refused) if is_version_skew(&refused) => {
             let refusal = format!("{refused:#}");
@@ -424,7 +424,7 @@ async fn identify_and_open(
         .await
         .with_context(|| format!("connecting to {} to identify its daemon", socket.display()))?;
     let peer = Peer::identify(&stream);
-    let opened = Client::open(aether_client::Transport::Unix(stream)).await;
+    let opened = Client::open_unbounded(aether_client::Transport::Unix(stream)).await;
     Ok((peer, opened))
 }
 

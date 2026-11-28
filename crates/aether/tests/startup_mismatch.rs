@@ -136,7 +136,7 @@ fn a_stall_at_any_step_of_a_stop_times_out_within_its_limit() {
         let mut fixture = Fixture::new(mode);
         let start = Instant::now();
         let output = fixture.cli(&["stop", "--timeout", "1"]);
-        assert_timed_out(step, &output, start.elapsed(), says);
+        assert_timed_out(step, &output, start.elapsed(), 1, says);
         assert!(
             fixture.child.try_wait().unwrap().is_none(),
             "{step}: never killed"
@@ -145,20 +145,21 @@ fn a_stall_at_any_step_of_a_stop_times_out_within_its_limit() {
     }
 }
 
-fn assert_timed_out(step: &str, output: &Output, took: Duration, says: &[&str]) {
+fn assert_timed_out(step: &str, output: &Output, took: Duration, limit: u64, says: &[&str]) {
     assert_eq!(output.status.code(), Some(124), "{step}: {output:?}");
     let error = String::from_utf8_lossy(&output.stderr);
     for phrase in says {
         assert!(error.contains(phrase), "{step}: {error}");
     }
+    let limit = Duration::from_secs(limit);
     assert!(
-        took < Duration::from_secs(4),
+        took >= limit && took < limit + Duration::from_secs(3),
         "{step}: bounded by --timeout: {took:?}"
     );
 }
 
-/// A Unix connect cannot stall, so this one is an SSH that never connects.
-/// The stop must not leave that SSH process running.
+/// A Unix connect cannot stall, so this one is an SSH that never connects,
+/// under a limit past SSH's own 15s. The stop must not leave it running.
 fn assert_connect_stall_times_out(says: &[&str]) {
     let dir = tempfile::tempdir().expect("fixture dir");
     let fake = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/stalled_ssh");
@@ -171,13 +172,13 @@ fn assert_connect_stall_times_out(says: &[&str]) {
     let path = std::env::var("PATH").expect("PATH");
     let start = Instant::now();
     let output = Command::new(env!("CARGO_BIN_EXE_aether"))
-        .args(["--remote", "box", "stop", "--timeout", "1"])
+        .args(["--remote", "box", "stop", "--timeout", "17"])
         .env("AETHER_CONFIG_DIR", dir.path())
         .env("AETHER_DATA_DIR", dir.path().join("data"))
         .env("PATH", format!("{}:{path}", dir.path().display()))
         .output()
         .expect("CLI output");
-    assert_timed_out("connect", &output, start.elapsed(), says);
+    assert_timed_out("connect", &output, start.elapsed(), 17, says);
     let written = std::fs::read_to_string(dir.path().join("ssh.pid")).expect("SSH ran");
     let pid = written.trim().parse::<u32>().expect("SSH pid");
     wait_until_gone(pid);

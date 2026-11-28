@@ -103,6 +103,25 @@ fn fake_daemon(
     })
 }
 
+/// A caller holding one deadline, as `aether stop` does, is not cut short by
+/// the client's own request timeout, in the handshake or after it.
+#[tokio::test(start_paused = true)]
+async fn an_unbounded_client_waits_past_the_default_request_timeout() {
+    let long_after = DEFAULT_REQUEST_TIMEOUT * 10;
+    let (transport, _silent) = Transport::memory(16);
+    let greeting = tokio::time::timeout(long_after, Client::open_unbounded(transport)).await;
+    assert!(
+        greeting.is_err(),
+        "the handshake keeps waiting: {greeting:?}"
+    );
+
+    let (transport, peer) = Transport::memory(16);
+    let _daemon = fake_daemon(peer, |_, _| Box::pin(async { true }));
+    let client = Client::open_unbounded(transport).await.expect("open");
+    let stop = tokio::time::timeout(long_after, client.shutdown()).await;
+    assert!(stop.is_err(), "the stop request keeps waiting: {stop:?}");
+}
+
 #[tokio::test]
 async fn artifact_publication_refuses_a_daemon_without_the_feature() {
     let (transport, peer) = Transport::memory(16);

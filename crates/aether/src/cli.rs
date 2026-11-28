@@ -228,24 +228,39 @@ async fn connect(endpoint: impl Into<aether_client::Endpoint>) -> anyhow::Result
 /// Connect without naming the operations still waiting on a decision, for the
 /// commands that are about to show or settle them.
 async fn connect_unannounced(endpoint: &aether_client::Endpoint) -> anyhow::Result<Client> {
-    let client =
-        Client::connect_endpoint(endpoint)
-            .await
-            .map_err(|error| match endpoint.local_path() {
-                Some(path) => failed_connection(
-                    path,
-                    error,
-                    format!(
-                        "no daemon at {} (start one with `{} daemon`)",
-                        path.display(),
-                        endpoint.command_hint(false)
-                    ),
-                ),
-                None => anyhow::Error::new(error).context(format!(
-                    "could not reach {}; check SSH access and the daemon on that host",
-                    endpoint.display()
-                )),
-            })?;
+    connected(endpoint, Client::connect_endpoint(endpoint).await)
+}
+
+/// [`connect`] for `stop`, whose one deadline is the only timeout on the
+/// handshake and on every request.
+async fn connect_unbounded(endpoint: impl Into<aether_client::Endpoint>) -> anyhow::Result<Client> {
+    let endpoint = endpoint.into();
+    let opened = Client::connect_endpoint_unbounded(&endpoint).await;
+    let client = connected(&endpoint, opened)?;
+    outbox::announce_unconfirmed(&client, &endpoint).await?;
+    Ok(client)
+}
+
+/// Say what a connection attempt came to, and how its queued commands fared.
+fn connected(
+    endpoint: &aether_client::Endpoint,
+    opened: Result<Client, ClientError>,
+) -> anyhow::Result<Client> {
+    let client = opened.map_err(|error| match endpoint.local_path() {
+        Some(path) => failed_connection(
+            path,
+            error,
+            format!(
+                "no daemon at {} (start one with `{} daemon`)",
+                path.display(),
+                endpoint.command_hint(false)
+            ),
+        ),
+        None => anyhow::Error::new(error).context(format!(
+            "could not reach {}; check SSH access and the daemon on that host",
+            endpoint.display()
+        )),
+    })?;
     for (command, result) in client.recovered_commands() {
         match result {
             Ok(_) => eprintln!("confirmed queued remote {}", command.name()),
