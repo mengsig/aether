@@ -33,9 +33,8 @@ impl Carrier {
 /// How long a host has to welcome a client that keeps its own timeouts.
 const HANDSHAKE_LIMIT: Duration = Duration::from_secs(15);
 
-/// Connect at the newest version both this build and the host speak, each
-/// attempt on a carrier of its own.
-/// A caller with no `request_timeout` bounds the handshake itself too.
+/// Connect at the newest version both sides speak, a carrier per attempt.
+/// With no `request_timeout`, the caller bounds the handshake too.
 pub(crate) async fn connect(
     remote: &SshRemote,
     request_timeout: Option<Duration>,
