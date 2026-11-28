@@ -125,24 +125,24 @@ fn lead(input: UserInput<'_>, brief_held: bool) -> String {
 
 /// Mark every line of user content that looks like a harness marker (opens
 /// with `---` and names Aether) as quoted, so it cannot pass for the fence.
+/// Every other byte, line endings included, passes through unchanged.
 fn defang(text: &str) -> String {
     let looks_like_marker = |line: &str| {
         let line = line.trim_start();
         line.starts_with("---") && line.to_ascii_lowercase().contains("aether")
     };
-    if !text.lines().any(looks_like_marker) {
-        return text.to_owned();
+    let mut out = String::with_capacity(text.len());
+    let mut quoted = 0usize;
+    for line in text.split_inclusive('\n') {
+        if looks_like_marker(line) {
+            out.push_str("[quoted] ");
+            quoted += 1;
+        }
+        out.push_str(line);
     }
-    let quoted: Vec<String> = text
-        .lines()
-        .map(|line| match looks_like_marker(line) {
-            true => format!("[quoted] {line}"),
-            false => line.to_owned(),
-        })
-        .collect();
-    let defanged = quoted.join("\n");
-    debug_assert!(!defanged.lines().any(looks_like_marker));
-    defanged
+    debug_assert_eq!(out.len(), text.len() + quoted * "[quoted] ".len());
+    debug_assert!(!out.lines().any(looks_like_marker));
+    out
 }
 
 /// A layer's digest; the assignment's covers the brief sent beside it, so a

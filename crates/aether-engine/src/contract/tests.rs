@@ -314,3 +314,14 @@ fn ordinary_text_passes_through_word_for_word() {
     let text = "Fix --- the parser.\n--- not a marker\nAether docs: see --- below";
     assert_eq!(defang(text), text);
 }
+
+#[test]
+fn quoting_a_marker_keeps_every_line_ending() {
+    let text = "keep\r\n--- Aether [x] ---\r\nmixed\nend\r\n";
+    assert_eq!(
+        defang(text),
+        "keep\r\n[quoted] --- Aether [x] ---\r\nmixed\nend\r\n"
+    );
+    let crlf = "a\r\nb\r\n";
+    assert_eq!(defang(crlf), crlf);
+}
