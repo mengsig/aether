@@ -205,7 +205,8 @@ nothing left to close or interrupt) disconnects the client and leaves agents
 running. `aether stop` stops the daemon and
 interrupts its attached processes, and returns once the daemon has exited:
 within `--timeout` seconds (10 by default), or with exit code 124 if it is
-still stopping then. The next start retries interrupted turns
+still stopping then. It exits with 1 if the daemon exited but its stop left
+agent processes or unsynced writes behind; run `aether doctor`. The next start retries interrupted turns
 whose tools are safe to retry. In a tree started from the TUI, turns with
 uncertain tool effects wait for inspection and `aether resume AGENT_ID`. A
 headless agent, such as one an orchestrator or `aether run` started, resumes

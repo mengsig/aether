@@ -21,7 +21,12 @@ release is also the text of its GitHub release.
   the daemon has exited (`"stopped": true` in `--json`), within `--timeout`
   seconds (10 by default; 0 returns once the stop is accepted, as before). A
   stop still running at its limit exits with 124, not 1, and the daemon
-  still ends its agents' processes before it exits. The daemon now gives
+  still ends its agents' processes before it exits. The limit covers the
+  whole stop, handshake and request included, and the stop waits for the
+  very process that accepted it, so a replacement daemon does not hold it
+  up. A daemon that exits but records that its stop left agent processes,
+  connections or store writes unfinished fails the stop with exit 1 and
+  names what was left. The daemon now gives
   cancelled turns at most 5 seconds and its agents' processes at most 3
   seconds between SIGTERM and SIGKILL. Before, `aether stop` returned at
   once while the daemon could take over 10 seconds to exit after a run,

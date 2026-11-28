@@ -114,9 +114,14 @@ async fn a_refusing_daemon_is_signalled_by_the_pid_holding_the_socket() {
     let socket = dir.path().join("aetherd.sock");
     let greeted = stub_daemon(&socket, Answer::Refuse);
 
-    let error = stop_unaskable_daemon(&socket, true)
-        .await
-        .expect_err("the peer here is this very process");
+    let error = stop_unaskable_daemon(
+        &socket,
+        true,
+        &StopBudget::start(std::time::Duration::from_secs(10)),
+        "refused",
+    )
+    .await
+    .expect_err("the peer here is this very process");
     assert!(
         format!("{error:#}").contains("itself listening"),
         "the pid signalled is the socket's peer, and this process is not signalled: {error:#}"
@@ -136,9 +141,14 @@ async fn a_daemon_that_can_be_asked_to_stop_is_not_signalled() {
     let socket = dir.path().join("aetherd.sock");
     let greeted = stub_daemon(&socket, Answer::Welcome);
 
-    stop_unaskable_daemon(&socket, true)
-        .await
-        .expect("a daemon that answers is asked to stop");
+    stop_unaskable_daemon(
+        &socket,
+        true,
+        &StopBudget::start(std::time::Duration::from_secs(10)),
+        "refused",
+    )
+    .await
+    .expect("a daemon that answers is asked to stop");
     assert!(
         matches!(greeted.recv(), Ok(aether_protocol::Command::Hello(_))),
         "it was greeted"

@@ -1,4 +1,5 @@
-//! Real CLI entry points against an isolated, deliberately incompatible peer.
+//! Real CLI entry points against an isolated peer that is deliberately
+//! incompatible, or that answers `aether stop` the way a sick daemon would.
 #![allow(clippy::expect_used)]
 
 use std::path::PathBuf;
@@ -124,7 +125,11 @@ fn ignored_sigterm_times_out_without_killing_or_unlinking() {
     let mut fixture = Fixture::new("ignore-term");
     let output = fixture.cli(&["stop"]);
     let error = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(
+        output.status.code(),
+        Some(124),
+        "a stop past its limit: {output:?}"
+    );
     assert!(error.contains("SIGTERM was sent"), "{error}");
     assert!(
         error.contains("fixture speaks protocol 1"),
@@ -145,6 +150,202 @@ fn silent_peer_times_out_without_being_signalled() {
     assert!(fixture.child.try_wait().unwrap().is_none());
 }
 
+/// A daemon that welcomes the stop but never answers it costs the limit,
+/// not the client's minute-long request timeout, and is never signalled.
+#[test]
+fn a_stop_that_is_never_answered_times_out_within_its_limit() {
+    let mut fixture = Fixture::new("stall");
+    let start = Instant::now();
+    let output = fixture.cli(&["stop", "--timeout", "1"]);
+    let took = start.elapsed();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(124), "{output:?}");
+    assert!(
+        error.contains("did not answer the stop within 1s"),
+        "{error}"
+    );
+    assert!(
+        took < Duration::from_secs(4),
+        "bounded by --timeout: {took:?}"
+    );
+    assert!(
+        fixture.child.try_wait().unwrap().is_none(),
+        "never signalled"
+    );
+}
+
+/// A daemon that recorded a stop that left processes behind exited, but
+/// the stop failed: exit 1, naming what was left.
+#[test]
+fn a_daemon_that_stopped_unclean_fails_the_stop() {
+    let mut fixture = Fixture::new("unclean");
+    let output = fixture.cli(&["stop"]);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(error.contains("its stop was not clean"), "{error}");
+    assert!(error.contains("fixture left a process"), "{error}");
+    assert!(
+        fixture.child.wait().unwrap().success(),
+        "the fixture exited"
+    );
+}
+
+/// The stop waits for the process that accepted it, so a replacement that
+/// takes the socket lock as it exits does not hold the stop up.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_replacement_that_takes_the_lock_does_not_hold_up_the_stop() {
+    let mut fixture = Fixture::new("replaced");
+    let start = Instant::now();
+    let output = fixture.cli(&["stop", "--timeout", "5", "--json"]);
+    let took = start.elapsed();
+    let holder = holder_pid(&fixture);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON report");
+    // The holder is this test's own grandchild, stopped by the pid it wrote.
+    let killed = rustix::process::kill_process(
+        rustix::process::Pid::from_raw(holder).expect("positive pid"),
+        rustix::process::Signal::KILL,
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(report["stopped"], true, "{report}");
+    assert!(
+        took < Duration::from_secs(4),
+        "not the whole limit: {took:?}"
+    );
+    assert!(
+        killed.is_ok(),
+        "the replacement still held the lock: {killed:?}"
+    );
+    assert!(
+        fixture.child.wait().unwrap().success(),
+        "the fixture exited"
+    );
+}
+
+fn holder_pid(fixture: &Fixture) -> i32 {
+    let path = fixture.socket.with_extension("holder");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let written = std::fs::read_to_string(&path).ok();
+        if let Some(pid) = written.and_then(|text| text.trim().parse::<i32>().ok()) {
+            assert!(pid > 1, "a real holder pid: {pid}");
+            return pid;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the replacement never took the lock"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[tokio::test]
+#[ignore = "subprocess fixture, launched only by the tests above"]
+async fn fixture_lock_holder() {
+    let socket =
+        PathBuf::from(std::env::var_os("AETHER_SKEW_FIXTURE_SOCKET").expect("fixture socket"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let lock = loop {
+        if let Some(lock) = try_socket_lock(&socket) {
+            break lock;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the fixture never released the lock"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    };
+    std::fs::write(
+        socket.with_extension("holder"),
+        std::process::id().to_string(),
+    )
+    .expect("record the holder pid");
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    drop(lock);
+}
+
+/// The lock a daemon holds beside its socket while it runs.
+#[allow(clippy::panic)]
+fn try_socket_lock(socket: &std::path::Path) -> Option<std::fs::File> {
+    let mut path = socket.as_os_str().to_owned();
+    path.push(".lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(PathBuf::from(path))
+        .expect("open the socket lock");
+    match file.try_lock() {
+        Ok(()) => Some(file),
+        Err(std::fs::TryLockError::WouldBlock) => None,
+        Err(std::fs::TryLockError::Error(error)) => panic!("locking: {error}"),
+    }
+}
+
+fn welcome() -> aether_protocol::Welcome {
+    aether_protocol::Welcome {
+        protocol_version: aether_protocol::PROTOCOL_VERSION,
+        daemon_version: "fixture".into(),
+        instance_id: "fixture".into(),
+        schema_version: 1,
+        pid: std::process::id(),
+        features: vec![],
+        daemon_protocol_version: None,
+        min_protocol_version: None,
+        idle_timeout_secs: None,
+        device: None,
+        submission_horizon: None,
+    }
+}
+
+/// Welcome the client, then answer its stop as `mode` says.
+#[allow(clippy::panic)]
+async fn serve_welcoming(stream: tokio::net::UnixStream, socket: PathBuf, mode: String) {
+    use aether_protocol::{Command as Rpc, Reply, ServerFrame};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (read, mut write) = stream.into_split();
+    let mut lines = BufReader::new(read).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let frame: aether_protocol::ClientFrame =
+            serde_json::from_str(&line).expect("a client frame");
+        let is_shutdown = matches!(frame.command, Rpc::Shutdown);
+        let result = match &frame.command {
+            Rpc::Hello(_) => Ok(Reply::Welcome(welcome())),
+            Rpc::Shutdown if mode == "stall" => std::future::pending().await,
+            Rpc::Shutdown => Ok(Reply::Ok),
+            other => panic!("the fixture was asked {other:?}"),
+        };
+        if is_shutdown && mode == "unclean" {
+            let record = serde_json::json!({"pid": std::process::id(), "clean": false, "problems": ["fixture left a process"]});
+            std::fs::write(
+                aether_daemon::stop_record::path_for(&socket),
+                record.to_string(),
+            )
+            .expect("write the stop record");
+        }
+        if is_shutdown && mode == "replaced" {
+            // The holder outlives this fixture by design; the test kills it by pid.
+            #[allow(clippy::zombie_processes)]
+            let _holder = Command::new(std::env::current_exe().expect("test executable"))
+                .args(["--ignored", "--exact", "fixture_lock_holder", "--nocapture"])
+                .env("AETHER_SKEW_FIXTURE_SOCKET", &socket)
+                .spawn()
+                .expect("replacement process");
+        }
+        let reply = ServerFrame::Reply {
+            id: frame.id,
+            result,
+        };
+        let encoded = format!("{}\n", serde_json::to_string(&reply).expect("encode"));
+        write.write_all(encoded.as_bytes()).await.expect("reply");
+        if is_shutdown {
+            write.flush().await.expect("flush");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            std::process::exit(0);
+        }
+    }
+}
+
 #[tokio::test]
 #[ignore = "subprocess fixture, launched only by the tests above"]
 async fn fixture_peer() {
@@ -154,6 +355,9 @@ async fn fixture_peer() {
     let mode = std::env::var("AETHER_SKEW_FIXTURE_MODE").expect("fixture mode");
     let mut term =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
+    let welcoming = ["stall", "unclean", "replaced"].contains(&mode.as_str());
+    let _lock = (welcoming && mode != "stall")
+        .then(|| try_socket_lock(socket.as_ref()).expect("the fixture takes the lock"));
     let listener = tokio::net::UnixListener::bind(&socket).expect("bind fixture");
     loop {
         tokio::select! {
@@ -166,6 +370,10 @@ async fn fixture_peer() {
             accepted = listener.accept() => {
                 let (stream, _) = accepted.expect("accept");
                 let mode = mode.clone();
+                if welcoming {
+                    tokio::spawn(serve_welcoming(stream, PathBuf::from(&socket), mode));
+                    continue;
+                }
                 tokio::spawn(async move {
                     let (read, mut write) = stream.into_split();
                     let mut lines = BufReader::new(read).lines();

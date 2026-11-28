@@ -67,7 +67,7 @@ use lifecycle::record_startup_failure;
 #[cfg(test)]
 use lifecycle::report_startup_result;
 #[cfg(test)]
-use lifecycle::stop_unaskable_daemon;
+use lifecycle::{StopBudget, stop_unaskable_daemon};
 pub use lifecycle::{daemon, serve, stop_endpoint};
 
 mod providers;

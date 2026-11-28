@@ -19,6 +19,7 @@ mod secrets;
 mod shutdown;
 mod startup;
 mod status_reads;
+pub mod stop_record;
 mod tree_reads;
 mod usage_breakdown;
 
@@ -210,6 +211,9 @@ pub async fn run(config: DaemonConfig, shutdown: CancellationToken) -> anyhow::R
     let socket = socket_lock.target();
     let (socket_address, socket_alias) = pinned_socket_address(socket)?;
     remove_stale_socket(socket, &socket_address).await?;
+    if let Err(error) = stop_record::clear(socket) {
+        tracing::warn!(%error, "cannot remove the previous daemon's stop record");
+    }
     let pid_path = aether_protocol::paths::pid_path_for(socket);
     instance_lock::check_private_file_replacement(&pid_path)?;
     clock.finished("preflight");
@@ -563,6 +567,8 @@ pub async fn run(config: DaemonConfig, shutdown: CancellationToken) -> anyhow::R
     let (stopped, drained) = shutdown::services(runtime.clone(), connections, locks.clone()).await;
     drop(runtime);
     let store_sync = shutdown::store(store, stopped && drained, locks.clone()).await;
+    // Before the locks go: `aether stop` reads it once they are released.
+    record_stop(socket, stopped, drained, &store_sync);
     let cleanup = shutdown::Cleanup {
         socket: socket.to_path_buf(),
         socket_published,
@@ -574,6 +580,29 @@ pub async fn run(config: DaemonConfig, shutdown: CancellationToken) -> anyhow::R
     };
     let cleanup_result = shutdown::cleanup(cleanup, locks).await;
     result.and(store_sync.map(|_| ())).and(cleanup_result)
+}
+
+/// Record whether every shutdown phase before cleanup finished, so
+/// `aether stop` can report a stop that left processes or data behind.
+fn record_stop(socket: &Path, stopped: bool, drained: bool, store_sync: &anyhow::Result<bool>) {
+    let mut problems = Vec::new();
+    if !stopped {
+        problems.push("the runtime or its agents' processes did not stop within the shutdown deadline; the daemon log names what survived".to_owned());
+    }
+    if !drained {
+        problems.push("client connections did not close within the shutdown deadline".to_owned());
+    }
+    match store_sync {
+        Ok(true) => {}
+        Ok(false) => problems.push(
+            "the final store sync was skipped or timed out; recent writes stay in the WAL"
+                .to_owned(),
+        ),
+        Err(error) => problems.push(format!("the final store sync failed: {error:#}")),
+    }
+    if let Err(error) = stop_record::write(socket, problems) {
+        tracing::error!(%error, "cannot record how the daemon stopped; `aether stop` cannot tell whether it stopped cleanly");
+    }
 }
 
 /// A valid configured alias can resolve to a target longer than `sun_path`.
