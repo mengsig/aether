@@ -15,6 +15,14 @@ release is also the text of its GitHub release.
   Aether's pass rate (the parity line), and adds a failure digest by category
   that names no task. A harder task set is added beside the default one.
 
+- **Release-bench trials keep their evidence.** Each trial of every arm now
+  writes a bounded, scrubbed `evidence/` bundle (2 MB at most) beside its
+  result: the agent transcripts (per agent for Aether and Archon), every
+  hidden check's name and verdict with the failing output, the final diff, the
+  workflow's status and error, and for Archon its stage, agent and review
+  records. The report directory gains `failure-details.md`, listing the failing
+  checks and last status message of each failed trial.
+
 ### Fixed
 
 - **A teardown error no longer fails a graded release-bench trial.** A

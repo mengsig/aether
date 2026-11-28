@@ -183,10 +183,39 @@ reported too.
   by share of checks passed, plus a count of counted trials whose teardown
   failed after grading. It is also written to `failure-digest.md` without
   task names or the set's path, so it can go to whoever fixes the harness.
+- **Failure details:** `failure-details.md` lists, per trial that counted
+  and did not pass, the failing hidden check names, the workflow error and
+  the last status message, and points at the trial's evidence bundle. Unlike
+  the digest it names tasks and checks, so keep it with the run.
 - **Load and wall time:** the 1-minute load each arm's trials started under,
   and the run's speed-up: summed trial seconds over wall seconds.
 - **Per family** and **per task:** pass rates by family, then every task's
   pass rate, cost and time on every arm.
+
+### Evidence bundle
+
+Every trial, on every arm, keeps `trials/<name>/evidence/`, so a failure can
+be diagnosed without rerunning it:
+
+| File | Holds |
+| --- | --- |
+| `transcripts/*.jsonl.gz` | native: `stdout` (the CLI's event stream) and the `stderr` tail; Aether and Archon: one file per agent from the Aether store, so every Archon stage and child agent has its own |
+| `agents.json` | Aether and Archon: each agent's role, model, parent, status, first and last event time, and cumulative tokens and cost |
+| `archon.json` | Archon: every stage run (stage, kind, model, effort, state, times, verdict, summary, findings, error), the review stages, `review_rounds` and the gate records |
+| `checks.json` | every hidden check by name, passed or failed, with each failing check's output (last 4 KB) |
+| `diff.patch` | the final change against the task's first commit, new files included (first 64 KB) |
+| `status.json` | the workflow's status and error, untruncated, with exit code, bench and cleanup errors and the last status message |
+| `manifest.json` | how many lines each transcript dropped to fit |
+
+The bundle is capped at 2 MB per trial: transcripts are gzipped, long lines
+cut to 8 KB, and a transcript over its share keeps its head and tail with a
+`dropped_lines` marker. All text is scrubbed before it is written: token
+shapes (`sk-…`, `ghp_…`, JWTs, `Bearer …`, AWS keys, private-key blocks), the
+value of any `NAME=value` or `"name": "value"` whose name holds KEY, TOKEN,
+SECRET, PASSWORD, CREDENTIAL or AUTH (so `env` dumps lose their secrets), and
+the exact values of the bench process's own credential variables become
+`[REDACTED]`. A bundle that cannot be written is recorded as `evidence_error`
+in the trial's `result.json`; it never changes the trial's verdict.
 
 `verdict.json` holds the overall verdict, the Aether and Archon verdicts, the
 per-tier gates and the parity results.

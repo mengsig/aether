@@ -29,6 +29,7 @@ from release_bench_arms import ARCHON_DEFAULTS, ARCHON_REVIEWS, build_arm, is_re
 from release_bench_archon import PIPELINE_STAGES
 from release_bench_calibrate import CALIBRATION_HARNESSES, SELECTION_DEFAULTS, acceptance, select, task_rates
 from release_bench_calibrate import render as render_calibration
+from release_bench_evidence import failure_details
 from release_bench_generate import verify
 from release_bench_pool import Gates, read_results, run_pool, schedule
 from release_bench_host import default_jobs, default_load_max, read_invocations, record_invocation
@@ -501,6 +502,7 @@ def _write_report(run_dir, config, records, stop_reason, started=None):
     text, overall = report["text"], report["overall"]
     (run_dir / "report.md").write_text(text)
     (run_dir / "failure-digest.md").write_text(digest_document(report["digest"], _digest_provenance(config)))
+    (run_dir / "failure-details.md").write_text(failure_details(records))
     save_json(str(run_dir / "verdict.json"), _verdict_json(report, overall, stop_reason))
     print(text)
     log(f"report written to {run_dir / 'report.md'}")
