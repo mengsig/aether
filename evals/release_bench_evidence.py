@@ -39,8 +39,8 @@ SECRET_PATTERNS = (
     # NAME=value, "name": "value" and name: value (also inside JSON-escaped strings), for credential-looking names.
     (re.compile(rf"(?i)(\b{_SECRET_NAME}(?:\\*[\"'])?\s*[:=]\s*\\+[\"'])(?!\[REDACTED\])(?:(?!\\+[\"']).){{4,}}"),
      r"\1" + REDACTED),
-    (re.compile(rf"(?i)(\b{_SECRET_NAME}(?:\\*[\"'])?\s*[:=]\s*[\"'])(?!\[REDACTED\])(?:\\.|[^\"'\\]){{4,}}"),
-     r"\1" + REDACTED),
+    (re.compile(rf"(?i)(\b{_SECRET_NAME}(?:\\*[\"'])?\s*[:=]\s*(?P<q>[\"']))(?!\[REDACTED\])"
+                r"(?:\\.|(?!(?P=q))[^\\]){4,}"), r"\1" + REDACTED),
     (re.compile(rf"(?i)(\b{_SECRET_NAME}(?:\\*[\"'])?\s*[:=]\s*)(?![\"'\\]|\[REDACTED\])[^\s\"',}}\\]{{4,}}"),
      r"\1" + REDACTED),
 )
@@ -67,6 +67,41 @@ def scrub(text, known=()):
     for pattern, replacement in SECRET_PATTERNS:
         text = pattern.sub(replacement, text)
     return text
+
+
+def scrub_value(value, known=()):
+    """`value` (parsed JSON) with every string scrubbed, JSON nested in strings included, and the value of
+    any credential-named key replaced. Scrubbing parsed strings avoids guessing at escaped quotes."""
+    if isinstance(value, str):
+        return _scrub_string(value, known)
+    if isinstance(value, list):
+        return [scrub_value(item, known) for item in value]
+    if isinstance(value, dict):
+        return {key: REDACTED if _is_secret_name(key) and isinstance(item, str) and len(item) >= 4
+                else scrub_value(item, known) for key, item in value.items()}
+    return value
+
+
+def _is_secret_name(key):
+    return isinstance(key, str) and re.fullmatch(_SECRET_NAME, key, re.I) is not None
+
+
+def _scrub_string(text, known):
+    if text[:1] in ("{", "["):
+        try:
+            return json.dumps(scrub_value(json.loads(text), known))
+        except ValueError:
+            pass  # Not JSON after all: scrubbed as text below.
+    return scrub(text, known)
+
+
+def scrub_line(line, known=()):
+    """One transcript line scrubbed: as JSON when it parses (staying valid JSON), else as text."""
+    try:
+        value = json.loads(line)
+    except ValueError:
+        return scrub(line, known)
+    return json.dumps(scrub_value(value, known)) if isinstance(value, (dict, list)) else scrub(line, known)
 
 
 def truncate(text, limit, keep="head"):
@@ -298,7 +333,7 @@ class _Sink:
         self.data(relative, scrub(text, self.known).encode("utf-8"))
 
     def json(self, relative, value):
-        self.text(relative, json.dumps(value, indent=1, default=str))
+        self.data(relative, json.dumps(scrub_value(value, self.known), indent=1, default=str).encode("utf-8"))
 
 
 def _share_budget(sizes, budget):
@@ -313,7 +348,7 @@ def _share_budget(sizes, budget):
 
 def _write_transcripts(sink, transcripts, budget):
     """Gzip each transcript (name -> lines, scrubbed) within `budget` bytes in all; returns {file: dropped lines}."""
-    scrubbed = {name: [scrub(line, sink.known) for line in lines] for name, lines in transcripts.items() if lines}
+    scrubbed = {name: [scrub_line(line, sink.known) for line in lines] for name, lines in transcripts.items() if lines}
     full = {name: len(gzip_lines(lines, 1 << 40)[0]) for name, lines in scrubbed.items()}
     allowed = _share_budget(full, budget)
     dropped = {}

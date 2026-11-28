@@ -95,6 +95,19 @@ class ScrubTests(unittest.TestCase):
         self.assertNotIn("supersecret", ev.scrub(cases[0]))
         self.assertEqual(json.loads(ev.scrub(cases[0]))["password"], ev.REDACTED)
 
+    def test_json_lines_are_scrubbed_structurally_with_both_quote_styles_and_nesting(self):
+        inner = json.dumps({"password": 'abcd"nestedsecret'})
+        lines = [json.dumps({"password": "it's-quotesecret"}), json.dumps({"m": inner}),
+                 json.dumps({"m": json.dumps({"m": inner})}), json.dumps({"msg": "api_key: \"sp ace-secret\""}),
+                 json.dumps([{"x-auth-token": "headersecret"}]), json.dumps({"m": "pw=ok password='it\"s-two'"})]
+        for line in lines:
+            out = ev.scrub_line(line)
+            json.loads(out)
+            for leaked in ("quotesecret", "nestedsecret", "sp ace", "headersecret", "s-two"):
+                self.assertNotIn(leaked, out)
+        self.assertEqual(json.loads(ev.scrub_line(lines[1]))["m"], json.dumps({"password": ev.REDACTED}))
+        self.assertEqual(ev.scrub_line('{"k": "ordinary text"}'), '{"k": "ordinary text"}')
+
     def test_a_private_key_block_is_removed(self):
         out = ev.scrub("a\n-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY-----\nb")
         self.assertNotIn("MIIabc", out)
