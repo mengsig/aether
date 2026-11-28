@@ -183,11 +183,11 @@ reported too.
   by share of checks passed, plus a count of counted trials whose teardown
   failed after grading. It is also written to `failure-digest.md` without
   task names or the set's path, so it can go to whoever fixes the harness.
-- **Failure details:** `failure-details.md` lists, per trial that counted
-  and did not pass, the failing hidden check names, the workflow error and
-  the last status message, all read from the trial's redacted evidence
-  bundle, and points at it. Unlike the digest it names tasks and checks, so
-  keep it with the run.
+- **Failure details:** `failure-details.md` lists, per trial that did not
+  pass (infrastructure failures included and marked), the failing hidden
+  check names, the workflow error and the last status message, all read from
+  the trial's redacted evidence bundle, and points at it. Unlike the digest
+  it names tasks and checks, so keep it with the run.
 - **Load and wall time:** the 1-minute load each arm's trials started under,
   and the run's speed-up: summed trial seconds over wall seconds.
 - **Per family** and **per task:** pass rates by family, then every task's

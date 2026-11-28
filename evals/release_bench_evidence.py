@@ -388,11 +388,12 @@ def _write_transcripts(sink, transcripts, budget):
     return dropped
 
 
-def _transcripts_of(trial_dir, harness, row):
+def _transcripts_of(trial_dir, harness, row, known):
     """(transcripts, store, last message) for the trial's harness: the native stream or the Aether stores."""
     if harness == "native":
-        stdout = _text(Path(trial_dir, "native-stdout.jsonl"))
-        stderr = _text(Path(trial_dir, "native-stderr.log"))
+        # Redacted whole before splitting, so a known value spanning lines is still found.
+        stdout = redact(_text(Path(trial_dir, "native-stdout.jsonl")), known)
+        stderr = redact(_text(Path(trial_dir, "native-stderr.log")), known)
         return ({"stdout": stdout.splitlines(), "stderr": stderr.splitlines()[-200:]}, None,
                 last_native_message(stdout))
     data = Path(trial_dir, "archon", "data", "aether") if harness.startswith("archon") else Path(trial_dir, "data")
@@ -421,7 +422,7 @@ def write_bundle(trial_dir, harness, row, grade_result, workspace, known):
 
 def _write_files(directory, trial_dir, harness, row, grade_result, workspace, known):
     sink = _Sink(directory, known, BUNDLE_CAP_BYTES)
-    transcripts, store, last = _transcripts_of(trial_dir, harness, row)
+    transcripts, store, last = _transcripts_of(trial_dir, harness, row, known)
     sink.json("status.json", status_record(row, last), STATUS_STRING_BYTES)
     sink.json("checks.json", check_records(grade_result), CHECK_OUTPUT_BYTES, keep="tail")
     sink.text("diff.patch", diff_text(workspace), DIFF_BYTES)
@@ -453,11 +454,11 @@ def failure_details(records):
     lines = ["# Release bench failure details", "",
              "Per failed trial: the failing hidden checks and the last status message. Transcripts, check output,",
              "diffs and Archon stage records are in each trial's `evidence/` directory.", ""]
-    failed = [item for item in records if not item["passed"] and not item.get("infra_error")]
+    failed = [item for item in records if not item["passed"]]
     for item in sorted(failed, key=lambda item: (item["arm"], item["task"], item["repeat"])):
         lines += _failure_block(item)
     if not failed:
-        lines.append("No counted trial failed.")
+        lines.append("No trial failed.")
     return redact("\n".join(lines) + "\n", secret_values())
 
 
@@ -473,6 +474,9 @@ def _failure_block(item):
     block = [f"## {item['arm']} · {item['task']} · r{item['repeat']}", "",
              f"- Checks: {item['checks_passed']}/{item['checks_total']}; failing: {', '.join(names)}",
              f"- Workflow: {item.get('workflow')}; error: {truncate(error, 600)}"]
+    if item.get("infra_error"):
+        bench = " ".join(str(status.get("bench_error") or "see status.json").split())
+        block.append(f"- Infrastructure failure, not counted in the pass rate: {truncate(bench, 600)}")
     if checks.get("error"):
         block.append(f"- Grade error: {checks['error']}")
     block += [f"- Last status message: {truncate(message, 600, 'tail')}",

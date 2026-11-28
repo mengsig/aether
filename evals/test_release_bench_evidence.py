@@ -248,6 +248,16 @@ class BundleTests(unittest.TestCase):
         self.assertEqual(agents_out["agt_stage"]["ended_at"], "t3")
         self.assertEqual(json.loads((out / "status.json").read_text())["last_message"], "ESCALATE: no")
 
+    def test_a_known_value_spanning_lines_of_the_native_stream_is_redacted(self):
+        secret = "abcd\nefgh-multiline"
+        (self.trial / "native-stdout.jsonl").write_text(f"start {secret} end\n")
+        (self.trial / "native-stderr.log").write_text(f"err {secret}\n")
+        ev.write_bundle(self.trial, "native", {}, GRADE, self.workspace, [secret])
+        for name in ("stdout", "stderr"):
+            text = "\n".join(read_gz(self.trial / "evidence" / "transcripts" / f"{name}.jsonl.gz"))
+            self.assertNotIn("efgh-multiline", text)
+            self.assertIn(ev.REDACTED, text)
+
     def test_a_huge_transcript_keeps_the_bundle_under_its_cap(self):
         rng = random.Random(0)
         noise = [json.dumps({"n": index, "p": rng.randbytes(300).hex()}) for index in range(12_000)]
@@ -281,11 +291,12 @@ class FailureDetailsTests(unittest.TestCase):
         self.assertIn("haiku/new · t1 · r0", text)
         self.assertIn("failing: Checks.test_bad", text)
         self.assertIn("Last status message: gave up", text)
-        self.assertNotIn("t2", text)
+        self.assertNotIn("t2 ·", text)
         leaked = ev.failure_details([{**records[0], "workflow_error": "boom raw-unredacted-error"}])
         self.assertNotIn("raw-unredacted-error", leaked, "only the redacted bundle is read")
         self.assertIn(f"error: {ev.REDACTED} failed", self._details_with_error(root_error=f"{ev.REDACTED} failed"))
-        self.assertNotIn("t3", text)
+        self.assertIn("haiku/new · t3 · r0", text)
+        self.assertIn("Infrastructure failure, not counted in the pass rate", text)
 
     def _details_with_error(self, root_error):
         with tempfile.TemporaryDirectory() as root:
