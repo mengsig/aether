@@ -185,8 +185,9 @@ reported too.
   task names or the set's path, so it can go to whoever fixes the harness.
 - **Failure details:** `failure-details.md` lists, per trial that counted
   and did not pass, the failing hidden check names, the workflow error and
-  the last status message, and points at the trial's evidence bundle. Unlike
-  the digest it names tasks and checks, so keep it with the run.
+  the last status message, all read from the trial's redacted evidence
+  bundle, and points at it. Unlike the digest it names tasks and checks, so
+  keep it with the run.
 - **Load and wall time:** the 1-minute load each arm's trials started under,
   and the run's speed-up: summed trial seconds over wall seconds.
 - **Per family** and **per task:** pass rates by family, then every task's
@@ -205,17 +206,26 @@ be diagnosed without rerunning it:
 | `checks.json` | every hidden check by name, passed or failed, with each failing check's output (last 4 KB) |
 | `diff.patch` | the final change against the task's first commit, new files included (first 64 KB) |
 | `status.json` | the workflow's status and error, untruncated, with exit code, bench and cleanup errors and the last status message |
-| `manifest.json` | how many lines each transcript dropped to fit |
+| `manifest.json` | how many lines each transcript dropped, and which files were cut or left out to fit the cap |
 
-The bundle is capped at 2 MB per trial: transcripts are gzipped, long lines
-cut to 8 KB, and a transcript over its share keeps its head and tail with a
-`dropped_lines` marker. All text is scrubbed before it is written: token
-shapes (`sk-…`, `ghp_…`, JWTs, `Bearer …`, AWS keys, private-key blocks), the
-value of any `NAME=value` or `"name": "value"` whose name holds KEY, TOKEN,
-SECRET, PASSWORD, CREDENTIAL or AUTH (so `env` dumps lose their secrets), and
-the exact values of the bench process's own credential variables become
-`[REDACTED]`. A bundle that cannot be written is recorded as `evidence_error`
+The bundle is capped at 2 MiB per trial, enforced while it is written:
+transcripts are gzipped, long lines cut to 8 KB, and a transcript over its
+share keeps its head and tail with a `dropped_lines` marker. A file that
+would pass the cap is cut or left out, and `manifest.json` names it under
+`shortened`. A bundle that cannot be written is recorded as `evidence_error`
 in the trial's `result.json`; it never changes the trial's verdict.
+
+**Evidence is local-only, and redaction covers known values only.** At the
+start of each trial the harness collects the values of its own environment
+variables whose name has a word (split at `_`) such as `TOKEN`, `KEY`,
+`SECRET`, `PASSWORD`, `CREDENTIAL` or `AUTH`, for example `OPENAI_API_KEY`
+or `CLAUDE_CODE_OAUTH_TOKEN`. Every occurrence of each value of 8 characters
+or more, raw or JSON-escaped, becomes `[REDACTED]` in every evidence file and
+in `failure-details.md`. The harness hands engines no credential file of its
+own (each engine CLI keeps its login), so there is no file content to add.
+No pattern guesses at other secrets: a credential the harness does not know,
+such as one an agent read from disk and printed, stays in the transcript.
+Keep report directories on the machine that ran them; do not publish them.
 
 `verdict.json` holds the overall verdict, the Aether and Archon verdicts, the
 per-tier gates and the parity results.

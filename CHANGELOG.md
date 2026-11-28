@@ -16,11 +16,11 @@ release is also the text of its GitHub release.
   that names no task. A harder task set is added beside the default one.
 
 - **Release-bench trials keep their evidence.** Each trial of every arm now
-  writes a bounded, scrubbed `evidence/` bundle (2 MB at most) beside its
-  result: the agent transcripts (per agent for Aether and Archon), every
-  hidden check's name and verdict with the failing output, the final diff, the
-  workflow's status and error, and for Archon its stage, agent and review
-  records. The report directory gains `failure-details.md`, listing the failing
+  writes a bounded `evidence/` bundle (2 MiB at most), with the bench's known
+  credential values redacted, beside its result: the agent transcripts (per
+  agent for Aether and Archon), every hidden check's name and verdict with the
+  failing output, the final diff, the workflow's status and error, and for
+  Archon its stage, agent and review records. The report directory gains `failure-details.md`, listing the failing
   checks and last status message of each failed trial.
 
 ### Fixed

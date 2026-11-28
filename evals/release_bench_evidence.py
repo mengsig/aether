@@ -4,9 +4,10 @@
 event stream, or every agent's events from the Aether store, per agent), each
 hidden check's name, verdict and truncated failure output, the final diff
 (truncated), the workflow's status and error untruncated, and for Archon its
-stage, agent and review records. Everything is scrubbed of credentials and the
-whole bundle stays under `BUNDLE_CAP_BYTES` on disk: transcripts are gzipped and,
-when over their share, keep their head and tail.
+stage, agent and review records. Every value of the harness's credential-named
+environment variables is redacted (known values only: no pattern guessing), and
+the whole bundle stays under `BUNDLE_CAP_BYTES` on disk while it is written:
+transcripts are gzipped and, when over their share, keep their head and tail.
 """
 import gzip
 import json
@@ -29,21 +30,9 @@ REDACTED = "[REDACTED]"
 # Archon's store tables that explain a trial: runs, stages, agents, gates (review records) and transitions.
 ARCHON_TABLES = ("items", "runs", "stage_runs", "delegated_agents", "agent_runs", "gates", "stage_spend",
                  "item_transitions")
-_SECRET_NAME = r"[A-Za-z0-9_.-]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH)[A-Za-z0-9_.-]*"
-SECRET_PATTERNS = (
-    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)", re.S), REDACTED),
-    (re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
-                r"|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,})"), REDACTED),
-    (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*"), REDACTED),
-    (re.compile(r"(?i)\b(Bearer|Basic)(\s+)[A-Za-z0-9._~+/=-]{12,}"), r"\1\2" + REDACTED),
-    # NAME=value, "name": "value" and name: value (also inside JSON-escaped strings), for credential-looking names.
-    (re.compile(rf"(?i)(\b{_SECRET_NAME}(?:\\*[\"'])?\s*[:=]\s*\\+[\"'])(?!\[REDACTED\])(?:(?!\\+[\"']).){{4,}}"),
-     r"\1" + REDACTED),
-    (re.compile(rf"(?i)(\b{_SECRET_NAME}(?:\\*[\"'])?\s*[:=]\s*(?P<q>[\"']))(?!\[REDACTED\])"
-                r"(?:\\.|(?!(?P=q))[^\\]){4,}"), r"\1" + REDACTED),
-    (re.compile(rf"(?i)(\b{_SECRET_NAME}(?:\\*[\"'])?\s*[:=]\s*)(?![\"'\\]|\[REDACTED\])[^\s\"',}}\\]{{4,}}"),
-     r"\1" + REDACTED),
-)
+# An environment variable is a credential when one `_`-separated word of its name is one of these.
+SECRET_NAME_WORDS = frozenset({"TOKEN", "TOKENS", "KEY", "KEYS", "APIKEY", "SECRET", "SECRETS", "PASSWORD",
+                               "PASSWD", "CREDENTIAL", "CREDENTIALS", "AUTH", "OAUTH"})
 MIN_SECRET_VALUE = 8
 
 
@@ -51,57 +40,59 @@ class EvidenceError(RuntimeError):
     """The bundle could not be written; the trial's own verdict is unaffected."""
 
 
+def is_secret_name(name):
+    """True for an environment variable name such as OPENAI_API_KEY or CLAUDE_CODE_OAUTH_TOKEN."""
+    return any(word in SECRET_NAME_WORDS for word in re.split(r"[_.-]", name.upper()))
+
+
 def secret_values(environ=None):
-    """Values of this process's credential-named variables, so an exact copy is scrubbed wherever it appears."""
-    name = re.compile(_SECRET_NAME, re.I)
-    values = {value for key, value in (environ if environ is not None else os.environ).items()
-              if name.fullmatch(key) and len(value) >= MIN_SECRET_VALUE}
-    return sorted(values, key=len, reverse=True)
+    """The secret values this harness knows, longest first: those of its credential-named environment
+    variables. The harness hands engines no credential file of its own. Never print or log the result."""
+    environ = os.environ if environ is None else environ
+    values = {value for name, value in environ.items() if is_secret_name(name) and len(value) >= MIN_SECRET_VALUE}
+    known = sorted(values, key=len, reverse=True)
+    assert all(isinstance(value, str) for value in known), "environment values are text"
+    return known
 
 
-def scrub(text, known=()):
-    """`text` without credentials: known values, token shapes and the value of any secret-named setting."""
-    assert isinstance(text, str), "only text is scrubbed"
+def _forms(value):
+    """`value` as raw text and as it appears inside a JSON string, ASCII-escaped or not."""
+    return {value, json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1]}
+
+
+def redact(text, known):
+    """`text` with every occurrence of each known secret value, raw or JSON-escaped, replaced."""
+    assert isinstance(text, str), "only text is redacted"
     for value in known:
-        text = text.replace(value, REDACTED).replace(json.dumps(value)[1:-1], REDACTED)
-    for pattern, replacement in SECRET_PATTERNS:
-        text = pattern.sub(replacement, text)
+        for form in _forms(value):
+            text = text.replace(form, REDACTED)
     return text
 
 
-def scrub_value(value, known=()):
-    """`value` (parsed JSON) with every string scrubbed, JSON nested in strings included, and the value of
-    any credential-named key replaced. Scrubbing parsed strings avoids guessing at escaped quotes."""
+def redact_value(value, known):
+    """Parsed JSON with every string and key redacted, and any number holding a known value replaced."""
     if isinstance(value, str):
-        return _scrub_string(value, known)
+        return redact(value, known)
     if isinstance(value, list):
-        return [scrub_value(item, known) for item in value]
+        return [redact_value(item, known) for item in value]
     if isinstance(value, dict):
-        return {key: REDACTED if _is_secret_name(key) and isinstance(item, str) and len(item) >= 4
-                else scrub_value(item, known) for key, item in value.items()}
+        return {redact(str(key), known): redact_value(item, known) for key, item in value.items()}
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return REDACTED if redact(json.dumps(value), known) != json.dumps(value) else value
     return value
 
 
-def _is_secret_name(key):
-    return isinstance(key, str) and re.fullmatch(_SECRET_NAME, key, re.I) is not None
-
-
-def _scrub_string(text, known):
-    if text[:1] in ("{", "["):
-        try:
-            return json.dumps(scrub_value(json.loads(text), known))
-        except ValueError:
-            pass  # Not JSON after all: scrubbed as text below.
-    return scrub(text, known)
-
-
-def scrub_line(line, known=()):
-    """One transcript line scrubbed: as JSON when it parses (staying valid JSON), else as text."""
+def redact_line(line, known):
+    """One transcript line redacted; a JSON line stays valid JSON even when a number held a secret."""
+    if not known:
+        return line
     try:
         value = json.loads(line)
     except ValueError:
-        return scrub(line, known)
-    return json.dumps(scrub_value(value, known)) if isinstance(value, (dict, list)) else scrub(line, known)
+        return redact(line, known)
+    redacted = redact_value(value, known)
+    # A value spanning JSON syntax survives the structural pass, so the text is redacted once more.
+    return redact(line if redacted == value else json.dumps(redacted), known)
 
 
 def truncate(text, limit, keep="head"):
@@ -125,8 +116,8 @@ def fit_line(line):
 
 
 def gzip_lines(lines, limit):
-    """(gzip bytes of `lines` at most `limit` long, lines dropped): the head and the tail are kept."""
-    assert limit > 0, "a transcript has room"
+    """(gzip bytes of `lines` at most `limit` long, lines dropped): the head and the tail are kept.
+    The bytes are None when not even an empty transcript fits."""
     lines = [fit_line(line) for line in lines]
     keep = len(lines)
     while True:
@@ -134,8 +125,10 @@ def gzip_lines(lines, limit):
                                                  json.dumps({"dropped_lines": len(lines) - keep}),
                                                  *lines[len(lines) - keep // 2:]]
         data = gzip.compress(("\n".join(shown) + "\n").encode("utf-8", errors="replace"), 6, mtime=0)
-        if len(data) <= limit or keep == 0:
+        if len(data) <= limit:
             return data, len(lines) - keep
+        if keep == 0:
+            return None, len(lines)
         keep = keep * 3 // 4 if keep > 2 else 0
 
 
@@ -283,22 +276,22 @@ def _git(root, *args):
 
 
 def check_records(grade_result):
-    """Every hidden check as {name, passed, output}; a grade that could not run names its error instead."""
+    """Every hidden check as {name, passed, output}; a grade that could not run names its error instead.
+    Outputs stay whole here: the sink cuts them to CHECK_OUTPUT_BYTES after redacting."""
     details = grade_result.get("details") or {}
     return {"passed": grade_result["passed"], "total": grade_result["total"], "error": grade_result["error"],
             "passed_names": grade_result.get("passed_names") or [],
-            "failed": [{"name": name, "output": truncate(details.get(name, ""), CHECK_OUTPUT_BYTES, "tail")}
-                       for name in grade_result["failed"]]}
+            "failed": [{"name": name, "output": details.get(name, "")} for name in grade_result["failed"]]}
 
 
-def _shrink(value, limit=LINE_BYTES):
+def _shrink(value, limit, keep="head"):
     """`value` with every string cut to `limit` bytes, so one record cannot swamp the bundle."""
     if isinstance(value, str):
-        return truncate(value, limit)
+        return truncate(value, limit, keep)
     if isinstance(value, list):
-        return [_shrink(item, limit) for item in value]
+        return [_shrink(item, limit, keep) for item in value]
     if isinstance(value, dict):
-        return {key: _shrink(item, limit) for key, item in value.items()}
+        return {key: _shrink(item, limit, keep) for key, item in value.items()}
     return value
 
 
@@ -312,28 +305,61 @@ def status_record(row, last_message):
     return record
 
 
+def _fit(text, room):
+    """`text` cut to at most `room` bytes of UTF-8 with its truncation marker, or None when no room."""
+    if len(text.encode("utf-8")) <= room:
+        return text
+    if room < 128:
+        return None
+    cut = truncate(text, room - 64)
+    assert len(cut.encode("utf-8")) <= room, "the truncation marker fits its reserve"
+    return cut
+
+
 class _Sink:
-    """Writes the bundle's files, scrubbed, and refuses any write that would pass the cap."""
+    """Writes the bundle's files, redacting before cutting, and shortens or omits whatever would pass the cap.
+    Every file but the manifest leaves MANIFEST_RESERVE_BYTES free for it."""
 
     def __init__(self, directory, known, cap):
-        self.directory, self.known, self.cap, self.used = directory, known, cap, 0
+        assert cap > MANIFEST_RESERVE_BYTES, "the cap leaves room for the manifest"
+        self.directory, self.known, self.cap, self.used, self.shortened = directory, known, cap, 0, {}
 
-    def remaining(self):
-        return self.cap - self.used
+    def room(self, reserve=MANIFEST_RESERVE_BYTES):
+        return max(self.cap - self.used - reserve, 0)
 
-    def data(self, relative, data):
-        if len(data) > self.remaining():
-            raise EvidenceError(f"{relative} ({len(data)} bytes) would pass the {self.cap}-byte bundle cap")
+    def data(self, relative, data, reserve=MANIFEST_RESERVE_BYTES):
+        if len(data) > self.room(reserve):
+            self.shortened[relative] = f"omitted: {len(data)} bytes, {self.room(reserve)} left"
+            return
         path = self.directory / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
         self.used += len(data)
+        assert self.used <= self.cap, "the sink never passes its cap"
 
-    def text(self, relative, text):
-        self.data(relative, scrub(text, self.known).encode("utf-8"))
+    def text(self, relative, text, limit):
+        """`text` redacted, then cut to `limit` bytes and to the room left."""
+        clean = truncate(redact(text, self.known), limit)
+        fitted = _fit(clean, self.room())
+        if fitted is not clean:
+            self.shortened[relative] = "truncated to fit the cap" if fitted is not None else "omitted"
+        if fitted is not None:
+            self.data(relative, fitted.encode("utf-8"))
 
-    def json(self, relative, value):
-        self.data(relative, json.dumps(scrub_value(value, self.known), indent=1, default=str).encode("utf-8"))
+    def json(self, relative, value, string_limit, keep="head", reserve=MANIFEST_RESERVE_BYTES):
+        """`value` redacted, every string cut to `string_limit`; a dump over the room keeps its head as text."""
+        clean = _shrink(redact_value(value, self.known), string_limit, keep)
+        dumped = redact(json.dumps(clean, indent=1, default=str), self.known)
+        room = self.room(reserve)
+        if len(dumped.encode("utf-8")) > room:
+            self.shortened[relative] = f"truncated: {len(dumped.encode('utf-8'))} bytes, {room} left"
+            # ensure_ascii=False at most doubles the head (quotes and backslashes), so half the room fits.
+            head = _fit(dumped, max(room - 256, 0) // 2)
+            if head is None:
+                self.shortened[relative] = "omitted"
+                return
+            dumped = json.dumps({"truncated": True, "head": head}, ensure_ascii=False)
+        self.data(relative, dumped.encode("utf-8"), reserve)
 
 
 def _share_budget(sizes, budget):
@@ -347,15 +373,18 @@ def _share_budget(sizes, budget):
 
 
 def _write_transcripts(sink, transcripts, budget):
-    """Gzip each transcript (name -> lines, scrubbed) within `budget` bytes in all; returns {file: dropped lines}."""
-    scrubbed = {name: [scrub_line(line, sink.known) for line in lines] for name, lines in transcripts.items() if lines}
-    full = {name: len(gzip_lines(lines, 1 << 40)[0]) for name, lines in scrubbed.items()}
+    """Gzip each transcript (name -> lines, redacted) within `budget` bytes in all; returns {file: dropped lines}."""
+    clean = {name: [redact_line(line, sink.known) for line in lines] for name, lines in transcripts.items() if lines}
+    full = {name: len(gzip_lines(lines, 1 << 40)[0]) for name, lines in clean.items()}
     allowed = _share_budget(full, budget)
     dropped = {}
-    for name, lines in scrubbed.items():
+    for name, lines in clean.items():
         data, missing = gzip_lines(lines, allowed[name])
-        sink.data(f"transcripts/{name}.jsonl.gz", data)
         dropped[f"{name}.jsonl.gz"] = missing
+        if data is None:
+            sink.shortened[f"transcripts/{name}.jsonl.gz"] = "omitted: no room"
+            continue
+        sink.data(f"transcripts/{name}.jsonl.gz", data)
     return dropped
 
 
@@ -374,13 +403,15 @@ def _transcripts_of(trial_dir, harness, row):
     return per_agent, store, last_store_message(store, row.get("root_agent_id"))
 
 
-def write_bundle(trial_dir, harness, row, grade_result, workspace, environ=None):
-    """Write `<trial_dir>/evidence/` and return its on-disk size; raises EvidenceError past the cap."""
+def write_bundle(trial_dir, harness, row, grade_result, workspace, known):
+    """Write `<trial_dir>/evidence/`, every known secret value redacted, and return its size (within the cap).
+    A failure removes the partial bundle and raises."""
     assert harness and "/" not in harness, "a harness name, not an arm key"
+    assert all(len(value) >= MIN_SECRET_VALUE for value in known), "known values come from secret_values"
     directory = Path(trial_dir, "evidence")
     directory.mkdir(parents=True, exist_ok=False)
     try:
-        size = _write_files(directory, trial_dir, harness, row, grade_result, workspace, secret_values(environ))
+        size = _write_files(directory, trial_dir, harness, row, grade_result, workspace, known)
     except BaseException:
         shutil.rmtree(directory, ignore_errors=True)  # A partial bundle would pass for a whole one.
         raise
@@ -391,16 +422,16 @@ def write_bundle(trial_dir, harness, row, grade_result, workspace, environ=None)
 def _write_files(directory, trial_dir, harness, row, grade_result, workspace, known):
     sink = _Sink(directory, known, BUNDLE_CAP_BYTES)
     transcripts, store, last = _transcripts_of(trial_dir, harness, row)
-    sink.json("checks.json", check_records(grade_result))
-    sink.json("status.json", _shrink(status_record(row, last), STATUS_STRING_BYTES))
-    sink.text("diff.patch", truncate(diff_text(workspace), DIFF_BYTES))
+    sink.json("status.json", status_record(row, last), STATUS_STRING_BYTES)
+    sink.json("checks.json", check_records(grade_result), CHECK_OUTPUT_BYTES, keep="tail")
+    sink.text("diff.patch", diff_text(workspace), DIFF_BYTES)
     if store is not None:
-        sink.json("agents.json", _shrink(agent_summaries(store)))
+        sink.json("agents.json", agent_summaries(store), LINE_BYTES)
     if harness.startswith("archon"):
-        record = archon_record(archon_tables(Path(trial_dir, "archon", "data")))
-        sink.json("archon.json", _shrink(record, 4096))
-    dropped = _write_transcripts(sink, transcripts, max(sink.remaining() - MANIFEST_RESERVE_BYTES, 0))
-    sink.json("manifest.json", {"dropped_lines": dropped, "cap_bytes": BUNDLE_CAP_BYTES})
+        sink.json("archon.json", archon_record(archon_tables(Path(trial_dir, "archon", "data"))), 4096)
+    dropped = _write_transcripts(sink, transcripts, sink.room())
+    manifest = {"dropped_lines": dropped, "shortened": sink.shortened, "cap_bytes": BUNDLE_CAP_BYTES}
+    sink.json("manifest.json", manifest, LINE_BYTES, reserve=0)
     assert sink.used <= BUNDLE_CAP_BYTES, "the sink never passes its cap"
     return sink.used
 
@@ -427,18 +458,23 @@ def failure_details(records):
         lines += _failure_block(item)
     if not failed:
         lines.append("No counted trial failed.")
-    return scrub("\n".join(lines) + "\n", secret_values())
+    return redact("\n".join(lines) + "\n", secret_values())
 
 
 def _failure_block(item):
+    """One failed trial's lines, built from its redacted bundle only, never from the raw results record."""
     checks = _load(item["trial_dir"], "checks.json") or {}
-    status = _load(item["trial_dir"], "status.json") or {}
+    status = _load(item["trial_dir"], "status.json")
+    if status is None:
+        status = {"workflow_error": "(no evidence bundle)"}
     names = [entry["name"] for entry in checks.get("failed", [])] or ["(no evidence bundle)"]
     message = " ".join(str(status.get("last_message") or status.get("workflow_error") or "none").split())
+    error = " ".join(str(status.get("workflow_error") or "none").split())
     block = [f"## {item['arm']} · {item['task']} · r{item['repeat']}", "",
              f"- Checks: {item['checks_passed']}/{item['checks_total']}; failing: {', '.join(names)}",
-             f"- Workflow: {item.get('workflow')}; error: {item.get('workflow_error') or 'none'}"]
+             f"- Workflow: {item.get('workflow')}; error: {truncate(error, 600)}"]
     if checks.get("error"):
         block.append(f"- Grade error: {checks['error']}")
-    block += [f"- Last status message: {truncate(message, 600, 'tail')}", f"- Evidence: `{item['trial_dir']}/evidence`", ""]
+    block += [f"- Last status message: {truncate(message, 600, 'tail')}",
+              f"- Evidence: `{item['trial_dir']}/evidence`", ""]
     return block

@@ -11,6 +11,7 @@ from contextlib import closing
 from pathlib import Path
 
 import release_bench_evidence as ev
+import release_bench_trial
 from release_bench_grade import grade
 
 HIDDEN = """import unittest
@@ -56,62 +57,43 @@ def read_gz(path):
     return gzip.decompress(Path(path).read_bytes()).decode().splitlines()
 
 
-class ScrubTests(unittest.TestCase):
-    def test_token_shapes_and_secret_named_values_are_redacted(self):
-        secrets = ["sk-ant-oat01-abcdefghijklmnopqrstuvwx", "ghp_abcdefghijklmnopqrstuvwxyz0123",
-                   "Bearer abcdefghijklmnop1234", "eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.c2lnbmF0dXJl",
-                   "AKIAABCDEFGHIJKLMNOP"]
-        text = "\n".join([*secrets, "OPENAI_API_KEY=hunter2hunter2", '{"access_token": "plainvalue123"}',
-                           "CLAUDE_CODE_OAUTH_TOKEN=abcdef123456", "export DB_PASSWORD='s3cretpass'"])
-        out = ev.scrub(text)
-        for leaked in (*secrets[:2], "abcdefghijklmnop1234", "hunter2hunter2", "plainvalue123", "abcdef123456",
-                       "s3cretpass", "c2lnbmF0dXJl", "AKIAABCDEFGHIJKLMNOP"):
-            self.assertNotIn(leaked, out)
-        self.assertIn("OPENAI_API_KEY=" + ev.REDACTED, out)
+SECRET = 'pa"ss\\word-9f2c'
+NUMERIC = "8675309112"
 
-    def test_ordinary_text_and_code_survive(self):
-        text = "def test_keys(self):\n    self.assertEqual(sorted(d), ['a'])  # the token count is 3\n"
-        self.assertEqual(ev.scrub(text), text)
 
-    def test_exact_environment_values_are_removed_wherever_they_appear(self):
-        known = ev.secret_values({"MY_SECRET": "zzz-not-a-pattern-123", "HOME": "/home/x", "API_KEY": "short"})
-        self.assertEqual(known, ["zzz-not-a-pattern-123"])
-        self.assertNotIn("zzz-not-a-pattern-123", ev.scrub("saw zzz-not-a-pattern-123 here", known))
+class RedactTests(unittest.TestCase):
+    def test_only_credential_named_variables_of_eight_or_more_characters_are_known(self):
+        environ = {"OPENAI_API_KEY": "sk-abcdefgh", "CLAUDE_CODE_OAUTH_TOKEN": "tok-12345678", "GH_TOKEN": "short",
+                   "HOME": "/home/someone", "AUTHOR": "Jane Austen Writer", "KEYBOARD": "portable keyboard",
+                   "DB_PASSWORD": NUMERIC}
+        self.assertEqual(sorted(ev.secret_values(environ)), sorted(["sk-abcdefgh", "tok-12345678", NUMERIC]))
 
-    def test_credentials_inside_json_escaped_strings_and_quoted_spaces_are_redacted(self):
-        line = json.dumps({"message": 'config: {"access_token": "plainsecret12345"} and password: "two words here"'})
-        out = ev.scrub(line)
-        self.assertNotIn("plainsecret12345", out)
-        self.assertNotIn("two words", out)
-        known = ["pa\"ss\\word99"]
-        self.assertNotIn("pa\\\"ss", ev.scrub(json.dumps({"m": known[0]}), known))
+    def test_a_known_value_is_redacted_raw_and_json_escaped(self):
+        known = [SECRET]
+        raw = f"echo {SECRET} done"
+        self.assertEqual(ev.redact(raw, known), f"echo {ev.REDACTED} done")
+        escaped = json.dumps({"m": f"saw {SECRET}"})
+        self.assertNotIn(json.dumps(SECRET)[1:-1], ev.redact(escaped, known))
+        nested = json.dumps({"m": json.dumps({"p": SECRET})})
+        self.assertNotIn("word-9f2c", ev.redact_line(nested, known))
 
-    def test_values_with_escapes_and_either_quote_are_redacted_whole(self):
-        cases = [json.dumps({"password": "abcd\\supersecret"}), json.dumps({"api_key": 'ab"cd-tailsecret'}),
-                 json.dumps({"m": json.dumps({"secret": "x'y-tailsecret"})}), "token='it\\'s-tailsecret'"]
-        for case in cases:
-            with self.subTest(case=case):
-                self.assertNotIn("tailsecret", ev.scrub(case))
-        self.assertNotIn("supersecret", ev.scrub(cases[0]))
-        self.assertEqual(json.loads(ev.scrub(cases[0]))["password"], ev.REDACTED)
+    def test_a_numeric_looking_value_is_redacted_and_the_line_stays_json(self):
+        line = json.dumps({"pin": int(NUMERIC), "text": f"code {NUMERIC}"})
+        out = ev.redact_line(line, [NUMERIC])
+        self.assertNotIn(NUMERIC, out)
+        self.assertEqual(json.loads(out), {"pin": ev.REDACTED, "text": f"code {ev.REDACTED}"})
 
-    def test_json_lines_are_scrubbed_structurally_with_both_quote_styles_and_nesting(self):
-        inner = json.dumps({"password": 'abcd"nestedsecret'})
-        lines = [json.dumps({"password": "it's-quotesecret"}), json.dumps({"m": inner}),
-                 json.dumps({"m": json.dumps({"m": inner})}), json.dumps({"msg": "api_key: \"sp ace-secret\""}),
-                 json.dumps([{"x-auth-token": "headersecret"}]), json.dumps({"m": "pw=ok password='it\"s-two'"})]
-        for line in lines:
-            out = ev.scrub_line(line)
-            json.loads(out)
-            for leaked in ("quotesecret", "nestedsecret", "sp ace", "headersecret", "s-two"):
-                self.assertNotIn(leaked, out)
-        self.assertEqual(json.loads(ev.scrub_line(lines[1]))["m"], json.dumps({"password": ev.REDACTED}))
-        self.assertEqual(ev.scrub_line('{"k": "ordinary text"}'), '{"k": "ordinary text"}')
+    def test_non_ascii_values_are_redacted_in_either_escaping(self):
+        value = "pässwörd-secret"
+        for line in (json.dumps({"m": value}), json.dumps({"m": value}, ensure_ascii=False)):
+            self.assertNotIn("secret", ev.redact(line, [value]))
 
-    def test_a_private_key_block_is_removed(self):
-        out = ev.scrub("a\n-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY-----\nb")
-        self.assertNotIn("MIIabc", out)
-        self.assertTrue(out.startswith("a\n") and out.endswith("\nb"))
+    def test_ordinary_fields_and_text_are_untouched(self):
+        line = json.dumps({"author": "Jane Austen", "keyboard": "portable keyboard", "token_count": 12345678,
+                           "api_key": "not known here"})
+        self.assertEqual(ev.redact_line(line, [SECRET, NUMERIC]), line)
+        self.assertEqual(ev.redact_line(line, []), line)
+        self.assertEqual(ev.redact("password=whatever", [SECRET]), "password=whatever")
 
 
 class BoundTests(unittest.TestCase):
@@ -144,25 +126,47 @@ class RobustnessTests(unittest.TestCase):
         self.assertLessEqual(len(data), 4096)
         self.assertGreaterEqual(dropped, 1)
 
-    def test_an_over_cap_bundle_is_removed_and_raises(self):
+    def test_no_room_at_all_gives_no_transcript_instead_of_failing(self):
+        self.assertEqual(ev.gzip_lines(["x"], 0), (None, 1))
+
+    def test_an_oversized_incompressible_bundle_is_cut_to_the_cap_while_written(self):
         with tempfile.TemporaryDirectory() as root:
             workspace = make_workspace(root)
             trial = Path(root, "trial")
             trial.mkdir()
-            huge = {"workflow_error": "".join(chr(33 + (i * 7919) % 90) for i in range(ev.STATUS_STRING_BYTES))}
-            with unittest.mock.patch.object(ev, "BUNDLE_CAP_BYTES", 10_000):
-                with self.assertRaises(ev.EvidenceError):
-                    ev.write_bundle(trial, "native", huge, GRADE, workspace, environ={})
-            self.assertFalse((trial / "evidence").exists())
+            rng = random.Random(2)
+            lines = [json.dumps({"p": rng.randbytes(20_000).hex()}) for _ in range(40)]
+            (trial / "native-stdout.jsonl").write_text("\n".join(lines) + "\n")
+            (workspace / "noise.txt").write_text(rng.randbytes(200_000).hex())
+            huge = {"workflow_error": rng.randbytes(ev.STATUS_STRING_BYTES).hex()}
+            with unittest.mock.patch.object(ev, "BUNDLE_CAP_BYTES", 20_000):
+                size = ev.write_bundle(trial, "native", huge, GRADE, workspace, [])
+            files = [path for path in (trial / "evidence").rglob("*") if path.is_file()]
+            self.assertEqual(size, sum(path.stat().st_size for path in files))
+            self.assertLessEqual(size, 20_000)
+            manifest = json.loads((trial / "evidence" / "manifest.json").read_text())
+            self.assertIn("status.json", manifest["shortened"])
+            self.assertTrue(json.loads((trial / "evidence" / "status.json").read_text())["truncated"])
 
-    def test_the_sink_refuses_a_write_that_would_pass_the_cap(self):
+    def test_the_sink_shortens_a_write_that_would_pass_the_cap(self):
         with tempfile.TemporaryDirectory() as root:
-            sink = ev._Sink(Path(root), [], 100)
-            sink.text("a.txt", "x" * 60)
-            with self.assertRaises(ev.EvidenceError):
-                sink.text("b.txt", "y" * 60)
-            self.assertFalse(Path(root, "b.txt").exists())
-            self.assertLessEqual(sum(path.stat().st_size for path in Path(root).iterdir()), 100)
+            sink = ev._Sink(Path(root), [], ev.MANIFEST_RESERVE_BYTES + 1000)
+            sink.text("a.txt", "x" * 600, 10_000)
+            sink.text("b.txt", "y" * 600, 10_000)
+            sink.data("c.bin", b"z" * 600)
+            self.assertIn("truncated", Path(root, "b.txt").read_text())
+            self.assertFalse(Path(root, "c.bin").exists())
+            self.assertIn("c.bin", sink.shortened)
+            self.assertLessEqual(sum(path.stat().st_size for path in Path(root).iterdir()), 1000)
+
+    def test_an_evidence_failure_is_a_flag_and_never_changes_the_grade(self):
+        row, grade_result = {"workflow_status": "completed"}, dict(GRADE)
+        arm = {"harness": "native"}
+        with unittest.mock.patch.object(release_bench_trial, "write_bundle", side_effect=OSError("disk full")):
+            release_bench_trial._keep_evidence(Path("/nonexistent"), arm, row, grade_result, Path("/x"), [])
+        self.assertEqual(row["evidence_error"], "OSError: disk full")
+        self.assertEqual(grade_result, GRADE)
+        self.assertNotIn("evidence_bytes", row)
 
 
 class GradeDetailTests(unittest.TestCase):
@@ -188,17 +192,19 @@ class BundleTests(unittest.TestCase):
         self.trial.mkdir()
 
     def test_native_bundle_has_transcript_checks_diff_and_status_and_no_secrets(self):
-        stream = [json.dumps({"type": "system", "env": "ANTHROPIC_API_KEY=sk-ant-api03-abcdefghijklmnopqrstu"}),
+        stream = [json.dumps({"type": "system", "env": f"ANTHROPIC_API_KEY={SECRET}", "author": "Jane Austen"}),
                   json.dumps({"type": "result", "result": "I could not fix it"})]
         (self.trial / "native-stdout.jsonl").write_text("\n".join(stream) + "\n")
         (self.trial / "native-stderr.log").write_text("warn\n")
         row = {"workflow_status": "failed", "workflow_error": "E" * 5000, "exit_code": 1}
-        size = ev.write_bundle(self.trial, "native", row, GRADE, self.workspace, environ={})
+        grade_result = {**GRADE, "details": {"Checks.test_bad": f"{SECRET} " + "q" * 5000}}
+        size = ev.write_bundle(self.trial, "native", row, grade_result, self.workspace, [SECRET])
         out = self.trial / "evidence"
         self.assertLessEqual(size, ev.BUNDLE_CAP_BYTES)
         checks = json.loads((out / "checks.json").read_text())
         self.assertEqual(checks["passed_names"], ["Checks.test_good"])
-        self.assertIn("x must be two", checks["failed"][0]["output"])
+        self.assertNotIn("word-9f2c", checks["failed"][0]["output"])
+        self.assertLessEqual(len(checks["failed"][0]["output"]), ev.CHECK_OUTPUT_BYTES + 100)
         status = json.loads((out / "status.json").read_text())
         self.assertEqual(status["last_message"], "I could not fix it")
         self.assertEqual(len(status["workflow_error"]), 5000, "the error is kept whole")
@@ -206,8 +212,9 @@ class BundleTests(unittest.TestCase):
         self.assertIn("+x = 3", diff)
         self.assertIn("new.py", diff)
         transcript = "\n".join(read_gz(out / "transcripts" / "stdout.jsonl.gz"))
-        self.assertNotIn("sk-ant-api03", transcript)
+        self.assertNotIn("word-9f2c", transcript)
         self.assertIn(ev.REDACTED, transcript)
+        self.assertIn("Jane Austen", transcript)
 
     def test_archon_bundle_has_per_agent_transcripts_stages_and_review_rounds(self):
         data = self.trial / "archon" / "data"
@@ -229,7 +236,7 @@ class BundleTests(unittest.TestCase):
                            (f"s{index}", f"{kind}{index}", json.dumps(body)))
             db.commit()
         row = {"workflow_status": "failed", "workflow_error": "item failed", "root_agent_id": None}
-        ev.write_bundle(self.trial, "archon-new", row, GRADE, self.workspace, environ={})
+        ev.write_bundle(self.trial, "archon-new", row, GRADE, self.workspace, [])
         out = self.trial / "evidence"
         self.assertEqual(sorted(path.name for path in (out / "transcripts").iterdir()),
                          ["agt_root.jsonl.gz", "agt_stage.jsonl.gz"])
@@ -245,14 +252,14 @@ class BundleTests(unittest.TestCase):
         rng = random.Random(0)
         noise = [json.dumps({"n": index, "p": rng.randbytes(300).hex()}) for index in range(12_000)]
         (self.trial / "native-stdout.jsonl").write_text("\n".join(noise) + "\n")
-        size = ev.write_bundle(self.trial, "native", {}, GRADE, self.workspace, environ={})
+        size = ev.write_bundle(self.trial, "native", {}, GRADE, self.workspace, [])
         self.assertLessEqual(size, ev.BUNDLE_CAP_BYTES)
         manifest = json.loads((self.trial / "evidence" / "manifest.json").read_text())
         self.assertGreater(manifest["dropped_lines"]["stdout.jsonl.gz"], 0)
 
     def test_the_diff_is_truncated(self):
         (self.workspace / "big.txt").write_text("line\n" * 100_000)
-        ev.write_bundle(self.trial, "native", {}, GRADE, self.workspace, environ={})
+        ev.write_bundle(self.trial, "native", {}, GRADE, self.workspace, [])
         diff = (self.trial / "evidence" / "diff.patch").read_text()
         self.assertLess(len(diff), ev.DIFF_BYTES + 100)
         self.assertIn("truncated", diff)
@@ -275,9 +282,18 @@ class FailureDetailsTests(unittest.TestCase):
         self.assertIn("failing: Checks.test_bad", text)
         self.assertIn("Last status message: gave up", text)
         self.assertNotIn("t2", text)
-        leaked = ev.failure_details([{**records[0], "workflow_error": "boom OPENAI_API_KEY=hunter2hunter2"}])
-        self.assertNotIn("hunter2hunter2", leaked)
+        leaked = ev.failure_details([{**records[0], "workflow_error": "boom raw-unredacted-error"}])
+        self.assertNotIn("raw-unredacted-error", leaked, "only the redacted bundle is read")
+        self.assertIn(f"error: {ev.REDACTED} failed", self._details_with_error(root_error=f"{ev.REDACTED} failed"))
         self.assertNotIn("t3", text)
+
+    def _details_with_error(self, root_error):
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "evidence").mkdir()
+            (Path(root) / "evidence" / "status.json").write_text(json.dumps({"workflow_error": root_error}))
+            record = {"arm": "a", "task": "t", "repeat": 0, "checks_passed": 0, "checks_total": 1,
+                      "workflow": "failed", "workflow_error": "raw", "passed": False, "trial_dir": root}
+            return ev.failure_details([record])
 
 
 if __name__ == "__main__":
