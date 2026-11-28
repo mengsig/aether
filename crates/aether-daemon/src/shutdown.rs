@@ -208,31 +208,41 @@ pub(crate) struct Cleanup {
 }
 
 impl Cleanup {
+    /// The pid file goes last, after the stop record, so a stop arriving
+    /// during cleanup still learns which daemon to wait for and read.
     fn run(self) -> anyhow::Result<()> {
         let socket = self.socket_published.map_or(Ok(()), |identity| {
             crate::remove_daemon_file(&self.socket, &identity)
-        });
-        let pid = self.pid_published.map_or(Ok(()), |file| {
-            file.metadata()
-                .map_err(anyhow::Error::new)
-                .and_then(|identity| crate::remove_daemon_file(&self.pid_path, &identity))
         });
         let bridge = self.bridge.map_or(Ok(()), crate::bridge::Bridge::remove);
         if self.clear_crash_marker {
             crate::crash::end_run(&self.store_path);
         }
-        let result = socket.and(pid).and(bridge);
-        // Last, while the locks are still held: `aether stop` reads it once they go.
         let mut problems = self.problems;
+        let result = socket.and(bridge);
         if let Err(error) = &result {
             problems.push(format!(
-                "removing the daemon's socket, pid file or bridge failed: {error:#}"
+                "removing the daemon's socket or bridge failed: {error:#}"
             ));
         }
-        if let Err(error) = crate::stop_record::write(&self.socket, problems) {
-            tracing::error!(%error, "cannot record how the daemon stopped; `aether stop` will report it as unclean");
+        record_stop(&self.socket, problems.clone());
+        let pid = self.pid_published.map_or(Ok(()), |file| {
+            file.metadata()
+                .map_err(anyhow::Error::new)
+                .and_then(|identity| crate::remove_daemon_file(&self.pid_path, &identity))
+        });
+        if let Err(error) = &pid {
+            problems.push(format!("removing the daemon's pid file failed: {error:#}"));
+            record_stop(&self.socket, problems);
         }
-        result
+        result.and(pid)
+    }
+}
+
+/// While the locks are still held: `aether stop` reads it once they go.
+fn record_stop(socket: &std::path::Path, problems: Vec<String>) {
+    if let Err(error) = crate::stop_record::write(socket, problems) {
+        tracing::error!(%error, "cannot record how the daemon stopped; `aether stop` will report it as unclean");
     }
 }
 

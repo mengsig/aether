@@ -184,9 +184,15 @@ fn a_daemon_that_stopped_unclean_fails_the_stop() {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(error.contains("its stop was not clean"), "{error}");
     assert!(error.contains("fixture left a process"), "{error}");
+    let pid = fixture.child.id();
     assert!(
         fixture.child.wait().unwrap().success(),
         "the fixture exited"
+    );
+    let record = aether_daemon::stop_record::read(&fixture.socket, pid).expect("readable");
+    assert!(
+        record.is_some_and(|record| !record.clean),
+        "kept for another stop waiting on the same daemon"
     );
 }
 

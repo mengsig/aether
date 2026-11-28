@@ -27,8 +27,8 @@ release is also the text of its GitHub release.
   up. A daemon that exits but records that its stop left agent processes,
   connections or store writes unfinished fails the stop with exit 1 and
   names what was left. The daemon writes that record, per process, to
-  `<socket>.stop.<pid>.json` beside its socket; the stop reads and removes
-  it. The daemon now gives
+  `<socket>.stop.<pid>.json` beside its socket; every stop waiting on that
+  daemon reads it, and the next daemon start drops records over 2 hours old. The daemon now gives
   cancelled turns at most 5 seconds and its agents' processes at most 3
   seconds between SIGTERM and SIGKILL. Before, `aether stop` returned at
   once while the daemon could take over 10 seconds to exit after a run,

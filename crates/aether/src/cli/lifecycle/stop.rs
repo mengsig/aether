@@ -295,9 +295,7 @@ fn stop_was_clean(socket: &Path, stopping: &Stopping) -> anyhow::Result<Option<b
         );
         return Ok(None);
     };
-    if let Err(error) = aether_daemon::stop_record::remove(socket, pid) {
-        eprintln!("warning: cannot remove the stop record of aetherd (pid {pid}): {error}");
-    }
+    // Kept, not removed: another stop waiting on this daemon reads it too.
     anyhow::ensure!(
         record.clean == record.problems.is_empty(),
         "the stop record of aetherd (pid {pid}) contradicts itself"

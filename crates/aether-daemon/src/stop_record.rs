@@ -1,4 +1,4 @@
-//! How a daemon's stop ended, written beside its socket as the last step of
+//! How a daemon's stop ended, written beside its socket at the end of
 //! its shutdown, before it releases its locks, so `aether stop` can tell a
 //! clean stop from one that left agent processes or a phase unfinished.
 //! Each daemon writes its own file, named by its pid, so a replacement that
@@ -84,8 +84,9 @@ pub fn read(socket: &Path, pid: u32) -> anyhow::Result<Option<StopRecord>> {
     Ok(Some(record))
 }
 
-/// Remove the record of `pid` once its stop has been reported.
-pub fn remove(socket: &Path, pid: u32) -> std::io::Result<()> {
+/// Remove the record of `pid`. `aether stop` leaves records in place, so
+/// every caller waiting on the same daemon reads its result.
+pub(crate) fn remove(socket: &Path, pid: u32) -> std::io::Result<()> {
     match std::fs::remove_file(path_for(socket, pid)) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
@@ -93,7 +94,7 @@ pub fn remove(socket: &Path, pid: u32) -> std::io::Result<()> {
 }
 
 /// At startup: drop a record this pid inherited from an earlier daemon,
-/// and records old enough that no stop still waits on them.
+/// and verified records old enough that no stop still waits on them.
 pub(crate) fn clear_stale(socket: &Path) -> std::io::Result<()> {
     remove(socket, std::process::id())?;
     let Some(dir) = socket.parent() else {
@@ -102,17 +103,25 @@ pub(crate) fn clear_stale(socket: &Path) -> std::io::Result<()> {
     let prefix = prefix(socket);
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !name.starts_with(&prefix) || !name.ends_with(".json") {
+        let Some(pid) = record_pid(&prefix, &entry.file_name().to_string_lossy()) else {
             continue;
-        }
+        };
         let age = entry.metadata()?.modified()?.elapsed().unwrap_or_default();
-        if age > STALE_AFTER {
-            std::fs::remove_file(entry.path())?;
+        // Only a file that parses as this pid's record is ours to delete.
+        if age > STALE_AFTER && matches!(read(socket, pid), Ok(Some(_))) {
+            remove(socket, pid)?;
         }
     }
     Ok(())
+}
+
+/// The pid in a record's file name `<prefix><pid>.json`, if it is one.
+fn record_pid(prefix: &str, name: &str) -> Option<u32> {
+    let digits = name.strip_prefix(prefix)?.strip_suffix(".json")?;
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok().filter(|pid| *pid > 0)
 }
 
 #[cfg(test)]
@@ -166,5 +175,36 @@ mod tests {
             read(&socket, other).unwrap().is_some(),
             "a replacement keeps it"
         );
+    }
+
+    #[test]
+    fn startup_deletes_only_stale_files_that_are_stop_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("aetherd.sock");
+        let old = std::time::SystemTime::now() - STALE_AFTER - Duration::from_secs(60);
+        let stale = std::process::id() + 1;
+        std::fs::write(
+            path_for(&socket, stale),
+            format!(r#"{{"pid":{stale},"clean":true,"problems":[]}}"#),
+        )
+        .unwrap();
+        let unrelated = [
+            dir.path().join("aetherd.sock.stop.backup.json"),
+            dir.path()
+                .join(format!("aetherd.sock.stop.{}.json", stale + 1)),
+        ];
+        std::fs::write(&unrelated[0], b"{}").unwrap();
+        std::fs::write(&unrelated[1], b"not a record").unwrap();
+        for path in unrelated.iter().chain([&path_for(&socket, stale)]) {
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(old).unwrap();
+        }
+        clear_stale(&socket).unwrap();
+        assert_eq!(read(&socket, stale).unwrap(), None, "a stale record goes");
+        for path in &unrelated {
+            assert!(path.exists(), "{} is not ours to delete", path.display());
+        }
+        assert_eq!(record_pid("a.stop.", "a.stop.12.json"), Some(12));
+        assert_eq!(record_pid("a.stop.", "a.stop.+12.json"), None);
     }
 }
