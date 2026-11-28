@@ -203,6 +203,8 @@ pub(crate) struct Cleanup {
     pub bridge: Option<crate::bridge::Bridge>,
     pub store_path: std::path::PathBuf,
     pub clear_crash_marker: bool,
+    /// What the phases before cleanup left unfinished.
+    pub problems: Vec<String>,
 }
 
 impl Cleanup {
@@ -219,7 +221,18 @@ impl Cleanup {
         if self.clear_crash_marker {
             crate::crash::end_run(&self.store_path);
         }
-        socket.and(pid).and(bridge)
+        let result = socket.and(pid).and(bridge);
+        // Last, while the locks are still held: `aether stop` reads it once they go.
+        let mut problems = self.problems;
+        if let Err(error) = &result {
+            problems.push(format!(
+                "removing the daemon's socket, pid file or bridge failed: {error:#}"
+            ));
+        }
+        if let Err(error) = crate::stop_record::write(&self.socket, problems) {
+            tracing::error!(%error, "cannot record how the daemon stopped; `aether stop` will report it as unclean");
+        }
+        result
     }
 }
 

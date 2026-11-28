@@ -190,6 +190,41 @@ fn a_daemon_that_stopped_unclean_fails_the_stop() {
     );
 }
 
+/// A daemon that promised a stop record and exited without one stopped
+/// unclean, as a crashed or killed one does.
+#[test]
+fn a_daemon_that_exits_without_its_stop_record_fails_the_stop() {
+    let mut fixture = Fixture::new("norecord");
+    let output = fixture.cli(&["stop"]);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        error.contains("without recording how its stop went"),
+        "{error}"
+    );
+    assert!(
+        fixture.child.wait().unwrap().success(),
+        "the fixture exited"
+    );
+}
+
+/// A zero limit signals a refusing daemon and returns without waiting.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_zero_limit_signals_a_refusing_daemon_and_returns() {
+    let mut fixture = Fixture::new("refuse");
+    let output = fixture.cli(&["stop", "--timeout", "0"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("sent SIGTERM"),
+        "{output:?}"
+    );
+    assert!(
+        fixture.child.wait().unwrap().success(),
+        "SIGTERM handler exited cleanly"
+    );
+}
+
 /// The stop waits for the process that accepted it, so a replacement that
 /// takes the socket lock as it exits does not hold the stop up.
 #[cfg(target_os = "linux")]
@@ -289,7 +324,7 @@ fn welcome() -> aether_protocol::Welcome {
         instance_id: "fixture".into(),
         schema_version: 1,
         pid: std::process::id(),
-        features: vec![],
+        features: vec![aether_protocol::features::STOP_RECORD.into()],
         daemon_protocol_version: None,
         min_protocol_version: None,
         idle_timeout_secs: None,
@@ -318,12 +353,19 @@ async fn serve_welcoming(stream: tokio::net::UnixStream, socket: PathBuf, mode: 
         if is_shutdown && mode == "unclean" {
             let record = serde_json::json!({"pid": std::process::id(), "clean": false, "problems": ["fixture left a process"]});
             std::fs::write(
-                aether_daemon::stop_record::path_for(&socket),
+                aether_daemon::stop_record::path_for(&socket, std::process::id()),
                 record.to_string(),
             )
             .expect("write the stop record");
         }
         if is_shutdown && mode == "replaced" {
+            let record =
+                serde_json::json!({"pid": std::process::id(), "clean": true, "problems": []});
+            std::fs::write(
+                aether_daemon::stop_record::path_for(&socket, std::process::id()),
+                record.to_string(),
+            )
+            .expect("write the stop record");
             // The holder outlives this fixture by design; the test kills it by pid.
             #[allow(clippy::zombie_processes)]
             let _holder = Command::new(std::env::current_exe().expect("test executable"))
@@ -355,7 +397,7 @@ async fn fixture_peer() {
     let mode = std::env::var("AETHER_SKEW_FIXTURE_MODE").expect("fixture mode");
     let mut term =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
-    let welcoming = ["stall", "unclean", "replaced"].contains(&mode.as_str());
+    let welcoming = ["stall", "unclean", "replaced", "norecord"].contains(&mode.as_str());
     let _lock = (welcoming && mode != "stall")
         .then(|| try_socket_lock(socket.as_ref()).expect("the fixture takes the lock"));
     let listener = tokio::net::UnixListener::bind(&socket).expect("bind fixture");

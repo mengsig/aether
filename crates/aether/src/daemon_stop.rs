@@ -37,11 +37,15 @@ impl Peer {
         unreachable!("identification is unsupported on this platform")
     }
 
-    /// SIGTERM the pinned daemon; whether it exited within `patience`. It is
-    /// never killed: a daemon that has not exited may still be stopping.
+    /// SIGTERM the pinned daemon; whether it exited within `patience`, which
+    /// may be zero to signal only. It is never killed: a daemon that has not
+    /// exited may still be stopping.
     #[cfg(target_os = "linux")]
     pub async fn terminate(self, patience: std::time::Duration) -> anyhow::Result<bool> {
-        assert!(!patience.is_zero(), "a signalled daemon gets time to exit");
+        assert!(
+            self.pid > 1,
+            "an identified peer is neither init nor invalid"
+        );
         // `register` is unsafe (forbidden here); an owned pidfd moved in stays the
         // same open fd for the AsyncFd's life, which is the contract it asks for.
         #[allow(deprecated)]
@@ -49,6 +53,9 @@ impl Peer {
             .context("watching the pinned daemon for exit before signalling")?;
         rustix::process::pidfd_send_signal(pidfd.get_ref(), rustix::process::Signal::TERM)
             .with_context(|| format!("sending SIGTERM to the pinned daemon (pid {})", self.pid))?;
+        if patience.is_zero() {
+            return Ok(false);
+        }
         match tokio::time::timeout(patience, pidfd.readable()).await {
             Ok(ready) => {
                 let _ready = ready.context("waiting for the signalled daemon to exit")?;
@@ -66,18 +73,31 @@ impl Peer {
 
 /// The daemon process a stop waits for, pinned by its pid while it still
 /// answered, so a replacement that takes its lock is never mistaken for it.
+/// Linux pins it with a pidfd; elsewhere its pid is probed, which a reuse of
+/// that pid within the stop could fool.
 pub struct Exit {
     #[cfg(target_os = "linux")]
     pidfd: tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
+    #[cfg(not(target_os = "linux"))]
+    pid: rustix::process::Pid,
+}
+
+/// How often a probed pid is checked where no pidfd exists.
+#[cfg(not(target_os = "linux"))]
+const EXIT_PROBE: std::time::Duration = std::time::Duration::from_millis(25);
+
+fn daemon_pid(pid: u32) -> anyhow::Result<rustix::process::Pid> {
+    use anyhow::Context as _;
+    let raw = i32::try_from(pid).context("daemon pid out of range")?;
+    anyhow::ensure!(raw > 1, "refusing to watch invalid or init pid {pid}");
+    rustix::process::Pid::from_raw(raw).context("daemon pid is not positive")
 }
 
 impl Exit {
     /// Pin `pid`; `None` when no such process is running.
     #[cfg(target_os = "linux")]
     pub fn pin(pid: u32) -> anyhow::Result<Option<Self>> {
-        let raw = i32::try_from(pid).context("daemon pid out of range")?;
-        anyhow::ensure!(raw > 1, "refusing to watch invalid or init pid {pid}");
-        let pid = rustix::process::Pid::from_raw(raw).context("daemon pid is not positive")?;
+        let pid = daemon_pid(pid)?;
         match rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()) {
             Ok(fd) => {
                 // As in `terminate`: an owned fd moved in stays open for the AsyncFd's life.
@@ -92,23 +112,38 @@ impl Exit {
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub fn pin(_pid: u32) -> anyhow::Result<Option<Self>> {
-        anyhow::bail!("this platform cannot pin the daemon process")
+    pub fn pin(pid: u32) -> anyhow::Result<Option<Self>> {
+        let pid = daemon_pid(pid)?;
+        match rustix::process::test_kill_process(pid) {
+            Ok(()) => Ok(Some(Self { pid })),
+            Err(rustix::io::Errno::SRCH) => Ok(None),
+            Err(error) => Err(anyhow::Error::new(error).context("probing the daemon process")),
+        }
     }
 
     /// Resolves once the pinned process has exited.
+    #[cfg(target_os = "linux")]
     pub async fn exited(&self) -> anyhow::Result<()> {
-        #[cfg(target_os = "linux")]
-        {
-            let _ready = self
-                .pidfd
-                .readable()
-                .await
-                .context("waiting for the daemon to exit")?;
-            Ok(())
+        let _ready = self
+            .pidfd
+            .readable()
+            .await
+            .context("waiting for the daemon to exit")?;
+        Ok(())
+    }
+
+    /// Resolves once the probed pid is gone.
+    #[cfg(not(target_os = "linux"))]
+    pub async fn exited(&self) -> anyhow::Result<()> {
+        loop {
+            match rustix::process::test_kill_process(self.pid) {
+                Err(rustix::io::Errno::SRCH) => return Ok(()),
+                Ok(()) => tokio::time::sleep(EXIT_PROBE).await,
+                Err(error) => {
+                    return Err(anyhow::Error::new(error).context("probing the daemon process"));
+                }
+            }
         }
-        #[cfg(not(target_os = "linux"))]
-        std::future::pending().await
     }
 }
 

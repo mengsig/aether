@@ -14,8 +14,6 @@ const STOP_TIMED_OUT_EXIT: i32 = 124;
 const STOP_POLL: Duration = Duration::from_millis(50);
 /// The longest a handshake may take, whatever the limit of the stop.
 const HANDSHAKE_LIMIT: Duration = Duration::from_secs(5);
-/// The longest a daemon that refused this build gets to exit after SIGTERM.
-const SIGTERM_PATIENCE: Duration = Duration::from_secs(5);
 
 /// The one limit of a stop, counted from its start: the handshake, the
 /// request and the wait for the exit all come out of it.
@@ -63,22 +61,48 @@ impl StopBudget {
     }
 }
 
-/// The daemon a stop waits for: the pid it gave, pinned while it answered.
+/// The daemon a stop waits for: the pid it gave, pinned while it ran.
 struct Stopping {
     pid: Option<u32>,
     exit: Option<Exit>,
+    /// It promised a stop record, so a missing one means an unclean stop.
+    records: bool,
 }
 
 impl Stopping {
-    /// A daemon known only by its lock, as one that no longer answers is.
+    /// A daemon known only by its lock.
     fn unknown() -> Self {
         Self {
             pid: None,
             exit: None,
+            records: false,
         }
     }
 
-    fn pin(pid: u32) -> Self {
+    fn answered(welcome: &aether_protocol::Welcome) -> Self {
+        let records = welcome
+            .features
+            .iter()
+            .any(|feature| feature == aether_protocol::features::STOP_RECORD);
+        Self::pin(welcome.pid, records)
+    }
+
+    /// A daemon that no longer answers, known by the pid file it wrote.
+    /// A pid that is gone names an earlier daemon, not the lock's holder.
+    fn from_pid_file(socket: &Path) -> Self {
+        let path = aether_protocol::paths::pid_path_for(socket);
+        let written = std::fs::read_to_string(path).ok();
+        let Some(pid) = written.and_then(|text| text.trim().parse::<u32>().ok()) else {
+            return Self::unknown();
+        };
+        let stopping = Self::pin(pid, false);
+        if stopping.exit.is_none() {
+            return Self::unknown();
+        }
+        stopping
+    }
+
+    fn pin(pid: u32, records: bool) -> Self {
         // A stub daemon in this very process must not be waited on.
         if pid == std::process::id() {
             return Self::unknown();
@@ -95,6 +119,7 @@ impl Stopping {
         Self {
             pid: Some(pid),
             exit,
+            records,
         }
     }
 }
@@ -132,7 +157,7 @@ async fn ask_to_stop(
 ) -> anyhow::Result<i32> {
     let stopping = client
         .welcome()
-        .map_or_else(Stopping::unknown, |w| Stopping::pin(w.pid));
+        .map_or_else(Stopping::unknown, Stopping::answered);
     let asked = if budget.waits() {
         tokio::time::timeout(budget.remaining(), client.shutdown()).await
     } else {
@@ -163,7 +188,8 @@ async fn stop_unreachable(
     error: anyhow::Error,
 ) -> anyhow::Result<i32> {
     if daemon_is_alive(socket)? {
-        return await_exit(socket, json, budget, &Stopping::unknown(), true).await;
+        let stopping = Stopping::from_pid_file(socket);
+        return await_exit(socket, json, budget, &stopping, true).await;
     }
     let absent = matches!(
         error.downcast_ref::<ClientError>(),
@@ -214,7 +240,7 @@ async fn await_exit(
         );
         return report_timed_out(json, &line, value, budget);
     }
-    value["clean"] = serde_json::json!(stop_was_clean(socket, stopping.pid)?);
+    value["clean"] = serde_json::json!(stop_was_clean(socket, stopping)?);
     value["waited_ms"] = serde_json::json!(budget.waited_ms());
     acted(json, "aetherd stopped", value)?;
     Ok(0)
@@ -253,17 +279,25 @@ async fn exited_in_time(
     }
 }
 
-/// Whether the daemon with `pid` recorded a clean stop: `None` when it is
-/// not known, an error when it recorded agent processes or phases left over.
-fn stop_was_clean(socket: &Path, pid: Option<u32>) -> anyhow::Result<Option<bool>> {
-    let Some(pid) = pid else {
+/// Whether the daemon recorded a clean stop: `None` when it is not known,
+/// an error when it recorded something left over, or promised a record and
+/// left none, as a daemon that crashed or was killed does.
+fn stop_was_clean(socket: &Path, stopping: &Stopping) -> anyhow::Result<Option<bool>> {
+    let Some(pid) = stopping.pid else {
         return Ok(None);
     };
-    let record = aether_daemon::stop_record::read(socket)
+    let record = aether_daemon::stop_record::read(socket, pid)
         .context("aetherd exited, but how it stopped cannot be read")?;
-    let Some(record) = record.filter(|record| record.pid == pid) else {
+    let Some(record) = record else {
+        anyhow::ensure!(
+            !stopping.records,
+            "aetherd (pid {pid}) exited without recording how its stop went; it may have crashed or been killed: run `aether doctor`"
+        );
         return Ok(None);
     };
+    if let Err(error) = aether_daemon::stop_record::remove(socket, pid) {
+        eprintln!("warning: cannot remove the stop record of aetherd (pid {pid}): {error}");
+    }
     anyhow::ensure!(
         record.clean == record.problems.is_empty(),
         "the stop record of aetherd (pid {pid}) contradicts itself"
@@ -375,7 +409,8 @@ async fn identify_and_open(
 }
 
 /// SIGTERM a daemon that refused this build and wait, within the limit,
-/// for it to exit. It is never killed and its socket never removed.
+/// for it to exit; a zero limit signals only. It is never killed and its
+/// socket never removed.
 async fn terminate_refusing(
     peer: Peer,
     json: bool,
@@ -383,7 +418,16 @@ async fn terminate_refusing(
     refusal: &str,
 ) -> anyhow::Result<i32> {
     let pid = peer.pid();
-    let patience = budget.cap(SIGTERM_PATIENCE);
+    if !budget.waits() {
+        peer.terminate(Duration::ZERO).await?;
+        acted(
+            json,
+            &format!("aetherd (pid {pid}) sent SIGTERM; it speaks another protocol version"),
+            serde_json::json!({"stopping": true, "pid": pid, "signalled": "SIGTERM"}),
+        )?;
+        return Ok(0);
+    }
+    let patience = budget.remaining();
     anyhow::ensure!(
         !patience.is_zero(),
         "the limit passed while confirming the refusal of aetherd (pid {pid}); no signal sent"
@@ -400,7 +444,7 @@ async fn terminate_refusing(
     }
     let line = format!(
         "aetherd (pid {pid}) refused this build ({refusal}); SIGTERM was sent but it had not exited after {}s; no forced kill or socket removal attempted",
-        patience.as_secs_f64()
+        budget.limit.as_secs_f64()
     );
     let value =
         serde_json::json!({"stopping": true, "stopped": false, "pid": pid, "signalled": "SIGTERM"});
