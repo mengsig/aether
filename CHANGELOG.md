@@ -15,6 +15,14 @@ release is also the text of its GitHub release.
   Aether's pass rate (the parity line), and adds a failure digest by category
   that names no task. A harder task set is added beside the default one.
 
+- **Release-bench trials keep their evidence.** Each trial of every arm now
+  writes a bounded `evidence/` bundle (2 MiB at most), with the bench's known
+  credential values redacted, beside its result: the agent transcripts (per
+  agent for Aether and Archon), every hidden check's name and verdict with the
+  failing output, the final diff, the workflow's status and error, and for
+  Archon its stage, agent and review records. The report directory gains `failure-details.md`, listing the failing
+  checks and last status message of each failed trial.
+
 ### Fixed
 
 - **`aether stop` waits for the daemon to exit, quickly.** It returns once
@@ -35,6 +43,25 @@ release is also the text of its GitHub release.
   seconds between SIGTERM and SIGKILL. Before, `aether stop` returned at
   once while the daemon could take over 10 seconds to exit after a run,
   waiting out the 10-second grace of a process that ignored SIGTERM.
+- **A native engine is handed the task as the user's own request.** Claude
+  Code and Codex agents now receive the task objective word for word as the
+  start of their first user message, followed by the parent's instructions,
+  with the assignment, runtime status and memory in a compact fenced block
+  after it. Before, the objective sat inside the fenced harness block and
+  the message after it was empty. No engine is sent an empty user message.
+  The scope line says `network: permitted by the harness` (or `blocked`)
+  instead of a bare `network allowed`, and a headless root that ends with
+  its task is no longer told to answer with options and a question, since
+  nobody is there to choose. On Claude Code, delegation, schedule,
+  provider-usage, model-list, swarm and fleet tools load on demand through
+  tool search instead of into every prompt; they remain listed and callable.
+- **A teardown error no longer fails a graded release-bench trial.** A
+  trial whose workspace passed every hidden check counted as failed when its
+  daemon's stop timed out. The workspace is now graded whatever teardown did,
+  the stop is retried once with a longer timeout, and a teardown error that
+  remains is a `harness_cleanup` flag, shown in the report and the failure
+  digest, that changes no grade. It drops the trial as an infrastructure
+  error only when the workspace could not be graded.
 - **`wait_for` refuses a wait on yourself.** A `tasks` list holding the
   caller's own task id, or a `message_from` of its own agent id, is refused at
   once with an error saying to finish the task with `complete_task` or wait on

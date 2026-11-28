@@ -16,6 +16,7 @@ from pathlib import Path
 REPORT_PREFIX = "RELEASE_BENCH_REPORT:"
 GRADE_TIMEOUT_SECONDS = 120
 CHECK_TIMEOUT_SECONDS = 10
+CHECK_OUTPUT_BYTES = 4096
 
 
 class CheckTimeout(Exception):
@@ -23,7 +24,7 @@ class CheckTimeout(Exception):
 
 
 def grade(workspace, hidden_source, expected_checks, scratch_dir, timeout=GRADE_TIMEOUT_SECONDS):
-    """{"passed", "total", "failed": [names], "error": text or None} for one workspace.
+    """{"passed", "total", "failed": [names], "details": {failed name: output}, "error"} for one workspace.
 
     A crash, hang or unreadable report grades 0 of `expected_checks`, with the reason."""
     assert expected_checks > 0, "a task has at least one hidden check"
@@ -48,11 +49,15 @@ def grade(workspace, hidden_source, expected_checks, scratch_dir, timeout=GRADE_
     total = len(report["passed"]) + len(report["failed"])
     if total != expected_checks:
         return _failed(expected_checks, f"found {total} hidden checks, the task declares {expected_checks}")
-    return {"passed": len(report["passed"]), "total": total, "failed": report["failed"], "error": None}
+    details = report.get("details") if isinstance(report.get("details"), dict) else {}
+    assert set(details) <= set(report["failed"]), "only a failed check has output"
+    return {"passed": len(report["passed"]), "total": total, "failed": report["failed"],
+            "passed_names": report["passed"], "details": details, "error": None}
 
 
 def _failed(total, error):
-    return {"passed": 0, "total": total, "failed": ["*"], "error": error}
+    return {"passed": 0, "total": total, "failed": ["*"], "passed_names": [], "details": {},
+            "error": error}
 
 
 def _parse_report(stdout):
@@ -86,7 +91,9 @@ def _run_one(test):
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGALRM, previous)
-    return result.wasSuccessful() and result.testsRun == 1
+    problems = [text for _, text in (*result.failures, *result.errors)]
+    problems += [str(reason) for _, reason in result.skipped]
+    return result.wasSuccessful() and result.testsRun == 1, "\n".join(problems)[-CHECK_OUTPUT_BYTES:]
 
 
 def _flatten(suite):
@@ -107,18 +114,25 @@ def run_hidden(workspace, hidden_path):
     os.chdir(workspace)
     spec = importlib.util.spec_from_file_location("hidden_checks", hidden_path)
     module = importlib.util.module_from_spec(spec)
-    passed, failed = [], []
+    passed, failed, details = [], [], {}
     try:
         spec.loader.exec_module(module)
         tests = list(_flatten(unittest.defaultTestLoader.loadTestsFromModule(module)))
     except Exception as error:  # The candidate's import failed: every check fails, by name where known.
-        print(f"hidden checks could not load: {type(error).__name__}: {error}", file=sys.stderr)
+        message = f"hidden checks could not load: {type(error).__name__}: {error}"
+        print(message, file=sys.stderr)
         tests = []
-        failed = [name for name in _declared_names(hidden_path)]
+        failed = _declared_names(hidden_path)
+        details = {name: message[-CHECK_OUTPUT_BYTES:] for name in failed}
     for test in tests:
-        (passed if _run_one(test) else failed).append(test.id().split(".", 1)[-1])
+        name = test.id().split(".", 1)[-1]
+        ok, output = _run_one(test)
+        (passed if ok else failed).append(name)
+        if not ok:
+            details[name] = output
     sys.stdout.flush()
-    print(REPORT_PREFIX + json.dumps({"passed": sorted(passed), "failed": sorted(failed)}), flush=True)
+    report = {"passed": sorted(passed), "failed": sorted(failed), "details": details}
+    print(REPORT_PREFIX + json.dumps(report), flush=True)
 
 
 def _declared_names(hidden_path):

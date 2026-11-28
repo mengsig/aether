@@ -18,6 +18,7 @@ from harness_bench import run_aether_trial, run_native_trial, save_json
 from harness_bench_report import trial_summary
 from harness_bench_reprice import rebuild_trial_usage
 from release_bench_archon import run_archon_trial
+from release_bench_evidence import secret_values, write_bundle
 from release_bench_arms import archon_side, is_archon, is_release_label, known_harness
 from release_bench_grade import grade
 from release_bench_spend import (
@@ -37,7 +38,9 @@ TRIAL_TIMEOUT_SECONDS = 600
 SHORT_TMP_ROOT = os.environ.get("RELEASE_BENCH_TMP_ROOT", "/var/tmp")
 SHORT_TMP_MAX = 40
 # Failures the harness under test is answerable for: a counted, failed trial on old, new and archon arms.
-HARNESS_FAILURE_KEYS = ("telemetry_error", "daemon_cleanup_error", "cleanup_error")
+HARNESS_FAILURE_KEYS = ("telemetry_error",)
+# Teardown errors: a flag beside a graded trial's verdict, an infra error when the trial could not be graded.
+CLEANUP_KEYS = ("daemon_cleanup_error", "cleanup_error", "tmpdir_cleanup_error")
 # A provider or network outage named in a failed run's error text says nothing about the harness.
 PROVIDER_OUTAGE = re.compile(r"overloaded|rate.?limit|too many requests|usage limit|service unavailable"
                              r"|bad gateway|gateway time-?out|connection reset|\b(429|502|503|504|529)\b",
@@ -212,8 +215,6 @@ def infra_error(row, harness):
         return outage
     if harness != "native":
         return None
-    if row.get("cleanup_error"):
-        return f"cleanup_error: {str(row['cleanup_error'])[:300]}"
     if row.get("workflow_status") == "failed" and not _model_output(row):
         return f"no model output: {str(row.get('workflow_error') or row.get('exit_code'))[:300]}"
     return None
@@ -235,10 +236,25 @@ def harness_failure(row, harness):
     return None
 
 
+def harness_cleanup(row):
+    """The teardown errors a trial recorded, as one text, or None when its teardown was clean."""
+    errors = [f"{key}: {str(row[key])[:300]}" for key in CLEANUP_KEYS if row.get(key)]
+    return "; ".join(errors) or None
+
+
+def cleanup_outcome(row, grade_result, harness):
+    """(infra error, cleanup flag) of a trial: a teardown error only drops a trial it kept from being graded."""
+    error = infra_error(row, harness)
+    cleanup = harness_cleanup(row)
+    if error is not None or cleanup is None or grade_result["error"] is None:
+        return error, cleanup
+    return f"cleanup prevented grading ({grade_result['error'][:200]}): {cleanup}", cleanup
+
+
 def record(spec, arm, repeat, row, grade_result, cost, tokens):
     """The compact line results.jsonl keeps per trial; the full row stays in the trial directory."""
     assert grade_result["total"] == spec["checks"], "a grade covers every hidden check of its task"
-    error = infra_error(row, arm["harness"])
+    error, cleanup = cleanup_outcome(row, grade_result, arm["harness"])
     failure = None if error else harness_failure(row, arm["harness"])
     passed = error is None and failure is None and grade_result["passed"] == grade_result["total"]
     return {"task": spec["id"], "family": spec["family"], "template": spec["template"], "arm": arm["key"],
@@ -247,6 +263,7 @@ def record(spec, arm, repeat, row, grade_result, cost, tokens):
             "fraction": grade_result["passed"] / grade_result["total"], "grade_error": grade_result["error"],
             "cost_usd": cost, "tokens": tokens, "seconds": row.get("solve_seconds"),
             "workflow": row.get("workflow_status"), "infra_error": error, "harness_failure": failure,
+            "harness_cleanup": cleanup,
             "workflow_error": str(row["workflow_error"])[:300] if row.get("workflow_error") else None,
             "children": _children(row), "trial_dir": row["trial_dir"],
             "started_at": row["started_at"]}
@@ -276,6 +293,7 @@ def _fresh_path(path):
 def run_release_trial(spec, arm, repeat, context):
     """Run, grade and price one (task, arm, repeat); a bench crash becomes an infra-error record."""
     name = trial_name(spec["id"], arm["key"], repeat)
+    known_secrets = secret_values()  # Redacted from the evidence bundle; never printed or logged.
     trial_dir = _fresh_path(Path(context["run_dir"], "trials", name).resolve())
     trial_dir.mkdir(parents=True, exist_ok=False)
     workspace = Path(context["work_dir"], name, "workspace")
@@ -289,18 +307,40 @@ def run_release_trial(spec, arm, repeat, context):
         materialize(spec, workspace)
         task_text = spec["prompt"] + arm["condition"]["suffix"]
         _solve(arm, task_text, workspace, str(trial_dir), context, row, f"{context['run_dir']}::{name}")
-        grade_result = grade(workspace, spec["hidden"], spec["checks"], trial_dir / "grade")
     except Exception as error:
         row["bench_error"] = f"{type(error).__name__}: {error}"
         row["bench_traceback"] = traceback.format_exc()
+    grade_result = _grade_workspace(spec, workspace, trial_dir, row, grade_result)
     try:
         cost, tokens = _price(row, arm, context)
     except Exception as error:
         # A trial whose usage cannot be priced stays unpriced; the cost gate counts unpriced trials.
         row["price_error"] = f"{type(error).__name__}: {error}"
     row["grade"] = grade_result
+    _keep_evidence(trial_dir, arm, row, grade_result, workspace, known_secrets)
     save_json(str(trial_dir / "result.json"), row)
     return record(spec, arm, repeat, row, grade_result, cost, tokens)
+
+
+def _keep_evidence(trial_dir, arm, row, grade_result, workspace, known_secrets):
+    """Write the trial's evidence bundle; a failure to write it is recorded on the row, never raised."""
+    try:
+        row["evidence_bytes"] = write_bundle(trial_dir, arm["harness"], row, grade_result, workspace, known_secrets)
+    except Exception as error:  # Whatever fails here is recorded on the row and must not change the trial's verdict.
+        row["evidence_error"] = f"{type(error).__name__}: {error}"
+
+
+def _grade_workspace(spec, workspace, trial_dir, row, ungraded):
+    """The workspace's grade, whatever its teardown did; `ungraded` when there is no workspace or grading crashed."""
+    assert ungraded["error"] and ungraded["passed"] == 0, "the fallback grade is a failed one"
+    if not workspace.is_dir():
+        return ungraded
+    try:
+        return grade(workspace, spec["hidden"], spec["checks"], trial_dir / "grade")
+    except Exception as error:
+        row["bench_error"] = row.get("bench_error") or f"grading: {type(error).__name__}: {error}"
+        row["bench_traceback"] = row.get("bench_traceback") or traceback.format_exc()
+        return ungraded
 
 
 def _condition_name(arm):
