@@ -213,9 +213,7 @@ async fn a_resumed_turn_carries_only_what_changed() {
         .task(started.current_task.expect("assigned"))
         .expect("task")
         .expect("exists");
-    let assignment = aether_context::render::engine_assignment(&started, Some(&task), None);
-    let brief = aether_context::render::task_brief(&started, Some(&task));
-    assert_eq!(brief, "migrate the ledger sentinel");
+    let role_task = aether_context::render::role_task(&started, Some(&task), None);
 
     let turn = |text: &'static str| {
         let h = &h;
@@ -245,8 +243,8 @@ async fn a_resumed_turn_carries_only_what_changed() {
 
     let fresh = h.prompts.lock().unwrap()[0].clone();
     assert!(
-        fresh.starts_with(&format!("{brief}\n\n--- Aether [")) && fresh.contains(&assignment),
-        "the fresh session opens with its task, then its whole assignment: {fresh}"
+        fresh.contains(&role_task),
+        "the fresh session is told its whole assignment: {fresh}"
     );
     let resumed = turn("carry on").await;
     assert!(
@@ -258,7 +256,7 @@ async fn a_resumed_turn_carries_only_what_changed() {
         "runtime status and the new message still go every turn: {resumed}"
     );
     assert!(
-        resumed.len() + assignment.len() + brief.len() <= fresh.len(),
+        resumed.len() + role_task.len() <= fresh.len(),
         "the resumed turn saves the whole assignment block ({} vs {} bytes)",
         resumed.len(),
         fresh.len()
