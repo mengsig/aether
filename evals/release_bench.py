@@ -47,12 +47,22 @@ from release_bench_trial import TRIAL_TIMEOUT_SECONDS, run_release_trial
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRATCH = REPO_ROOT / "target" / "release-bench"
-DEFAULT_SET = REPO_ROOT / "bench" / "release-set" / "v2"
+SET_ROOT = REPO_ROOT / "bench" / "release-set"
+DEFAULT_SET = SET_ROOT / "v2"
 MODELS = ("haiku", "luna")
 
 
 def log(message):
     print(f"{time.strftime('%H:%M:%S')} {message}", flush=True)
+
+
+def _set_path(value):
+    """Resolve a bundled set name or preserve an explicit directory path."""
+    path = Path(value)
+    if value != path.name or path.exists():
+        return path
+    bundled = SET_ROOT / path
+    return bundled if (bundled / "manifest.json").is_file() else path
 
 
 def _pool_options(parser, budget):
@@ -76,7 +86,8 @@ def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run", help="benchmark old and candidate binaries on the frozen set")
-    run.add_argument("--set", type=Path, default=DEFAULT_SET)
+    run.add_argument("--set", type=_set_path, default=DEFAULT_SET,
+                     help="bundled set name or frozen set directory (default: v2)")
     run.add_argument("--old", type=Path, required=True, help="aether binary of the last release")
     run.add_argument("--new", type=Path, required=True, help="aether binary of the release candidate")
     run.add_argument("--arms", default="all", help='"all", a model tier, or keys such as haiku/native,luna/new')

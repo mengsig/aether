@@ -8,6 +8,11 @@ release is also the text of its GitHub release.
 
 ### Added
 
+- **Held-out release-bench tasks.** Select `SET=held-out` to compare Aether's
+  release candidate with the native CLIs on an independent 20-task coding set.
+  The pilot left the set in diagnostic mode (`ALLOW_OFF_TARGET=1`).
+  The default stays v2.
+
 - **One release bench for Aether and Archon.** `make bench-release` takes
   `ARCHON_OLD` and `ARCHON_NEW` and runs the native CLIs, Aether old and new,
   and Archon old and new on the same tasks in one parallel run, sized to the

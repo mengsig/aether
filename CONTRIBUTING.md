@@ -73,6 +73,8 @@ Things worth knowing:
 - **No account needed.** The test suite uses a mock provider. It never calls
   a model and needs no API key. The benchmarks in `evals/` do spend tokens
   and are not part of CI.
+- **Held-out release bench.** Agents changing runtime code must not read the
+  tasks under `bench/release-set/held-out/` or their task-level results.
 
 [docs/development.md](docs/development.md) has the build, test and CI entry
 points in one place. [ARCHITECTURE.md](ARCHITECTURE.md) explains which crate
