@@ -144,6 +144,8 @@ def write_set(directory, specs, manifest):
     directory = Path(directory)
     if directory.exists() and any(directory.iterdir()):
         raise FileExistsError(f"a frozen set is never overwritten: {directory}")
+    if not specs:
+        raise ValueError("a frozen set must have at least one task")
     ids = [spec["id"] for spec in specs]
     if len(set(ids)) != len(ids):
         raise ValueError("a frozen set holds each task once")
@@ -173,6 +175,8 @@ def load_set(directory):
         raise ValueError(f"{directory}: unsupported set format {manifest.get('format')!r}")
     specs = [validate_spec(json.loads(line)) for line in
              _jsonl_lines((directory / "tasks.jsonl").read_text(encoding="utf-8")) if line.strip()]
+    if not specs:
+        raise ValueError(f"{directory}: frozen set contains no tasks")
     hashes = {spec["id"]: task_hash(spec) for spec in specs}
     if hashes != manifest["task_hashes"]:
         changed = sorted(set(hashes.items()) ^ set(manifest["task_hashes"].items()))

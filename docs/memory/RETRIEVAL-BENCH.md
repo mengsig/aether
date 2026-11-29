@@ -3,10 +3,13 @@
 What G2 (retrieval scoring, relevance cutoff, stale demotion, holdout;
 mengsig/aether#408) is measured against, how to repeat the measurement, and
 the rules that decide whether it passed. The dataset, metrics and recorded
-baseline are [BASELINE.md](BASELINE.md)'s; nothing in `bench/memory-set/v1`
+baseline are [BASELINE.md](BASELINE.md)'s; nothing in the external memory set `v1`
 changes.
 
 ## Commands
+
+Both scripts read the dataset from the external suite named by
+`AETHER_BENCH_SUITE_DIR` (the suite's root directory; no default).
 
 Every timing run holds the host CI slot, so other builds cannot skew it.
 `T` is the item's build cache; `$CARGO_TARGET_DIR` is `$T/cargo-target`.

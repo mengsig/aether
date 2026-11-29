@@ -22,7 +22,7 @@ pub(crate) const COUNTED_USAGE: &str = "aether_counted_usage";
 /// The `usage_totals` scope of the whole fleet; every other scope is a run id.
 pub(crate) const FLEET: &str = "";
 
-/// Registers [`COUNTED_USAGE`] on `conn`. Every connection that writes agents
+/// Registers `COUNTED_USAGE` on `conn`. Every connection that writes agents
 /// needs it, a raw one opened outside the store included: without it a write
 /// fails on the trigger, never silently.
 pub fn register(conn: &Connection) -> rusqlite::Result<()> {

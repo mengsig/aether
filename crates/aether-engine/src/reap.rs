@@ -3,7 +3,7 @@
 //!
 //! The processes are found by the agent's tag in their environment, set on
 //! its engines and host shell commands, and, on Linux with systemd, in the
-//! agent's engine scopes ([`crate::scope`]). A process whose environment
+//! agent's engine scopes (`crate::scope`). A process whose environment
 //! sets `AETHER_KEEP_PROCESS=1` is never signalled. A daemon shutdown reaps the
 //! agents [`agents_with_processes`] names that its own store ran, in one sweep.
 //! Elsewhere than Linux nothing can be found again after a turn, so only the

@@ -1,5 +1,5 @@
 //! Which events are worth a notification and what it says: a pure reading of one event and the
-//! fleet's facts. Content reaches a payload only through [`preview`].
+//! fleet's facts. Content reaches a payload only through `preview`.
 
 use aether_core::event::{Actor, Event, EventKind, OperatorOrigin};
 use aether_core::id::{AgentId, ApprovalId};

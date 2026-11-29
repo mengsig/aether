@@ -8,7 +8,7 @@
 //! key is answered with the first submission's identity and creates nothing.
 //!
 //! Two things make that hold. The key is checked and recorded inside one
-//! [`Runtime::hold`], so two retries in flight at once cannot both find
+//! `Runtime::hold`, so two retries in flight at once cannot both find
 //! nothing; and `submissions.key` is a primary key written with a plain
 //! INSERT, so a duplicate that somehow reached the store fails its whole
 //! commit rather than landing beside the first.

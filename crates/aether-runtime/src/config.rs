@@ -128,8 +128,8 @@ pub struct RuntimeConfig {
     /// interrupted and resumed. Zero turns the watchdog off.
     pub engine_stall_timeout: Duration,
     /// How long a native tool call may stay outstanding with no sign of life
-    /// before its turn is interrupted: [`LONGEST_FOREGROUND_COMMAND`] plus
-    /// [`TOOL_CALL_GRACE`]. Held waits (`wait_for`, questions) are exempt.
+    /// before its turn is interrupted: `LONGEST_FOREGROUND_COMMAND` plus
+    /// `TOOL_CALL_GRACE`. Held waits (`wait_for`, questions) are exempt.
     pub tool_call_bound: Duration,
     /// A worker whose native turn ended in prose while its background jobs
     /// still ran is woken this long after, its task kept open.

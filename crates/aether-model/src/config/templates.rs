@@ -324,7 +324,7 @@ const PROVIDERS_HEADER: &str = r#"# Provider overrides and additions. Built-in p
 #
 "#;
 
-/// Valid on its own; written commented out under [`PROVIDERS_HEADER`].
+/// Valid on its own; written commented out under `PROVIDERS_HEADER`.
 pub const PROVIDERS_EXAMPLE: &str = r#"[providers.local-llm]
 name = "Local llama-server"
 protocol = "openai-chat-completions"
@@ -340,7 +340,7 @@ capabilities = { context_window = 65536, max_output_tokens = 8192, cost = { inpu
 "#;
 
 /// The only way a Claude Code model gets a 1M window: nothing ships it built in.
-/// Valid on its own; written commented out under [`PROVIDERS_CLAUDE_1M_HEADER`].
+/// Valid on its own; written commented out under `PROVIDERS_CLAUDE_1M_HEADER`.
 pub const PROVIDERS_CLAUDE_1M_EXAMPLE: &str = r#"[[providers.claude-code.add_models]]
 id = "claude-opus-5-5[1m]"
 name = "Claude Opus 5.5 (1M context)"

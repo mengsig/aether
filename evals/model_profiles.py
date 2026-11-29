@@ -25,7 +25,7 @@ An engine model (`claude-code/...`, `codex/...`) goes through
 `ModelProfile::text(true)`, which drops the profile's tool half by design.
 The tool half only ever goes out on the API path, so measuring it needs an
 API provider: the `mock-*` providers below are that path, one per family,
-answering from `scripts/mock_openai.py` under the `openai-responses`
+answering from the external suite mock under the `openai-responses`
 adapter. A mock run is structural - it proves which profile text reaches the
 wire and that the whole API path carries it, not that a real model does
 better with it.
@@ -44,10 +44,9 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+from bench_suite import SuiteError, suite_path
 from aether_client import AetherClient, isolated_env, start_daemon, stop_daemon  # noqa: E402
 
-FIXTURE = os.path.join(HERE, "fixtures", "pyproj")
-MOCK_SERVER = os.path.join(HERE, "..", "scripts", "mock_openai.py")
 RUN_TIMEOUT_SECONDS = 1800.0
 
 
@@ -56,7 +55,7 @@ RUN_TIMEOUT_SECONDS = 1800.0
 
 def fresh_workspace(root):
     ws = os.path.join(root, "workspace")
-    shutil.copytree(FIXTURE, ws)
+    shutil.copytree(suite_path("evals", "fixtures", "pyproj"), ws)
     return ws
 
 
@@ -146,8 +145,9 @@ def wait_for_port(host, port, timeout):
 
 
 def start_mock_server(root, port):
+    mock_server = suite_path("scripts", "mock_openai.py")
     log = open(os.path.join(root, "mock.log"), "w")
-    proc = subprocess.Popen([sys.executable, MOCK_SERVER, str(port)], stdout=log, stderr=subprocess.STDOUT)
+    proc = subprocess.Popen([sys.executable, str(mock_server), str(port)], stdout=log, stderr=subprocess.STDOUT)
     try:
         wait_for_port("127.0.0.1", port, timeout=10)
     except Exception:
@@ -374,13 +374,18 @@ def main():
         if provider.startswith("mock") and provider not in MOCK_FAMILIES:
             raise SystemExit(f"unknown mock provider {provider!r}: one of {sorted(MOCK_FAMILIES)}")
 
-    with open(os.path.join(HERE, "tasks.json")) as f:
+    try:
+        task_path = suite_path("evals", "tasks.json")
+        suite_path("evals", "fixtures", "pyproj")
+    except SuiteError as error:
+        ap.error(str(error))
+    with task_path.open() as f:
         tasks = json.load(f)
     if a.tasks:
         wanted = set(a.tasks.split(","))
         tasks = [t for t in tasks if t["id"] in wanted]
     if not tasks:
-        raise SystemExit("no matching tasks")
+        ap.error("no tasks selected from the external suite")
 
     binary = os.path.realpath(a.binary)
     mock_port = a.mock_port or free_port()

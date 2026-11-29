@@ -41,7 +41,7 @@ pub(crate) enum MountCmd {
     Add {
         /// One lowercase path segment, e.g. /archon.
         prefix: String,
-        /// http://127.0.0.1:<port> or http://[::1]:<port>.
+        /// `http://127.0.0.1:<port>` or `http://[::1]:<port>`.
         #[arg(long, value_name = "URL")]
         target: String,
         /// What the target is.
@@ -96,7 +96,7 @@ pub(crate) enum RemoteCmd {
     /// Open the remote listener. Takes effect at once; no restart.
     Enable {
         /// An origin browsers reach this daemon by, e.g.
-        /// https://box.tail1234.ts.net. Repeat for several; replaces the list.
+        /// `https://box.tail1234.ts.net`. Repeat for several; replaces the list.
         #[arg(long = "origin", value_name = "URL")]
         origins: Vec<String>,
         /// Leave pairing closed: paired devices connect, no new one enrols.

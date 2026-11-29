@@ -26,36 +26,32 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+from bench_suite import SuiteError, suite_path
 from aether_client import AetherClient, isolated_env, start_daemon, stop_daemon  # noqa: E402
 
 RESULTS = os.path.join(HERE, "results")
 
-SERVICES = ["billing", "ingest", "search", "notify", "gateway", "ledger", "scheduler", "reports", "auth", "media"]
-FIELDS = [
-    ("deployment region", ["eu-west-3", "us-east-2", "ap-south-1", "ca-central-1", "sa-east-1", "eu-north-1"]),
-    ("on-call owner", ["Priya", "Tomasz", "Ines", "Kwame", "Mei", "Olaf", "Rania", "Diego"]),
-    ("database engine", ["Postgres 16", "MySQL 8", "CockroachDB", "SQLite", "DynamoDB", "Cassandra"]),
-    ("release cadence", ["weekly", "fortnightly", "monthly", "daily", "quarterly"]),
-    ("SLO target", ["99.5%", "99.9%", "99.95%", "99.99%"]),
-    ("internal port", ["8081", "9090", "7000", "8443", "5050", "6060", "7171"]),
-    ("feature flag prefix", ["ff_", "flag-", "exp.", "toggle_", "gate:"]),
-    ("ticket queue", ["OPS-1", "OPS-7", "PLAT-3", "SRE-9", "CORE-2"]),
-]
 
-
-def build_brief(n_facts, seed):
+def build_brief(n_facts, seed, services, fields):
+    capacity = len(set(services)) * len({field for field, _ in fields})
+    if not 1 <= n_facts <= capacity:
+        raise ValueError("the requested fact count must fit the available distinct facts")
+    if any(not values for _, values in fields):
+        raise ValueError("each field must have at least one possible value")
     rng = random.Random(seed)
     facts = []
     used = set()
     while len(facts) < n_facts:
-        service = rng.choice(SERVICES)
-        field, values = rng.choice(FIELDS)
+        service = rng.choice(services)
+        field, values = rng.choice(fields)
         if (service, field) in used:
             continue
         used.add((service, field))
         facts.append((service, field, rng.choice(values)))
     sentences = [f"The {field} for the {service} service is {value}." for service, field, value in facts]
     rng.shuffle(sentences)
+    assert len(facts) == len(sentences) == n_facts
+    assert len(used) == len(facts)
     return facts, sentences
 
 
@@ -69,12 +65,7 @@ def score(answer, expected):
     return expected.lower() in a
 
 
-QUESTION = "What is the {field} for the {service} service? Answer with just the value."
-INTRO = ("I am going to share a project operations brief in several parts. Read each part carefully and reply with "
-         "just 'noted' after each part; I will ask questions later.")
-
-
-def run_aether(binary, model, brief_parts, questions):
+def run_aether(binary, model, brief_parts, questions, intro):
     root = tempfile.mkdtemp(prefix="aether-recall-")
     env = isolated_env(root)
     ws = os.path.join(root, "workspace")
@@ -86,7 +77,7 @@ def run_aether(binary, model, brief_parts, questions):
         agent = c.create_agent(role="analyst", model=model, long_lived=True)
         aid = agent["id"]
         c.subscribe(aid)
-        c.send(aid, INTRO)
+        c.send(aid, intro)
         c.wait_for_reply(aid)
         for i, part in enumerate(brief_parts, 1):
             c.send(aid, f"Part {i} of {len(brief_parts)}:\n" + "\n".join(part))
@@ -111,7 +102,7 @@ def run_aether(binary, model, brief_parts, questions):
         stop_daemon(binary, env)
 
 
-def run_native(model_name, brief_parts, questions, condition):
+def run_native(model_name, brief_parts, questions, condition, intro):
     import anthropic
 
     client = anthropic.Anthropic()
@@ -124,7 +115,7 @@ def run_native(model_name, brief_parts, questions, condition):
         messages.append({"role": "assistant", "content": resp.content})
         return resp, "".join(b.text for b in resp.content if b.type == "text")
 
-    resp, _ = ask(INTRO)
+    resp, _ = ask(intro)
     usage["tokens_feed"] += resp.usage.input_tokens + resp.usage.output_tokens
     for i, part in enumerate(brief_parts, 1):
         resp, _ = ask(f"Part {i} of {len(brief_parts)}:\n" + "\n".join(part))
@@ -154,11 +145,22 @@ def main():
     ap.add_argument("--binary", default=os.path.join(HERE, "..", "target", "release", "aether"))
     ap.add_argument("--conditions", default="aether,full,summary")
     a = ap.parse_args()
-    facts, sentences = build_brief(a.facts, a.seed)
+    try:
+        data_path = suite_path("evals", "compaction_recall_data.json")
+    except SuiteError as error:
+        ap.error(str(error))
+    data = json.loads(data_path.read_text(encoding="utf-8"))
+    services, fields = data["services"], data["fields"]
+    if min(a.parts, a.questions) < 1:
+        ap.error("--parts and --questions must be at least 1")
+    try:
+        facts, sentences = build_brief(a.facts, a.seed, services, fields)
+    except ValueError as error:
+        ap.error(str(error))
     parts = chunk(sentences, a.parts)
     rng = random.Random(a.seed + 1)
     picked = rng.sample(facts, min(a.questions, len(facts)))
-    questions = [(QUESTION.format(field=field, service=service), value) for service, field, value in picked]
+    questions = [(data["question"].format(field=field, service=service), value) for service, field, value in picked]
     model_name = a.model.split("/", 1)[1] if "/" in a.model else a.model
     os.makedirs(RESULTS, exist_ok=True)
     summary_rows = []
@@ -166,9 +168,9 @@ def main():
         print(f"→ {condition}", flush=True)
         started = time.time()
         if condition == "aether":
-            results, usage = run_aether(os.path.realpath(a.binary), a.model, parts, questions)
+            results, usage = run_aether(os.path.realpath(a.binary), a.model, parts, questions, data["intro"])
         else:
-            results, usage = run_native(model_name, parts, questions, condition)
+            results, usage = run_native(model_name, parts, questions, condition, data["intro"])
         recall = sum(r["ok"] for r in results) / len(results)
         row = dict(condition=condition, model=a.model, facts=a.facts, questions=len(results), recall=round(recall, 3),
                    seconds=round(time.time() - started, 1), **usage)

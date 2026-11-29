@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 
 from aether_client import init_git_workspace
+from bench_suite import SUITE_ENV, SuiteError, suite_path
 import harness_bench_cases as cases_module
 import harness_bench_usage as usage_module
 from harness_bench_metadata import native_configured_defaults
@@ -139,35 +140,68 @@ def native_cli_provenance(name):
 
 
 
+def runner_code_hashes():
+    """sha256 of the runner's own code and tests, keyed by repo-relative path; needs no benchmark suite."""
+    here = Path(HERE)
+    paths = {here / "aether_client.py", here / "bench_suite.py", Path(usage_module.__file__)}
+    paths.update(here.glob("harness_bench*.py"))
+    paths.update(here.glob("test_harness_bench*.py"))
+    paths.update((Path(REPO_ROOT) / "clients/python/aether").glob("*.py"))
+    hashes = {str(p.relative_to(REPO_ROOT)): sha256_file(p) for p in sorted(paths) if p.is_file()}
+    assert "evals/harness_bench.py" in hashes, "the runner's own entry point is part of its code hashes"
+    assert "evals/bench_suite.py" in hashes, "the suite loader is part of the runner's code hashes"
+    return hashes
+
+
+def suite_input_hashes():
+    """sha256 of the external catalog and frozen fixtures under their stable logical labels.
+
+    Raises SuiteError for a missing suite, catalog or fixture root, or a fixture root with no frozen files.
+    """
+    catalog = suite_path("evals", cases_module.CATALOG_NAME)
+    fixtures = suite_path("evals", "fixtures", "harness_bench")
+    hashes = {f"evals/{cases_module.CATALOG_NAME}": sha256_file(catalog)}
+    frozen = [p for p in sorted(fixtures.rglob("*")) if p.is_file()
+              and {"starter", "hidden_tests"}.intersection(p.relative_to(fixtures).parts)
+              and "__pycache__" not in p.parts and p.suffix != ".pyc"]
+    if not frozen:
+        raise SuiteError(f"{fixtures} holds no starter or hidden_tests files to freeze")
+    for path in frozen:
+        hashes[f"evals/fixtures/harness_bench/{path.relative_to(fixtures).as_posix()}"] = sha256_file(path)
+    return hashes
+
+
 def benchmark_hashes():
-    paths = [Path(HERE) / "harness_bench.py", Path(cases_module.__file__), Path(usage_module.__file__),
-             Path(HERE) / "aether_client.py", Path(HERE) / "test_harness_bench.py",
-             Path(HERE) / "harness_bench_pricing.py", Path(HERE) / "harness_bench_reprice.py",
-             Path(HERE) / "harness_bench_metadata.py", Path(HERE) / "harness_bench_receipts.py",
-             Path(HERE) / "test_harness_bench_receipts.py", Path(HERE) / "test_harness_bench_metadata.py",
-             Path(HERE) / "harness_bench_treatments.py", Path(HERE) / "test_harness_bench_treatments.py"]
-    paths.extend(Path(HERE).glob("harness_bench*.py"))
-    paths.extend(Path(HERE).glob("test_harness_bench*.py"))
-    paths.extend((Path(REPO_ROOT) / "clients/python/aether").glob("*.py"))
-    fixtures = Path(HERE) / "fixtures/harness_bench"
-    paths.extend(p for p in fixtures.rglob("*") if p.is_file()
-                 and {"starter", "hidden_tests"}.intersection(p.relative_to(fixtures).parts)
-                 and "__pycache__" not in p.parts and p.suffix != ".pyc")
-    return {str(p.relative_to(REPO_ROOT)): sha256_file(p) for p in sorted(set(paths)) if p.is_file()}
+    """Runner code plus the external catalog and fixtures: everything a counted trial depends on."""
+    code, inputs = runner_code_hashes(), suite_input_hashes()
+    assert not code.keys() & inputs.keys(), "runner code and suite inputs use distinct labels"
+    assert f"evals/{cases_module.CATALOG_NAME}" in inputs, "suite hashes include the case catalog"
+    return {**code, **inputs}
 
 
 def fixture_digest(case_id):
     """One sha256 over a case's frozen files (starter and hidden checks) as benchmark_hashes() sees them."""
     prefix = f"evals/fixtures/harness_bench/{case_id}/"
-    entries = sorted((path, digest) for path, digest in benchmark_hashes().items() if path.startswith(prefix))
+    entries = sorted((path, digest) for path, digest in suite_input_hashes().items() if path.startswith(prefix))
     assert any("/hidden_tests/" in path for path, _ in entries), f"{case_id}: no hidden checks to freeze"
     assert any("/starter/" in path for path, _ in entries), f"{case_id}: no starter to freeze"
     listing = "".join(f"{digest}  {path}\n" for path, digest in entries)
     return hashlib.sha256(listing.encode()).hexdigest()
 
 
+def require_frozen_cases(case_ids, hashes):
+    for case_id in case_ids:
+        for directory in ("starter", "hidden_tests"):
+            prefix = f"evals/fixtures/harness_bench/{case_id}/{directory}/"
+            if not any(path.startswith(prefix) for path in hashes):
+                raise SuiteError(f"Benchmark input is missing: {prefix}. Check {SUITE_ENV} and the suite layout.")
+
+
 def verify_benchmark_hashes(expected):
-    actual = benchmark_hashes()
+    try:
+        actual = benchmark_hashes()
+    except (SuiteError, OSError) as error:
+        return [f"benchmark input verification failed: {error}"]
     return sorted(path for path in expected.keys() | actual.keys()
                   if expected.get(path) != actual.get(path))
 

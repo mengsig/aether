@@ -1,6 +1,7 @@
 """Offline durable benchmark-evidence and privacy regression tests."""
 from contextlib import closing
 import json
+import hashlib
 import os
 import shutil
 import sqlite3
@@ -16,7 +17,8 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 import harness_bench as hb
 import harness_bench_assets as assets
-from harness_bench_test_support import TEST_SCRATCH, node
+from bench_suite import SuiteError
+from harness_bench_test_support import TEST_SCRATCH, node, use_neutral_suite
 
 
 class DurableEvidenceRegressionTests(unittest.TestCase):
@@ -72,6 +74,7 @@ class DurableEvidenceRegressionTests(unittest.TestCase):
         self.assertEqual(json.loads(raw)[0]['effort'], 'medium')
 
     def test_hashes_include_code_starters_and_hidden_tests(self):
+        use_neutral_suite(self)
         hashes = hb.benchmark_hashes()
         self.assertIn('evals/harness_bench.py', hashes)
         for module in ('assets', 'config', 'outcomes', 'process', 'wait', 'test_support'):
@@ -80,12 +83,95 @@ class DurableEvidenceRegressionTests(unittest.TestCase):
             self.assertIn(f'evals/test_harness_bench_{suite}.py', hashes)
         self.assertTrue(any('/starter/' in p for p in hashes))
         self.assertTrue(any('/hidden_tests/' in p for p in hashes))
+        self.assertIn('evals/harness_bench_catalog.json', hashes)
         self.assertFalse(any('/reference/' in p for p in hashes))
         self.assertFalse(hb.verify_benchmark_hashes(hashes))
         modified = dict(hashes, **{'evals/harness_bench.py': 'changed'})
         self.assertEqual(hb.verify_benchmark_hashes(modified), ['evals/harness_bench.py'])
 
+    def test_runner_code_hashes_need_no_suite_and_hold_no_suite_inputs(self):
+        with patch.dict(os.environ):
+            os.environ.pop('AETHER_BENCH_SUITE_DIR', None)
+            code = hb.runner_code_hashes()
+        self.assertIn('evals/harness_bench.py', code)
+        self.assertIn('evals/harness_bench_assets.py', code)
+        self.assertFalse(any('/fixtures/' in path or path.endswith('catalog.json') for path in code))
+        use_neutral_suite(self)
+        self.assertEqual(hb.benchmark_hashes().items() >= code.items(), True)
+
+    def test_suite_hashes_use_the_stable_logical_fixture_labels(self):
+        root = use_neutral_suite(self)
+        labels = set(assets.suite_input_hashes())
+        self.assertIn('evals/fixtures/harness_bench/widget/starter/CONTRACT.md', labels)
+        self.assertIn('evals/fixtures/harness_bench/widget/hidden_tests/test_hidden.py', labels)
+        self.assertEqual(assets.fixture_digest('widget'), assets.fixture_digest('widget'))
+        self.assertNotEqual(assets.fixture_digest('widget'), assets.fixture_digest('gadget'))
+        self.assertFalse(any(str(root) in label for label in labels))
+
+    def test_fixture_digest_pins_the_listing_format(self):
+        use_neutral_suite(self)
+        entries = sorted((path, digest) for path, digest in assets.suite_input_hashes().items()
+                         if path.startswith('evals/fixtures/harness_bench/widget/'))
+        listing = ''.join(f'{digest}  {path}\n' for path, digest in entries)
+        self.assertEqual(assets.fixture_digest('widget'), hashlib.sha256(listing.encode()).hexdigest())
+
+    def test_a_mutated_or_deleted_suite_input_is_detected(self):
+        root = use_neutral_suite(self)
+        recorded = hb.benchmark_hashes()
+        hidden = root / 'evals/fixtures/harness_bench/widget/hidden_tests/test_hidden.py'
+        hidden.write_text(hidden.read_text() + '# changed\n')
+        label = 'evals/fixtures/harness_bench/widget/hidden_tests/test_hidden.py'
+        self.assertEqual(hb.verify_benchmark_hashes(recorded), [label])
+        hidden.unlink()
+        self.assertEqual(hb.verify_benchmark_hashes(recorded), [label])
+        (root / 'evals/harness_bench_catalog.json').write_text('{}')
+        self.assertEqual(hb.verify_benchmark_hashes(recorded),
+                         [label, 'evals/harness_bench_catalog.json'])
+
+    def test_a_missing_fixture_blocks_paid_execution_before_binary_setup(self):
+        root = use_neutral_suite(self)
+        shutil.rmtree(root / 'evals/fixtures/harness_bench/widget/hidden_tests')
+        with patch.object(hb, 'pin_binary') as pin:
+            with self.assertRaisesRegex(SystemExit, 'nothing was run.*AETHER_BENCH_SUITE_DIR'):
+                hb.main(['--cases', 'widget', '--conditions', 'native-haiku-low'])
+        pin.assert_not_called()
+
+    def test_a_suite_removed_during_a_trial_is_recorded_as_an_integrity_failure(self):
+        root = use_neutral_suite(self)
+
+        def remove_suite(*args):
+            shutil.rmtree(root)
+
+        with patch.object(hb, 'run_native_trial', side_effect=remove_suite):
+            result = hb.run_trial('/fake', 'native-codex', {'id': 'widget', 'objective': 'x'}, 1,
+                                  1, '/bin/true', str(self.tmp))
+        self.assertEqual(result['status'], 'failed')
+        self.assertTrue(result['integrity_violations'])
+        self.assertIn('AETHER_BENCH_SUITE_DIR', result['integrity_violations'][0])
+        record = Path(result['trial_dir'], 'result.json')
+        self.assertEqual(json.loads(record.read_text())['status'], 'failed')
+
+    def test_a_missing_suite_root_or_catalog_is_refused(self):
+        root = use_neutral_suite(self)
+        (root / 'evals/harness_bench_catalog.json').unlink()
+        with self.assertRaisesRegex(SuiteError, 'harness_bench_catalog.json'):
+            hb.benchmark_hashes()
+        with patch.dict(os.environ, {'AETHER_BENCH_SUITE_DIR': str(root / 'absent')}):
+            with self.assertRaisesRegex(SuiteError, 'AETHER_BENCH_SUITE_DIR'):
+                hb.benchmark_hashes()
+            with self.assertRaises(SystemExit) as refused:
+                hb.main(['--conditions', 'native-haiku-low'])
+        self.assertIn('nothing was run', str(refused.exception))
+
+    def test_a_suite_without_frozen_fixtures_is_refused(self):
+        root = use_neutral_suite(self)
+        shutil.rmtree(root / 'evals/fixtures/harness_bench')
+        (root / 'evals/fixtures/harness_bench').mkdir()
+        with self.assertRaisesRegex(SuiteError, 'no starter or hidden_tests'):
+            hb.benchmark_hashes()
+
     def test_changed_inputs_block_paid_execution(self):
+        use_neutral_suite(self)
         with patch.object(hb, 'run_native_trial') as native:
             result = hb.run_trial('/fake', 'native-codex', {'id': 'fake', 'objective': 'x'}, 1,
                                   1, '/bin/true', str(self.tmp), expected_hashes={})

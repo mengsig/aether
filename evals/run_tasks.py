@@ -3,7 +3,7 @@
 compare success, turns, tool calls, tokens, cost and wall time.
 
 Usage:
-  evals/.venv/bin/python evals/run_tasks.py --model anthropic/claude-opus-5-5 [--runs 2] [--tasks fix_bug,readme]
+  evals/.venv/bin/python evals/run_tasks.py --model anthropic/claude-opus-5-5 [--runs 2] [--tasks ID,ID]
                                             [--binary target/release/aether] [--effort high]
 
 Requires ANTHROPIC_API_KEY (or another configured provider for Aether; the
@@ -24,16 +24,16 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+from bench_suite import SuiteError, suite_path
 from aether_client import isolated_env, start_daemon, stop_daemon  # noqa: E402
 
-FIXTURE = os.path.join(HERE, "fixtures", "pyproj")
 RESULTS = os.path.join(HERE, "results")
 USAGE_RE = re.compile(r"usage: (\d+) in · (\d+) out · (\d+) cached · (\d+) turns · \$([0-9.]+)")
 
 
 def fresh_workspace(root):
     ws = os.path.join(root, "workspace")
-    shutil.copytree(FIXTURE, ws)
+    shutil.copytree(suite_path("evals", "fixtures", "pyproj"), ws)
     return ws
 
 
@@ -118,11 +118,18 @@ def main():
     ap.add_argument("--binary", default=os.path.join(HERE, "..", "target", "release", "aether"))
     ap.add_argument("--only", choices=["aether", "reference"], default=None)
     a = ap.parse_args()
-    with open(os.path.join(HERE, "tasks.json")) as f:
+    try:
+        task_path = suite_path("evals", "tasks.json")
+        suite_path("evals", "fixtures", "pyproj")
+    except SuiteError as error:
+        ap.error(str(error))
+    with task_path.open() as f:
         tasks = json.load(f)
     if a.tasks:
         wanted = set(a.tasks.split(","))
         tasks = [t for t in tasks if t["id"] in wanted]
+    if not tasks:
+        ap.error("no tasks selected from the external suite")
     os.makedirs(RESULTS, exist_ok=True)
     out_path = os.path.join(RESULTS, "tasks.jsonl")
     rows = []

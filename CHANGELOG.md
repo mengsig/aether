@@ -8,6 +8,9 @@ release is also the text of its GitHub release.
 
 ### Added
 
+- **External benchmark suites.** Set `AETHER_BENCH_SUITE_DIR` to run the
+  benchmarks. CI uses small synthetic runner fixtures.
+
 - **Held-out release-bench tasks.** Select `SET=held-out` to compare Aether's
   release candidate with the native CLIs on an independent 20-task coding set.
   The pilot left the set in diagnostic mode (`ALLOW_OFF_TARGET=1`).
@@ -17,7 +20,7 @@ release is also the text of its GitHub release.
   passed 92 of 220 paired trials against native `codex exec`'s 86 (+2.7
   points, one-sided 95% lower bound -4.1, no timeouts), so it meets the native
   rule; it takes about 1.5x the time and 1.7x the cost
-  ([bench/results-codex-parity](bench/results-codex-parity/README.md)).
+  (task-level results stay in the external benchmark suite).
 
 - **The release bench holds Aether to the native CLIs.** A model passes only
   when the one-sided 95 % lower bound of Aether's paired pass rate minus the

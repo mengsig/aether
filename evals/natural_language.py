@@ -7,6 +7,7 @@ from pathlib import Path
 import tempfile
 import time
 
+from bench_suite import SuiteError, suite_path
 from aether_client import AetherClient, init_git_workspace, isolated_env, start_daemon, stop_daemon, protocol
 
 
@@ -230,10 +231,28 @@ def check(client, case, timeout):
     }
 
 
+def load_cases(parser, args):
+    try:
+        path = suite_path("evals", args.cases or "natural_language_cases.json")
+    except SuiteError as error:
+        parser.error(str(error))
+    cases = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(cases, list) or not cases:
+        parser.error(f"{path} must contain a non-empty list of cases")
+    if any(not isinstance(case, dict) for case in cases):
+        parser.error(f"{path} must contain case objects")
+    if args.case:
+        unknown = set(args.case) - {case["name"] for case in cases}
+        if unknown:
+            parser.error(f"Unknown cases: {sorted(unknown)}")
+        cases = [case for case in cases if case["name"] in args.case]
+    return cases
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", default="target/debug/aether")
-    parser.add_argument("--cases", default=str(Path(__file__).with_name("natural_language_cases.json")))
+    parser.add_argument("--cases", help="case filename or absolute path within the external suite")
     parser.add_argument("--case", action="append", help="Case name; repeat to select several")
     parser.add_argument("--timeout", type=float, default=600)
     parser.add_argument("--repeat", type=int, default=1, help="Independent trials per selected case")
@@ -245,12 +264,7 @@ def main():
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error("--repeat must be positive")
-    cases = json.loads(Path(args.cases).read_text())
-    if args.case:
-        unknown = set(args.case) - {case["name"] for case in cases}
-        if unknown:
-            parser.error(f"Unknown cases: {sorted(unknown)}")
-        cases = [case for case in cases if case["name"] in args.case]
+    cases = load_cases(parser, args)
     if args.dry_run:
         results = []
         for case in cases:

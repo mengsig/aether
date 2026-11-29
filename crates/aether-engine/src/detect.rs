@@ -5,7 +5,7 @@
 //! mode there - the program absent, a non-zero exit, output with no
 //! recognizable version, a version below what the adapter's `args()` needs,
 //! or (codex-app) a missing subcommand - collapsed to the same `None`, with
-//! no reason recorded anywhere. [`DetectError`] keeps the reason; [`probe_version`]
+//! no reason recorded anywhere. [`DetectError`] keeps the reason; `probe_version`
 //! is the one place that runs `<program> --version` and turns its outcome
 //! into one of them.
 
@@ -91,7 +91,7 @@ impl std::fmt::Display for EngineVersion {
 
 /// Why an engine CLI could not be used, in enough detail to act on. Every
 /// variant names the program; `aether doctor` and the daemon log are both
-/// expected to print the value's [`Display`] verbatim.
+/// expected to print the value's [`std::fmt::Display`] verbatim.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DetectError {
     /// The CLI started but did not finish its preflight within the deadline.

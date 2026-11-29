@@ -73,7 +73,7 @@ impl ParseState {
     }
 
     /// State for a run that writes `prompt` to the CLI first. Its echo marks
-    /// where the CLI starts answering it; see [`is_queued_work_result`].
+    /// where the CLI starts answering it; see `is_queued_work_result`.
     pub fn awaiting_prompt(prompt: &str) -> Self {
         Self {
             prompt: Some(prompt.to_owned()).filter(|p| !p.trim().is_empty()),

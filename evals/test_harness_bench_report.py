@@ -5,7 +5,7 @@ from harness_bench_report import aggregate, render_html, render_markdown, trial_
 
 class ReportTests(unittest.TestCase):
     def row(self, **changes):
-        row = {"condition": "native-codex", "case": "ledger", "run": 1,
+        row = {"condition": "native-codex", "case": "gamma", "run": 1,
                "trial_dir": "target/hb/example", "success": False, "status": "failed"}
         row.update(changes)
         return row
@@ -136,9 +136,9 @@ class ReportTests(unittest.TestCase):
 
     def test_by_case_splits_each_condition(self):
         rows = [trial_summary(self.row(case=case, grade={"passed": passed, "total": 4}))
-                for case, passed in (("ledger", 4), ("semver", 1))]
+                for case, passed in (("gamma", 4), ("zeta", 1))]
         groups = aggregate(rows, by_case=True)
-        self.assertEqual([(g["case"], g["mean_accuracy"]) for g in groups], [("ledger", 1.0), ("semver", 0.25)])
+        self.assertEqual([(g["case"], g["mean_accuracy"]) for g in groups], [("gamma", 1.0), ("zeta", 0.25)])
         self.assertNotIn("case", aggregate(rows)[0])
 
     def test_markdown_keeps_unknowns_and_escapes_cells(self):

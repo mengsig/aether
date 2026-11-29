@@ -40,7 +40,7 @@ pub struct BoardState {
     pub collapsed: HashSet<AgentId>,
     /// Finished subtrees the user unfolded with `→` (they auto-collapse otherwise).
     pub expanded: HashSet<AgentId>,
-    /// Rebuilt by [`App::rebuild_board`] when tree, approvals, questions or folds change.
+    /// Rebuilt by `App::rebuild_board` when tree, approvals, questions or folds change.
     pub model: BoardModel,
     /// Bumped only when a rebuild changed `model`; keys the renderer's label cache.
     pub revision: u64,
@@ -289,7 +289,7 @@ pub struct BoardModel {
     pub summary: BoardSummary,
     /// Agents waiting on the operator, as of the last rebuild.
     pub needs_you: BTreeSet<AgentId>,
-    /// `worker 2` for the second sibling named `worker`; see [`sibling_names`].
+    /// `worker 2` for the second sibling named `worker`; see `sibling_names`.
     pub names: HashMap<AgentId, String>,
 }
 

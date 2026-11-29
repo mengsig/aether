@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import memory_bench
@@ -20,9 +21,6 @@ import memory_bench_task as task_arm
 from memory_bench_dataset import DatasetError, build_plan, load_set, validate
 from memory_bench_metrics import compute, differences, percentile
 from memory_bench_report import compare, render
-
-SHIPPED_SET = Path(__file__).resolve().parent.parent / "bench" / "memory-set" / "v1"
-
 
 def memory(key, cls="durable", **extra):
     return dict({"key": key, "class": cls, "scope": "repository", "kind": "fact",
@@ -87,28 +85,30 @@ def tiny_report():
     }
 
 
-class ShippedSetTest(unittest.TestCase):
-    def test_the_shipped_set_validates_and_plans_every_memory_and_query(self):
-        dataset = load_set(SHIPPED_SET)
+class ExternalSetTest(unittest.TestCase):
+    def test_an_external_set_validates_and_plans_every_memory_and_query(self):
+        fixture = tiny_dataset()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = root.joinpath(*memory_bench.DEFAULT_SET)
+            (directory / "scenarios").mkdir(parents=True)
+            (directory / "manifest.json").write_text(json.dumps(fixture["manifest"]))
+            (directory / "scenarios/s.json").write_text(json.dumps(fixture["scenarios"][0]))
+            with patch.dict(os.environ, AETHER_BENCH_SUITE_DIR=tmp):
+                dataset = load_set(memory_bench.suite_path(*memory_bench.DEFAULT_SET))
+                with patch("memory_bench.cmd_run", return_value=0) as run:
+                    self.assertEqual(memory_bench.main(["run"]), 0)
+                    self.assertEqual(run.call_args.args[0].set, directory.resolve())
         plan = build_plan(dataset, reps=1, filler=0)
-        offered = sum(len(s["memories"]) for s in dataset["scenarios"])
-        self.assertEqual(len(plan["memories"]), offered)
-        self.assertEqual(len(plan["queries"]), sum(len(s["queries"]) for s in dataset["scenarios"]))
-        self.assertTrue(all(q["limit"] == dataset["manifest"]["limit"] for q in plan["queries"]))
-        classes = {m["class"] for s in dataset["scenarios"] for m in s["memories"]}
-        self.assertEqual(classes, {"durable", "near_duplicate", "one_off", "stale", "incorrect", "transient"})
+        self.assertEqual(dataset, fixture)
+        self.assertEqual(len(plan["memories"]), len(fixture["scenarios"][0]["memories"]))
+        self.assertEqual(len(plan["queries"]), len(fixture["scenarios"][0]["queries"]))
+        self.assertTrue(all(q["limit"] == fixture["manifest"]["limit"] for q in plan["queries"]))
 
-    def test_the_shipped_set_names_only_placeholder_owners(self):
-        for path in (SHIPPED_SET / "scenarios").glob("*.json"):
-            text = path.read_text()
-            self.assertNotIn("/home/", text, path)
-            for scenario_repo in [json.loads(text)["repository"]]:
-                self.assertTrue(scenario_repo.startswith("github.com/example-org/"), path)
-
-    def test_the_committed_baseline_covers_both_arms(self):
-        baseline = json.loads((SHIPPED_SET / "baseline.json").read_text())
-        self.assertEqual(set(baseline["arms"]), set(memory_bench.ARMS))
-        self.assertEqual(len(baseline["commit"]), 40)
+    def test_missing_suite_is_rejected_before_running_the_driver(self):
+        with patch.dict(os.environ, AETHER_BENCH_SUITE_DIR=""):
+            with self.assertRaisesRegex(SystemExit, "Set AETHER_BENCH_SUITE_DIR"):
+                memory_bench.main(["run"])
 
 
 class DatasetValidationTest(unittest.TestCase):

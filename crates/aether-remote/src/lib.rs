@@ -54,7 +54,7 @@ pub struct Tuning {
     /// How long a peer owed a response may take none of it.
     pub write_timeout: Duration,
     /// How long a connection nobody authenticated keeps its place once a
-    /// newcomer needs one: see [`lobby::Lobby`].
+    /// newcomer needs one: see `lobby::Lobby`.
     pub lobby_patience: Duration,
     pub ping_interval: Duration,
     /// Silence, pongs included, after which a peer is taken for gone.

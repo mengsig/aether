@@ -7,7 +7,7 @@ use anyhow::Context as _;
 #[derive(Debug, clap::Args)]
 pub struct MemoryAddArgs {
     text: String,
-    /// global, agent:<agent>, role:<role>, repo-role:<role>@<repository>, or a repository id.
+    /// `global`, `agent:<agent>`, `role:<role>`, `repo-role:<role>@<repository>`, or a repository id.
     #[arg(long, default_value = "global", conflicts_with = "root")]
     scope: OperatorScopeRef,
     /// File under the repository derived from this checkout.

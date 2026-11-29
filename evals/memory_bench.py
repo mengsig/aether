@@ -22,6 +22,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from bench_suite import SuiteError, suite_path
 import memory_bench_profile as profiling
 import memory_bench_task as task_arm
 from memory_bench_dataset import build_plan, load_set, memory_index, queries
@@ -30,7 +31,7 @@ from memory_bench_report import compare, render
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRATCH = REPO_ROOT / "target" / "memory-bench"
-DEFAULT_SET = REPO_ROOT / "bench" / "memory-set" / "v1"
+DEFAULT_SET = ("bench", "memory-set", "v1")
 DRIVER_TIMEOUT_SECONDS = 900
 ARMS = ("none", "local")
 
@@ -212,7 +213,7 @@ def parser():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="command", required=True)
     run = sub.add_parser("run", help="run the benchmark")
-    run.add_argument("--set", default=str(DEFAULT_SET), help="dataset directory")
+    run.add_argument("--set", help="absolute dataset directory within the external suite")
     run.add_argument("--repo", default=str(REPO_ROOT), help="checkout whose driver is built and measured")
     run.add_argument("--driver", help="a prebuilt driver binary instead of building one")
     run.add_argument("--index", default=",".join(ARMS), help="arms: none (the default config), local")
@@ -230,7 +231,7 @@ def parser():
     run.add_argument("--task-max-calls", type=int, default=24, help="refuse a task arm needing more calls")
     run.set_defaults(func=cmd_run)
     prof = sub.add_parser("profile", help="time each stage of retrieval")
-    prof.add_argument("--set", default=str(DEFAULT_SET), help="dataset directory")
+    prof.add_argument("--set", help="absolute dataset directory within the external suite")
     prof.add_argument("--repo", default=str(REPO_ROOT), help="checkout whose driver is built and measured")
     prof.add_argument("--driver", help="a prebuilt driver binary instead of building one")
     prof.add_argument("--index", default=",".join(ARMS), help="arms: none (the default config), local")
@@ -251,7 +252,12 @@ def parser():
 
 def main(argv=None):
     args = parser().parse_args(argv)
-    return args.func(args)
+    try:
+        if args.func in (cmd_run, cmd_profile):
+            args.set = suite_path(args.set) if args.set else suite_path(*DEFAULT_SET)
+        return args.func(args)
+    except SuiteError as error:
+        raise SystemExit(str(error)) from error
 
 
 if __name__ == "__main__":

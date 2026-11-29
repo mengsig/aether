@@ -15,7 +15,7 @@ pub struct HoistPlan<'a> {
     pub retained: Option<&'a BTreeMap<LayerKind, String>>,
     /// Varies per turn, so a message, file or tool result written before the
     /// turn cannot reproduce the harness markers around the hoisted blocks
-    /// (see [`compose`]).
+    /// (see `compose`).
     pub nonce: &'a str,
 }
 

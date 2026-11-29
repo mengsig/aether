@@ -11,7 +11,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 
 import harness_bench as hb
-from harness_bench_test_support import TEST_SCRATCH, node
+from harness_bench_test_support import TEST_SCRATCH, node, use_neutral_suite
 
 
 class SubprocessTimeoutTests(unittest.TestCase):
@@ -58,6 +58,7 @@ class LifecycleRegressionTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(dir=TEST_SCRATCH, prefix='lifecycle-'))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        use_neutral_suite(self)
 
     def test_exited_leader_does_not_leave_background_child(self):
         marker = self.tmp / 'survivor'

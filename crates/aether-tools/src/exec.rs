@@ -7,7 +7,7 @@
 //!
 //! Before a command is built it is checked against the scope: an agent that
 //! owns named paths cannot use git to throw away working-tree changes outside
-//! them (see [`crate::git_guard`]).
+//! them (see `crate::git_guard`).
 //!
 //! The container backend mounts the workspace at the same path it has on the
 //! host, so every path an agent has already seen still means what it meant.

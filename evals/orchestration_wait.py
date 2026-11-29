@@ -353,7 +353,7 @@ def main():
         "cancellation_helper_sha256": hb.sha256_file(str(Path(__file__).with_name("orchestration_cancel.py"))),
         "worker_observer_sha256": hb.sha256_file(str(Path(__file__).with_name("orchestration_worker.py"))),
         "timeout_observer_sha256": hb.sha256_file(str(Path(__file__).with_name("orchestration_timeout.py"))),
-        "benchmark_helper_hashes": hb.benchmark_hashes(),
+        "benchmark_helper_hashes": hb.runner_code_hashes(),
         "claude": hb.native_cli_provenance("claude"), "codex": hb.native_cli_provenance("codex"),
         "scenario": "cancellation" if args.cancel else "child_failure" if args.child_failure else "timeout" if args.wait_timeout else "completion",
         "limitation": "Lifecycle smoke only; timeout/restart, full OS process-tree cleanup, and hard accuracy need separate trials.",

@@ -4,13 +4,22 @@ These measurements were moved from the README. They describe the named trials,
 not a guarantee of parity for other tasks, models, or CLI versions. The
 repeatable pre-release comparison is the [release bench](release-bench.md).
 
+## Where the task content lives
+
+Task text, hidden checks, reference solutions and task-level results are not
+in this repository. They sit in an external benchmark suite that the eval
+scripts find through `AETHER_BENCH_SUITE_DIR`, the suite's root directory, with
+no default: set it to the suite checkout, for example
+`AETHER_BENCH_SUITE_DIR=/path/to/bench-suite`. A script run without it stops
+and says so. See the [suite guide](../bench/README.md) for the access rule.
+The figures below are aggregates.
+
 ## Measured against the native harnesses
 
 On 2026-10-10 and 2026-10-11 two lower-tier models were each run in their
 native CLI and through one Aether agent driving that same CLI: same model,
 same requested effort (low), same task text, a fresh workspace per trial, and
-hidden checks the solver never sees. Two Python repair cases (119 and 154
-hidden checks), 10 runs of each per cell in two sittings, 80 trials, with the
+hidden checks the solver never sees. Two Python repair cases, 10 runs of each per cell in two sittings, 80 trials, with the
 same Aether binary, command lines, prompts and CLI versions in both. Each
 sitting's runs were fixed before its first and every one is counted whole.
 Means per trial:
@@ -43,21 +52,15 @@ checks -0.7 to +0.2 points for Haiku and -16.1 to +23.0 points for Luna. Five
 Luna trials (3 in Codex, 2 through Aether) were graded 0 because the solution
 hung in the grader, and are counted as 0; graded test by test, which is not
 the counted figure, Luna passed 85.5 % through Aether against 86.6 % in Codex.
-Per case, Luna passed fewer checks through Aether on `gridcalc` (79.5 %
-against 81.4 %; lower in 6 of 10 runs, higher in 4) and more as counted on
-`matchbook` (73.6 % against 65.4 %; lower in 5 of 10, higher in 5), where all
-five hung grades fell and the test-by-test figures are 91.5 % against 91.7 %.
 The two sittings point the same way on 7 of these 12 mean differences; they
 differ on Haiku's uncached input tokens (-224 then +46), Haiku's cache read
 tokens (-976 k then +114 k), Haiku's cost (-0.0701 then +0.0169 USD), Luna's
 hidden checks passed (-0.8 then +7.1 points) and Luna's wall time (-10 then
 +103 s).
 
-The [first measurement](harness-lower-tier-results-2026-10-10.md), under
-protocol version 1 earlier on 2026-10-10, is in none of these figures. After
-it Aether stopped repeating the requested effort in words, and both sides of
-the Claude pair start with the same MCP set
-([diagnosis](harness-overhead-diagnosis-2026-10-10.md)). Haiku's output
+A first measurement under protocol version 1, earlier on 2026-10-10, is in
+none of these figures. After it Aether stopped repeating the requested effort
+in words, and both sides of the Claude pair start with the same MCP set. Haiku's output
 was 21 % lower through Aether then, in 9 of 10 pairs, and is 3.5 % lower over
 these ten runs, in 10 of 20; separate sittings, not a controlled comparison.
 
@@ -79,18 +82,14 @@ mean) and by up to 0.0621 USD, beside Luna's counted difference of +0.0127 USD
 per trial here. Under a rule written before its first trial, no Aether effect
 was claimed there on requests, tokens, cost, time or hidden checks. Its
 intervals still allowed one, on cost from 26 % below native to 172 % above and
-on hidden checks graded test by test from 19 % below to 2 % above
-([diagnosis](harness-overhead-diagnosis-2026-10-10.md#iteration-5)).
+on hidden checks graded test by test from 19 % below to 2 % above.
 
-Full tables, the statistics, every trial and the limits are in the [report of
-2026-10-11](harness-lower-tier-results-2026-10-11.md); the first five
-runs also have [their own
-report](harness-lower-tier-results-2026-10-10-protocol-2.md). To run it
-again (this spends model tokens):
+The per-trial tables are not published here. To run it again (this spends model
+tokens, and needs the external suite):
 
 ```sh
 # One run of 8 trials; the reports repeat it with seeds 1 to 10, each in its own run-<n> directory.
-python3 evals/harness_bench.py --cases matchbook,gridcalc --runs 1 --seed 1 --jobs 8 --timeout 1200 \
+python3 evals/harness_bench.py --runs 1 --seed 1 --jobs 8 --timeout 1200 \
   --conditions native-haiku-low,aether-single-haiku-low,native-luna-low,aether-single-luna-low \
   --binary target/release/aether --output-dir target/harness-393-v2/run-1
 python3 evals/harness_bench_compare.py target/harness-393-v2/run-*/harness-bench-*.json --trials
@@ -99,7 +98,7 @@ python3 evals/harness_bench_compare.py target/harness-393-v2/run-*/harness-bench
 ### Six cases at medium effort
 
 A second benchmark runs the same two models at medium effort on six other
-repair cases (28 to 102 hidden checks), three runs per case and harness, 72
+repair cases, three runs per case and harness, 72
 trials and 18 pairs per model, measured on 2026-10-11 under protocol version
 2; means per trial:
 
@@ -131,6 +130,4 @@ trials, on 2026-10-10 under protocol version 1 and an older Aether binary,
 agrees for Haiku in the direction of every measure and differs for Luna, which
 then used 23.9 % fewer tokens, cost 14.6 % less and scored 4.3 points lower
 through Aether; the two sittings are not pooled, and no difference between
-them is attributed to one change. Full tables, the statistics, every trial and
-the limits are in the [report of this sitting](harness-bench-2026-10-11.md)
-and the [report of the first](harness-bench-2026-10-10.md).
+them is attributed to one change.
