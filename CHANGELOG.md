@@ -8,6 +8,12 @@ release is also the text of its GitHub release.
 
 ### Added
 
+- **Codex parity measured.** On the hard set v3, Aether on Luna (low effort)
+  passed 92 of 220 paired trials against native `codex exec`'s 86 (+2.7
+  points, one-sided 95% lower bound -4.1, no timeouts), so it meets the native
+  rule; it takes about 1.5x the time and 1.7x the cost
+  ([bench/results-codex-parity](bench/results-codex-parity/README.md)).
+
 - **One release bench for Aether and Archon.** `make bench-release` takes
   `ARCHON_OLD` and `ARCHON_NEW` and runs the native CLIs, Aether old and new,
   and Archon old and new on the same tasks in one parallel run, sized to the
