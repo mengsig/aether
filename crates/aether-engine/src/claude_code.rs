@@ -297,9 +297,13 @@ fn ablate_args(args: &mut Vec<String>, turn: &EngineTurn, ablated: impl Fn(&str)
             continue;
         }
         let at = args.iter().position(|arg| arg == flag);
-        let at = at.expect("a networked turn passes every flag a switch drops");
-        assert!(at + 1 < args.len(), "{flag} takes a value");
-        args.drain(at..=at + 1);
+        assert!(
+            at.is_some_and(|at| at + 1 < args.len()),
+            "a networked turn passes {flag} with its value"
+        );
+        if let Some(at) = at {
+            args.drain(at..=at + 1);
+        }
     }
 }
 
