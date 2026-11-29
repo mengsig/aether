@@ -9,6 +9,7 @@ import uuid
 from pathlib import Path
 
 MEMORY_MAX_BYTES = 3 * 1024 ** 3
+SERVICE_SLACK_SECONDS = 1800
 _ACTIVE_LOCK = threading.Lock()
 _ACTIVE = {}
 _SHUTTING_DOWN = False
@@ -48,11 +49,11 @@ def run_contained(payload, trial_dir, timeout, memory_max=MEMORY_MAX_BYTES):
                "--property=Type=exec", f"--property=MemoryMax={memory_max}",
                "--property=MemorySwapMax=0", "--property=OOMPolicy=kill",
                "--property=KillMode=control-group", "--property=TimeoutStopSec=5",
-               f"--property=RuntimeMaxSec={timeout + 120}", sys.executable, str(Path(__file__).resolve()),
+               f"--property=RuntimeMaxSec={timeout + SERVICE_SLACK_SECONDS}", sys.executable, str(Path(__file__).resolve()),
                str(result_path), str(memory_max)]
     try:
         completed = subprocess.run(command, input=json.dumps(payload), text=True, capture_output=True,
-                                   timeout=timeout + 150, check=False)
+                                   timeout=timeout + SERVICE_SLACK_SECONDS + 30, check=False)
         status = subprocess.run(["systemctl", "--user", "show", f"{unit}.service", "--property=Result", "--value"],
                                 text=True, capture_output=True, timeout=10, check=False)
         if status.returncode != 0:
