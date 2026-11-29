@@ -8,6 +8,12 @@ release is also the text of its GitHub release.
 
 ### Added
 
+- **Codex parity measured.** On the hard set v3, Aether on Luna (low effort)
+  passed 92 of 220 paired trials against native `codex exec`'s 86 (+2.7
+  points, one-sided 95% lower bound -4.1, no timeouts), so it meets the native
+  rule; it takes about 1.5x the time and 1.7x the cost
+  ([bench/results-codex-parity](bench/results-codex-parity/README.md)).
+
 - **The release bench holds Aether to the native CLIs.** A model passes only
   when the one-sided 95 % lower bound of Aether's paired pass rate minus the
   plain CLI's is above -10 points on at least 200 paired trials. A release
