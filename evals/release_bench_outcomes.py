@@ -69,17 +69,22 @@ def parity_line(result):
 # "Aether >= native within noise", the operator's release rule: non-inferiority, so too little evidence fails.
 PARITY_CONFIDENCE = 0.95
 PARITY_MARGIN = 0.10
-# Paired counted trials per tier; docs/release-bench.md derives it (an equal Aether then passes ~77% of the time).
+# Minimum paired trials per tier; docs/release-bench.md derives it (an equal Aether then passes ~77% of the time).
 PARITY_MIN_TRIALS = 200
 
 
-def native_parity(records, model, seed=0):
-    """Aether against the plain CLI on one tier: {"status": PASS or FAIL, "reasons", "comparison"}.
+def native_parity(records, model, seed=0, planned_trials=None):
+    """Aether against the plain CLI on one tier.
 
-    PASS only with at least PARITY_MIN_TRIALS paired trials and a one-sided lower bound of the
-    paired-by-task pass difference new - native above -PARITY_MARGIN. Anything else is FAIL."""
+    An unfinished plan is INCONCLUSIVE. A finished plan needs at least PARITY_MIN_TRIALS
+    paired trials and a one-sided lower bound of new - native above -PARITY_MARGIN."""
     comparison = compare(records, f"{model}/native", f"{model}/new", 2 * PARITY_CONFIDENCE - 1, seed)
     trials, reasons = comparison["pairs"], []
+    if planned_trials is not None:
+        assert 0 <= trials <= planned_trials and planned_trials > 0, "pairs fit the planned matrix"
+        if trials < planned_trials:
+            return {"model": model, "status": "INCONCLUSIVE", "comparison": comparison,
+                    "reasons": [f"{trials} of {planned_trials} planned trials paired"]}
     if trials < PARITY_MIN_TRIALS:
         reasons.append(f"{trials} paired trials, needs at least {PARITY_MIN_TRIALS}")
     if comparison["pass"] is None:
@@ -95,7 +100,7 @@ def native_parity(records, model, seed=0):
 
 def native_parity_line(result):
     """The tier's "Aether >= native within noise" line: point difference, lower bound and trial count."""
-    assert (result["status"] == "FAIL") == bool(result["reasons"]), "a FAIL says why, a PASS has nothing to say"
+    assert (result["status"] == "PASS") != bool(result["reasons"]), "nonpassing results say why"
     model, comparison = result["model"], result["comparison"]
     line = f"- **{model}: Aether >= native within noise: {result['status']}**"
     if comparison["pass"] is not None:
@@ -104,7 +109,7 @@ def native_parity_line(result):
                  f"above -{PARITY_MARGIN:.0%}), {comparison['pairs']} paired trials over {comparison['tasks']} tasks; "
                  f"McNemar native-only {comparison['old_only']} / new-only {comparison['new_only']}, "
                  f"p = {comparison['mcnemar_p']:.3f}")
-    return line + (f". Failed: {'; '.join(result['reasons'])}" if result["reasons"] else "")
+    return line + (f". {result['status'].capitalize()}: {'; '.join(result['reasons'])}" if result["reasons"] else "")
 
 
 def parity_shortfall(arm_keys, tasks, repeats):

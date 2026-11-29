@@ -3,11 +3,13 @@
 
 use aether_engine::EngineTurn;
 
+use crate::{Result, RuntimeError};
+
 /// Comma-separated names from [`Ablation::NAMES`], read from the daemon's environment.
-pub(super) const ENV: &str = "AETHER_PARITY_ABLATE";
+const ENV: &str = "AETHER_PARITY_ABLATE";
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Ablation {
+pub(crate) struct Ablation {
     /// No appended system prompt (`--append-system-prompt`, `developerInstructions`).
     system_prompt: bool,
     /// Omit informational runtime status on the synthesized task turn.
@@ -24,29 +26,35 @@ const ENGINE_SWITCHES: [&str; 4] = ["approval", "native_tools", "settings", "eng
 impl Ablation {
     const NAMES: [&'static str; 4] = ["system_prompt", "envelope", "mcp", "compaction"];
 
-    pub(super) fn from_env() -> Self {
-        std::env::var(ENV).map_or_else(|_| Self::default(), |value| Self::parse(&value))
+    pub(crate) fn from_env() -> Result<Self> {
+        match std::env::var(ENV) {
+            Ok(value) => Self::parse(&value),
+            Err(std::env::VarError::NotPresent) => Ok(Self::default()),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                Err(RuntimeError::Invalid(format!("{ENV} must be valid UTF-8")))
+            }
+        }
     }
 
-    /// An unknown name fails an assertion: a misspelt switch must not run as the shipped arm.
-    fn parse(value: &str) -> Self {
+    fn parse(value: &str) -> Result<Self> {
         let mut ablation = Self::default();
         let names = value
             .split(',')
             .map(str::trim)
             .filter(|name| !name.is_empty());
         for name in names {
-            assert!(
-                Self::NAMES.contains(&name) || ENGINE_SWITCHES.contains(&name),
-                "{ENV}: unknown switch {name:?}, expected one of {:?} or {ENGINE_SWITCHES:?}",
-                Self::NAMES
-            );
+            if !Self::NAMES.contains(&name) && !ENGINE_SWITCHES.contains(&name) {
+                return Err(RuntimeError::Invalid(format!(
+                    "{ENV}: unknown switch {name:?}, expected one of {:?} or {ENGINE_SWITCHES:?}",
+                    Self::NAMES
+                )));
+            }
             ablation.system_prompt |= name == "system_prompt";
             ablation.envelope |= name == "envelope";
             ablation.mcp |= name == "mcp";
             ablation.compaction |= name == "compaction";
         }
-        ablation
+        Ok(ablation)
     }
 
     pub(super) fn keeps_runtime_status(&self, synthesized_task_message: bool) -> bool {
@@ -70,16 +78,16 @@ impl Ablation {
 
 #[cfg(test)]
 mod tests {
-    use super::Ablation;
+    use super::{Ablation, RuntimeError};
 
     #[test]
     fn parses_every_switch_and_nothing_by_default() {
-        assert_eq!(Ablation::parse(""), Ablation::default());
+        assert_eq!(Ablation::parse("").unwrap(), Ablation::default());
         assert_eq!(
-            Ablation::parse("approval,native_tools,settings,engine_env"),
+            Ablation::parse("approval,native_tools,settings,engine_env").unwrap(),
             Ablation::default()
         );
-        let all = Ablation::parse("system_prompt, envelope,mcp,compaction,approval");
+        let all = Ablation::parse("system_prompt, envelope,mcp,compaction,approval").unwrap();
         assert!(all.system_prompt && all.envelope && all.compaction);
         assert!(Ablation::default().keeps_mcp(true, true));
         assert!(!all.keeps_mcp(true, true));
@@ -89,8 +97,11 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "unknown switch")]
     fn refuses_an_unknown_switch() {
-        Ablation::parse("system-prompt");
+        let error = Ablation::parse("mcp,system-prompt").unwrap_err();
+        assert!(matches!(&error, RuntimeError::Invalid(_)));
+        let message = error.to_string();
+        assert!(message.contains("AETHER_PARITY_ABLATE: unknown switch \"system-prompt\""));
+        assert!(message.contains("\"system_prompt\""));
     }
 }

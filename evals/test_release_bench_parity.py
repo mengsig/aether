@@ -9,6 +9,7 @@ import unittest.mock
 from pathlib import Path
 
 from harness_bench_config import scrub_session_env
+from release_bench import _verdict_json
 from release_bench_arms import ABLATION_ENV, build_arm, parse_arms
 from release_bench_capture import CAPTURE_TASK_ENV, capture_env, wants_capture
 from release_bench_outcomes import PARITY_MIN_TRIALS, native_parity, native_parity_line, parity_shortfall
@@ -105,6 +106,47 @@ class NativeParityTests(unittest.TestCase):
         self.assertIn("without --max-budget-usd", NATIVE_REFERENCE_NOTE)
         self.assertIn("external spend guard", NATIVE_REFERENCE_NOTE)
 
+    def test_excluded_candidate_failures_cannot_pass_the_release(self):
+        outcomes = {"haiku/native": lambda i: True, "haiku/old": lambda i: i < 190, "haiku/new": lambda i: i < 190}
+        records = matrix(outcomes, tasks=220)
+        expected = plan(NATIVE_AND_NEW, tasks=220)
+        excluded = records[-20:]
+        for item in excluded:
+            item["infra_error"] = "provider outage"
+        report = render(records, [], MODELS, {}, expected)
+        verdict = _verdict_json(report, report["overall"], None)
+        parity = verdict["native_parity"]["haiku"]
+        self.assertEqual(parity["pairs"], 200)
+        self.assertGreater(parity["pass"][1], -0.10)
+        self.assertEqual(parity["status"], "INCONCLUSIVE")
+        self.assertEqual(verdict["models"]["haiku"]["verdict"], "INCONCLUSIVE")
+        self.assertEqual(verdict["products"]["aether"], "INCONCLUSIVE")
+        self.assertEqual(verdict["overall"], "INCONCLUSIVE")
+        self.assertEqual(verdict["incomplete"], ["haiku/new has 20 infrastructure exclusion(s) to rerun"])
+        self.assertIn("# Release bench: INCONCLUSIVE", report["text"])
+        for item in excluded:
+            item["infra_error"] = None
+        complete = render(records, [], MODELS, {}, expected)
+        self.assertEqual(complete["verdicts"]["haiku"]["verdict"], "PASS")
+        self.assertEqual(complete["overall"], "FAIL")
+
+    def test_a_missing_reference_cell_and_an_excluded_cell_can_be_recovered(self):
+        expected = plan(NATIVE_AND_NEW, tasks=200)
+        records = matrix(dict.fromkeys(NATIVE_AND_NEW, lambda i: True), tasks=200)
+        native = records.pop(0)
+        missing = render(records, [], MODELS, {}, expected)
+        self.assertEqual(missing["verdicts"]["haiku"]["verdict"], "PASS")
+        self.assertEqual(missing["overall"], "INCONCLUSIVE")
+        self.assertEqual(missing["native_parity"]["haiku"]["comparison"]["pairs"], 199)
+        records.append({**native, "infra_error": "provider outage"})
+        excluded = render(records, [], MODELS, {}, expected)
+        self.assertEqual(excluded["overall"], "INCONCLUSIVE")
+        self.assertIn("haiku/native has 1 infrastructure exclusion", excluded["text"])
+        records[-1] = native
+        complete = render(records, [], MODELS, {}, expected)
+        self.assertEqual(complete["gaps"], [])
+        self.assertEqual(complete["overall"], "PASS")
+
     def test_a_historical_report_names_its_budgeted_reference(self):
         records = matrix({"haiku/native": lambda i: True, "haiku/new": lambda i: True})
         text = render(records, ["- header"], MODELS, {}, plan(NATIVE_AND_NEW), native_reference="legacy")["text"]
@@ -155,7 +197,8 @@ class SessionScrubTests(unittest.TestCase):
     SESSION = {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "s", "CLAUDE_EFFORT": "high", "ARCHON_SOCKET": "a",
                "AETHER_ENGINE_AGENT": "agt", "CARGO_TARGET_DIR": "/t", "TMP": "/t", "BASH_MAX_TIMEOUT_MS": "1"}
     USER = {"PATH": "/bin", "HOME": "/h", "CLAUDE_CONFIG_DIR": "/c", "CLAUDE_CODE_OAUTH_TOKEN": "keep",
-            "TMPDIR": "/var/tmp"}
+            "CLAUDE_CODE_USE_BEDROCK": "1", "CLAUDE_CODE_USE_VERTEX": "1", "AWS_PROFILE": "bench",
+            "CLAUDE_CODE_ENABLE_TELEMETRY": "1", "AETHER_LOG": "debug", "TMPDIR": "/var/tmp"}
 
     def test_a_launching_sessions_variables_are_removed(self):
         env = {**self.SESSION, **self.USER}

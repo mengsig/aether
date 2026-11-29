@@ -157,6 +157,12 @@ as `<name>.abandoned-N`, and charges that attempt its whole reservation.
 A start torn by a crash, an unterminated last journal line, never reached
 its trial: the resumed run cuts it before journalling new starts.
 
+After an infrastructure outage, back up `results.jsonl` once the run has
+stopped and remove only the lines with a nonempty `infra_error`. Leave
+`attempts.jsonl` intact and resume with the same run ID. The runner reruns
+those cells, moves their previous trial directories aside, and charges the
+previous attempts their reservations. Increase the budget if needed.
+
 After the solver stops, hidden checks (a `unittest` module the solver never
 sees) run against the workspace in a separate, isolated Python process. A trial
 **passes** when every hidden check passes. The fraction of checks passed is
@@ -169,8 +175,10 @@ accurate than they are. `new` is paired with `native` by task, like the gate.
 Per model tier:
 
 - **PASS** only if the one-sided 95 % lower bound of the pass difference
-  `new - native` is above -10 points **and** at least 200 trials are paired.
-- **FAIL** otherwise. An inconclusive result is a FAIL.
+  `new - native` is above -10 points, all planned trials are paired, and
+  there are at least 200 pairs.
+- **INCONCLUSIVE** while planned trials are missing or excluded.
+- **FAIL** when a complete comparison misses the bound or the sample floor.
 
 A FAIL fails the Aether release even when the gate against `old` passes, and
 so does a gated tier that ran no `native` arm.
@@ -187,8 +195,8 @@ disagreed on 28 of 79 pairs (`q` = 0.35). At that `q`:
 | 200 | about 77 % | 3.1 points |
 | 220 | about 80 % | 3.4 points |
 
-Plan at least 220 per arm, so a few infrastructure losses do not drop a tier
-under 200: `REPEATS=2` on v2 (110 tasks), `REPEATS=11` on v3 (20 tasks). The
+Planning 220 per arm gives more statistical power than the minimum:
+`REPEATS=2` on v2 (110 tasks), `REPEATS=11` on v3 (20 tasks). The
 run prints a warning before it starts when its matrix cannot pass. A tier
 whose disagreement is lower than 0.35 passes more easily; a noisier one needs
 more repeats.
@@ -350,8 +358,8 @@ The verdict for a tier is:
   - fewer than 20 tasks were paired;
   - more than 10 % of the old arm's or of the candidate arm's trials hit an
     infrastructure error (each arm is checked on its own);
-  - the planned matrix did not finish: a tier that never ran, a stop at the
-    budget, or a repeat that ran only partly;
+  - the planned matrix is missing counted results because trials did not
+    run or were excluded for infrastructure errors;
   - fewer than 95 % of the paired tasks are priced on both arms, so the cost
     gate cannot be judged.
 
@@ -360,9 +368,9 @@ The verdict for a tier is:
 - **PASS** otherwise.
 
 The overall verdict is FAIL when any tier fails. It is PASS when every tier
-passes and every planned arm ran all its trials, the native and Archon arms
-included: an unfinished drift reference blocks the PASS, and the report lists
-what is missing. It is INCONCLUSIVE otherwise, also when no tier ran both an
+passes and every cell on every planned arm has a counted result, including
+the native and Archon arms. The report lists missing trials and exclusions
+to rerun. It is INCONCLUSIVE otherwise, also when no tier ran both an
 old and a candidate arm. Arms left out on purpose (`ARMS=...`) are not
 planned, so they block nothing. The make target exits 0 only on PASS. A point estimate beyond a margin that is not
 significant is listed as a warning.

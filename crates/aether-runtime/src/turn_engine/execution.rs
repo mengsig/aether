@@ -149,7 +149,7 @@ pub(crate) async fn execute(
         turn: ctx.turn,
         now: now(),
     };
-    let ablation = super::parity_ablation::Ablation::from_env();
+    let ablation = runtime.parity_ablation;
     let status = aether_context::render::engine_runtime_state(&context_inputs);
     let resume_notes = crate::tool_interruption::resume_notes(runtime, ctx.agent.id)?;
     let assembled = runtime.context.assemble(context_inputs);

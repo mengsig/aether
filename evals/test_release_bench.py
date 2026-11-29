@@ -95,7 +95,8 @@ class RepeatPairingTests(unittest.TestCase):
             if (item["arm"], item["repeat"]) in ((self.OLD, 9), (self.NEW, 0)):
                 item["infra_error"] = "provider: 529"
         verdict = stats.gate(records, self.OLD, self.NEW, expected=plan(20, repeats=10))
-        self.assertEqual(verdict["verdict"], "PASS", verdict["reasons"])
+        self.assertEqual(verdict["verdict"], "INCONCLUSIVE")
+        self.assertEqual(len(verdict["reasons"]), 2)
         self.assertEqual(verdict["comparison"]["pass"], (0, 0, 0))
         self.assertEqual(verdict["comparison"]["pairs"], 160)
         self.assertEqual(verdict["comparison"]["old_only"] + verdict["comparison"]["new_only"], 0)

@@ -123,14 +123,15 @@ def gate_verdicts(records, models, settings, expected, seed=0, old="old", new="n
 
 def aether_verdict(verdicts, native_parities, gaps=()):
     """The Aether release: FAIL when the gate fails, when any tier fails "Aether >= native", or when a
-    gated tier has no native arm to compare with; INCONCLUSIVE with no gate at all; None when neither ran."""
+    gated tier has no native arm. INCONCLUSIVE with incomplete evidence; None when neither ran."""
     statuses = {result["status"] for result in native_parities.values()}
-    assert statuses <= {"PASS", "FAIL"}, f"unknown native parity statuses: {statuses}"
+    assert statuses <= {"PASS", "FAIL", "INCONCLUSIVE"}, f"unknown native parity statuses: {statuses}"
     if "FAIL" in statuses or set(verdicts) - set(native_parities):
         return "FAIL"
     if not verdicts:
         return "INCONCLUSIVE" if native_parities else None
-    return overall_verdict(verdicts, gaps)
+    verdict = overall_verdict(verdicts, gaps)
+    return "INCONCLUSIVE" if verdict == "PASS" and "INCONCLUSIVE" in statuses else verdict
 
 
 def overall_verdict(verdicts, gaps=()):
@@ -265,25 +266,25 @@ def render(records, header, models, settings, expected, seed=0, load_control=Non
                       "Historical native reference: Claude Code used --max-budget-usd and received a spend note; "
                       "Codex used no CLI spend cap.")
     arms = sorted(expected["arms"])
+    planned = len(expected["tasks"]) * expected["repeats"]
     verdicts = gate_verdicts(records, models, settings, expected, seed)
     gaps = matrix_gaps(records, expected)
     archon_lines, archon_passed, archon_gates, parities = _archon_sections(records, models, settings, expected,
                                                                            seed, gaps, on_target)
-    native_parities = {model: native_parity(records, model, seed)
+    native_parities = {model: native_parity(records, model, seed, planned_trials=planned)
                        for model in models if {f"{model}/native", f"{model}/new"} <= set(arms)}
     gated = {"aether": aether_verdict(verdicts, native_parities, gaps), "archon": archon_passed}
     products = {name: on_target_verdict(verdict, on_target) for name, verdict in gated.items()}
     overall, aether = combined_verdict(products), products["aether"]
     title_note = OFF_TARGET_NOTE if products != gated and overall == "INCONCLUSIVE" else ""
     digest = failure_digest(records, arms)
-    planned = len(expected["tasks"]) * expected["repeats"]
     lines = [f"# Release bench: {overall}{title_note}", "",
              *[f"- {name.capitalize()} release: **{verdict}**" for name, verdict in products.items() if verdict],
              *header, "", "## Arms", "",
              *_arm_table([arm_summary(records, arm, seed) for arm in arms], planned), "",
              "## Per model", "", *_per_model_table(records, models, arms, seed), ""]
     if gaps:
-        lines += ["The planned matrix did not finish, so the run cannot pass:", "",
+        lines += ["The planned matrix lacks counted results, so the run cannot pass:", "",
                   *[f"- {gap}" for gap in gaps], ""]
     aether_note = OFF_TARGET_NOTE if aether != gated["aether"] else ""
     lines += ["## Aether release gate" + (f": {aether}{aether_note}" if aether else ""), ""]
@@ -294,8 +295,9 @@ def render(records, header, models, settings, expected, seed=0, load_control=Non
     lines += ["### Aether against native", "",
               "Aether runs the native CLIs, so it must not pass less often than the plain CLI. A tier passes only "
               f"with a one-sided {PARITY_CONFIDENCE:.0%} lower bound of new - native above -{PARITY_MARGIN:.0%} on at "
-              f"least {PARITY_MIN_TRIALS} paired trials; anything else, an inconclusive result included, fails "
-              "the Aether release, and so does a gated tier without a native arm.", "",
+              f"least {PARITY_MIN_TRIALS} paired trials. Missing or excluded trials leave parity inconclusive. "
+              "A complete comparison that misses the bound or sample requirement fails the Aether release, "
+              "as does a gated tier without a native arm.", "",
               reference_note, ""]
     lines += [native_parity_line(result) for result in native_parities.values()] or \
         ["- no tier ran both native and new"]
