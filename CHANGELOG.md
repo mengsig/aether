@@ -13,6 +13,33 @@ release is also the text of its GitHub release.
   The pilot left the set in diagnostic mode (`ALLOW_OFF_TARGET=1`).
   The default stays v2.
 
+- **Codex parity measured.** On the hard set v3, Aether on Luna (low effort)
+  passed 92 of 220 paired trials against native `codex exec`'s 86 (+2.7
+  points, one-sided 95% lower bound -4.1, no timeouts), so it meets the native
+  rule; it takes about 1.5x the time and 1.7x the cost
+  ([bench/results-codex-parity](bench/results-codex-parity/README.md)).
+
+- **The release bench holds Aether to the native CLIs.** A model passes only
+  when the one-sided 95 % lower bound of Aether's paired pass rate minus the
+  plain CLI's is above -10 points on at least 200 paired trials. A release
+  PASS requires a counted result for every planned cell. Missing or
+  infrastructure-excluded trials make the comparison INCONCLUSIVE and can
+  be rerun by resuming the same run after an outage. A complete comparison
+  that misses the bound or the 200-pair minimum is FAIL.
+  `make bench-release` now defaults to `REPEATS=2` and `BUDGET=40`, about
+  twice the run time and spend.
+
+- **Native-parity ablation.** Release-bench arms such as `new-no-mcp` run the
+  candidate with one of Aether's additions off, through the opt-in daemon
+  variable `AETHER_PARITY_ABLATE` (unset, nothing changes).
+  `evals/release_bench_parity.py` diffs what each engine is launched with and
+  tabulates the arms.
+
+- **Launch-path ablation and a clean bench environment.** The arms
+  `new-launch-off` and `new-all-off` bisect what Aether
+  changes when it starts Claude Code, and a bench started inside an agent
+  session no longer passes that session's variables to any arm.
+
 - **One release bench for Aether and Archon.** `make bench-release` takes
   `ARCHON_OLD` and `ARCHON_NEW` and runs the native CLIs, Aether old and new,
   and Archon old and new on the same tasks in one parallel run, sized to the
@@ -29,6 +56,32 @@ release is also the text of its GitHub release.
   checks and last status message of each failed trial.
 
 ### Fixed
+
+- **Fair native reference and bounded trials.** Native parity now compares
+  against the CLI without its model-visible spend note, while the external
+  spend guard remains in force. Solver and grader process trees each run under
+  a 3 GiB cgroup memory limit; an OOM ends that trial and is reported separately.
+  A user systemd manager and cgroup v2 memory controller are required.
+
+- **`aether stop` waits for a local daemon to exit.** It reports
+  `"stopped": true` in `--json` once it confirms local exit. A remote stop
+  returns as soon as the daemon accepts the request (`"stopping": true`).
+  `--timeout` gives the command 10 seconds by default. Set it to 0 to
+  allow 10 seconds for acceptance and skip waiting for local exit.
+  The limit covers connecting, the handshake, the request, confirming a
+  refusal and waiting for local exit. If the deadline expires, the command
+  exits with code 124 and says how far it got. An accepted stop continues
+  in the daemon after the command returns. A local stop waits for the very
+  process that accepted it, so a replacement daemon does not hold it
+  up. A daemon that exits but records that its stop left agent processes,
+  connections or store writes unfinished fails the stop with exit 1 and
+  names what was left. The daemon writes that record, per process, to
+  `<socket>.stop.<pid>.json` beside its socket; every stop waiting on that
+  daemon reads it, and the next daemon start drops records over 2 hours old. The daemon now gives
+  cancelled turns at most 5 seconds and its agents' processes at most 3
+  seconds between SIGTERM and SIGKILL. Before, `aether stop` returned at
+  once while the daemon could take over 10 seconds to exit after a run,
+  waiting out the 10-second grace of a process that ignored SIGTERM.
 
 - **A native engine is handed the task as the user's own request.** Claude
   Code and Codex agents now receive the task objective word for word as the

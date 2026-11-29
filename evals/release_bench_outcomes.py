@@ -1,4 +1,4 @@
-"""Archon parity and the failure digest of a release-bench run.
+"""Archon parity, Aether's native parity and the failure digest of a release-bench run.
 
 Parity holds Archon to the operator's standing rule: on every model tier, the
 Archon candidate (`archon-new`) passes at least as often as the plain Aether
@@ -13,7 +13,7 @@ flag on the harness, never a change to the trial's verdict.
 import re
 from collections import Counter
 
-from release_bench_stats import paired_cells
+from release_bench_stats import compare, paired_cells
 
 REVIEW_CAP = re.compile(r"review round cap", re.IGNORECASE)
 # An Archon stage that hands the work back (ESCALATE:) or names a missing prerequisite (BLOCKED:).
@@ -30,6 +30,7 @@ DIGEST_CATEGORIES = (
     "wrong result: no hidden check passes",
     "wrong result: under half the hidden checks pass",
     "wrong result: half or more of the hidden checks pass",
+    "memory limit reached",
 )
 
 
@@ -65,6 +66,64 @@ def parity_line(result):
     return f"- **{model}: PARITY MISSED**: {rates}; new passed more often on: {', '.join(result['behind'])}"
 
 
+# "Aether >= native within noise", the operator's release rule: non-inferiority, so too little evidence fails.
+PARITY_CONFIDENCE = 0.95
+PARITY_MARGIN = 0.10
+# Minimum paired trials per tier; docs/release-bench.md derives it (an equal Aether then passes ~77% of the time).
+PARITY_MIN_TRIALS = 200
+
+
+def native_parity(records, model, seed=0, planned_trials=None):
+    """Aether against the plain CLI on one tier.
+
+    An unfinished plan is INCONCLUSIVE. A finished plan needs at least PARITY_MIN_TRIALS
+    paired trials and a one-sided lower bound of new - native above -PARITY_MARGIN."""
+    comparison = compare(records, f"{model}/native", f"{model}/new", 2 * PARITY_CONFIDENCE - 1, seed)
+    trials, reasons = comparison["pairs"], []
+    if planned_trials is not None:
+        assert 0 <= trials <= planned_trials and planned_trials > 0, "pairs fit the planned matrix"
+        if trials < planned_trials:
+            return {"model": model, "status": "INCONCLUSIVE", "comparison": comparison,
+                    "reasons": [f"{trials} of {planned_trials} planned trials paired"]}
+    if trials < PARITY_MIN_TRIALS:
+        reasons.append(f"{trials} paired trials, needs at least {PARITY_MIN_TRIALS}")
+    if comparison["pass"] is None:
+        reasons.append("no task was counted on both native and new")
+    else:
+        point, low, _ = comparison["pass"]
+        assert low <= point, "the lower bound is at or below the point estimate"
+        if low <= -PARITY_MARGIN:
+            reasons.append(f"the lower bound is not above -{PARITY_MARGIN:.0%}")
+    assert reasons or trials >= PARITY_MIN_TRIALS, "a PASS rests on enough trials"
+    return {"model": model, "status": "FAIL" if reasons else "PASS", "reasons": reasons, "comparison": comparison}
+
+
+def native_parity_line(result):
+    """The tier's "Aether >= native within noise" line: point difference, lower bound and trial count."""
+    assert (result["status"] == "PASS") != bool(result["reasons"]), "nonpassing results say why"
+    model, comparison = result["model"], result["comparison"]
+    line = f"- **{model}: Aether >= native within noise: {result['status']}**"
+    if comparison["pass"] is not None:
+        point, low, _ = comparison["pass"]
+        line += (f": new - native {point:+.1%}, one-sided {PARITY_CONFIDENCE:.0%} lower bound {low:+.1%} (must be "
+                 f"above -{PARITY_MARGIN:.0%}), {comparison['pairs']} paired trials over {comparison['tasks']} tasks; "
+                 f"McNemar native-only {comparison['old_only']} / new-only {comparison['new_only']}, "
+                 f"p = {comparison['mcnemar_p']:.3f}")
+    return line + (f". {result['status'].capitalize()}: {'; '.join(result['reasons'])}" if result["reasons"] else "")
+
+
+def parity_shortfall(arm_keys, tasks, repeats):
+    """Why the planned matrix cannot pass the native rule, per tier with both arms; [] when it can."""
+    assert tasks > 0 and repeats > 0, "a matrix has tasks and repeats"
+    planned = tasks * repeats
+    tiers = sorted(model for model in {key.split("/")[0] for key in arm_keys}
+                   if {f"{model}/native", f"{model}/new"} <= set(arm_keys))
+    if planned >= PARITY_MIN_TRIALS:
+        return []
+    return [f"{model}: {planned} trials per arm planned; 'Aether >= native' needs {PARITY_MIN_TRIALS} paired "
+            f"trials and will FAIL (use --repeats {-(-PARITY_MIN_TRIALS // tasks)})" for model in tiers]
+
+
 def failure_category(item):
     """The digest category of a trial that did not pass, or None for a pass."""
     if item["infra_error"]:
@@ -74,6 +133,8 @@ def failure_category(item):
     failure = item.get("harness_failure") or ""
     if failure.startswith("spend guard"):
         return DIGEST_CATEGORIES[1]
+    if failure.startswith("memory limit"):
+        return DIGEST_CATEGORIES[11]
     if item.get("workflow") == "timeout":
         return DIGEST_CATEGORIES[2]
     error = item.get("workflow_error") or ""

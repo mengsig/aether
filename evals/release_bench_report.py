@@ -2,7 +2,17 @@
 import statistics
 from collections import defaultdict
 
-from release_bench_outcomes import digest_lines, failure_digest, parity, parity_line
+from release_bench_outcomes import (
+    digest_lines,
+    failure_digest,
+    PARITY_CONFIDENCE,
+    PARITY_MARGIN,
+    PARITY_MIN_TRIALS,
+    native_parity,
+    native_parity_line,
+    parity,
+    parity_line,
+)
 
 from release_bench_stats import (
     bootstrap,
@@ -13,6 +23,10 @@ from release_bench_stats import (
     mean,
     per_task,
 )
+
+
+NATIVE_REFERENCE_NOTE = ("The native reference is the CLI without --max-budget-usd, so the model "
+                         "sees no spend note. Every arm, it included, runs under the bench's external spend guard.")
 
 
 def _pct(value):
@@ -105,6 +119,19 @@ def gate_verdicts(records, models, settings, expected, seed=0, old="old", new="n
     assert {item["arm"] for item in records} <= planned, "every record belongs to a planned arm"
     return {model: gate(records, f"{model}/{old}", f"{model}/{new}", settings, seed, expected)
             for model in models if {f"{model}/{old}", f"{model}/{new}"} <= planned}
+
+
+def aether_verdict(verdicts, native_parities, gaps=()):
+    """The Aether release: FAIL when the gate fails, when any tier fails "Aether >= native", or when a
+    gated tier has no native arm. INCONCLUSIVE with incomplete evidence; None when neither ran."""
+    statuses = {result["status"] for result in native_parities.values()}
+    assert statuses <= {"PASS", "FAIL", "INCONCLUSIVE"}, f"unknown native parity statuses: {statuses}"
+    if "FAIL" in statuses or set(verdicts) - set(native_parities):
+        return "FAIL"
+    if not verdicts:
+        return "INCONCLUSIVE" if native_parities else None
+    verdict = overall_verdict(verdicts, gaps)
+    return "INCONCLUSIVE" if verdict == "PASS" and "INCONCLUSIVE" in statuses else verdict
 
 
 def overall_verdict(verdicts, gaps=()):
@@ -229,29 +256,35 @@ def _archon_sections(records, models, settings, expected, seed, gaps, on_target=
     return lines, passed, gates, parities
 
 
-def render(records, header, models, settings, expected, seed=0, load_control=None, on_target=True):
+def render(records, header, models, settings, expected, seed=0, load_control=None, on_target=True,
+           native_reference="plain-cli-no-budget-flag"):
     """The full report as {"text", "overall", "products", "verdicts", "archon_verdicts", "parity", "gaps",
     "digest"}; `header` is a list of "- key: value" provenance lines, `expected` the planned matrix.
     On an off-target set (`on_target` False) no product and so no run can PASS."""
     assert records, "a report needs at least one trial"
+    reference_note = (NATIVE_REFERENCE_NOTE if native_reference == "plain-cli-no-budget-flag" else
+                      "Historical native reference: Claude Code used --max-budget-usd and received a spend note; "
+                      "Codex used no CLI spend cap.")
     arms = sorted(expected["arms"])
+    planned = len(expected["tasks"]) * expected["repeats"]
     verdicts = gate_verdicts(records, models, settings, expected, seed)
     gaps = matrix_gaps(records, expected)
     archon_lines, archon_passed, archon_gates, parities = _archon_sections(records, models, settings, expected,
                                                                            seed, gaps, on_target)
-    gated = {"aether": overall_verdict(verdicts, gaps) if verdicts else None, "archon": archon_passed}
+    native_parities = {model: native_parity(records, model, seed, planned_trials=planned)
+                       for model in models if {f"{model}/native", f"{model}/new"} <= set(arms)}
+    gated = {"aether": aether_verdict(verdicts, native_parities, gaps), "archon": archon_passed}
     products = {name: on_target_verdict(verdict, on_target) for name, verdict in gated.items()}
     overall, aether = combined_verdict(products), products["aether"]
     title_note = OFF_TARGET_NOTE if products != gated and overall == "INCONCLUSIVE" else ""
     digest = failure_digest(records, arms)
-    planned = len(expected["tasks"]) * expected["repeats"]
     lines = [f"# Release bench: {overall}{title_note}", "",
              *[f"- {name.capitalize()} release: **{verdict}**" for name, verdict in products.items() if verdict],
              *header, "", "## Arms", "",
              *_arm_table([arm_summary(records, arm, seed) for arm in arms], planned), "",
              "## Per model", "", *_per_model_table(records, models, arms, seed), ""]
     if gaps:
-        lines += ["The planned matrix did not finish, so the run cannot pass:", "",
+        lines += ["The planned matrix lacks counted results, so the run cannot pass:", "",
                   *[f"- {gap}" for gap in gaps], ""]
     aether_note = OFF_TARGET_NOTE if aether != gated["aether"] else ""
     lines += ["## Aether release gate" + (f": {aether}{aether_note}" if aether else ""), ""]
@@ -259,8 +292,18 @@ def render(records, header, models, settings, expected, seed=0, load_control=Non
         lines += ["No model tier ran both an old and a candidate arm, so there is no verdict.", ""]
     for model, verdict in verdicts.items():
         lines += _gate_lines(model, verdict) + [""]
+    lines += ["### Aether against native", "",
+              "Aether runs the native CLIs, so it must not pass less often than the plain CLI. A tier passes only "
+              f"with a one-sided {PARITY_CONFIDENCE:.0%} lower bound of new - native above -{PARITY_MARGIN:.0%} on at "
+              f"least {PARITY_MIN_TRIALS} paired trials. Missing or excluded trials leave parity inconclusive. "
+              "A complete comparison that misses the bound or sample requirement fails the Aether release, "
+              "as does a gated tier without a native arm.", "",
+              reference_note, ""]
+    lines += [native_parity_line(result) for result in native_parities.values()] or \
+        ["- no tier ran both native and new"]
+    lines += [""]
     lines += archon_lines
-    lines += _drift_lines(records, models, arms, seed)
+    lines += _drift_lines(records, models, arms, seed, reference_note)
     lines += ["## Failure digest", "", "Why trials did not pass, by category; it names no task, so it can go "
               "to whoever fixes the harness (also `failure-digest.md`).", "", *digest_lines(digest), "",
               "## Load and wall time", "", *_load_lines(records, arms, load_control), "",
@@ -270,15 +313,16 @@ def render(records, header, models, settings, expected, seed=0, load_control=Non
             lines += [f"## Per task: {model}", "", "Each cell: passes / counted trials · mean cost · median wall.",
                       "", *_per_task_table(records, model, arms), ""]
     return {"text": "\n".join(lines), "overall": overall, "products": products, "verdicts": verdicts,
-            "archon_verdicts": archon_gates, "parity": parities, "gaps": gaps, "digest": digest}
+            "archon_verdicts": archon_gates, "parity": parities, "native_parity": native_parities, "gaps": gaps,
+            "digest": digest}
 
 
-def _drift_lines(records, models, arms, seed):
+def _drift_lines(records, models, arms, seed, reference_note):
     drift = [compare(records, f"{model}/native", f"{model}/old", seed=seed) for model in models
              if {f"{model}/native", f"{model}/old"} <= set(arms)]
     if not drift:
         return []
-    lines = ["## Drift reference (Aether old release vs the native CLI)", ""]
+    lines = ["## Drift reference (Aether old release vs the native CLI)", "", reference_note, ""]
     for result in drift:
         lines += _comparison_lines(result["new"].split("/")[0], result)
     return lines + ["", "A large change here between two reports means the models or native CLIs moved, "

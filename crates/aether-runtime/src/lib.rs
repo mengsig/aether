@@ -268,6 +268,10 @@ impl SchedulerState {
 /// produces. Shared with [`MemoryService`], which curates the same way.
 pub(crate) type CommitHold<'a> = aether_store::Hold<'a>;
 
+/// How long a daemon stop waits for cancelled turns to unwind: past an
+/// engine's interrupt drain and group stop, then the process sweep takes over.
+const SHUTDOWN_TURN_WAIT: Duration = Duration::from_secs(5);
+
 /// Coordination tools a leaf agent never sees: it cannot delegate, so
 /// the fleet, task, schedule and swarm-lead surfaces would only cost it prefix tokens.
 pub(crate) const LEAF_WITHHELD_TOOLS: &[&str] = &[
@@ -330,6 +334,7 @@ pub struct Runtime {
     /// External engines found on this machine, once detection finishes.
     /// Engines supplied via `start_with_engines` carry no unavailable reasons.
     pub(crate) engines: engine_access::EngineCatalog,
+    parity_ablation: turn_engine::parity_ablation::Ablation,
     /// Engine turns in flight, keyed by agent, for routing bridge calls.
     pub(crate) engine_turns: parking_lot::Mutex<HashMap<AgentId, turn_engine::EngineTurnHandle>>,
     /// Closed by [`Runtime::shutdown`] before it sweeps agent processes, so
@@ -469,6 +474,7 @@ impl Runtime {
         client_override: Option<Arc<dyn ModelClient>>,
         engines: engine_access::EngineCatalog,
     ) -> Result<Arc<Self>> {
+        let parity_ablation = turn_engine::parity_ablation::Ablation::from_env()?;
         attachments::check_attachment_dir(config.attachment_dir.as_deref())?;
         // One gate for the whole daemon: memory curation is a read-modify-write
         // against the same store a turn commits to, so both take this.
@@ -493,6 +499,7 @@ impl Runtime {
             sign_in_read_wanted: std::sync::atomic::AtomicBool::new(false),
             client_override,
             engines,
+            parity_ablation,
             engine_turns: parking_lot::Mutex::new(HashMap::new()),
             store,
             models,
@@ -842,7 +849,7 @@ impl Runtime {
         for token in tokens {
             token.cancel();
         }
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + SHUTDOWN_TURN_WAIT;
         while !self.sched.lock().running.is_empty() && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }

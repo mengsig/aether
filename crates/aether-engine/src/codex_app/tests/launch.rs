@@ -955,13 +955,18 @@ fn params_follow_the_approval_policy_and_session() {
 /// read-only/never; gated agents were already asking.
 #[test]
 fn only_online_bypass_turns_move_from_never_to_on_request() {
+    let ablated = std::env::var("AETHER_PARITY_ABLATE")
+        .unwrap_or_default()
+        .split(',')
+        .any(|name| name.trim() == "approval");
+    let online_bypass_approval = if ablated { "never" } else { "on-request" };
     let cases = [
         // (bypass, network, summary_only) -> (approvalPolicy, sandbox, turn sandbox type)
         (
             true,
             true,
             false,
-            "on-request",
+            online_bypass_approval,
             "danger-full-access",
             "dangerFullAccess",
         ),

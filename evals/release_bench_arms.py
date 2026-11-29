@@ -8,8 +8,9 @@ release's binary. The optional Archon arms queue the task on a private Archon:
 `archon-old` runs the last Archon release over the old Aether binary,
 `archon-new` the Archon candidate over the candidate Aether binary.
 Every arm runs under its tier's spend allowance (release_bench_spend), which
-a live guard enforces; harness-native caps are set to the same figure where
-the harness has one. Every arm also installs a limit on the model-calling
+a live guard enforces from outside the harness. The native reference gets no
+harness-side cap: Claude Code's --max-budget-usd would show the model its spend,
+a note neither a user's own CLI nor Aether's engine sends. Every arm also installs a limit on the model-calling
 agents a trial runs at once, the figure its budget reservation assumes.
 """
 import re
@@ -20,6 +21,9 @@ from release_bench_spend import ALLOWANCE_USD, DELEGATION_AGENTS
 
 MODELS = ("haiku", "luna")
 HARNESSES = ("native", "old", "new")
+# Records of earlier runs name a second native arm this way: it ran without --max-budget-usd, which makes
+# Claude Code tell the model its spend. The native arm now omits the flag too, so this is an alias.
+NATIVE_NO_BUDGET = "native-nobudget"
 ARCHON_HARNESSES = ("archon-old", "archon-new")
 # Runs recorded before Archon had two sides name the candidate side `archon`.
 LEGACY_ARCHON = "archon"
@@ -28,6 +32,14 @@ LUNA_TOKEN_CAP = 4_000_000
 CONDITION_KEYS = {"haiku": ("native-haiku-low", "aether-single-haiku-low"),
                   "luna": ("native-luna-low", "aether-single-luna-low")}
 RELEASE_LABEL = re.compile(r"v\d+\.\d+\.\d+")
+# The candidate with Aether's own additions switched off (AETHER_PARITY_ABLATE), for the native-parity ablation.
+ABLATION_ENV = "AETHER_PARITY_ABLATE"
+ABLATIONS = {"new-no-sysprompt": ("system_prompt",), "new-no-envelope": ("envelope",), "new-no-mcp": ("mcp",),
+             "new-no-compact": ("compaction",), "new-approval-never": ("approval",),
+             "new-bare": ("system_prompt", "envelope", "mcp", "compaction", "approval"),
+             # Claude launch tuning, with the native tool restrictions and containment retained.
+             "new-launch-off": ("native_tools", "settings", "engine_env"),
+             "new-all-off": ("native_tools", "settings", "engine_env", "system_prompt", "envelope", "mcp")}
 ARCHON_REVIEWS = ("none", "standard", "strict")
 # Archon runs its own reviewers on the arm's model; budget_factor scales the arm's spend allowance to pay for them.
 # `adaptive` by default: `direct` escalates risky work (migrations, concurrency) rather than doing it.
@@ -45,6 +57,11 @@ def is_release_label(harness):
     return RELEASE_LABEL.fullmatch(harness) is not None
 
 
+def is_ablation(harness):
+    """Whether `harness` runs the candidate binary with some of Aether's additions switched off."""
+    return harness in ABLATIONS
+
+
 def is_archon(harness):
     """Whether `harness` runs the task through Archon (either side, or a legacy record's `archon`)."""
     return harness in ARCHON_HARNESSES or harness == LEGACY_ARCHON
@@ -56,8 +73,13 @@ def archon_side(harness):
     return "new" if harness == LEGACY_ARCHON else harness.split("-", 1)[1]
 
 
+def is_native(harness):
+    """Whether `harness` is the plain CLI, with or without the bench's budget flag."""
+    return harness in ("native", NATIVE_NO_BUDGET)
+
+
 def known_harness(harness):
-    return harness in HARNESSES or is_archon(harness) or is_release_label(harness)
+    return is_native(harness) or harness in HARNESSES or is_archon(harness) or is_release_label(harness) or is_ablation(harness)
 
 
 def arm_key(model, harness):
@@ -75,7 +97,7 @@ def agent_cap(harness, allow_delegation, reviewed=False):
     assert known_harness(harness), f"unknown harness {harness!r}"
     assert not reviewed or is_archon(harness), "only Archon arms run reviewers"
     delegates = DELEGATION_AGENTS if allow_delegation else 0
-    if harness == "native":
+    if is_native(harness):
         return 1 + max(1, delegates)
     return 1 + delegates + (1 if is_archon(harness) else 0) + (1 if reviewed else 0)
 
@@ -83,11 +105,10 @@ def agent_cap(harness, allow_delegation, reviewed=False):
 def _condition(model, harness, allow_delegation):
     native_key, aether_key = CONDITION_KEYS[model]
     conditions = lower_tier_conditions(COMMON_SUFFIX if allow_delegation else SOLO_SUFFIX)
-    condition = dict(conditions[native_key if harness == "native" else aether_key])
+    condition = dict(conditions[native_key if is_native(harness) else aether_key])
     cap = agent_cap(harness, allow_delegation)
-    if harness == "native":
+    if is_native(harness):
         if model == "haiku":
-            condition["max_budget_usd"] = ALLOWANCE_USD[model]
             condition["native_env"] = {"CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS": str(cap - 1)}
         else:
             # Codex reads the subagent limit from a different table under each multi-agent version.
@@ -130,11 +151,15 @@ def build_arm(model, harness, allow_delegation=False, archon_options=None):
 
     `archon_options` ({"pipeline", "review", "budget_factor"}) shape the Archon arms only."""
     key = arm_key(model, harness)
+    assert harness != NATIVE_NO_BUDGET or model == "haiku", "only Claude Code takes the budget flag"
     if is_archon(harness):
         return _archon_arm(key, model, harness, allow_delegation, archon_options)
     condition = _condition(model, harness, allow_delegation)
     assert condition["effort"] == "low", "every arm of the release bench runs at low effort"
-    binary_role = None if harness == "native" else harness
+    binary_role = None if is_native(harness) else harness
+    if is_ablation(harness):
+        condition["ablate"] = list(ABLATIONS[harness])
+        binary_role = "new"
     assert (binary_role is None) == condition["kind"].startswith("native-"), "only Aether arms name a binary"
     return {"key": key, "model": model, "harness": harness, "binary_role": binary_role,
             "max_agents": agent_cap(harness, allow_delegation), "allowance_usd": ALLOWANCE_USD[model],
