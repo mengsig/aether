@@ -30,6 +30,7 @@ DIGEST_CATEGORIES = (
     "wrong result: no hidden check passes",
     "wrong result: under half the hidden checks pass",
     "wrong result: half or more of the hidden checks pass",
+    "memory limit reached",
 )
 
 
@@ -127,6 +128,8 @@ def failure_category(item):
     failure = item.get("harness_failure") or ""
     if failure.startswith("spend guard"):
         return DIGEST_CATEGORIES[1]
+    if failure.startswith("memory limit"):
+        return DIGEST_CATEGORIES[11]
     if item.get("workflow") == "timeout":
         return DIGEST_CATEGORIES[2]
     error = item.get("workflow_error") or ""

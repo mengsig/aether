@@ -13,7 +13,7 @@ from release_bench_arms import ABLATION_ENV, build_arm, parse_arms
 from release_bench_capture import CAPTURE_TASK_ENV, capture_env, wants_capture
 from release_bench_outcomes import PARITY_MIN_TRIALS, native_parity, native_parity_line, parity_shortfall
 from release_bench_parity import ablation_lines, failure_lines
-from release_bench_report import aether_verdict, render
+from release_bench_report import NATIVE_REFERENCE_NOTE, aether_verdict, render
 from release_bench_trial import infra_error
 from release_bench_wire import behaviour_table, session_dir, treatment_table, trial_wire
 from test_release_bench_shared import MODELS, matrix, plan, rec
@@ -37,17 +37,17 @@ class AblationArmTests(unittest.TestCase):
         every = build_arm("haiku", "new-all-off")["condition"]["ablate"]
         self.assertEqual(sorted(set(every) - set(launch)), ["envelope", "mcp", "system_prompt"])
 
-    def test_the_budget_free_native_arm_differs_only_in_the_budget_flag(self):
-        native, bare = build_arm("haiku", "native"), build_arm("haiku", "native-nobudget")
-        self.assertIsNone(bare["binary_role"])
-        self.assertEqual((bare["allowance_usd"], bare["max_agents"]), (native["allowance_usd"], native["max_agents"]))
-        condition = dict(native["condition"])
-        del condition["max_budget_usd"]
-        self.assertEqual(bare["condition"], condition)
-        self.assertEqual(infra_error({"workflow_status": "failed"}, "native-nobudget"),
-                         infra_error({"workflow_status": "failed"}, "native"))
+    def test_the_native_arm_is_budget_free_and_the_old_second_native_arm_is_an_alias(self):
+        native = build_arm("haiku", "native")
+        self.assertNotIn("max_budget_usd", native["condition"])
+        self.assertEqual(native["allowance_usd"], 0.5)
+        self.assertIsNone(native["binary_role"])
+        bare = build_arm("haiku", "native-nobudget")
+        self.assertEqual(bare["condition"], native["condition"])
         with self.assertRaises(AssertionError):
             build_arm("luna", "native-nobudget")
+        self.assertEqual(infra_error({"workflow_status": "failed"}, "native-nobudget"),
+                         infra_error({"workflow_status": "failed"}, "native"))
 
     def test_an_unknown_ablation_is_refused(self):
         with self.assertRaises(AssertionError):
@@ -97,6 +97,19 @@ class NativeParityTests(unittest.TestCase):
         self.assertEqual(report["verdicts"]["haiku"]["verdict"], "PASS")
         self.assertEqual(report["products"]["aether"], "FAIL")
         self.assertIn("haiku: Aether >= native within noise: FAIL", report["text"])
+
+    def test_the_report_names_the_native_reference_and_its_spend_guard(self):
+        outcomes = {"haiku/native": lambda i: i < 180, "haiku/old": lambda i: i < 180, "haiku/new": lambda i: i < 180}
+        text = render(matrix(outcomes, tasks=200), ["- header"], MODELS, {}, plan(NATIVE_AND_NEW, tasks=200))["text"]
+        self.assertEqual(text.count(NATIVE_REFERENCE_NOTE), 2, "the parity section and the drift section both name it")
+        self.assertIn("without --max-budget-usd", NATIVE_REFERENCE_NOTE)
+        self.assertIn("external spend guard", NATIVE_REFERENCE_NOTE)
+
+    def test_a_historical_report_names_its_budgeted_reference(self):
+        records = matrix({"haiku/native": lambda i: True, "haiku/new": lambda i: True})
+        text = render(records, ["- header"], MODELS, {}, plan(NATIVE_AND_NEW), native_reference="legacy")["text"]
+        self.assertIn("Historical native reference", text)
+        self.assertNotIn(NATIVE_REFERENCE_NOTE, text)
 
     def test_the_verdict_combines_the_gate_and_the_native_parity(self):
         met, failed = {"status": "PASS"}, {"status": "FAIL"}

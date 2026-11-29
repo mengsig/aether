@@ -90,6 +90,7 @@ class DigestTests(unittest.TestCase):
             DIGEST_CATEGORIES[8]: {"checks_passed": 0},
             DIGEST_CATEGORIES[9]: {"checks_passed": 1, "checks_total": 3},
             DIGEST_CATEGORIES[10]: {"checks_passed": 2, "checks_total": 3},
+            DIGEST_CATEGORIES[11]: {"harness_failure": "memory limit: exceeded"},
         }
         self.assertEqual(set(cases), set(DIGEST_CATEGORIES))
         for category, extra in cases.items():

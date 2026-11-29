@@ -22,7 +22,7 @@ release is also the text of its GitHub release.
   tabulates the arms.
 
 - **Launch-path ablation and a clean bench environment.** The arms
-  `new-launch-off`, `new-all-off` and `native-nobudget` bisect what Aether
+  `new-launch-off` and `new-all-off` bisect what Aether
   changes when it starts Claude Code, and a bench started inside an agent
   session no longer passes that session's variables to any arm.
 
@@ -42,6 +42,12 @@ release is also the text of its GitHub release.
   checks and last status message of each failed trial.
 
 ### Fixed
+
+- **Fair native reference and bounded trials.** Native parity now compares
+  against the CLI without its model-visible spend note, while the external
+  spend guard remains in force. Solver and grader process trees each run under
+  a 3 GiB cgroup memory limit; an OOM ends that trial and is reported separately.
+  A user systemd manager and cgroup v2 memory controller are required.
 
 - **A teardown error no longer fails a graded release-bench trial.** A
   trial whose workspace passed every hidden check counted as failed when its

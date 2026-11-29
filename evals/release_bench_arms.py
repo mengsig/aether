@@ -8,8 +8,9 @@ release's binary. The optional Archon arms queue the task on a private Archon:
 `archon-old` runs the last Archon release over the old Aether binary,
 `archon-new` the Archon candidate over the candidate Aether binary.
 Every arm runs under its tier's spend allowance (release_bench_spend), which
-a live guard enforces; harness-native caps are set to the same figure where
-the harness has one. Every arm also installs a limit on the model-calling
+a live guard enforces from outside the harness. The native reference gets no
+harness-side cap: Claude Code's --max-budget-usd would show the model its spend,
+a note neither a user's own CLI nor Aether's engine sends. Every arm also installs a limit on the model-calling
 agents a trial runs at once, the figure its budget reservation assumes.
 """
 import re
@@ -20,8 +21,8 @@ from release_bench_spend import ALLOWANCE_USD, DELEGATION_AGENTS
 
 MODELS = ("haiku", "luna")
 HARNESSES = ("native", "old", "new")
-# The plain CLI without the bench's --max-budget-usd, which makes Claude Code tell the model its
-# spend after every tool call; a user's own `claude` sends no such note. Haiku only.
+# Records of earlier runs name a second native arm this way: it ran without --max-budget-usd, which makes
+# Claude Code tell the model its spend. The native arm now omits the flag too, so this is an alias.
 NATIVE_NO_BUDGET = "native-nobudget"
 ARCHON_HARNESSES = ("archon-old", "archon-new")
 # Runs recorded before Archon had two sides name the candidate side `archon`.
@@ -108,8 +109,6 @@ def _condition(model, harness, allow_delegation):
     cap = agent_cap(harness, allow_delegation)
     if is_native(harness):
         if model == "haiku":
-            if harness == "native":
-                condition["max_budget_usd"] = ALLOWANCE_USD[model]
             condition["native_env"] = {"CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS": str(cap - 1)}
         else:
             # Codex reads the subagent limit from a different table under each multi-agent version.

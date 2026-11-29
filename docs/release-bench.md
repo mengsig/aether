@@ -86,15 +86,24 @@ neither binary systematically gets the warmer cache or the quieter minute.
 
 Caps per trial:
 
+- A 3 GiB memory maximum and no swap for each solver and grader process tree,
+  enforced by transient user systemd services on Linux with cgroup v2. An OOM
+  kills the whole affected service and counts as a distinct memory-limit
+  failure. A user systemd manager with the memory controller is required;
+  failure to apply the limit is recorded as an infrastructure error, not
+  silently ignored. The service is stopped after each phase. Launches from a
+  seccomp or no-new-privileges sandbox, or across different namespaces, are
+  refused because the user service cannot preserve those restrictions.
+
 - A 600 s timeout, or the set's own: v3's manifest sets 900 s
   (`trial_timeout_seconds`), since its tasks are three times v2's size.
   `--timeout` overrides both.
 - A spend allowance of USD 0.50 on Haiku arms and USD 0.15 on Luna arms,
   twice that on Archon arms (`--archon-budget-factor`), whose orchestrator and
   reviewer spend too. The
-  harness's own cap applies where it has one: `--max-budget-usd` for Claude
-  Code, `cost_budget` for Aether on Claude, Archon's item budget. Codex and
-  Aether on Codex have none, so every arm also runs under a spend guard. The
+  harness's own cap applies where it has one: `cost_budget` for Aether on
+  Claude and Archon's item budget. The native CLI gets no budget flag, so it
+  receives no spend note absent from Aether. Every arm runs under a spend guard. The
   guard reads the trial's usage as it is written (Claude Code's stream,
   Codex's session logs, Aether's event store), prices it on the run's pinned
   table each second, and stops every process of the trial at the allowance.
@@ -284,10 +293,10 @@ the opt-in daemon variable `AETHER_PARITY_ABLATE` (unset, nothing changes):
 | `<model>/new-launch-off` | Claude Code only: the `--disallowedTools` list (`native_tools`), `--settings` (`settings`) and the variables Aether sets only on its side (`engine_env`: `TMPDIR`, `TMP`, `TEMP`, the build cache, `AETHER_ENGINE_AGENT`, `AETHER_ENGINE_RUN`) |
 | `<model>/new-all-off` | the `new-launch-off` switches plus the appended system prompt, the envelope and the MCP server: only how Aether drives the CLI differs from `native` |
 
-`haiku/native-nobudget` is the plain CLI without the bench's
-`--max-budget-usd`. With that flag Claude Code tells the model its spend after
-every tool call, which neither Aether nor a user's own `claude` does; the spend
-guard caps the arm either way. `native_tools` and `settings` leave offline
+The native reference is the plain CLI without `--max-budget-usd`. That flag
+adds a spend note to Claude requests that Aether does not receive; the external
+spend guard still caps every arm. Older results may name the separate
+`haiku/native-nobudget` ablation; it is now an alias of the native arm. `native_tools` and `settings` leave offline
 turns untouched, since their sandbox needs both flags.
 
 A run started from inside an agent session removes that session's
@@ -313,7 +322,8 @@ Trials end in one of three ways:
 - **Counted:** graded by the hidden checks.
 - **Harness failure:** counted as a failed trial. On Aether and Archon arms
   this covers a crash, an exit without model output, a telemetry error, or a
-  root left blocked. On every arm it covers a stop by the spend guard. The
+  root left blocked. On every arm it covers a stop by the spend guard or the
+  memory limit. The
   harness under test answers for all of these, so a candidate that crashes
   loses those tasks.
 - **Infrastructure error:** excluded. That is a failure of the bench's own

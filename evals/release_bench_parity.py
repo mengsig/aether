@@ -271,7 +271,7 @@ def _diff_cell(records, reference, arm):
 
 def ablation_lines(records, model):
     present = {item["arm"] for item in records if item["model"] == model}
-    # A user's own CLI (no budget note) is the parity reference where the run has it.
+    # Runs recorded with the budget-free native arm lead with it; the native arm is now that arm.
     leading = [f"{model}/{name}" for name in (NATIVE_NO_BUDGET, "native", "new")]
     arms = [arm for arm in leading if arm in present] + sorted(present - set(leading))
     references = [arm for arm in leading if arm in present]

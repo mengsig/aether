@@ -28,8 +28,9 @@ from release_bench_arms import (
     known_harness,
 )
 from release_bench_capture import capture_env, wants_capture
+from release_bench_containment import run_contained
 from release_bench_evidence import secret_values, write_bundle
-from release_bench_grade import grade
+from release_bench_grade import GRADE_TIMEOUT_SECONDS
 from release_bench_spend import (
     ALLOWANCE_USD,
     MARKER,
@@ -93,13 +94,20 @@ def _guard(arm, trial_dir, context, marker):
 def _solve(arm, task_text, workspace, trial_dir, context, result, marker):
     env = trial_env(trial_dir, marker)
     try:
-        _solve_in(arm, task_text, workspace, trial_dir, context, result, marker, env)
+        payload = {"operation": "solve", "arm": arm, "task_text": task_text, "workspace": str(workspace),
+                   "trial_dir": str(trial_dir), "context": context, "marker": marker, "env": env,
+                   "environment": dict(os.environ)}
+        result.update(run_contained(payload, trial_dir, context["timeout"]))
     finally:
-        # The harness's own temporary files are not evidence; a failure to remove them is reported.
         try:
-            shutil.rmtree(env["TMPDIR"])
-        except OSError as error:
-            result["tmpdir_cleanup_error"] = f"{env['TMPDIR']}: {error}"
+            leftover = stop_marked(marker)
+            if leftover:
+                result["leftover_pids"] = leftover
+        finally:
+            try:
+                shutil.rmtree(env["TMPDIR"])
+            except OSError as error:
+                result["tmpdir_cleanup_error"] = f"{env['TMPDIR']}: {error}"
 
 
 def _solve_in(arm, task_text, workspace, trial_dir, context, result, marker, env):
@@ -221,6 +229,8 @@ def infra_error(row, harness):
     assert known_harness(harness), f"unknown harness {harness!r}"
     if row.get("bench_error"):
         return f"bench: {str(row['bench_error'])[:300]}"
+    if row.get("memory_stop"):
+        return None
     if row.get("spend_stop"):
         # The native reference cannot be blamed for a spend source the bench could not read.
         return f"bench: {row['spend_stop']}" if is_native(harness) and row.get("spend_unobserved") else None
@@ -236,6 +246,8 @@ def infra_error(row, harness):
 
 def harness_failure(row, harness):
     """Why the harness itself failed a trial (a counted failure whatever the grade), or None."""
+    if row.get("memory_stop"):
+        return f"memory limit: {row['memory_stop']}"
     if row.get("spend_stop"):
         return f"spend guard: {row['spend_stop']}"
     if is_native(harness):
@@ -350,7 +362,14 @@ def _grade_workspace(spec, workspace, trial_dir, row, ungraded):
     if not workspace.is_dir():
         return ungraded
     try:
-        return grade(workspace, spec["hidden"], spec["checks"], trial_dir / "grade")
+        payload = {"operation": "grade", "workspace": str(workspace), "hidden_source": spec["hidden"],
+                   "expected_checks": spec["checks"], "scratch_dir": str(trial_dir / "grade"),
+                   "environment": dict(os.environ)}
+        result = run_contained(payload, trial_dir, GRADE_TIMEOUT_SECONDS)
+        if result.get("memory_stop"):
+            row["memory_stop"] = result["memory_stop"]
+            return ungraded
+        return result
     except Exception as error:
         row["bench_error"] = row.get("bench_error") or f"grading: {type(error).__name__}: {error}"
         row["bench_traceback"] = row.get("bench_traceback") or traceback.format_exc()

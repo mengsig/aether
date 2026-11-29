@@ -45,6 +45,7 @@ from release_bench_stats import (
 )
 from release_bench_tasks import load_set, write_set
 from release_bench_trial import TRIAL_TIMEOUT_SECONDS, run_release_trial
+from release_bench_containment import MEMORY_MAX_BYTES
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRATCH = REPO_ROOT / "target" / "release-bench"
@@ -455,6 +456,7 @@ def command_run(args):
               "binaries": {"old": {"sha256": old_sha}, "new": {"sha256": new_sha}},
               "native": {name: {"version": info["version"]} for name, info in native.items()},
               "arms": arm_keys, "repeats": args.repeats, "jobs": args.jobs, "timeout": args.timeout,
+              "native_reference": "plain-cli-no-budget-flag", "trial_memory_bytes": MEMORY_MAX_BYTES,
               "load_max": args.load_max, "seed": args.seed, "gate": _gate_settings(args),
               "archon": {side: {"sha256": sha} for side, (_, sha) in archons.items()},
               "archon_options": archon_options(args) if archons else None,
@@ -501,7 +503,8 @@ def _write_report(run_dir, config, records, stop_reason, started=None):
     expected = {"arms": config["arms"], "tasks": config["set"]["task_ids"], "repeats": config["repeats"]}
     header = _header(config, records, stop_reason, started, read_invocations(str(run_dir)))
     report = render(records, header, MODELS, config["gate"], expected, load_control=load_control(config),
-                    on_target=bool(config["set"]["accepted"]))
+                    on_target=bool(config["set"]["accepted"]),
+                    native_reference=config.get("native_reference", "legacy"))
     text, overall = report["text"], report["overall"]
     (run_dir / "report.md").write_text(text)
     (run_dir / "failure-digest.md").write_text(digest_document(report["digest"], _digest_provenance(config)))
@@ -604,6 +607,7 @@ def command_calibrate(args):
     settings = selection_settings(args)
     config = {"candidates": {"count": args.count, "first_seed": args.first_seed, "templates": args.templates},
               "arms": args.arm_keys, "repeats": args.repeats, "jobs": args.jobs, "timeout": args.timeout,
+              "native_reference": "plain-cli-no-budget-flag", "trial_memory_bytes": MEMORY_MAX_BYTES,
               "seed": args.seed, "price_binary_sha256": sha, "haiku_band": list(args.haiku_band),
               "carry": str(args.carry) if args.carry else None,
               "selection": {key: list(value) if isinstance(value, tuple) else value for key, value in settings.items()},

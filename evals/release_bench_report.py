@@ -25,6 +25,10 @@ from release_bench_stats import (
 )
 
 
+NATIVE_REFERENCE_NOTE = ("The native reference is the CLI without --max-budget-usd, so the model "
+                         "sees no spend note. Every arm, it included, runs under the bench's external spend guard.")
+
+
 def _pct(value):
     return "–" if value is None else f"{value:.0%}"
 
@@ -251,11 +255,15 @@ def _archon_sections(records, models, settings, expected, seed, gaps, on_target=
     return lines, passed, gates, parities
 
 
-def render(records, header, models, settings, expected, seed=0, load_control=None, on_target=True):
+def render(records, header, models, settings, expected, seed=0, load_control=None, on_target=True,
+           native_reference="plain-cli-no-budget-flag"):
     """The full report as {"text", "overall", "products", "verdicts", "archon_verdicts", "parity", "gaps",
     "digest"}; `header` is a list of "- key: value" provenance lines, `expected` the planned matrix.
     On an off-target set (`on_target` False) no product and so no run can PASS."""
     assert records, "a report needs at least one trial"
+    reference_note = (NATIVE_REFERENCE_NOTE if native_reference == "plain-cli-no-budget-flag" else
+                      "Historical native reference: Claude Code used --max-budget-usd and received a spend note; "
+                      "Codex used no CLI spend cap.")
     arms = sorted(expected["arms"])
     verdicts = gate_verdicts(records, models, settings, expected, seed)
     gaps = matrix_gaps(records, expected)
@@ -287,12 +295,13 @@ def render(records, header, models, settings, expected, seed=0, load_control=Non
               "Aether runs the native CLIs, so it must not pass less often than the plain CLI. A tier passes only "
               f"with a one-sided {PARITY_CONFIDENCE:.0%} lower bound of new - native above -{PARITY_MARGIN:.0%} on at "
               f"least {PARITY_MIN_TRIALS} paired trials; anything else, an inconclusive result included, fails "
-              "the Aether release, and so does a gated tier without a native arm.", ""]
+              "the Aether release, and so does a gated tier without a native arm.", "",
+              reference_note, ""]
     lines += [native_parity_line(result) for result in native_parities.values()] or \
         ["- no tier ran both native and new"]
     lines += [""]
     lines += archon_lines
-    lines += _drift_lines(records, models, arms, seed)
+    lines += _drift_lines(records, models, arms, seed, reference_note)
     lines += ["## Failure digest", "", "Why trials did not pass, by category; it names no task, so it can go "
               "to whoever fixes the harness (also `failure-digest.md`).", "", *digest_lines(digest), "",
               "## Load and wall time", "", *_load_lines(records, arms, load_control), "",
@@ -306,12 +315,12 @@ def render(records, header, models, settings, expected, seed=0, load_control=Non
             "digest": digest}
 
 
-def _drift_lines(records, models, arms, seed):
+def _drift_lines(records, models, arms, seed, reference_note):
     drift = [compare(records, f"{model}/native", f"{model}/old", seed=seed) for model in models
              if {f"{model}/native", f"{model}/old"} <= set(arms)]
     if not drift:
         return []
-    lines = ["## Drift reference (Aether old release vs the native CLI)", ""]
+    lines = ["## Drift reference (Aether old release vs the native CLI)", "", reference_note, ""]
     for result in drift:
         lines += _comparison_lines(result["new"].split("/")[0], result)
     return lines + ["", "A large change here between two reports means the models or native CLIs moved, "
