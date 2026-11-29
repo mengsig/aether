@@ -1015,6 +1015,29 @@ fn only_online_bypass_turns_move_from_never_to_on_request() {
     }
 }
 
+#[test]
+fn parity_approval_changes_only_online_bypass_approval() {
+    use super::super::thread_params_with_approval_ablation;
+
+    for bypass in [false, true] {
+        for network in [false, true] {
+            for summary in [false, true] {
+                let mut t = turn(None, bypass);
+                t.network_access = network;
+                t.summary_only = summary;
+                let (method, mut expected) = thread_params_with_approval_ablation(&t, false);
+                if bypass && network && !summary {
+                    assert_eq!(expected["approvalPolicy"], "on-request");
+                    expected["approvalPolicy"] = json!("never");
+                }
+
+                let ablated = thread_params_with_approval_ablation(&t, true);
+                assert_eq!(ablated, (method, expected));
+            }
+        }
+    }
+}
+
 /// Every spawn goes through Aether's `delegate`, never
 /// Codex's own multi-agent feature.
 #[test]

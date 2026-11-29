@@ -961,3 +961,42 @@ fn parity_settings_keep_sandbox_and_permission_flags() {
     shipped[at] = settings.to_string();
     assert_eq!(ablated, shipped);
 }
+
+#[tokio::test]
+async fn parity_engine_env_keeps_the_private_temp_directory() {
+    let dir = fake_claude(
+        r#"IFS= read -r request
+printf '%s|%s' "$TMPDIR" "${CARGO_TARGET_DIR-}" > ./seen"#,
+    );
+    let engine = ClaudeCodeEngine::new(dir.path().join("claude").to_string_lossy(), "2.1.265");
+    let mut t = turn();
+    t.bypass_permissions = true;
+    t.cwd = dir.path().into();
+    let temp = dir.path().join("private-temp");
+    let cache = dir.path().join("build-cache");
+    std::fs::create_dir(&temp).unwrap();
+    std::fs::create_dir(&cache).unwrap();
+    t.temp_dir = Some(temp.clone());
+    t.hidden_env = vec!["CARGO_TARGET_DIR".into()];
+    t.build_env = vec![("CARGO_TARGET_DIR".into(), cache.clone())];
+    let cancel = CancellationToken::new();
+    let mut run = engine.run(t, cancel.clone()).await.unwrap();
+    let finished = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while run.events.recv().await.is_some() {}
+    })
+    .await;
+    cancel.cancel();
+    finished.unwrap();
+
+    let seen = std::fs::read_to_string(dir.path().join("seen")).unwrap();
+    let (temp_seen, cache_seen) = seen.split_once('|').unwrap();
+    assert_eq!(temp_seen, temp.to_str().unwrap());
+    let ablated = std::env::var("AETHER_PARITY_ABLATE")
+        .unwrap_or_default()
+        .split(',')
+        .any(|name| name.trim() == "engine_env");
+    assert_eq!(
+        cache_seen,
+        if ablated { "" } else { cache.to_str().unwrap() }
+    );
+}
