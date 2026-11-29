@@ -199,7 +199,7 @@ impl CodexAppEngine {
 /// an ungated agent would silently escape its offline scope.
 pub fn thread_params(turn: &EngineTurn) -> (&'static str, Value) {
     let (approval, sandbox) = if turn.bypass_permissions && turn.network_access {
-        ("on-request", "danger-full-access")
+        (bypass_approval(), "danger-full-access")
     } else if turn.bypass_permissions {
         ("never", "workspace-write")
     } else {
@@ -237,6 +237,15 @@ pub fn thread_params(turn: &EngineTurn) -> (&'static str, Value) {
             }
             ("thread/start", params)
         }
+    }
+}
+
+/// The approval policy of a bypass turn with network: `on-request`, or `never`
+/// as `codex exec` runs, under the parity bench's opt-in `approval` switch.
+fn bypass_approval() -> &'static str {
+    match crate::parity_ablated("approval") {
+        true => "never",
+        false => "on-request",
     }
 }
 

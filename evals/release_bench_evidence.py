@@ -19,6 +19,8 @@ import subprocess
 from contextlib import closing
 from pathlib import Path
 
+from release_bench_arms import is_native
+
 BUNDLE_CAP_BYTES = 2 * 1024 * 1024
 CHECK_OUTPUT_BYTES = 4096
 DIFF_BYTES = 64 * 1024
@@ -412,7 +414,7 @@ def _stream_lines(text, known):
 
 def _transcripts_of(trial_dir, harness, row, known):
     """(transcripts, store, last message) for the trial's harness: the native stream or the Aether stores."""
-    if harness == "native":
+    if is_native(harness):
         # The final message is read before redaction; status.json redacts it when written.
         stdout = _text(Path(trial_dir, "native-stdout.jsonl"))
         stderr = _text(Path(trial_dir, "native-stderr.log"))

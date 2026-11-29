@@ -102,7 +102,8 @@ class GradeAfterTeardownTests(unittest.TestCase):
             grades.append(Path(workspace))
             return PASS
         with unittest.mock.patch.object(release_bench_trial, "_solve", solve), \
-                unittest.mock.patch.object(release_bench_trial, "grade", fake_grade):
+                unittest.mock.patch.object(release_bench_trial, "run_contained",
+                                           lambda payload, *_: fake_grade(payload["workspace"])):
             item = run_release_trial(SPEC, ARMS["new"], 0, context)
         return item, grades
 

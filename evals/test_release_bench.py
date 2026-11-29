@@ -95,7 +95,8 @@ class RepeatPairingTests(unittest.TestCase):
             if (item["arm"], item["repeat"]) in ((self.OLD, 9), (self.NEW, 0)):
                 item["infra_error"] = "provider: 529"
         verdict = stats.gate(records, self.OLD, self.NEW, expected=plan(20, repeats=10))
-        self.assertEqual(verdict["verdict"], "PASS", verdict["reasons"])
+        self.assertEqual(verdict["verdict"], "INCONCLUSIVE")
+        self.assertEqual(len(verdict["reasons"]), 2)
         self.assertEqual(verdict["comparison"]["pass"], (0, 0, 0))
         self.assertEqual(verdict["comparison"]["pairs"], 160)
         self.assertEqual(verdict["comparison"]["old_only"] + verdict["comparison"]["new_only"], 0)
@@ -450,10 +451,11 @@ class ArmTests(unittest.TestCase):
             build_arm("haiku", "archon-new", archon_options={"review": "lenient"})
 
     def test_every_arm_is_capped(self):
-        native = build_arm("haiku", "native")["condition"]
-        self.assertEqual(native["max_budget_usd"], 0.5)
-        command = native_command(native, ["claude", "-p", "--model", "claude-haiku-5-5", "task"])
-        self.assertEqual(command[2:4], ["--max-budget-usd", "0.5"])
+        arm = build_arm("haiku", "native")
+        self.assertNotIn("max_budget_usd", arm["condition"], "a spend flag would show the model its spend")
+        command = native_command(arm["condition"], ["claude", "-p", "--model", "claude-haiku-5-5", "task"])
+        self.assertNotIn("--max-budget-usd", command)
+        self.assertEqual(arm["allowance_usd"], 0.5, "the external spend guard still caps the native arm")
         self.assertEqual(build_arm("haiku", "old")["condition"]["budget"], {"cost_budget": 0.5})
         self.assertIn("token_budget", build_arm("luna", "new")["condition"]["budget"])
         self.assertEqual(build_arm("luna", "new")["binary_role"], "new")

@@ -29,8 +29,9 @@ content.
 | Cost per trial (API-equivalent) | $0.011 | $0.019 |
 
 - Paired difference (Aether - native): **+2.7 points**, one-sided 95% lower
-  bound **-4.1** (bootstrap over tasks; the rule needs above -10 on at least
-  200 pairs). McNemar: native-only 46, Aether-only 52, p = 0.61.
+  bound **-4.1** (bootstrap over tasks; the rule needs all planned trials
+  paired, at least 200 pairs, and a bound above -10). McNemar: native-only
+  46, Aether-only 52, p = 0.61.
 - The two Aether error trials were a harness observation error and a stop by
   Aether's 4M-token budget; a third trial passed despite the same stop.
 - Aether is not less accurate than native here. It is slower and dearer:

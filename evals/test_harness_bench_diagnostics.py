@@ -185,7 +185,8 @@ class LunaDiagnosticArmTests(unittest.TestCase):
     def test_the_policy_is_the_one_aether_starts_a_bypass_turn_with_network_under(self):
         source = CODEX_ENGINE_SOURCE.read_text()
         self.assertEqual(source.count(
-            'if turn.bypass_permissions && turn.network_access {\n        ("on-request", "danger-full-access")'), 1)
+            'if turn.bypass_permissions && turn.network_access {\n        (bypass_approval(), "danger-full-access")'), 1)
+        self.assertIn('false => "on-request"', source)
         self.assertEqual(CODEX_BYPASS_FLAG, hb.CODEX_PERMISSION_OVERRIDES[0])
 
     def test_the_no_multi_agent_arm_differs_from_counted_native_only_in_the_two_settings(self):

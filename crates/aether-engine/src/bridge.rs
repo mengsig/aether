@@ -50,18 +50,43 @@ async fn tool_list(client: &Client, agent: AgentId, token: &str) -> anyhow::Resu
     else {
         anyhow::bail!("daemon did not answer with a tool list");
     };
-    let mut list: Vec<Value> = tools
-        .into_iter()
-        .map(|spec| {
-            json!({
-                "name": spec.name,
-                "description": spec.description,
-                "inputSchema": spec.input_schema
-            })
-        })
-        .collect();
+    let mut list: Vec<Value> = tools.into_iter().map(listed_tool).collect();
     list.push(permission_tool());
     Ok(list)
+}
+
+/// Coordination tools Claude Code loads on demand through its tool search
+/// instead of into every turn's prompt. They stay listed and callable.
+pub const ON_DEMAND_TOOLS: &[&str] = &[
+    "delegate",
+    "integrate_workspace",
+    "cancel_agent",
+    "create_schedule",
+    "update_schedule",
+    "list_schedules",
+    "list_models",
+    "provider_usage",
+    "refresh_provider_usage",
+    "swarm_playbook",
+    "list_agents",
+    "list_tasks",
+    "read_task",
+    "list_peers",
+];
+
+/// One `tools/list` entry. An on-demand tool opts out of the server's
+/// `alwaysLoad` with Claude Code's per-tool `_meta` key; other MCP clients
+/// ignore `_meta`.
+fn listed_tool(spec: aether_core::model::ToolSpec) -> Value {
+    let mut tool = json!({
+        "name": spec.name,
+        "description": spec.description,
+        "inputSchema": spec.input_schema
+    });
+    if ON_DEMAND_TOOLS.contains(&spec.name.as_str()) {
+        tool["_meta"] = json!({ "anthropic/alwaysLoad": false });
+    }
+    tool
 }
 
 // Reject excess daemon work rather than queueing behind indefinite approval waits.
