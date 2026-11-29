@@ -955,13 +955,18 @@ fn params_follow_the_approval_policy_and_session() {
 /// read-only/never; gated agents were already asking.
 #[test]
 fn only_online_bypass_turns_move_from_never_to_on_request() {
+    let ablated = std::env::var("AETHER_PARITY_ABLATE")
+        .unwrap_or_default()
+        .split(',')
+        .any(|name| name.trim() == "approval");
+    let online_bypass_approval = if ablated { "never" } else { "on-request" };
     let cases = [
         // (bypass, network, summary_only) -> (approvalPolicy, sandbox, turn sandbox type)
         (
             true,
             true,
             false,
-            "on-request",
+            online_bypass_approval,
             "danger-full-access",
             "dangerFullAccess",
         ),
@@ -1010,29 +1015,6 @@ fn only_online_bypass_turns_move_from_never_to_on_request() {
                     (network && bypass) || loopback,
                     "{label}"
                 );
-            }
-        }
-    }
-}
-
-#[test]
-fn parity_approval_changes_only_online_bypass_approval() {
-    use super::super::thread_params_with_approval_ablation;
-
-    for bypass in [false, true] {
-        for network in [false, true] {
-            for summary in [false, true] {
-                let mut t = turn(None, bypass);
-                t.network_access = network;
-                t.summary_only = summary;
-                let (method, mut expected) = thread_params_with_approval_ablation(&t, false);
-                if bypass && network && !summary {
-                    assert_eq!(expected["approvalPolicy"], "on-request");
-                    expected["approvalPolicy"] = json!("never");
-                }
-
-                let ablated = thread_params_with_approval_ablation(&t, true);
-                assert_eq!(ablated, (method, expected));
             }
         }
     }
