@@ -6,7 +6,19 @@ release is also the text of its GitHub release.
 
 ## Unreleased
 
+## 1.4.5
+
+The workspace and Python and TypeScript clients are 1.4.5.
+
 ### Added
+
+- **A long-lived Claude token from a file.** With `[model] claude_oauth_token_file`
+  set, every Claude Code child gets that token (from `claude setup-token`) as
+  `CLAUDE_CODE_OAUTH_TOKEN`, so concurrent children no longer race on the
+  shared login's refresh-token rotation. The file is read at each spawn and
+  must be a regular file owned by you with no group or other permissions. The
+  token never reaches argv or settings, and is masked in the child's output.
+  Unset, nothing changes. See [docs/engines.md](docs/engines.md).
 
 - **Held-out release-bench tasks.** Select `SET=held-out` to compare Aether's
   release candidate with the native CLIs on an independent 20-task coding set.
@@ -56,6 +68,14 @@ release is also the text of its GitHub release.
   checks and last status message of each failed trial.
 
 ### Fixed
+
+- **A refused Claude sign-in is retried, then suspends as `provider_auth`.**
+  "Failed to authenticate" and a token that "could not be refreshed" are now
+  classified as auth failures. A Claude Code turn refused its sign-in relaunches
+  the CLI up to four times after jittered waits before suspending, and once
+  one turn gave up the others suspend at once. The suspension, its block
+  reason, `provider_usage` and a failed task carry `provider_auth` and the
+  provider. Before, such turns failed as unknown.
 
 - **Fair native reference and bounded trials.** Native parity now compares
   against the CLI without its model-visible spend note, while the external
