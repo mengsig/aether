@@ -17,9 +17,12 @@ Conditions (see CONDITIONS below for the exact prompts/models):
   aether-coordinator-default  Aether coordinator created idle (no objective),
                                then sent the task; free choice of delegation.
 
+Cases and fixtures come from the external suite named by AETHER_BENCH_SUITE_DIR; a missing
+suite stops the run before anything is spent.
+
 Usage:
   evals/.venv/bin/python evals/harness_bench.py \\
-      --conditions native-claude,aether-single-claude --cases ledger --runs 1 \\
+      --conditions native-claude,aether-single-claude --cases <case-id> --runs 1 \\
       --timeout 1800 --binary target/release/aether
 
 Every trial's raw stdout/stderr, durable Aether events and usage accounting
@@ -49,6 +52,7 @@ from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+from bench_suite import SuiteError
 from aether_client import AetherClient, isolated_env, protocol
 import harness_bench_cases as cases_module
 import harness_bench_usage as usage_module
@@ -80,7 +84,7 @@ from harness_bench_wait import (
 from harness_bench_assets import (
     snapshot_frozen_files, frozen_violations, prepare_workspace, run_grade_with_tests,
     sha256_file, pin_binary, native_cli_provenance, benchmark_hashes,
-    verify_benchmark_hashes, git_provenance,
+    runner_code_hashes, verify_benchmark_hashes, require_frozen_cases, git_provenance,
 )
 from harness_bench_outcomes import (
     base_trial_record, _overall_success, _trial_status, protocol_violations,
@@ -452,9 +456,9 @@ def run_trial(binary, condition_key, case, run_index, timeout, real_claude, scra
     result_path = os.path.join(trial_dir, "result.json")
     save_json(result_path, result)
     before_digest = None
-    expected_hashes = benchmark_hashes() if expected_hashes is None else expected_hashes
-    result["input_hashes"] = expected_hashes
     try:
+        expected_hashes = benchmark_hashes() if expected_hashes is None else expected_hashes
+        result["input_hashes"] = expected_hashes
         result["integrity_violations"] = verify_benchmark_hashes(expected_hashes)
         if result["integrity_violations"]:
             raise RuntimeError("benchmark inputs changed before trial")
@@ -478,8 +482,9 @@ def run_trial(binary, condition_key, case, run_index, timeout, real_claude, scra
             result["contract_violations"] = frozen_violations(before_digest, snapshot_frozen_files(workspace))
             (result["grade"], result["grade_by_test"], result["grade_error"],
              result["grade_by_test_error"]) = run_grade_with_tests(case["id"], workspace)
-        result["integrity_violations"] = sorted(set(result.get("integrity_violations", []))
-                                                 | set(verify_benchmark_hashes(expected_hashes)))
+        if expected_hashes is not None:
+            result["integrity_violations"] = sorted(set(result.get("integrity_violations", []))
+                                                     | set(verify_benchmark_hashes(expected_hashes)))
         result["success"] = _overall_success(result)
         result["status"] = _trial_status(result)
         save_json(result_path, result)
@@ -606,12 +611,13 @@ def fetch_price_table(binary, binary_sha256, scratch_root):
     return table
 
 
-def build_manifest(argv, binary, binary_sha256, args):
+def build_manifest(argv, binary, binary_sha256, args, input_hashes=None):
     return {
         "command": "python3 evals/harness_bench.py " + " ".join(shlex.quote(x) for x in argv),
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "binary": {"pinned_path": binary, "sha256": binary_sha256, "source_argument": args.binary},
-        "git": git_provenance(REPO_ROOT), "input_hashes": benchmark_hashes(),
+        "git": git_provenance(REPO_ROOT),
+        "input_hashes": benchmark_hashes() if input_hashes is None else input_hashes,
         "native": {"claude": native_cli_provenance("claude"), "codex": native_cli_provenance("codex")},
         "conditions": _resolve_conditions(args.conditions), "runs": args.runs, "seed": args.seed,
         "timeout": args.timeout, "pilot": args.pilot, "diagnostic": args.diagnostic,
@@ -626,9 +632,13 @@ def main(argv=None):
     if scrubbed:
         print(f"removed the launching session's variables: {', '.join(scrubbed)}", file=sys.stderr)
     conditions = _resolve_conditions(args.conditions)
-    all_cases = {c["id"]: c for c in cases_module.cases()}
-    assert all_cases, "harness_bench_cases.cases() returned no cases"
-    case_ids = _resolve_cases(args.cases, all_cases)
+    try:
+        all_cases = {c["id"]: c for c in cases_module.cases()}
+        case_ids = _resolve_cases(args.cases, all_cases)
+        input_hashes = benchmark_hashes()
+        require_frozen_cases(case_ids, input_hashes)
+    except (SuiteError, OSError) as error:
+        raise SystemExit(f"harness_bench: benchmark suite unavailable, nothing was run: {error}") from error
 
     output_dir = os.path.realpath(args.output_dir)
     os.makedirs(output_dir, exist_ok=True)
@@ -636,7 +646,7 @@ def main(argv=None):
 
     binary, binary_sha256 = pin_binary(os.path.realpath(args.binary), output_dir)
     real_claude = shutil.which("claude")
-    manifest = build_manifest(sys.argv[1:] if argv is None else argv, binary, binary_sha256, args)
+    manifest = build_manifest(sys.argv[1:] if argv is None else argv, binary, binary_sha256, args, input_hashes)
     manifest["price_table"] = fetch_price_table(binary, binary_sha256, SCRATCH_ROOT)
     manifest_path = os.path.join(output_dir, f"harness-bench-{time.strftime('%Y-%m-%dT%H%M%SZ', time.gmtime())}.json")
     rows = []

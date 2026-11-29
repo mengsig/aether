@@ -165,7 +165,7 @@ def main():
     binary, digest = hb.pin_binary(str(Path(args.binary).resolve()), str(output))
     hb.save_json(str(output / "provenance.json"), {
         "binary_sha256": digest, "harness_sha256": hb.sha256_file(__file__),
-        "benchmark_helper_hashes": hb.benchmark_hashes(),
+        "benchmark_helper_hashes": hb.runner_code_hashes(),
         "claude": hb.native_cli_provenance("claude"), "codex": hb.native_cli_provenance("codex"),
         "scope": "SIGKILL of isolated daemon after agent parked; no in-flight mutation or child",
     })

@@ -279,15 +279,7 @@ def decide(messages, names):
     return ("I am a scripted mock model. Try: 'list files', 'write a file', 'delegate', or 'hello'.", [])
 
 
-# The `readme` eval task, which a pattern matcher can genuinely finish: it
-# gives the API path one real tool round trip to measure.
-README_SAMPLE = """# pyproj
-
-`utils.py` holds small text and list helpers; `stats.py` computes summary
-statistics over a sequence of numbers.
-
-Run the tests with `python3 -m pytest -q`.
-"""
+README_SAMPLE = "# Example project\n"
 
 
 MARKDOWN_SAMPLE = """## Plan

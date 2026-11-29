@@ -1,22 +1,41 @@
 # Bench
 
-The frozen task sets and the recorded results of the release bench
-(`evals/release_bench.py`, [docs/release-bench.md](../docs/release-bench.md)).
+How to run the release bench (`evals/release_bench.py`,
+[docs/release-bench.md](../docs/release-bench.md)) and the memory bench.
+Bench runners and bench authors use an external suite for task sets and results.
 
-| Directory | What it holds |
-| --- | --- |
-| `release-set/v1`, `release-set/v2` | the earlier sets; v2 stays the default `SET` |
-| `release-set/v3` | the hard set, calibrated on plain Aether (`new`), not on the native CLIs |
-| `release-set/held-out` | the opt-in native-parity set, selected with `SET=held-out` |
-| `results-release-*` | reports of past release runs |
-| `memory-set` | the memory bench's set |
+## The external suite
 
-Each set's `tasks.jsonl` holds its hidden checks and reference solutions. Keep
-it away from anyone working on Aether or Archon. Quote a run's
-`failure-digest.md`, which names no task, rather than its `report.md`.
+Set `AETHER_BENCH_SUITE_DIR` to the suite's root directory. It has no default.
 
-Agents changing runtime code must not read the held-out set or its task-level
-results. Share the aggregate [native pilot summary](release-set/held-out/calibration.md).
+```sh
+export AETHER_BENCH_SUITE_DIR=/path/to/bench-suite
+```
+
+Every script that reads task content, hidden checks or reference solutions
+(the release bench, the memory bench and its series script, the harness bench,
+`natural_language.py --cases`, `compaction_recall.py`, `model_profiles.py` and
+`run_tasks.py`) reads this variable and stops with a message that names it
+when it is unset or points to a missing directory. The live one-off smoke
+scripts against the product use their own test inputs.
+
+With the variable exported, run the selected frozen release set against the
+last release and the candidate:
+
+```sh
+make bench-release SET=v1 OLD=/path/to/last-aether NEW=/path/to/candidate-aether ALLOW_OFF_TARGET=1
+make bench-release SET=v2 OLD=/path/to/last-aether NEW=/path/to/candidate-aether ALLOW_OFF_TARGET=1
+make bench-release SET=v3 OLD=/path/to/last-aether NEW=/path/to/candidate-aether
+make bench-release SET=held-out OLD=/path/to/last-aether NEW=/path/to/candidate-aether ALLOW_OFF_TARGET=1
+```
+
+The default set is `v2`. For the memory set, run `make bench-memory`. The
+[evaluation guide](../evals/README.md) gives commands for the other suites.
+
+Only bench runners and bench authors may read the external suite. Agents
+share the operator's Unix account, so this is an operating rule with no
+technical enforcement. Older Git commits still contain task content. Share
+aggregate summaries or the release runner's `failure-digest.md`.
 
 ## One run gates both releases
 
@@ -26,7 +45,7 @@ report ends in an Aether verdict and an Archon verdict.
 
 ```sh
 make build                                     # the Aether candidate: target/release/aether
-make bench-release SET=bench/release-set/v3 \
+make bench-release SET=v3 \
   OLD=path/to/aether-<last release> NEW=target/release/aether \
   ARCHON_OLD=path/to/archon-<last release> ARCHON_NEW=path/to/archon-<candidate> BUDGET=100
 ```
@@ -44,8 +63,8 @@ run. `ARCHON_BIN` still works as another name for `ARCHON_NEW`.
 To gate only one product:
 
 ```sh
-make bench-release SET=bench/release-set/v3 OLD=... NEW=...                            # Aether only
-make bench-release SET=bench/release-set/v3 OLD=... NEW=... ARCHON_OLD=... ARCHON_NEW=... \
+make bench-release SET=v3 OLD=... NEW=...                            # Aether only
+make bench-release SET=v3 OLD=... NEW=... ARCHON_OLD=... ARCHON_NEW=... \
   ARMS=haiku/new,haiku/archon-old,haiku/archon-new,luna/new,luna/archon-old,luna/archon-new  # Archon only
 ```
 
@@ -97,28 +116,15 @@ the budget held workers back.
 
 A FAIL on either gate, or a parity miss, stops that product's release.
 
-## Calibrating a hard set
+## Calibrating a new set
 
-The calibration of `release-set/v3` measured plain Aether (`new`) on the
-candidate tasks, because the set's target was a 30–70 % pass rate for `new`
-on both models. This is the command that froze it:
+The generator loads its templates from the external suite. Give the new set
+a name under the suite's release-set directory:
 
 ```sh
-python3 evals/release_bench.py calibrate --count 24 --templates bundle \
-  --price-binary ~/.local/bin/aether --arms haiku/new,luna/new --select-harness new --repeats 2 \
-  --min-repeats 2 --haiku-band 0.0,1.0 --min-size 20 --max-size 24 --haiku-target 0.5 \
-  --haiku-tolerance 0.2 --luna-target 0.5 --luna-band 0.3,0.7 --max-template-share 1 \
-  --release-arms shared --release-jobs 10 --max-release-minutes 90 --jobs 8 --budget 60 \
-  --timeout 900 --freeze bench/release-set/v3
+make bench-calibrate FREEZE=new-set
 ```
 
-Every v3 task is a `bundle`: three different hard tasks in one repository,
-each with its own package and doc, and all to be fixed. Single hard tasks
-passed about 90 % on Haiku in a pilot, too easy to show a gain. Bundling adds
-breadth, not trick checks: every part keeps its own verified checks. So
-`--max-template-share 1` lifts the 20 % rule, which cannot apply to a set of
-one template; the parts mix all six hard templates.
-
-`--release-arms shared` sizes the set for the ten-arm run. `--arms` also
-takes `native` and `archon-new` arms, with `--archon-new`.
-`release-set/v3/calibration.md` records the exact run.
+To include the recorded calibration from a previous external set, pass
+`EXTRA='--carry=prior-set'`. See the [calibration guide](../docs/release-bench.md#calibrating-a-new-set)
+for selection, pricing and arm options.

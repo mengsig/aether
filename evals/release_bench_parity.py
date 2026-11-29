@@ -18,6 +18,8 @@ import statistics
 import sys
 from pathlib import Path
 
+from bench_suite import SuiteError, suite_path
+
 from release_bench_arms import NATIVE_NO_BUDGET
 from release_bench_outcomes import DIGEST_CATEGORIES, PARITY_CONFIDENCE, failure_category
 from release_bench_report import arm_summary
@@ -223,11 +225,14 @@ def codex_section(native, aether):
     return lines
 
 
-def command_inputs(run_dir, task, out_dir):
+def command_inputs(run_dir, task, out_dir, set_name="v3"):
     trials = Path(run_dir, "trials")
+    tasks = suite_path("bench", "release-set", set_name, "tasks.jsonl")
+    with tasks.open(encoding="utf-8") as stream:
+        spec = next((row for row in map(json.loads, stream) if row["id"] == task), None)
+    if spec is None:
+        raise SuiteError(f"The selected task is absent from {tasks}.")
     suffix, _ = _task_text(trials / f"{task}--haiku-native--r0")
-    spec = next(json.loads(line) for line in Path("bench/release-set/v3/tasks.jsonl").open()
-                if json.loads(line)["id"] == task)
     prompt = spec["prompt"]
     assert suffix and prompt, "the task's prompt and suffix are known"
     lines = [f"# Input diff: what each engine is launched with ({task}, repeat 0)", "",
@@ -331,12 +336,16 @@ def main(argv):
     inputs.add_argument("run_dir", type=Path)
     inputs.add_argument("task")
     inputs.add_argument("out_dir", type=Path)
+    inputs.add_argument("--set", default="v3", help="external release set name")
     ablation = commands.add_parser("ablation")
     ablation.add_argument("out_dir", type=Path)
     ablation.add_argument("run_dirs", type=Path, nargs="+")
     args = parser.parse_args(argv)
     if args.command == "inputs":
-        command_inputs(args.run_dir, args.task, args.out_dir)
+        try:
+            command_inputs(args.run_dir, args.task, args.out_dir, args.set)
+        except SuiteError as error:
+            parser.error(str(error))
     else:
         command_ablation(args.out_dir, args.run_dirs)
 

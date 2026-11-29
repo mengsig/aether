@@ -9,6 +9,7 @@ Usage:
   python3 evals/release_bench_generate.py --count 200 [--first-seed 0] [--output FILE]
 """
 import argparse
+import importlib.util
 import os
 import shutil
 import sys
@@ -16,7 +17,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import release_bench_families as families
+from bench_suite import SuiteError, suite_path
 from release_bench_grade import grade
 from release_bench_tasks import (
     apply_solution,
@@ -27,6 +28,30 @@ from release_bench_tasks import (
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRATCH = REPO_ROOT / "target" / "release-bench" / "verify"
+
+
+def load_families():
+    """Load the external generator package only for calibration or generation."""
+    entry = suite_path("evals", "release_bench_families", "__init__.py")
+    module_name = "_aether_bench_families"
+    previous = sys.modules.get(module_name)
+    if previous is not None:
+        if Path(previous.__file__) != entry:
+            raise SuiteError("The suite directory changed after loading the task generators.")
+        return previous
+    spec = importlib.util.spec_from_file_location(module_name, entry)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        for name in list(sys.modules):
+            if name == module_name or name.startswith(module_name + "."):
+                del sys.modules[name]
+        raise
+    assert Path(module.__file__) == entry and callable(module.candidates)
+    return module
 
 
 def _grade_twice(spec, workspace, scratch):
@@ -69,8 +94,14 @@ def main(argv=None):
     if args.count <= 0 or args.first_seed < 0:
         parser.error("--count must be positive and --first-seed non-negative")
     templates = args.templates.split(",") if args.templates else None
+    try:
+        candidates = list(load_families().candidates(args.count, args.first_seed, templates))
+    except SuiteError as error:
+        parser.error(str(error))
+    if not candidates:
+        parser.error("the external task generator produced no candidates")
     specs, failures = [], 0
-    for spec in families.candidates(args.count, args.first_seed, templates):
+    for spec in candidates:
         result = verify(spec)
         status = "ok" if result["ok"] else "REJECTED " + "; ".join(result["problems"])
         print(f"{spec['id']:<24} starter {result['starter']['passed']}/{result['starter']['total']}  {status}")

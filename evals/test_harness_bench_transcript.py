@@ -232,7 +232,7 @@ class FindingTranscriptTests(unittest.TestCase):
         self.tmp = Path(temporary.name)
         self.claude_home, self.codex_home = self.tmp / "claude", self.tmp / "codex"
         self.project = self.claude_home / "projects" / "-work-tree-qi-1-target-hb-abc123-workspace"
-        self.trial = {"condition": "native-haiku-low", "case": "matchbook", "run": 1, "short_id": "abc123",
+        self.trial = {"condition": "native-haiku-low", "case": "alpha", "run": 1, "short_id": "abc123",
                       "trial_dir": "/work/tree/qi_1/target/hb/abc123",
                       "requested_treatment": {"kind": "native-claude", "model": "claude-haiku-5-5"}}
 

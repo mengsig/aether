@@ -11,10 +11,16 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 import harness_bench_compare as compare
 import harness_bench_report as report
-from harness_bench_test_support import TEST_SCRATCH
+from harness_bench_test_support import TEST_SCRATCH, write_neutral_manifests
 
-SAVED = Path(__file__).parent / "fixtures" / "harness_bench_compare"
-HAIKU, LUNA = SAVED / "haiku-block.json", SAVED / "luna-block.json"
+HAIKU = LUNA = None
+
+
+def setUpModule():
+    global HAIKU, LUNA
+    holder = unittest.TestCase()
+    HAIKU, LUNA = write_neutral_manifests(holder)
+    unittest.addModuleCleanup(holder.doCleanups)
 
 
 def table_row(markdown, section, measure):
@@ -39,7 +45,7 @@ class SavedManifestReportTests(unittest.TestCase):
         mean = table_row(self.markdown, "haiku-low", "Hidden checks passed, mean")
         self.assertEqual(mean[1:], ["75.0 % (2/2)", "72.5 % (2/2)", "-2.5 pp (2 pairs)"])
         per_run = table_row(self.markdown, "haiku-low", "Hidden checks per run")
-        self.assertEqual(per_run[1:3], ["gridcalc: 60/100; matchbook: 72/80", "gridcalc: 50/100; matchbook: 76/80"])
+        self.assertEqual(per_run[1:3], ["alpha: 60/100; beta: 72/80", "alpha: 50/100; beta: 76/80"])
 
     def test_token_measures_average_only_the_trials_that_measured_them(self):
         self.assertEqual(table_row(self.markdown, "haiku-low", "Uncached input tokens, mean")[1:],
@@ -64,7 +70,7 @@ class SavedManifestReportTests(unittest.TestCase):
         self.assertEqual(wall[1:], ["250.0 (200.0 to 300.0; 2/2)", "270.0 (230.0 to 310.0; 2/2)", "+20.0 (2 pairs)"])
 
     def test_an_ungraded_run_is_unknown_and_left_out_of_the_mean(self):
-        self.assertEqual(table_row(self.markdown, "luna-low", "Hidden checks per run")[1], "ledger: 22/22, unknown")
+        self.assertEqual(table_row(self.markdown, "luna-low", "Hidden checks per run")[1], "gamma: 22/22, unknown")
         self.assertEqual(table_row(self.markdown, "luna-low", "Hidden checks passed, mean")[1], "100.0 % (1/2)")
 
     def test_blocked_trials_are_excluded_and_counted(self):
@@ -169,7 +175,7 @@ class PartialReceiptTests(unittest.TestCase):
                          ["unknown, partial receipts only (0/2 priced)", "unknown (0 pairs)"])
         self.assertEqual(table_row(markdown, "haiku-low", PARTIAL_ROW)[1:3], ["0", "1"])
         self.assertIn("Partial receipts are lower bounds and enter no mean or paired difference above: "
-                      "Aether matchbook run 1 (Uncached input tokens at least 90, Output tokens at least 900, "
+                      "Aether beta run 1 (Uncached input tokens at least 90, Output tokens at least 900, "
                       "Cache read tokens at least 4,000, Cache write tokens at least 100, "
                       "API-equivalent USD at least 0.0400).", markdown)
         self.assertIn("- Aether token and cost accounting: "
@@ -189,7 +195,7 @@ class PartialReceiptTests(unittest.TestCase):
         markdown = self._render(change)
         self.assertEqual(table_row(markdown, "haiku-low", "Cache read tokens, mean")[2:],
                          ["unknown (0/2)", "unknown (0 pairs)"])
-        self.assertIn("Aether matchbook run 1 (Uncached input tokens at least 120,", markdown)
+        self.assertIn("Aether beta run 1 (Uncached input tokens at least 120,", markdown)
 
     def test_only_the_field_with_incomplete_coverage_is_withheld(self):
         def change(trials):
@@ -200,7 +206,7 @@ class PartialReceiptTests(unittest.TestCase):
                          ["unknown (0/2)", "unknown (0 pairs)"])
         self.assertEqual(table_row(markdown, "haiku-low", "Output tokens, mean")[2:],
                          ["1,100 (1/2)", "+100 (1 pairs)"])
-        self.assertIn("Aether matchbook run 1 (Cache write tokens at least 250).", markdown)
+        self.assertIn("Aether beta run 1 (Cache write tokens at least 250).", markdown)
 
     def test_a_native_trial_with_incomplete_receipts_is_withheld_the_same_way(self):
         def change(trials):
@@ -210,7 +216,7 @@ class PartialReceiptTests(unittest.TestCase):
         self.assertEqual(table_row(markdown, "haiku-low", "Uncached input tokens, mean")[1:],
                          ["200 (1/2)", "120 (1/2)", "unknown (0 pairs)"])
         self.assertEqual(table_row(markdown, "haiku-low", PARTIAL_ROW)[1:3], ["1", "0"])
-        self.assertIn("Native matchbook run 1 (Uncached input tokens at least 100,", markdown)
+        self.assertIn("Native beta run 1 (Uncached input tokens at least 100,", markdown)
 
     def test_a_figure_without_a_coverage_entry_is_not_assumed_complete(self):
         def change(trials):
@@ -227,14 +233,14 @@ class PartialReceiptTests(unittest.TestCase):
             for short_id in ("h1", "h2"):
                 trials[short_id]["grade"].update(passed=80, total=80)
         markdown = self._render(change)
-        self.assertIn("Accuracy is at the ceiling on matchbook: every run of both sides passed every hidden "
+        self.assertIn("Accuracy is at the ceiling on beta: every run of both sides passed every hidden "
                       "check, so this pair can show a loss there but not a gain.", markdown)
 
     def test_one_side_short_of_full_marks_or_ungraded_is_not_a_ceiling(self):
         markdown = self._render(lambda trials: trials["h1"]["grade"].update(passed=80, total=80))
         self.assertNotIn("at the ceiling", markdown)
         self.assertNotIn("at the ceiling", compare.render(compare.load_rows([LUNA])),
-                         "an ungraded native run cannot make ledger a ceiling case")
+                         "an ungraded native run cannot make gamma a ceiling case")
 
     def test_fully_measured_manifests_carry_no_lower_bound_note(self):
         markdown = compare.render(compare.load_rows([HAIKU, LUNA]))
@@ -262,8 +268,8 @@ class TrialTableTests(unittest.TestCase):
         markdown = compare.render_trials(rows)
         self.assertEqual(sum(line.startswith("| harness_bench_compare/") for line in markdown.splitlines()),
                          len(rows))
-        self.assertEqual(trial_line(markdown, "matchbook", "native-haiku-low"),
-                         ["harness_bench_compare/haiku-block.json", "matchbook", "1", "native-haiku-low",
+        self.assertEqual(trial_line(markdown, "beta", "native-haiku-low"),
+                         ["harness_bench_compare/haiku-block.json", "beta", "1", "native-haiku-low",
                           "completed", "72/80", "100", "1,000", "5,000", "200", "0.0500", "200.0"])
 
     def test_the_manifest_column_never_holds_a_full_path(self):
@@ -272,7 +278,7 @@ class TrialTableTests(unittest.TestCase):
         self.assertIn("| harness_bench_compare/haiku-block.json |", markdown)
 
     def test_a_timed_out_trial_keeps_its_grade_and_unknown_figures(self):
-        line = trial_line(compare.render_trials(compare.load_rows([HAIKU])), "gridcalc", "aether-single-haiku-low")
+        line = trial_line(compare.render_trials(compare.load_rows([HAIKU])), "alpha", "aether-single-haiku-low")
         self.assertEqual(line[4:], ["timeout", "50/100", "unknown", "unknown", "unknown", "unknown", "unknown", "310.0"])
 
     def test_a_lower_bound_is_named_and_never_printed_as_a_measurement(self):
@@ -281,7 +287,7 @@ class TrialTableTests(unittest.TestCase):
         del trial["claude_reconciliation"]
         path = self.tmp / "manifest.json"
         path.write_text(json.dumps(manifest))
-        line = trial_line(compare.render_trials(compare.load_rows([path])), "matchbook", "aether-single-haiku-low")
+        line = trial_line(compare.render_trials(compare.load_rows([path])), "beta", "aether-single-haiku-low")
         self.assertEqual(line[6:11], ["at least 90", "at least 900", "at least 4,000", "at least 100",
                                       "at least 0.0400"])
 
@@ -290,7 +296,7 @@ class TrialTableTests(unittest.TestCase):
         blocked = [line for line in markdown.splitlines() if "| blocked |" in line]
         self.assertEqual(len(blocked), 1)
         self.assertIn("| unpriced |", blocked[0])
-        self.assertEqual(trial_line(markdown, "ledger", "native-luna-low", run="2")[5], "unknown")
+        self.assertEqual(trial_line(markdown, "gamma", "native-luna-low", run="2")[5], "unknown")
         self.assertNotIn("| 0.0000 |", markdown)
 
     def _single_run_manifests(self, grades):
@@ -311,8 +317,8 @@ class TrialTableTests(unittest.TestCase):
         rows = compare.load_rows(self._single_run_manifests((("c", 72, 76), ("a", 60, 80), ("b", 80, 40))))
         self.assertEqual({row["run"] for row in rows}, {1})
         per_run = table_row(compare.render(rows), "haiku-low", "Hidden checks per run")
-        self.assertEqual(per_run[1], "gridcalc: 60/100, 60/100, 60/100; matchbook: 72/80, 60/80, 80/80")
-        self.assertEqual(per_run[2], "gridcalc: 50/100, 50/100, 50/100; matchbook: 76/80, 80/80, 40/80")
+        self.assertEqual(per_run[1], "alpha: 60/100, 60/100, 60/100; beta: 72/80, 60/80, 80/80")
+        self.assertEqual(per_run[2], "alpha: 50/100, 50/100, 50/100; beta: 76/80, 80/80, 40/80")
         markdown = compare.render_trials(rows)
         listed = [line.split("|")[1].strip() for line in markdown.splitlines() if line.startswith("| hb-trials-")]
         self.assertEqual([name.rsplit("/", 1)[1] for name in listed], ["c.json"] * 4 + ["a.json"] * 4 + ["b.json"] * 4)
@@ -339,13 +345,13 @@ class TrialTableTests(unittest.TestCase):
         header = next(line for line in markdown.splitlines() if line.startswith("| Manifest"))
         self.assertEqual([cell.strip() for cell in header.strip("|").split("|")][5:7],
                          ["Hidden checks", compare.BY_TEST_COLUMN])
-        self.assertEqual(trial_line(markdown, "matchbook", "native-haiku-low")[5:7], ["0/80", "79/80 (1 hung)"])
-        self.assertEqual(trial_line(markdown, "matchbook", "aether-single-haiku-low")[5:7], ["76/80", "76/80"])
-        self.assertEqual(trial_line(markdown, "gridcalc", "native-haiku-low")[6], "not recorded")
+        self.assertEqual(trial_line(markdown, "beta", "native-haiku-low")[5:7], ["0/80", "79/80 (1 hung)"])
+        self.assertEqual(trial_line(markdown, "beta", "aether-single-haiku-low")[5:7], ["76/80", "76/80"])
+        self.assertEqual(trial_line(markdown, "alpha", "native-haiku-low")[6], "not recorded")
         self.assertEqual(markdown.split("\n\n")[-1], compare.BY_TEST_NOTE + "\n")
         self.assertIn('"unknown" there means that grade could not be made', markdown)
         self.assertEqual(table_row(compare.render(compare.load_rows([path])), "haiku-low",
-                                   "Hidden checks per run")[1].split("matchbook: ")[1], "0/80")
+                                   "Hidden checks per run")[1].split("beta: ")[1], "0/80")
 
     def test_a_failed_test_by_test_grade_loads_as_unknown_and_leaves_the_counted_one_alone(self):
         manifest = json.loads(HAIKU.read_text())
@@ -356,9 +362,9 @@ class TrialTableTests(unittest.TestCase):
         rows = compare.load_rows([path])
         markdown = compare.render_trials(rows)
         counted = trials["h1"]["grade"]
-        self.assertEqual(trial_line(markdown, "matchbook", "native-haiku-low")[5:7],
+        self.assertEqual(trial_line(markdown, "beta", "native-haiku-low")[5:7],
                          [f"{counted['passed']}/{counted['total']}", "unknown"])
-        self.assertEqual(trial_line(markdown, "matchbook", "aether-single-haiku-low")[6], "not recorded")
+        self.assertEqual(trial_line(markdown, "beta", "aether-single-haiku-low")[6], "not recorded")
         unchanged = compare.render(compare.load_rows([HAIKU])).replace(str(HAIKU), str(path))
         self.assertEqual(compare.render(rows), unchanged)
 

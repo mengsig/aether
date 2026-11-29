@@ -245,7 +245,7 @@ class LunaDiagnosticArmTests(unittest.TestCase):
         self.assertEqual(repeat["command"][:2], ["codex", "exec"])
 
     def test_the_yardstick_block_starts_its_three_arms_together_and_only_as_a_diagnosis(self):
-        order = hb.trial_order(["matchbook"], YARDSTICK_BLOCK, 1, 31)
+        order = hb.trial_order(["alpha"], YARDSTICK_BLOCK, 1, 31)
         blocks = hb.paired_blocks(order, 3, 31)
         self.assertEqual([sorted(condition for _case, condition, _run in block) for block in blocks],
                          [sorted(YARDSTICK_BLOCK)])
@@ -277,7 +277,7 @@ class DiagnosticAccountingTests(unittest.TestCase):
                 "type": "result", "subtype": "success", "is_error": False, "total_cost_usd": 0.1,
                 "usage": {"input_tokens": 10, "output_tokens": 20}}))
             row = {"condition": ENVELOPE, "requested_treatment": dict(hb.CONDITIONS[ENVELOPE]),
-                   "trial_dir": tmp, "short_id": "a", "case": "matchbook", "run": 1}
+                   "trial_dir": tmp, "short_id": "a", "case": "alpha", "run": 1}
             rebuild_trial_usage(row, {"price_table": {}})
         self.assertNotIn("usage_error", row)
         self.assertEqual(row["usage_report"]["source"], "claude_print")
@@ -325,7 +325,7 @@ class DiagnosticsAreNeverCountedTests(unittest.TestCase):
         self.assertEqual(report.protocol_version({"trials": []}), 1, "a manifest from before versions is version 1")
 
     def test_manifests_of_two_protocol_versions_are_never_merged(self):
-        trial = {"condition": "native-haiku-low", "case": "matchbook"}
+        trial = {"condition": "native-haiku-low", "case": "alpha"}
         earlier = self._saved("earlier.json", trials=[{**trial, "short_id": "a"}])
         later = self._saved("later.json", protocol_version=2, trials=[{**trial, "short_id": "b"}])
         with self.assertRaisesRegex(ValueError, "different protocol versions are never merged"):
@@ -339,14 +339,14 @@ class DiagnosticsAreNeverCountedTests(unittest.TestCase):
         self.assertEqual(report.refuse_mixed_protocols([(later, {"protocol_version": 2})]), 2)
 
     def test_the_comparison_refuses_a_diagnostic_manifest(self):
-        counted_cells = [{"condition": "native-haiku-low", "case": "matchbook", "short_id": "a"}]
+        counted_cells = [{"condition": "native-haiku-low", "case": "alpha", "short_id": "a"}]
         flagged = self._saved("flagged.json", diagnostic=True, trials=counted_cells)
         with self.assertRaisesRegex(ValueError, "diagnostic manifests locate a cause and are never counted"):
             compare.load_rows([flagged])
 
     def test_a_diag_trial_is_refused_even_without_the_flag(self):
         unflagged = self._saved("unflagged.json", trials=[
-            {"condition": MINIMAL, "case": "matchbook", "short_id": "b"}])
+            {"condition": MINIMAL, "case": "alpha", "short_id": "b"}])
         with self.assertRaisesRegex(ValueError, "never counted"):
             compare.load_rows([unflagged])
         self.assertTrue(report.is_diagnostic_manifest(json.loads(unflagged.read_text())))

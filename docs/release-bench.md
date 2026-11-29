@@ -14,8 +14,8 @@ make bench-release OLD=path/to/aether-1.1.0 ALLOW_OFF_TARGET=1    # v2 is off ta
 ```
 
 The run needs the `claude` and `codex` CLIs logged in, `git`, and Python 3.11
-or newer. Nothing is installed or written outside `target/release-bench/` and
-the work root (below).
+or newer. Run artifacts go to `target/release-bench/` and trial workspaces
+go to the work root (below). Calibration can write new sets to the external suite.
 
 ## Status
 
@@ -26,19 +26,18 @@ The release bench is a release-time regression check, not a calibrated gate.
   batch work into releases instead. CI (`scripts/ci.sh`) runs only the bench's
   unit tests, which call no model.
 - **A hard set, v3, exists beside the default.** On v3 plain Aether (`new`)
-  passed 45 % on Haiku and on Luna in calibration ([set v3](#set-v3)). Each
-  v3 task bundles three hard tasks. The default `SET` stays v2 until v3 is
-  adopted.
+  passed 45 % on Haiku and on Luna in calibration ([set v3](#set-v3)).
+  The default `SET` remains v2.
 - **The held-out set is opt-in.** Use `SET=held-out` for a diagnostic
   release-time comparison against the native CLIs ([held-out set](#held-out-set)).
 - **The default set is off target.** On the default set, v2, native Haiku passes about
   95 % of the tasks and native Luna about 30 %. The goal was about 50 % for
   Haiku. Fair tasks of 5–15 tool calls with deterministic checks do not
-  stretch Haiku 5.5 at low effort ([set v1](#set-v1), [set v2](#set-v2)), so
+  stretch Haiku 5.5 at low effort ([set v1](#earlier-sets), [set v2](#earlier-sets)), so
   the Haiku tier can show a loss but hardly a gain. A family of deliberately
   hard tasks that brings Haiku near 50 % is future work.
 - **A run takes about four hours.** One repeat of v2 needs at least 112
-  minutes at `JOBS=6`, before any wait ([runtime](#aa-check-of-v2)), and the
+  minutes at `JOBS=6`, before any wait ([runtime](#earlier-sets)), and the
   default is two repeats, which [the native rule](#the-native-rule) needs.
 - **The best verdict is INCONCLUSIVE, by design.** The A/A run of v2, Aether
   1.1.0 against itself, passed the gate on both tiers, and its overall verdict
@@ -320,8 +319,9 @@ arm starts, and logs their names. `CLAUDE_CODE_OAUTH_TOKEN` stays.
 through a shim that records each `claude` and `codex` launch (argv, cwd,
 variable names but never values, the first stdin lines, Claude's `init`
 event; bridge tokens redacted). `python3 evals/release_bench_parity.py inputs
-<run dir> <task> <out dir>` turns the records into a side-by-side input diff,
-and `... ablation <out dir> <run dir>...` tabulates every arm against both
+<run dir> <task> <out dir> --set <set>` turns the records into a side-by-side
+input diff. The default for `inputs` is `v3`. It reads the external set.
+Use `... ablation <out dir> <run dir>...` tabulates every arm against both
 native arms and `new`, paired by task, and splits each arm's failures into
 timeouts, wrong answers and other failures beside the 1-minute load its
 trials started under. `python3 evals/release_bench_wire.py <out dir>
@@ -394,7 +394,7 @@ mix the two.
 | --- | --- | --- |
 | `OLD` | required | aether binary of the last release |
 | `NEW` | `target/release/aether` | aether binary of the candidate |
-| `SET` | `bench/release-set/v2` | bundled set name or frozen set directory |
+| `SET` | `v2` | external set name: `v1`, `v2`, `v3` or `held-out` |
 | `ARMS` | `all` | `all`, `haiku`, `luna`, or comma-separated arm keys |
 | `JOBS` | host: cores − 2, ≤ 1 per 1.2 GB, 2–10 | trials at once |
 | `LOAD_MAX` | host: 1.25 × cores | start no trial above this 1-minute load |
@@ -408,48 +408,28 @@ mix the two.
 | `ALLOW_OFF_TARGET` | unset | `1` runs a set whose calibration missed its targets; its verdict is then at most INCONCLUSIVE |
 | `EXTRA` | unset | more `release_bench.py run` options, such as `--limit 10` |
 
+Set `AETHER_BENCH_SUITE_DIR` to the external suite's root directory before
+any run, for example `AETHER_BENCH_SUITE_DIR=/path/to/bench-suite`. It has no
+default, and a run without it stops with a message that names it.
+
 Set `RELEASE_BENCH_WORK_ROOT` to move the workspaces. The default is
 `$TMPDIR/aether-release-bench`.
 
 ## The task set
 
-`bench/release-set/` holds the frozen sets. Each `tasks.jsonl` holds every byte
-a trial sees, plus its hidden checks and reference solution. `manifest.json`
-holds a SHA-256 per task and one over the set, and a run refuses a set whose
-bytes changed. `calibration.md` records how the set was chosen.
+The frozen sets are not in this repository. They live in an external benchmark
+suite, found through `AETHER_BENCH_SUITE_DIR`. The [suite guide](../bench/README.md)
+describes the access rule. Each set holds every byte a
+trial sees, plus its hidden checks and reference solutions. Its manifest holds
+a SHA-256 per task and one over the set, and a run refuses a set whose bytes
+changed. Its calibration record says how the set was chosen. This document
+gives methods and aggregate results only; task text, task names and
+task-level results stay in the suite.
 
-The v1–v3 tasks come from parametrized templates in
-`evals/release_bench_families/`. A (template, seed) pair always yields the same
-task, while names, rules and defects vary by seed. The original templates
-include the following work.
-
-| Family | Template | The work |
-| --- | --- | --- |
-| docspec | `config`, `cron`, `duration`, `query`, `versions` | implement a format or query language whose interacting rules are spelled out in a long doc |
-| edgecase | `bucket`, `ranges`, `slug` | handle the cases the visible tests miss |
-| multibug | `billing` | audit a package against its docs; the issue reports only some of the defects |
-| traceback | `ledger` | fix a crash from a log and traceback, then the silent defects the same input exposes |
-| port | `pricing` | finish an exact Python port of a legacy JavaScript module (coercion, rounding and key-order quirks) |
-| algo | `diff`, `batching` | replace a plausible heuristic with the exact algorithm the doc defines (a minimal line diff with fixed tie-breaks; the cheapest batch plan under tie rules) |
-| refactor | `exporters` | merge three or four copy-pasted exporters into one shared `format_row` while every exporter keeps its exact output, quirks included |
-| delegation | `workstreams` | fix four unrelated packages, each against its own README; the prompt asks for one sub-agent per package |
-| longctx | `protocol` | fix a decoder against a 57 KB protocol spec whose errata, in the middle of the document, override the message table |
-
-The last three are the harness slice. Their checks are deterministic like the
-others:
-
-- `exporters` diffs each exporter against the starter on generated rows.
-  Parsing the file's syntax tree, it also checks that every exporter calls
-  `format_row` and that none formats a field itself.
-- `workstreams` passes only when all four packages match their READMEs. Its
-  spec allows delegation, so Aether and Archon arms run without the
-  work-alone instruction, and the record keeps how many agents each trial
-  started.
-- `protocol` checks each planted defect, and that every message type in the
-  spec decodes.
-
-`python3 evals/release_bench_generate.py --count N` generates candidates and
-keeps only fair ones:
+Tasks are generated from parametrized templates in
+`evals/release_bench_families/`. A (template, seed) pair always yields the
+same task. `python3 evals/release_bench_generate.py --count N` generates
+candidates and keeps only fair ones:
 
 - the starter fails at least one hidden check;
 - the reference solution passes them all;
@@ -461,7 +441,8 @@ rules.
 
 ### Calibrating a new set
 
-[bench/README.md](../bench/README.md) has the exact command that calibrated v3.
+[bench/README.md](../bench/README.md#calibrating-a-new-set) has the make command.
+The new set is written to the external suite under the name given to `FREEZE`.
 `--arms` takes `new` and `archon-new` arms besides the native ones, and
 `--select-harness` names the arm whose pass rates choose and accept the set.
 `--release-arms shared` sizes the set for the ten-arm run. `--luna-band`,
@@ -470,7 +451,7 @@ rules.
 these selection flags, but not anything that shapes its trials.
 
 ```sh
-make bench-calibrate FREEZE=bench/release-set/v3   # NEW's price table; CAL_BUDGET=25, CAL_REPEATS=3
+make bench-calibrate FREEZE=<new-set-name>   # NEW's price table; CAL_BUDGET=25, CAL_REPEATS=3
 ```
 
 This runs `COUNT` (200) verified candidates `CAL_REPEATS` times on the two
@@ -498,7 +479,7 @@ more than 20 % of them, its mean Haiku rate is within 10 points of 50 %, its
 mean Luna rate is within 25–35 %, and that estimate is at most 60 minutes. Manifests record each task's mean solve times
 from v3 on. A task carried from v1 or v2, which record none, makes the estimate
 unknown, and the set is not accepted.
-`calibration.md` lists every reason a set is not accepted. Calibration freezes
+The set's calibration record lists every reason it is not accepted. Calibration freezes
 only an accepted set, unless `ACCEPT_OFF_TARGET=1`. A set frozen that way
 records `accepted: false` in its manifest, and `make bench-release` refuses it
 without `ALLOW_OFF_TARGET=1`. Even then, the overall verdict is at most
@@ -508,7 +489,7 @@ passes reads INCONCLUSIVE in `report.md` and in `verdict.json`.
 
 Two options save a full recalibration (pass them through `EXTRA`):
 
-- `--carry bench/release-set/vN` adds that set's tasks to the pool, with the
+- `--carry=<external-set-name>` adds that set's tasks to the pool, with the
   rates its calibration recorded, so only new or changed templates are run.
   Tasks of the templates named in `TEMPLATES` are left out, since those are
   measured afresh.
@@ -521,222 +502,81 @@ apply to the set's mean, which gives a regression room to show on either side.
 
 Selecting on measured rates favors tasks whose measured rate erred toward the
 target by chance, so a fresh run of the frozen set usually shows rates further
-from the targets than `calibration.md` reports. Recalibrate when the native pass rates in
+from the targets than its calibration record reports. Recalibrate when the native pass rates in
 release runs drift well away from the targets, for example after a model
 update.
 
-### Set v1
+### Earlier sets
 
-Set v1 was calibrated on 2026-10-17 from 143 candidates (11 seeds of each of
-the 13 templates). Each ran twice on both native arms: 572 trials, USD 6.33
-API-equivalent, 61 minutes at 8 trials at once, no infrastructure error.
+Aggregates only; the sets themselves are in the external suite.
 
-- **Luna** passed 149 of 286 trials. The chosen 92 tasks have a mean native
-  Luna pass rate of 30 %, on target.
-- **Haiku** passed 281 of 286 trials. Its only misses were one run each of
-  three `query` tasks and two `ranges` tasks. The chosen set's mean native
-  Haiku pass rate is 97 %, far above the 50 % target.
+- **Set v1** (92 tasks, calibrated on 2026-10-17 from 143 candidates, each
+  run twice on both native arms: 572 trials, USD 6.33 API-equivalent, no
+  infrastructure error). Luna passed 149 of 286 trials and the chosen set's
+  mean native Luna pass rate is 30 %, on target. Haiku passed 281 of 286
+  trials, so its mean native rate is 97 %, far above the 50 % target. No
+  template brought native Haiku near 50 %. This matches the earlier
+  [harness measurements](benchmarks.md): fair tasks of 5–15 tool calls with
+  deterministic checks do not stretch Haiku 5.5 at low effort. v1's Haiku tier
+  still detects a candidate that loses tasks the last release solved, but it
+  has almost no room to show an improvement.
+- **A/A check of v1.** Aether 1.1.0 as both `OLD` and `NEW` ran all 552
+  trials in 101 minutes for USD 6.90 API-equivalent, with no infrastructure
+  error. The verdict was PASS on both tiers. Haiku passed 97 % on every arm.
+  Luna passed 45 % (native), 47 % (old) and 49 % (new); the Luna gate was +2.2
+  points [−8.7, +12.0] with cost ×1.03. Luna passed about 47 % here against 30 %
+  in calibration: trimming toward 30 % kept tasks that looked hard for Luna by
+  chance.
+- **Set v2** (110 tasks, the default since 2026-10-18). It is **not
+  accepted**: its mean native Haiku pass rate is 95 %, far from the 50 %
+  target, so `make bench-release` runs it only with `ALLOW_OFF_TARGET=1`, and
+  its overall verdict is at most INCONCLUSIVE. v1 is refused the same way.
+  It was built from 40 new candidates plus 81 tasks carried from v1, widening
+  the Haiku band to 0–100 % because only 8 of 121 pool tasks fell inside
+  20–80 %; the mean native Luna pass rate is 30 %. Fair tasks with
+  deterministic checks, delegation and a very long spec did not stretch
+  Haiku. A Haiku tier near 50 % needs many tasks Haiku consistently fails yet
+  a reference solves.
+- **A/A check of v2.** Aether 1.1.0 as both `OLD` and `NEW` with
+  `ALLOW_OFF_TARGET=1` completed all 660 trials for USD 9.12
+  API-equivalent, with no infrastructure error. The gate passed on both
+  tiers; the overall verdict is INCONCLUSIVE, as it must be on an off-target
+  set.
 
-No template brought native Haiku near 50 %. That held across long interacting
-specs, hidden edge cases, multi-defect audits, tracebacks, an exact JavaScript
-port and exact algorithms. In pilots, most Haiku misses traced back to an
-ambiguous doc or a check the doc did not cover. Those were fixed rather than
-kept. The one genuine pilot miss, a config rule, did not recur in calibration.
-This matches the earlier [harness measurements](benchmarks.md), where Haiku 5.5
-passed over 99 % of hidden checks on much larger tasks. Fair tasks of 5–15 tool calls with
-deterministic checks do not stretch Haiku 5.5 at low effort.
+  | Arm | Pass rate [95 % CI] | Check fraction | Cost / trial | Median time |
+  | --- | --- | ---: | ---: | ---: |
+  | `haiku/native` | 95 % [91 %, 99 %] | 99 % | USD 0.020 | 48 s |
+  | `haiku/old` | 95 % [90 %, 98 %] | 99 % | USD 0.021 | 49 s |
+  | `haiku/new` | 95 % [91 %, 99 %] | 99 % | USD 0.021 | 48 s |
+  | `luna/native` | 35 % [25 %, 44 %] | 74 % | USD 0.005 | 23 s |
+  | `luna/old` | 54 % [45 %, 63 %] | 87 % | USD 0.007 | 33 s |
+  | `luna/new` | 44 % [35 %, 53 %] | 84 % | USD 0.006 | 29 s |
 
-**v1 therefore misses the Haiku calibration target.** Its Haiku tier still
-detects a candidate that loses tasks the last release solved, which is what a
-release gate needs. It has almost no room to show an improvement, and few tasks
-on which old and new can disagree. The Luna tier has room on both sides.
+  Haiku gate: +0.9 points [−2.7, +4.5], cost ×0.99. Luna gate: −10.0 points
+  [−19.1, −0.9], cost ×0.84, with the same binary on both arms: 37 of the 110
+  tasks came out differently. Luna's outcome on a task varies from run to
+  run, so at one repeat the Luna bound's half-width is about 9 points and the
+  tier confirms a drop beyond 5 points only when the true drop is about 14
+  points or more. Haiku's tier is far tighter, but can show only losses.
+  `REPEATS=2` narrows both bounds, at twice the cost and time.
 
-Dropping the tasks native Haiku always passes leaves 5 of 143 candidates, too
-few for a set. Outcomes are nearly deterministic per task. A Haiku rate near
-50 % therefore needs about half the set to be tasks Haiku consistently fails yet
-a reference solves, such as competition-grade algorithm problems with
-documented input sizes and time limits. That is a new task family, left as a
-follow-up.
-
-### A/A check of v1
-
-Superseded by the [A/A check of v2](#aa-check-of-v2).
-
-`make bench-release` with Aether 1.1.0 as both `OLD` and `NEW` ran all 552
-trials (92 tasks × 6 arms, `JOBS=6`) in 101 minutes for USD 6.90
-API-equivalent, with no infrastructure error. Its verdict was **PASS** on both
-tiers.
-
-| Arm | Pass rate [95 % CI] | Check fraction | Cost / trial | Median time |
-| --- | --- | ---: | ---: | ---: |
-| `haiku/native` | 97 % [92 %, 100 %] | 99 % | USD 0.018 | 49 s |
-| `haiku/old` | 97 % [92 %, 100 %] | 99 % | USD 0.018 | 45 s |
-| `haiku/new` | 97 % [92 %, 100 %] | 99 % | USD 0.022 | 48 s |
-| `luna/native` | 45 % [35 %, 54 %] | 80 % | USD 0.004 | 25 s |
-| `luna/old` | 47 % [37 %, 58 %] | 84 % | USD 0.007 | 36 s |
-| `luna/new` | 49 % [39 %, 60 %] | 85 % | USD 0.007 | 35 s |
-
-- **Haiku gate:** pass rate +0.0 points [−3.3, +3.3]; McNemar 2 against 2,
-  p = 1.000. The cost ratio was ×1.22 [×1.05, ×1.41], so the report printed a
-  warning but no FAIL. Most of that gap comes from two `pricing` trials, whose
-  Haiku cost ranges from USD 0.03 to 0.21. Cost per trial is heavy-tailed, so
-  read a single cost warning with care.
-- **Luna gate:** pass rate +2.2 points [−8.7, +12.0]; McNemar 16 against 18,
-  p = 0.864; cost ×1.03 [×0.87, ×1.22].
-
-Luna passed about 47 % of v1 here, against 30 % in calibration. The trim toward
-30 % kept tasks that looked hard for Luna by chance (see above), and Luna's
-outcomes vary more between runs than Haiku's.
-
-The run took longer than an hour at `JOBS=6`. Other work on the host held it at
-the load gate for about 3 minutes in all, so `JOBS=8` or more shortens it when
-memory allows. Calibration ran at `JOBS=8` without trouble. The full report is
-[release-bench-2026-10-18-aa.md](release-bench-2026-10-18-aa.md).
-
-### Set v2
-
-Set v2, the default since 2026-10-18, replaces v1. It is **not accepted**: its
-mean native Haiku pass rate is 95 %, far from the 50 % target, so
-`make bench-release` runs it only with `ALLOW_OFF_TARGET=1`, and its overall
-verdict is at most INCONCLUSIVE. v1 predates the acceptance check, so it is
-refused the same way.
-
-v2 was built by `make bench-calibrate` with `COUNT=40 CAL_REPEATS=2`,
-`TEMPLATES=exporters,workstreams,protocol,versions`, `ACCEPT_OFF_TARGET=1` and
-`EXTRA="--carry bench/release-set/v1 --haiku-band 0,1 --min-size 100"`:
-
-- **Measured:** 40 new candidates, 10 seeds of each of the three harness
-  templates and of the regenerated `versions` template, whose doc now states
-  its prerelease boundaries. Each ran twice on both native arms: 160 trials,
-  USD 1.97 API-equivalent, 48 minutes, no infrastructure error.
-- **Carried:** v1's 81 tasks outside `versions`, with the rates v1's
-  calibration recorded for them.
-
-Native outcomes of the measured templates:
-
-| Template | Haiku passed | Luna passed | Mean time |
-| --- | ---: | ---: | ---: |
-| `exporters` | 15 of 20 | 11 of 20 | 32 s |
-| `protocol` | 20 of 20 | 6 of 20 | 34 s |
-| `versions` | 20 of 20 | 0 of 20 | 106 s |
-| `workstreams` | 20 of 20 | 19 of 20 | 35 s |
-
-On 16 of its 20 `workstreams` runs, Claude Code started four sub-agents, one
-per package. The template does exercise delegation, but Haiku solves it either
-way.
-
-Only 8 of the 121 tasks in the pool fall inside the 20–80 % Haiku band: three
-`exporters`, three `query` and two `ranges` tasks. That is far short of a set.
-The band was therefore widened explicitly to 0–100 %, and the selection
-trimmed the pool toward the Luna target. The result has 110 tasks, a mean
-native Haiku pass rate of 95 % and a mean Luna pass rate of 30 %. The slice
-from the new templates is 8 `exporters`, 7 `protocol`, 4 `workstreams` and 10
-`versions` tasks. Its [calibration.md](../bench/release-set/v2/calibration.md)
-records the shortfall.
-
-The finding of v1 mostly stands. Fair tasks of 5–15 tool calls, with
-deterministic checks, rarely stretch Haiku 5.5 at low effort. Neither
-delegation nor a 57 KB spec with errata did, and exact specs did not either.
-The invariant-preserving refactor is the exception: Haiku passed 15 of 20
-`exporters` runs in calibration, and 3 of the set's 8 `exporters` tasks fall
-inside the band. One such family cannot carry a set. A Haiku tier near 50 %
-needs many tasks Haiku consistently fails yet a reference solves. That is a
-new, deliberately hard family, left to a follow-up decision.
-
-### A/A check of v2
-
-`make bench-release` ran with Aether 1.1.0 as both `OLD` and `NEW` and
-`ALLOW_OFF_TARGET=1`. It completed all 660 trials (110 tasks × 6 arms,
-`JOBS=10`) for USD 9.12 API-equivalent, with no infrastructure error and no
-harness failure. The gate **passed on both tiers**. The overall verdict is
-INCONCLUSIVE, as it must be on an off-target set. The full report is
-[release-bench-2026-10-18-aa-v2.md](release-bench-2026-10-18-aa-v2.md).
-
-| Arm | Pass rate [95 % CI] | Check fraction | Cost / trial | Median time |
-| --- | --- | ---: | ---: | ---: |
-| `haiku/native` | 95 % [91 %, 99 %] | 99 % | USD 0.020 | 48 s |
-| `haiku/old` | 95 % [90 %, 98 %] | 99 % | USD 0.021 | 49 s |
-| `haiku/new` | 95 % [91 %, 99 %] | 99 % | USD 0.021 | 48 s |
-| `luna/native` | 35 % [25 %, 44 %] | 74 % | USD 0.005 | 23 s |
-| `luna/old` | 54 % [45 %, 63 %] | 87 % | USD 0.007 | 33 s |
-| `luna/new` | 44 % [35 %, 53 %] | 84 % | USD 0.006 | 29 s |
-
-- **Haiku gate:** pass rate +0.9 points [−2.7, +4.5]; McNemar 3 against 4,
-  p = 1.000; cost ×0.99 [×0.85, ×1.17].
-- **Luna gate:** pass rate −10.0 points [−19.1, −0.9]; McNemar 24 against 13,
-  p = 0.099; cost ×0.84 [×0.75, ×0.95]. The point estimate is beyond the
-  5-point margin, so the report warns. The bound does not establish a drop
-  beyond the margin, so the gate does not fail.
-
-Both Luna arms ran the same binary, yet 37 of the 110 tasks came out
-differently on them. Luna's outcome on a task varies from run to run, and the
-v1 A/A run showed +2.2 points the other way. At one repeat, the Luna bound's
-half-width is about 9 points, so the tier confirms a drop beyond 5 points
-only when the true drop is about 14 points or more. Haiku's tier is far
-tighter, but it can show only losses. `REPEATS=2` narrows both bounds, at
-twice the cost and time.
-
-On the harness slice, every arm passed every `workstreams` task. Both Aether
-arms and Claude Code started 2–5 sub-agents on each. Codex started 3 on
-`workstreams-7` and 4 on `workstreams-8`, though the report counts none: this
-run did not yet read Codex's subagent logs. Their USD 0.014 is missing from
-the `luna/native` cost (USD 0.569 of USD 0.583, still USD 0.005 a trial) and
-from the USD 9.12 below. Native Luna is the drift reference, so the gate is
-unaffected.
-Every Haiku arm passed all 7 `protocol` tasks; the Luna arms passed 1 of 21
-trials. On `exporters`, every Haiku arm passed 5 of 8, against 1 to 6 of 8 on
-the Luna arms.
-
-Two trials of the first leg were unpriced and charged their reservations:
-
-- `workstreams-5` on `luna/old` had one root turn that ended with no tokens.
-  Such turns are now priced at zero (above), and its store prices the trial
-  at USD 0.033.
-- `pricing-4` on `luna/new` hit Aether's own token budget, which left its one
-  turn non-terminal. Its recorded usage (USD 0.060) is a floor, so it stays
-  unpriced.
-
-The USD 9.12 counts both trials at their store prices, and the abandoned
-attempt at USD 0.12.
-
-**Runtime.** The trials took 670 trial-minutes, so 10 at once with no waiting
-would take 67 minutes. `pricing`, `versions` and `query` take 55 % of that.
-The host gate never held a trial. The budget did. A reservation is a trial's
-worst case: USD 1.54 for a Haiku trial and USD 5.70 for Haiku on a delegation
-task, about 75 times a typical trial's cost. Trials are admitted strictly in
-schedule order, so one reservation that does not fit holds back every trial
-behind it. Late in the run, actual spend plus reservations in flight nears
-`BUDGET`, and fewer trials run at once:
-
-- The first leg, at `BUDGET=14`, also charged its two unpriced trials USD 1.13
-  each. It was down to one trial at a time after 461 trials and 64 minutes,
-  and was interrupted there.
-- The second leg resumed at the default `BUDGET=20` and ran the last 199
-  trials in 31 minutes. Its free workers waited 25 worker-minutes for budget
-  headroom.
-
-Native and Archon trials have since reserved for two agents at once (see the
-caps above), USD 2.58 rather than 1.54 on Haiku, which adds to that pressure.
-
-The whole run took 95 minutes at `JOBS=10`. At the default of 6 workers, the
-same 670 trial-minutes need at least 112 minutes, before any wait. **v2 misses
-the hourly target**: it needs nearly two hours. Haiku's three arms take 66 % of
-the trial time. Calibration now checks this target (above). With v2's mix of
-Haiku and Luna time, a v3 of 80 tasks fits the hour only at about 85 s of
-native Haiku and Luna time per task, against v2's 111 s. Adding workers does not cure
-it, because this host stalls when heavy jobs overlap. `BUDGET=30` would leave
-room for 10 Haiku trials plus a delegation trial to the end of the run. It does
-not change what a run costs, only the worst case it may reach.
+  **Runtime.** The trials took 670 trial-minutes: 10 workers with no waiting
+  need 67 minutes, and 6 workers at least 112. **v2 misses the hourly target.**
+  The host gate never held a trial; the budget did. A reservation is a trial's
+  worst case, about 75 times a typical trial's cost, and trials are admitted
+  strictly in schedule order, so one reservation that does not fit holds back
+  every trial behind it. Late in the run fewer trials run at once.
+  `BUDGET=30` leaves room for more concurrent trials. It does not change what a run costs, only the worst case it
+  may reach.
 
 ### Set v3
 
 Set v3 is the hard set, beside the default v2 until it is adopted. It holds 20
 tasks, and its calibration is **accepted**: in two repeats per task, plain
 Aether (`new`) passed a mean 45 % on Haiku and on Luna, inside the 30–70 %
-target. Twenty tasks keep one repeat of the ten-arm release run on 10
-workers at an estimated 79 minutes, within the 90-minute target. The task contents stay out of this document;
-[bench/README.md](../bench/README.md) gives the command that froze the set,
-and its [calibration.md](../bench/release-set/v3/calibration.md) the rates.
+target. Twenty tasks keep one repeat of the ten-arm run on 10 workers at an
+estimated 79 minutes, within the 90-minute target. The task contents stay in
+the external suite.
 
 ### Held-out set
 
@@ -747,8 +587,7 @@ The held-out pilot exceeded the target on the Claude tier. Use
 make bench-release SET=held-out OLD=path/to/last-release NEW=path/to/candidate ALLOW_OFF_TARGET=1
 ```
 
-Compare `new` and `native` in the per-arm results on each model tier. See the
-[native pilot summary](../bench/release-set/held-out/calibration.md).
+Compare `new` and `native` in the per-arm results on each model tier.
 
 Agents changing runtime code must not read the held-out task set or
 task-level results. Share aggregate results with those agents.
@@ -794,15 +633,6 @@ failed item, or a failing `archon` command, is graded on whatever the
 workspace holds. It is a harness failure when no model output came first, and
 so is a failure to stop. The record keeps the first 300 characters of the
 item's error, which the failure digest reads to count review rounds exhausted.
-
-A smoke run on 2026-10-18 used Archon 1.2.5 with Aether 1.1.0 as the
-candidate. It ran one `batching` task of set v1 on `haiku/new` and `haiku/archon`
-(`ARMS=haiku/new,haiku/archon EXTRA="--limit 1"`). Every `archon` command
-exited 0, and the item's run branch was graded: 9 of 9 checks on both arms. The
-Archon trial took 56 s and cost USD 0.020 over two agents (orchestrator and
-stage), against USD 0.011 and 51 s for one Aether agent. The spend guard peaked
-at USD 0.019, and both daemons stopped cleanly. The Archon arm is not part of
-the A/A run below, to keep it within its budget.
 
 ## Tests
 

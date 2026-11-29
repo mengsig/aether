@@ -241,10 +241,10 @@ class WireTests(unittest.TestCase):
 
 class CaptureTests(unittest.TestCase):
     def test_only_the_chosen_tasks_first_repeat_is_captured(self):
-        with unittest.mock.patch.dict(os.environ, {CAPTURE_TASK_ENV: "bundle-1"}):
-            self.assertTrue(wants_capture("/x/bundle-1--haiku-new--r0"))
-            self.assertFalse(wants_capture("/x/bundle-1--haiku-new--r1"))
-            self.assertFalse(wants_capture("/x/bundle-10--haiku-new--r0"))
+        with unittest.mock.patch.dict(os.environ, {CAPTURE_TASK_ENV: "example-1"}):
+            self.assertTrue(wants_capture("/x/example-1--haiku-new--r0"))
+            self.assertFalse(wants_capture("/x/example-1--haiku-new--r1"))
+            self.assertFalse(wants_capture("/x/example-10--haiku-new--r0"))
         with unittest.mock.patch.dict(os.environ, {CAPTURE_TASK_ENV: ""}):
             self.assertFalse(wants_capture("/x/anything"))
 

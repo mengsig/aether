@@ -15,10 +15,10 @@ sys.path.insert(0, str(Path(__file__).parent))
 import harness_bench as hb
 import harness_bench_blocks as blocks
 import harness_bench_process as process
-from harness_bench_test_support import TEST_SCRATCH
+from harness_bench_test_support import TEST_SCRATCH, use_neutral_suite
 
 PAIRS = ["native-haiku-low", "aether-single-haiku-low", "native-luna-low", "aether-single-luna-low"]
-CASES = ["matchbook", "gridcalc", "ledger"]
+CASES = ["alpha", "beta", "gamma"]
 
 
 def schedule(jobs, runs=2, seed=0, conditions=PAIRS, cases=CASES):
@@ -76,14 +76,14 @@ class PairedBlockTests(unittest.TestCase):
             self.assertEqual(sum(leads) * 2, len(leads), f"{label}: native led {sum(leads)} of {len(leads)}")
 
     def test_the_seed_flips_the_first_member_and_replays(self):
-        even, odd = schedule(2, runs=1, seed=0, cases=["matchbook"], conditions=PAIRS[:2]), None
-        odd = blocks.paired_blocks(hb.trial_order(["matchbook"], PAIRS[:2], 1, 0), 2, seed=1)
+        even, odd = schedule(2, runs=1, seed=0, cases=["alpha"], conditions=PAIRS[:2]), None
+        odd = blocks.paired_blocks(hb.trial_order(["alpha"], PAIRS[:2], 1, 0), 2, seed=1)
         self.assertEqual(even[0][0][1], "native-haiku-low")
         self.assertEqual(odd[0][0][1], "aether-single-haiku-low")
         self.assertEqual(schedule(4, seed=11), schedule(4, seed=11))
 
     def test_unpaired_cells_fill_blocks_on_their_own(self):
-        planned = schedule(3, runs=1, cases=["matchbook"],
+        planned = schedule(3, runs=1, cases=["alpha"],
                            conditions=["native-luna-low", "aether-solo-minimal-luna-low", "native-claude"])
         self.assertEqual([len(block) for block in planned], [3])
 
@@ -290,6 +290,7 @@ class ManifestConcurrencyTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(dir=TEST_SCRATCH, prefix="hb-main-"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        use_neutral_suite(self)
 
     def fake_trial(self, _binary, condition_key, case, run_index, *_args):
         trial_dir = self.tmp / f"{condition_key}-{case['id']}-{run_index}"
@@ -298,7 +299,7 @@ class ManifestConcurrencyTests(unittest.TestCase):
                 "short_id": trial_dir.name, "status": "completed", "success": True}
 
     def run_main(self, *extra):
-        argv = ["--conditions", "native-haiku-low,aether-single-haiku-low", "--cases", "ledger,scheduler",
+        argv = ["--conditions", "native-haiku-low,aether-single-haiku-low", "--cases", "widget,gadget",
                 "--runs", "1", "--output-dir", str(self.tmp / "out"), "--binary", "/fake", *extra]
         with patch.object(hb, "pin_binary", return_value=("/fake", "a" * 64)), \
                 patch.object(hb, "fetch_price_table", return_value={"models": []}), \

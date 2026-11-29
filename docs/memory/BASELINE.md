@@ -12,7 +12,7 @@ conditions.
   commit that adds the benchmark, on a clean tree.
 - **Reproduce:** `make bench-memory`. It builds the driver, runs both arms in
   private sandboxes, prints the report and exits 1 unless every deterministic
-  metric equals [`bench/memory-set/v1/baseline.json`](../../bench/memory-set/v1/baseline.json).
+  metric equals the recorded `baseline.json` of the external memory set.
   It calls no model. That file now holds the re-recording at 1.3.0 described
   in [Re-recorded at 1.3.0](#re-recorded-at-130); the tables below are the
   original 1.2.11 baseline.
@@ -123,11 +123,12 @@ outside those paths:
 
 ### Dataset
 
-`bench/memory-set/v1/` holds six synthetic scenarios (54 candidate memories,
-26 labelled queries): a Rust service's CI, a Python API's migrations, a Go
-CLI's releases, a TypeScript dashboard, cross-repository operational lessons
-in global and role scope, and a repository with no memories of its own. Every
-repository, path, commit and number is invented. Each memory has a class:
+The memory set `v1` lives in the external benchmark suite, found through
+`AETHER_BENCH_SUITE_DIR` (the suite's root directory; no default, for example
+`/path/to/bench-suite`). It holds six synthetic scenarios (54 candidate
+memories, 26 labelled queries), including one repository with no memories of
+its own, and every repository, path, commit and number is invented. The
+scenario text stays in the suite. Each memory has a class:
 
 | Class | Count | Meaning |
 |---|---|---|
@@ -261,7 +262,7 @@ also held the stale fact, the model still answered with the newer one.
 
 ### Re-recorded at 1.3.0
 
-`bench/memory-set/v1/baseline.json` was recorded again at
+The memory set's `baseline.json` was recorded again at
 `111d31c96d3441f1df4fea54b4115c892af1313b` (`next` after 1.3.0) with
 `python3 evals/memory_bench.py run --write-baseline --load-max 1000`, on a
 clean tree. Every deterministic metric above is unchanged except one
@@ -288,7 +289,7 @@ recovery case:
   `python3 evals/memory_bench.py compare <baseline results.json> <dir>/results.json`
   to put every metric side by side; `--repo <checkout>` or `--driver <binary>`
   measures another tree.
-- Keep `bench/memory-set/v1` and its labels fixed, so results stay comparable.
+- Keep the memory set `v1` and its labels fixed, so results stay comparable.
   New scenarios go in a new set version, with this baseline re-run on it.
 - The driver's plan and report formats are the interface. A change to the
   memory API updates the driver, not the dataset or the metrics.

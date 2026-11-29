@@ -21,7 +21,7 @@ import uuid
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import release_bench_families as families
+from bench_suite import SuiteError, suite_path, suite_root
 from harness_bench import fetch_price_table, save_json
 from harness_bench_assets import native_cli_provenance, pin_binary, sha256_file
 from harness_bench_config import scrub_session_env
@@ -31,7 +31,7 @@ from release_bench_archon import PIPELINE_STAGES
 from release_bench_calibrate import CALIBRATION_HARNESSES, SELECTION_DEFAULTS, acceptance, select, task_rates
 from release_bench_calibrate import render as render_calibration
 from release_bench_evidence import failure_details
-from release_bench_generate import verify
+from release_bench_generate import load_families, verify
 from release_bench_pool import Gates, read_results, run_pool, schedule
 from release_bench_host import default_jobs, default_load_max, read_invocations, record_invocation
 from release_bench_outcomes import digest_document, parity_shortfall
@@ -49,8 +49,7 @@ from release_bench_containment import MEMORY_MAX_BYTES
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRATCH = REPO_ROOT / "target" / "release-bench"
-SET_ROOT = REPO_ROOT / "bench" / "release-set"
-DEFAULT_SET = SET_ROOT / "v2"
+DEFAULT_SET = "v2"
 MODELS = ("haiku", "luna")
 
 
@@ -58,13 +57,12 @@ def log(message):
     print(f"{time.strftime('%H:%M:%S')} {message}", flush=True)
 
 
-def _set_path(value):
-    """Resolve a bundled set name or preserve an explicit directory path."""
+def _set_path(value, *, must_exist=True):
+    """Resolve a set name under the suite's release-set directory."""
     path = Path(value)
-    if value != path.name or path.exists():
-        return path
-    bundled = SET_ROOT / path
-    return bundled if (bundled / "manifest.json").is_file() else path
+    if path.parts[:2] == ("bench", "release-set"):
+        return suite_path(path, must_exist=must_exist)
+    return suite_path("bench", "release-set", path, must_exist=must_exist)
 
 
 def _pool_options(parser, budget):
@@ -88,8 +86,8 @@ def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run", help="benchmark old and candidate binaries on the frozen set")
-    run.add_argument("--set", type=_set_path, default=DEFAULT_SET,
-                     help="bundled set name or frozen set directory (default: v2)")
+    run.add_argument("--set", default=DEFAULT_SET,
+                     help="external set name or absolute path within the suite (default: v2)")
     run.add_argument("--old", type=Path, required=True, help="aether binary of the last release")
     run.add_argument("--new", type=Path, required=True, help="aether binary of the release candidate")
     run.add_argument("--arms", default="all", help='"all", a model tier, or keys such as haiku/native,luna/new')
@@ -116,6 +114,8 @@ def parse_args(argv):
     if getattr(args, "jobs", 1) < 1 or getattr(args, "repeats", 1) < 1:
         parser.error("--jobs and --repeats must be at least 1")
     if args.command == "run":
+        if args.limit is not None and args.limit < 1:
+            parser.error("--limit must be at least 1")
         _merge_archon_alias(parser, args)
     if args.command == "calibrate":
         _check_calibration_arms(parser, args)
@@ -141,7 +141,7 @@ def _calibrate_parser(commands):
                            help="native, new and archon-new arms to calibrate on (default %(default)s)")
     calibrate.add_argument("--archon-new", type=Path, help="archon the archon-new arms run")
     _archon_flags(calibrate)
-    calibrate.add_argument("--freeze", type=Path, help="write the chosen set here (e.g. bench/release-set/v3)")
+    calibrate.add_argument("--freeze", type=Path, help="write the chosen set to this name or absolute path within the suite")
     calibrate.add_argument("--accept-off-target", action="store_true",
                            help="freeze even when the set misses its targets, recorded as not accepted")
     calibrate.add_argument("--carry", type=Path, help="a frozen set whose tasks join the pool with their recorded "
@@ -251,10 +251,10 @@ def _run_dir(kind, run_id):
 
 
 def _work_dir(work_root, run_dir):
-    """The run's workspace root, outside the repository so no solver can find the task generators."""
+    """Keep trial workspaces outside the product checkout and the benchmark suite."""
     path = (work_root / run_dir.parent.name / run_dir.name).resolve()
-    if path == REPO_ROOT or REPO_ROOT in path.parents:
-        raise SystemExit(f"--work-root {work_root} is inside the repository, where the reference solutions live")
+    if path.is_relative_to(REPO_ROOT) or path.is_relative_to(suite_root()):
+        raise SystemExit(f"--work-root {work_root} must be outside the product checkout and benchmark suite")
     path.mkdir(parents=True, exist_ok=True)
     assert path.is_dir() and not any(parent == REPO_ROOT for parent in path.parents), "workspaces stay outside"
     return str(path)
@@ -447,6 +447,7 @@ def _versions(binaries, archons):
 
 
 def command_run(args):
+    args.set = _set_path(args.set)
     manifest, specs = load_set(args.set)
     accepted = _accepted(manifest, args)
     args.timeout = trial_timeout(args.timeout, manifest)
@@ -583,7 +584,9 @@ def trial_timeout(requested, manifest=None):
 
 def _verified_candidates(args):
     templates = args.templates.split(",") if args.templates else None
-    specs = families.candidates(args.count, args.first_seed, templates)
+    specs = load_families().candidates(args.count, args.first_seed, templates)
+    if not specs:
+        raise SuiteError("The external task generator produced no candidates.")
     rejected = [(spec["id"], result["problems"]) for spec in specs for result in [verify(spec)] if not result["ok"]]
     if rejected:
         raise SystemExit(f"candidates failed verification: {rejected[:5]}")
@@ -605,6 +608,10 @@ def carried(path, recalibrated):
 
 
 def command_calibrate(args):
+    if args.freeze:
+        args.freeze = _set_path(args.freeze, must_exist=False)
+    if args.carry:
+        args.carry = _set_path(args.carry)
     args.timeout = trial_timeout(args.timeout)
     specs = _verified_candidates(args)
     log(f"{len(specs)} candidates verified")
@@ -690,7 +697,10 @@ def main(argv=None):
     if scrubbed:
         log(f"removed the launching session's variables: {', '.join(scrubbed)}")
     handlers = {"run": command_run, "calibrate": command_calibrate, "report": command_report}
-    return handlers[args.command](args)
+    try:
+        return handlers[args.command](args)
+    except SuiteError as error:
+        raise SystemExit(str(error)) from error
 
 
 if __name__ == "__main__":

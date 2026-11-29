@@ -15,6 +15,8 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "clients", "python"))
 
+from bench_suite import SUITE_ENV
+
 from aether import AetherError, default_socket_path, protocol  # noqa: E402
 from aether import AetherClient as _AetherClient  # noqa: E402
 
@@ -182,6 +184,7 @@ class AetherClient(_AetherClient):
 def isolated_env(root):
     """Environment variables for a throwaway Aether instance under `root`."""
     env = dict(os.environ)
+    env.pop(SUITE_ENV, None)
     env.update(
         AETHER_CONFIG_DIR=os.path.join(root, "config"),
         AETHER_DATA_DIR=os.path.join(root, "data"),

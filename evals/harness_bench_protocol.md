@@ -60,8 +60,7 @@ Version 2 applies to every Aether trial that launches Claude Code, single
 agent and coordinator alike. The lower-tier comparison published on 2026-10-10
 (five runs) was measured under version 1, with unequal MCP sets; its figures
 are not comparable with a version 2 run and are not merged with one. The
-[second measurement](../docs/harness-lower-tier-results-2026-10-10-protocol-2.md)
-of the same day (five runs) was made under version 2.
+second measurement of the same day (five runs) was made under version 2.
 
 Codex has the same kind of gap in principle and no measured one. A native
 Codex trial is started with `-c mcp_servers={}`; an Aether Codex turn is not
@@ -72,15 +71,10 @@ there, and version 2 changes nothing for Codex.
 
 ## Tasks and grading
 
-Use fourteen deterministic, multi-module Python tasks: a durable idempotent ledger,
-a dependency scheduler with retries, a five-module line protocol server with a
-write-ahead log and compaction, a crash-resumable checkpointed job runner,
-serializable transactions, resource leases, concurrent transactions, a frozen
-harder version of the concurrent transaction case, a durable consumer-group
-event log, a limit order book with a journal (`matchbook`), a spreadsheet
-engine with formulas, recalculation and structural edits (`gridcalc`),
-Decimal invoicing (`billing`), SemVer ranges with a backtracking resolver
-(`semver`), and a tree-walking interpreter (`minilang`).
+Use deterministic, multi-module Python repair tasks. The task set, hidden checks
+and reference implementations are in the external benchmark suite found through
+`AETHER_BENCH_SUITE_DIR` (the suite's root directory, no default), and this
+document does not describe them.
 Each has an explicit public contract, buggy starter implementation, and public
 tests. Independent grader
 checks are not copied into solver workspaces. Reference implementations validate
@@ -120,144 +114,53 @@ have been without it, and the compare table reads `unknown` in that column.
 If the counted grade itself fails, both grades are `null`, `grade_error`
 holds the reason and no test-by-test grading is attempted.
 
-### Lower-tier cases: validation, calibration pilot and freeze
+### Case validation, pilot and freeze
 
-`matchbook` and `gridcalc` were added for the Haiku 5.5 and GPT-6 Luna cells.
-`test_harness_bench_new_cases.py` enforces every number in this table:
+Every case is validated before it counts. A test enforces, per case, that the
+unmodified starter fails some hidden checks, that the reference passes all of
+them, that three repeated gradings of the same files agree, and that an empty
+implementation and six constant implementations pass none.
 
-| Case | Hidden checks | Unmodified starter | Reference | Three repeated gradings | Empty and six constant implementations |
-| --- | --- | --- | --- | --- | --- |
-| `matchbook` | 119 | 23 pass, 96 fail | 119/119 | identical | 0/119 each |
-| `gridcalc` | 154 | 5 pass, 149 fail | 154/154 | identical | 0/154 each |
+A calibration pilot runs one native trial per case and model, written with
+`--pilot`. Pilot manifests are refused by both reports and are never counted.
+A case found saturated in its pilot may be extended; the extension is not
+piloted again, so its headroom is unknown until the counted run. A harder
+case added later is a new case version: validated, piloted once and frozen
+before any trial counts on it, and never pooled with an older version.
 
-Calibration pilot, 2026-10-10: one native low-effort trial per case and model,
-written with `--pilot`. Pilot manifests are refused by both reports and are
-never counted.
+Fixtures are frozen by digest: one sha256 over the starter and hidden-check
+hashes that `benchmark_hashes()` records in every manifest, asserted by
+`test_fixtures_are_frozen`. A change to a fixture is a new case version:
+revalidate it, update the digest and discard results from the old version. No
+grader was changed to fail an observed correct solution or to pass an observed
+wrong one.
 
-| Case as piloted | GPT-6 Luna, low | Claude Haiku 5.5, low (effort requested, not confirmed) |
-| --- | --- | --- |
-| `matchbook`, first version, 80 checks | 80/80, 72 s | 80/80, 240 s |
-| `gridcalc`, 154 checks | 123/154 (79.9 %), 135 s | 154/154, 670 s |
+The counted run reports every run's check count beside the mean. Where every
+run of both sides of a pair passes every check of a case,
+`harness_bench_compare.py` names the case as at the accuracy ceiling: it can
+show a loss but not a gain, so "no difference" means "no loss seen at the
+ceiling", and that pair is told apart by tokens, cost and wall time alone.
 
-What changed because of it:
+### Counted sittings
 
-- `matchbook` was saturated for both models, so the contract was extended with
-  iceberg orders (`submit_iceberg`, `iceberg()`, the "Iceberg orders" section)
-  and 39 checks were added in `hidden_tests/test_iceberg.py`. The 80 piloted
-  checks are byte-for-byte unchanged. The extended case was not piloted again
-  (one pilot per case and model is the limit), so its headroom is unknown
-  until the counted run.
-- `gridcalc` was not changed after its pilot. Each of Luna's failed checks was
-  traced to an explicit contract rule (left-to-right argument errors, `ROUND`
-  on the decimal representation, callback order on `copy`, `precedents` and
-  `dependents` with ranges, `#REF!` in rewritten text, rejected names leaving
-  the old content, range shrink on delete, formula text kept as typed). One
-  Haiku trial passed every check: on this case the Haiku pair may sit at the
-  accuracy ceiling, leaving tokens, cost and wall time to tell the cells apart.
+Counted sittings of the matched Haiku 5.5 and GPT-6 Luna cells were run on
+2026-10-10 and 2026-10-11, under protocol versions 1 and 2. Each counting rule
+and each set of runs was committed before the first trial, and no trial was
+added, dropped or repeated afterwards; one fifth run of the first lower-tier
+set was added after four had been seen, on a rule written first, and counted
+whole. Aggregate means are in [docs/benchmarks.md](../docs/benchmarks.md);
+per-case and per-trial tables stay in the external suite.
 
-Headroom carried into the counted run. This is a known limit, not a result:
-
-- GPT-6 Luna has shown headroom on `gridcalc` only (123/154). On the extended
-  `matchbook` its headroom is unknown.
-- Claude Haiku 5.5 has shown no headroom on either case: it passed 154/154 on
-  `gridcalc` and 80/80 on the first `matchbook`, and the iceberg extension was
-  not piloted. The Haiku cells may sit at the accuracy ceiling on both cases.
-- `gridcalc` could have been extended after its saturated Haiku pilot and was
-  not: its one pilot per model was spent, so an extension could not have been
-  checked for headroom before the freeze, and the Luna pair already had it.
-- The counted run therefore reports every run's check count beside the mean.
-  Where every run of both sides of a pair passes every check of a case,
-  `harness_bench_compare.py` names the case as at the accuracy ceiling: it can
-  show a loss but not a gain, so "no difference" means "no loss seen at the
-  ceiling", and that pair is told apart by tokens, cost and wall time alone.
-- A harder case added later is a new case version: validated, piloted once
-  and frozen before any trial counts on it, and never pooled with these.
-
-Counted run, 2026-10-10: five runs of the matched set, 40 trials, reported in
-the [dated report](../docs/harness-lower-tier-results-2026-10-10.md) with the
-counting rule that was written down before the first counted trial. Run 5 was
-added after runs 1 to 4 had been seen, on a rule written down before it
-started, and is counted whole. What the runs showed about headroom: no GPT-6
-Luna trial passed every check on either case (best 144/154 and 118/119).
-Claude Haiku 5.5 passed every check in 17 of its 20 trials, 9 of 10 native
-and 8 of 10 through Aether, so the Haiku pair sat next to the ceiling on both
-cases, as the pilot had suggested, and accuracy could hardly separate the
-harnesses for it. The fixtures were not changed for or after those runs; the
-digests below still hold.
-
-Counted run under protocol version 2, 2026-10-10: five runs of the same
-matched set, 40 trials, reported in the [version 2
-report](../docs/harness-lower-tier-results-2026-10-10-protocol-2.md) with its
-counting rule committed before the first run. The five runs were fixed in
-advance; none was added, dropped or repeated. What the runs showed about
-headroom: one GPT-6 Luna trial of 20 passed every check (Aether on
-`matchbook`, 119/119); the best on `gridcalc` was 140/154. Claude Haiku 5.5
-passed every check in 18 of its 20 trials, 10 of 10 native and 8 of 10
-through Aether, so the Haiku pair sat at the ceiling again. Two Luna trials
-on `matchbook`, one on each side, were graded 0 because a solution hung in
-the grader's one process; while the grader ran each of them, available memory
-on the host fell to about 1.1 GB. The fixtures are byte for byte those of the
-first counted run.
-
-Counted run under protocol version 2, second sitting, 2026-10-11: five more
-runs of the same matched set, seeds 6 to 10, 40 trials, on the same Aether
-binary, reported in the [report of
-2026-10-11](../docs/harness-lower-tier-results-2026-10-11.md) with its
-counting rule, the rule for the README's table and its statistics committed
-before the first run. None was added, dropped or repeated. What the runs
-showed about headroom: no GPT-6 Luna trial of 20 passed every check; the best
-were 117/119 on `matchbook` and 140/154 on `gridcalc`. Claude Haiku 5.5 passed
-every check in 14 of its 20 trials, 7 of 10 native and 7 of 10 through Aether,
-and the other six passed 117 of 119 or 153 of 154, so the Haiku pair sat next
-to the ceiling again. Three Luna trials on `matchbook`, 2 native and 1 through
-Aether, were graded 0 because a solution hung in the grader's one process; the
-runner now also grades such a trial test by test, as a second figure that is
-never counted. The memory guard ended two processes that a native Luna solver
-had started in run 9, and that trial is counted as it stands. Available memory
-on the host did not fall below 5,015 MB. The fixtures are byte for byte those
-of the first counted run.
-
-No grader was changed to fail an observed correct solution or to pass an
-observed wrong one. Frozen fixtures, as `fixture_digest()` computes them (one
-sha256 over the starter and hidden-check hashes `benchmark_hashes()` records in
-every manifest), asserted by `test_fixtures_are_frozen`:
-
-| Case | Frozen digest |
-| --- | --- |
-| `matchbook` | `7f719f2d3e0b7c98228f9bdf9a922aea93b605cbec9cb3b46535fe66ab8d630a` |
-| `gridcalc` | `df35116f6492541fbdc8078c26355647483ff321332b91bb7ab3c9c975dd4758` |
-
-A change to either fixture is a new case version: revalidate it, update the
-digest and discard results from the old version.
-
-Code correctness and workflow completion are distinct: correct files left by
-a timed-out or failed process do not count as a successfully finished workflow.
-Preserve raw artifacts and record partial scores, failures, and timeouts.
-
-### Six cases at medium effort: counted sittings
-
-`billing`, `semver`, `minilang`, `concurrent_v2`, `eventlog` and `leases`, three
-runs of the matched Haiku 5.5 and GPT-6 Luna medium-effort cells with seed 393
-and a 900 s timeout: 72 trials a sitting. The three new cases (`billing`,
-`semver`, `minilang`) were frozen before any counted trial and none of them
-was piloted.
-
-First sitting, 2026-10-10, under protocol version 1: reported in the [report
-of 2026-10-10](../docs/harness-bench-2026-10-10.md).
-
-Second sitting, 2026-10-11, under protocol version 2 with `--jobs 2`: reported
-in the [report of 2026-10-11](../docs/harness-bench-2026-10-11.md) with its
-counting rule and its statistics committed before the first trial. No trial
-was added, dropped or repeated. What it showed about headroom: Claude Haiku
-5.5 passed every check in 25 of its 36 trials, 13 of 18 native and 12 of 18
-through Aether, and the other 11 each missed one check, so the Haiku pair sat
-next to the ceiling. GPT-6 Luna passed every check in 3 of its 36 trials, 2
-native and 1 through Aether. No grader hung and no trial was graded 0. One
-Luna trial through Aether ended at the timeout, and the memory guard ended one
-process that a Haiku solver had started through Aether; both trials are
-counted as they stand. The fixtures of the six cases are byte for byte those
-of the first sitting. The two sittings are reported side by side and never
-pooled.
+What the sittings showed about headroom: Claude Haiku 5.5 passed every check
+in most trials and sat next to the ceiling, so accuracy could hardly separate
+its harnesses. GPT-6 Luna rarely passed every check (about 1 trial in 20 on
+the lower-tier set, 3 of 36 on the six-case set), so it had headroom. Some
+Luna trials were graded 0 because a solution hung in the grader's one
+process; the runner now also grades such a trial test by test, as a second
+figure that is never counted. The memory guard ended a solver's process in
+two trials, which are counted as they stand. Fixtures were byte for byte the
+same across the sittings of a set, and sittings of different protocol
+versions are reported side by side and never pooled.
 
 ## Execution and accounting
 

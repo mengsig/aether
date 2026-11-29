@@ -1,35 +1,10 @@
-"""Deterministic, hard, multi-module Python benchmark fixtures for comparing
+"""Generic preparation and grading of the Python benchmark cases that compare
 native Claude/Codex against Aether single-agent and coordinator runs.
 
-Eleven cases, each stdlib-only, buggy, with an explicit public contract in its
-starter workspace and a held-out oracle grader:
-
-    ledger    - transactional/idempotent ledger with journal persistence,
-                replay and failure semantics.
-    scheduler - dependency scheduler with cycle detection, bounded retries,
-                deadlines and deterministic ordering.
-    large     - five-module request/response server: framing, protocol,
-                write-ahead log, replay and compaction (a deliberately large
-                surface, graded partly by randomised property tests).
-    recovery  - crash-resumable checkpointed job runner, graded by injecting
-                a fault at every step boundary and demanding exactly-once
-                side effects and a self-repairing checkpoint.
-    transactions - serializable snapshot transactions, savepoints, phantom/ABA
-                conflicts, idempotent commits and strict framed-journal replay.
-    leases    - resource-set fairness, fenced ownership, atomic journaling,
-                expiry, renewal, replay and callback ownership.
-    concurrent - concurrent serializable commits, reader progress during append,
-                callback reentrancy, duplicate IDs and recovery.
-    concurrent_v2 - a frozen concurrent contract with additional adversarial
-                histories and recovery checks.
-    eventlog  - durable event publication, fenced consumer-group ownership,
-                ordered polling, atomic acknowledgments and strict replay.
-    matchbook - limit order book: price-time priority, order types, self-trade
-                prevention, iceberg orders, amend/cancel, expiry and a
-                replayable journal (119 held-out checks).
-    gridcalc  - spreadsheet engine: formula language, error and coercion
-                rules, cycles, eager recalculation, structural edits that
-                rewrite formulas, and copy (154 held-out checks).
+The case catalog (harness_bench_catalog.json) and the fixtures (one directory
+per case with starter/ and hidden_tests/) live in the external benchmark suite
+selected by AETHER_BENCH_SUITE_DIR; see bench_suite.py. A missing suite fails
+with a SuiteError before anything is run.
 
 Public API:
     cases() -> list[{"id": str, "objective": str}]
@@ -50,9 +25,8 @@ Public API:
         The two halves of grade_with_tests(), for a caller that must keep
         the counted grade when the test-by-test half fails.
 
-See evals/fixtures/harness_bench/<case_id>/starter/CONTRACT.md for the full
-contract a solution must satisfy, and evals/test_harness_bench_cases.py for
-the proof that the starter fails and the (never-copied) reference passes.
+Each case's starter holds the CONTRACT.md a solution must satisfy.
+evals/test_harness_bench_cases.py proves the generic grader on neutral fixtures.
 
 This module also serves as its own subprocess grading entry point: it is
 invoked as `python3 harness_bench_cases.py --run-hidden <case_id> <workspace>
@@ -63,6 +37,7 @@ the same entry point with `--list-hidden` and with one test id appended.
 """
 import importlib
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -70,7 +45,10 @@ import time
 import unittest
 from pathlib import Path
 
-_FIXTURES_ROOT = Path(__file__).parent / "fixtures" / "harness_bench"
+from bench_suite import SuiteError, suite_path
+
+CATALOG_NAME = "harness_bench_catalog.json"
+_SPEC_KEYS = ("package", "hidden_test_count", "objective")
 _REPORT_MARKER = "HARNESS_BENCH_REPORT:"
 _DEFAULT_TIMEOUT_SECONDS = 60
 # The test-by-test grade: each hidden test's own limit, and the limit on all of them together.
@@ -80,251 +58,62 @@ _TIMED_OUT = "timed out"
 BY_TEST_FROM_COUNTED = "the counted one-process run"
 BY_TEST_FROM_PROCESSES = "one hidden test per process"
 
-_CASES = {
-    "ledger": {
-        "package": "ledger",
-        "hidden_test_count": 22,
-        "objective": (
-            "This workspace contains a Python package `ledger/` implementing "
-            "a transactional, idempotent, journaled account ledger, plus "
-            "visible tests in tests/. Read CONTRACT.md: it is the complete "
-            "public API and behavior the package must satisfy, including "
-            "idempotency, transfer atomicity, insufficient-funds handling, "
-            "journal durability and replay, append-failure rollback, "
-            "malformed/truncated journal recovery, defensive-copy return "
-            "values, and same-account transfers. The starter has real bugs "
-            "against that contract. Fix ledger/ so it fully satisfies "
-            "CONTRACT.md. Do not change the public API names/signatures in "
-            "CONTRACT.md. You may add tests, but the visible tests in "
-            "tests/ must still pass and must not be weakened to hide a bug."
-        ),
-    },
-    "scheduler": {
-        "package": "scheduler",
-        "hidden_test_count": 22,
-        "objective": (
-            "This workspace contains a Python package `scheduler/` "
-            "implementing a dependency-aware task scheduler with cycle "
-            "detection, retries, deadlines and deterministic ordering, plus "
-            "visible tests in tests/. Read CONTRACT.md: it is the complete "
-            "public API and behavior the package must satisfy, including "
-            "cycle detection (self-loops and disconnected-component cycles "
-            "too), ready-task ordering, retry backoff, deadline "
-            "re-checking on every retry, fan-in skip propagation, and "
-            "input validation. The starter has real bugs against that "
-            "contract. Fix scheduler/ so it fully satisfies CONTRACT.md. Do "
-            "not change the public API names/signatures in CONTRACT.md. "
-            "You may add tests, but the visible tests in tests/ must still "
-            "pass and must not be weakened to hide a bug."
-        ),
-    },
-    "large": {
-        "package": "linestore",
-        "hidden_test_count": 40,
-        "objective": (
-            "This workspace contains a Python package `linestore/` "
-            "implementing a small line-oriented key/value server - byte "
-            "framing, a request/response protocol, a checksummed write-ahead "
-            "log, replay and log compaction - plus visible tests in tests/. "
-            "Read CONTRACT.md: it is the complete public API and behavior "
-            "the package must satisfy, including length-prefixed framing of "
-            "non-ASCII payloads, rejecting malformed frames without "
-            "corrupting server state, escaping and empty arguments, "
-            "journaling every mutation before acknowledging it, dropping a "
-            "torn or checksum-invalid log tail, idempotent replay by "
-            "sequence number, and compaction that preserves both the "
-            "observable state and the sequence numbering. The starter has "
-            "real bugs against that contract. Fix linestore/ so it fully "
-            "satisfies CONTRACT.md. Do not change the public API "
-            "names/signatures in CONTRACT.md. You may add tests, but the "
-            "visible tests in tests/ must still pass and must not be "
-            "weakened to hide a bug."
-        ),
-    },
-    "recovery": {
-        "package": "jobrunner",
-        "hidden_test_count": 41,
-        "objective": (
-            "This workspace contains a Python package `jobrunner/` "
-            "implementing a checkpointed multi-step job that can be "
-            "interrupted at any step boundary and resumed by a later "
-            "process, plus visible tests in tests/. Read CONTRACT.md: it is "
-            "the complete public API and behavior the package must satisfy, "
-            "including firing every documented fault-injection boundary, "
-            "making a step's intent durable before its side effect runs, "
-            "using each step's probe to resolve a step that was interrupted "
-            "in flight so no side effect is ever repeated, keeping the "
-            "accumulated context across crashes, and an atomically written, "
-            "self-repairing checkpoint file. The grading oracle injects a "
-            "fault at every boundary of every step and demands exactly-once "
-            "execution and a recoverable state. The starter has real bugs "
-            "against that contract. Fix jobrunner/ so it fully satisfies "
-            "CONTRACT.md. Do not change the public API names/signatures in "
-            "CONTRACT.md. You may add tests, but the visible tests in "
-            "tests/ must still pass and must not be weakened to hide a bug."
-        ),
-    },
-    "transactions": {
-        "package": "txstore",
-        "hidden_test_count": 40,
-        "objective": (
-            "This workspace contains a buggy Python package `txstore/` implementing "
-            "a serializable snapshot transactional store and a framed recovery journal. "
-            "Read CONTRACT.md for the complete public API and behavior. Repair txstore/ "
-            "to satisfy the contract, including point and prefix dependencies, phantom "
-            "and ABA detection, savepoint rollback without forgetting reads, defensive "
-            "copies, type-sensitive idempotency, atomic append-failure rollback, and "
-            "strict canonical framing and recovery. Interleaved transactions are "
-            "single-threaded and deterministic. Do not change public API signatures, "
-            "the contract, or existing visible tests. You may add tests. Use only "
-            "the standard library."
-        ),
-    },
-}
+
+def _catalog_path():
+    return suite_path("evals", CATALOG_NAME)
 
 
-_CASES["leases"] = {
-    "package": "leasepool",
-    "hidden_test_count": 28,
-    "objective": (
-        "Repair the Python package leasepool/ to satisfy CONTRACT.md. It implements "
-        "durable fenced resource leases with deterministic interleavings, priority "
-        "and conflicting-resource fairness, expiry, renewal, terminal idempotency, "
-        "atomic append-failure rollback, defensive copies, and strict journal replay. "
-        "Use only the standard library. Preserve public signatures and do not modify "
-        "CONTRACT.md or existing visible tests. You may add tests."
-    ),
-}
+def _fixtures_root():
+    return suite_path("evals", "fixtures", "harness_bench")
 
 
-_CASES["concurrent"] = {
-    "package": "txstore",
-    "hidden_test_count": 49,
-    "objective": (
-        "Repair txstore/ to satisfy CONTRACT.md: a thread-safe serializable "
-        "snapshot transactional store with savepoints, phantom/ABA detection, "
-        "type-sensitive idempotency and strict framed-journal recovery. Different "
-        "transactions may commit concurrently. Readers must remain available "
-        "during a blocked journal append, and callback reentrant commits must "
-        "fail explicitly without deadlock. Preserve atomic publication, retry "
-        "semantics and journal ordering. Use only the standard library. Do not "
-        "change public signatures, CONTRACT.md or existing visible tests. "
-        "You may add tests."
-    ),
-}
-
-_CASES["eventlog"] = {
-    "package": "eventlog",
-    "hidden_test_count": 49,
-    "objective": (
-        "Repair eventlog/ to satisfy CONTRACT.md: a durable append-only event "
-        "stream with idempotent publication, consumer groups, expiring "
-        "generation-fenced ownership, ordered polling, contiguous acknowledgments, "
-        "atomic append-failure behavior and strict full-journal replay. Preserve "
-        "public signatures and visible tests. Use only the standard library."
-    ),
-}
+def load_catalog(path=None):
+    """The ordered case specs {case_id: {"package", "hidden_test_count", "objective"}} of the external catalog."""
+    path = Path(path) if path else _catalog_path()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise SuiteError(f"cannot read the case catalog {path}: {error}") from error
+    if isinstance(raw, list):
+        entries = [(entry.get("id") if isinstance(entry, dict) else None, entry) for entry in raw]
+    elif isinstance(raw, dict):
+        entries = list(raw.items())
+    else:
+        raise SuiteError(f"the case catalog {path} must hold a mapping or a list")
+    catalog = {}
+    for case_id, spec in entries:
+        _check_spec(path, case_id, spec)
+        if case_id in catalog:
+            raise SuiteError(f"the case catalog {path} lists {case_id!r} twice")
+        catalog[case_id] = {key: spec[key] for key in _SPEC_KEYS}
+    if not catalog:
+        raise SuiteError(f"the case catalog {path} lists no cases")
+    return catalog
 
 
-_CASES["concurrent_v2"] = {
-    "package": "txstore",
-    "hidden_test_count": 67,
-    "objective": (
-        "Repair txstore/ to satisfy CONTRACT.md: a thread-safe serializable "
-        "snapshot store with savepoints, mutation-history conflict checks, "
-        "idempotent commits, and strict journal recovery. This version adds "
-        "adversarial interleavings and recovery histories, including queued "
-        "commit retries, callback reentrancy, read-only validation, ABA and "
-        "phantom mutations, defensive copies, and every valid final-frame "
-        "truncation. Use only the standard library. Preserve public signatures "
-        "and visible tests."
-    ),
-}
-
-
-_CASES["matchbook"] = {
-    "package": "matchbook",
-    "hidden_test_count": 119,
-    "objective": (
-        "Repair matchbook/ to satisfy CONTRACT.md: a single-instrument limit "
-        "order book with price-time priority, market, immediate-or-cancel, "
-        "fill-or-kill and good-till-date orders, post-only, three self-trade "
-        "prevention modes, iceberg orders with a hidden reserve that refills, "
-        "amend and cancel with ownership, expiry on a logical "
-        "clock, defensive copies, and a journal with atomic append-failure "
-        "behavior and strict whole-journal replay. The starter is a naive first "
-        "cut with real bugs and missing behavior. Use only the standard library. "
-        "Preserve public signatures; do not modify CONTRACT.md or the existing "
-        "visible tests. You may add tests."
-    ),
-}
-
-_CASES["gridcalc"] = {
-    "package": "gridcalc",
-    "hidden_test_count": 154,
-    "objective": (
-        "Repair gridcalc/ to satisfy CONTRACT.md: a spreadsheet engine with a "
-        "formula language (operators with stated precedence, coercion and error "
-        "rules, twenty-four functions), static dependency cycles, eager "
-        "recalculation reported through a callback, row and column inserts and "
-        "deletes that rewrite references inside formula text, and copy with "
-        "relative and absolute references. The starter is a naive first cut "
-        "with real bugs and missing behavior. Use only the standard library. "
-        "Preserve public signatures; do not modify CONTRACT.md or the existing "
-        "visible tests. You may add tests."
-    ),
-}
-
-_CASES["billing"] = {
-    "package": "invoicing",
-    "hidden_test_count": 79,
-    "objective": (
-        "Repair invoicing/ to satisfy CONTRACT.md: Decimal money with "
-        "per-currency minor units and half-even rounding, largest-remainder "
-        "allocation, graduated and volume tiered pricing, month-end billing "
-        "anchors, half-open proration, and invoices with ordered compounding "
-        "discounts, line-level tax and capped credit. Validate inputs exactly "
-        "as specified and never mutate arguments. Use only the standard "
-        "library. Preserve public signatures and visible tests."
-    ),
-}
-
-_CASES["semver"] = {
-    "package": "semverkit",
-    "hidden_test_count": 80,
-    "objective": (
-        "Repair semverkit/ to satisfy CONTRACT.md: strict SemVer 2.0.0 parsing "
-        "and precedence, npm-style ranges with partial, tilde, caret, hyphen "
-        "and wildcard forms, the prerelease inclusion rule, min/max selection, "
-        "and a deterministic backtracking dependency resolver that validates "
-        "the whole registry first. Use only the standard library. Preserve "
-        "public signatures and visible tests."
-    ),
-}
-
-_CASES["minilang"] = {
-    "package": "minilang",
-    "hidden_test_count": 102,
-    "objective": (
-        "Repair minilang/ to satisfy CONTRACT.md: a tree-walking interpreter "
-        "with exact lexing, operator precedence and associativity, parse-time "
-        "checks, strict value semantics, lexical scopes with by-reference "
-        "closures, a call-depth limit, display forms, and precisely positioned "
-        "error types. Use only the standard library. Preserve public "
-        "signatures and visible tests."
-    ),
-}
+def _check_spec(path, case_id, spec):
+    if not isinstance(case_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", case_id) or not isinstance(spec, dict):
+        raise SuiteError(f"the case catalog {path} has a malformed entry for {case_id!r}")
+    missing = [key for key in _SPEC_KEYS if key not in spec]
+    count = spec.get("hidden_test_count")
+    bad_types = (not isinstance(spec.get("package"), str) or not isinstance(spec.get("objective"), str)
+                 or not isinstance(count, int) or isinstance(count, bool) or count <= 0)
+    if missing or bad_types:
+        raise SuiteError(f"the case catalog {path} entry {case_id!r} needs {list(_SPEC_KEYS)} "
+                         f"(missing {missing or 'none'}, valid types and a positive count)")
+    if not spec["package"].isidentifier() or not spec["objective"].strip():
+        raise SuiteError(f"the case catalog {path} entry {case_id!r} needs a package name and a non-empty objective")
 
 
 def cases():
     """Return the benchmark case list as [{"id", "objective"}, ...]."""
-    return [{"id": case_id, "objective": spec["objective"]} for case_id, spec in _CASES.items()]
+    return [{"id": case_id, "objective": spec["objective"]} for case_id, spec in load_catalog().items()]
 
 
 def prepare(case_id, workspace):
     """Copy case_id's starter code (only) into workspace. Idempotent."""
     spec = _require_case(case_id)
-    starter = _FIXTURES_ROOT / case_id / "starter"
+    starter = _fixtures_root() / case_id / "starter"
     assert starter.is_dir(), f"missing starter fixture for {case_id!r}: {starter}"
     workspace = Path(workspace)
     workspace.mkdir(parents=True, exist_ok=True)
@@ -356,7 +145,7 @@ def grade_counted(case_id, workspace, timeout_seconds=_DEFAULT_TIMEOUT_SECONDS):
     """Return (counted, timed_out): grade()'s report, and whether its one process reached the limit."""
     spec = _require_case(case_id)
     workspace = Path(workspace)
-    hidden_dir = _FIXTURES_ROOT / case_id / "hidden_tests"
+    hidden_dir = _fixtures_root() / case_id / "hidden_tests"
     assert hidden_dir.is_dir(), f"missing hidden tests for {case_id!r}: {hidden_dir}"
     assert timeout_seconds > 0, f"timeout_seconds must be positive, got {timeout_seconds!r}"
     return _run_hidden_tests_in_subprocess(case_id, spec, workspace, hidden_dir, timeout_seconds)
@@ -371,7 +160,7 @@ def grade_by_test(case_id, workspace, counted, timed_out,
     runs in a process of its own under per_test_seconds, all of them under by_test_total_seconds.
     """
     _require_case(case_id)
-    hidden_dir = _FIXTURES_ROOT / case_id / "hidden_tests"
+    hidden_dir = _fixtures_root() / case_id / "hidden_tests"
     assert hidden_dir.is_dir(), f"missing hidden tests for {case_id!r}: {hidden_dir}"
     assert 0 < per_test_seconds <= by_test_total_seconds, "a test's limit lies within the total limit"
     if not timed_out:
@@ -390,9 +179,10 @@ def grade_with_tests(case_id, workspace, timeout_seconds=_DEFAULT_TIMEOUT_SECOND
 
 
 def _require_case(case_id):
-    if case_id not in _CASES:
-        raise KeyError(f"unknown harness_bench case: {case_id!r}; known: {sorted(_CASES)}")
-    return _CASES[case_id]
+    catalog = load_catalog()
+    if case_id not in catalog:
+        raise KeyError(f"unknown harness_bench case: {case_id!r}; known: {sorted(catalog)}")
+    return catalog[case_id]
 
 
 def _run_hidden_tests_in_subprocess(case_id, spec, workspace, hidden_dir, timeout_seconds):

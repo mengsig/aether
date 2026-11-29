@@ -6,10 +6,9 @@ from unittest.mock import Mock
 
 import harness_bench as hb
 from aether_client import AetherClient
+from harness_bench_test_support import neutral_price_inventory
 from harness_bench_pricing import resolve_price, validate_price_table
 
-# `list_models` rows for the two benchmark models, saved from the pinned binary's isolated daemon.
-PINNED_INVENTORY = Path(__file__).parent / "fixtures" / "harness_bench_compare" / "pinned-inventory-slice.json"
 
 
 class LowerTierTreatmentTests(unittest.TestCase):
@@ -88,7 +87,7 @@ class LowerTierTreatmentTests(unittest.TestCase):
         self.assertEqual(request["config"]["tools"], treatment["tools"])
 
     def test_haiku_and_luna_cells_are_priceable_from_the_pinned_inventory(self):
-        table = json.loads(PINNED_INVENTORY.read_text())
+        table = neutral_price_inventory()
         validate_price_table(table)
         for label, native_provider in (("haiku", "claude-code"), ("luna", "codex")):
             native = hb.CONDITIONS[f"native-{label}-low"]
@@ -101,7 +100,7 @@ class LowerTierTreatmentTests(unittest.TestCase):
                 self.assertGreater(native_price["capabilities"]["cost"]["output_per_mtok"], 0)
 
     def test_a_model_missing_from_the_inventory_stays_unpriced(self):
-        table = json.loads(PINNED_INVENTORY.read_text())
+        table = neutral_price_inventory()
         self.assertIsNone(resolve_price(table, "claude-code", "claude-haiku-9-9"))
         self.assertIsNone(resolve_price(table, None, "codex/gpt-6-nova"))
 

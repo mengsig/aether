@@ -9,9 +9,21 @@ than a native harness; inspect each experiment's control before interpreting it.
 Generated `results/` files are ignored local artifacts. Historical observations
 below describe their dated revisions, not acceptance results for a release.
 
+Task sets, fixtures, hidden checks and task-level results live in an external
+benchmark suite, not in this repository. Set `AETHER_BENCH_SUITE_DIR` to the
+suite's root directory (no default; for example `/path/to/bench-suite`). The
+release bench, memory bench and its series script, harness bench,
+`compaction_recall.py`, `model_profiles.py`, `run_tasks.py` and
+`natural_language.py` read it and stop with a message that names it when it is
+unset. The live
+one-off smoke scripts (delegation, native web, Claude context and similar) run
+against the product alone and need no suite. See
+[bench/README.md](../bench/README.md).
+
 Setup once:
 
 ```sh
+export AETHER_BENCH_SUITE_DIR=/path/to/bench-suite
 python3 -m venv evals/.venv && evals/.venv/bin/pip install -r evals/requirements.txt
 cargo build --release -p aether
 export ANTHROPIC_API_KEY=...        # or `aether login anthropic`
@@ -19,8 +31,8 @@ export ANTHROPIC_API_KEY=...        # or `aether login anthropic`
 
 ## Task parity
 
-`evals/run_tasks.py` runs each task in `evals/tasks.json` on a fresh copy of
-`evals/fixtures/pyproj` twice: once through the Aether daemon (`aether run`),
+`evals/run_tasks.py` runs each task of the suite's task file on a fresh copy of
+the suite's project fixture twice: once through the Aether daemon (`aether run`),
 once through `evals/reference_agent.py`, a minimal manual tool loop on the
 official Anthropic SDK with the same four tools and prompt caching. Success is
 a shell check per task (tests pass, symbols present, tests not modified).
@@ -53,11 +65,13 @@ be inspected.
 ## Release bench
 
 `make bench-release OLD=path/to/last/aether ALLOW_OFF_TARGET=1` runs the
-frozen task set in `bench/release-set/` on Haiku 5.5 and GPT-6 Luna, each
+frozen task set from the external suite (`SET=v1`, `v2`, `v3` or `held-out`;
+default `v2`) on Haiku 5.5 and GPT-6 Luna, each
 natively, through the last release and through the candidate, and gates the
 candidate on its pass rate and cost. Run it only before a release, never per
-change or in CI. `make bench-calibrate` builds a new set from the generated
-templates in `release_bench_families/`. See
+change or in CI. `make bench-calibrate FREEZE=new-set` builds a new set from the generated
+templates in `release_bench_families/` and writes it to the suite; `--carry=<external-set-name>` reuses an
+existing set's tasks. See
 [docs/release-bench.md](../docs/release-bench.md).
 
 ```sh
@@ -67,8 +81,8 @@ python3 -m unittest discover -s evals -p 'test_release_bench*.py'
 
 ## Memory benchmark
 
-`make bench-memory` seeds a private store with the synthetic scenarios in
-`bench/memory-set/v1/` through the real admission path, ranks every labelled
+`make bench-memory` seeds a private store with the suite's synthetic memory
+scenarios through the real admission path, ranks every labelled
 query as a turn does, and reports retrieval relevance, stale-memory influence,
 duplicate and low-value rates, injected tokens, latency, storage and recovery.
 It calls no model and fails unless the deterministic metrics match the
@@ -85,12 +99,9 @@ python3 -m unittest discover -s evals -p 'test_memory_bench*.py'
 `harness_bench.py` compares the installed native Claude Code/Codex CLIs with
 Aether single-agent, default-coordinator, and explicit two-worker workflows.
 Unlike `run_tasks.py`, its native baseline is the real CLI, not the reference
-SDK loop. Its fourteen fixtures cover journaled transactions and concurrency,
-checkpoint recovery, dependency scheduling, resource leases, event-stream
-consumer groups, a multi-module line server, a limit order book, a
-spreadsheet engine, Decimal invoicing, SemVer ranges with a backtracking
-resolver, and a small interpreter. Held-out graders are validated
-against buggy starters and separate reference implementations.
+SDK loop. Its fixtures are multi-module Python repair tasks with held-out
+graders, validated against buggy starters and separate reference
+implementations. They and their results stay in the external suite.
 
 ```sh
 # No model calls: runner, grader, accounting, and report regression tests.
@@ -101,7 +112,7 @@ python3 evals/harness_bench.py --runs 1 --timeout 900 \
   --binary target/release/aether --output-dir target/harness-pilot
 
 # Matched low-effort models plus each installed CLI's native default.
-python3 evals/harness_bench.py --cases concurrent,eventlog --runs 1 \
+python3 evals/harness_bench.py --cases "case-id-1,case-id-2" --runs 1 \
   --conditions native-sonnet-low,aether-single-sonnet-low,native-luna-low,aether-single-luna-low,native-claude,native-codex \
   --binary target/release/aether --output-dir target/harness-low-tier
 
@@ -111,7 +122,7 @@ python3 evals/harness_bench_report.py \
 
 # One block of the lower-tier matrix: matched Haiku 5.5 and GPT-6 Luna cells,
 # up to four trials at once, each pair in one block.
-python3 evals/harness_bench.py --cases matchbook,gridcalc --runs 1 --seed 1 --jobs 4 \
+python3 evals/harness_bench.py --runs 1 --seed 1 --jobs 4 \
   --conditions native-haiku-low,aether-single-haiku-low,native-luna-low,aether-single-luna-low \
   --binary target/release/aether --output-dir target/harness-lower-tier
 
@@ -148,8 +159,7 @@ two protocol versions are never merged.
 `harness_bench_transcript.py MANIFEST...` reads, from each trial's Claude Code
 or Codex session log, the figures a manifest does not hold: first-request
 input tokens, thinking or reasoning before the first edit, requests, tool
-calls, test runs and what the first request carried. The [overhead diagnosis](../docs/harness-overhead-diagnosis-2026-10-10.md)
-uses both.
+calls, test runs and what the first request carried.
 
 `harness_bench_compare.py` pairs trials by case and run within one manifest,
 never across manifests: run both sides of a pair in the same block, or the
@@ -206,37 +216,17 @@ include coverage; native receipts and durable Aether counters are overlapping
 views, not additive costs. Native defaults, Aether overhead, and mixed-model
 coordination are different comparisons. Small pilots do not establish a stable
 ranking or actual subscription charges. All trial scratch remains in `target/`.
-Run a bounded comparison on the committed `concurrent_v2` fixture with
-`--cases concurrent_v2 --seed 17 --runs 3` and explicit `--conditions`.
+Run a bounded comparison with `--cases <case-id> --seed 17 --runs 3` and
+explicit `--conditions`.
 `aether-solo-minimal-luna-low` is an opt-in tool-surface treatment; it does
 not change the default condition set.
-The [lower-tier comparison](../docs/harness-lower-tier-results-2026-10-10.md)
-reports five counted runs of the matched Haiku 5.5 and GPT-6 Luna low-effort
-cells on `matchbook` and `gridcalc`: 40 trials, one runner invocation per run
-with seeds 1 to 5, `--jobs 8 --timeout 1200`, each in its own output
-directory. Run 5 was added after runs 1 to 4 had been seen and is counted
-whole. Its manifests are ignored local files under `target/`, so the report
-carries the per-trial table, and the five-run means are computed from it.
-The [same comparison under protocol version 2](../docs/harness-lower-tier-results-2026-10-10-protocol-2.md)
-reports five more counted runs, 40 trials, with the same cells, cases, seeds
-and settings, on the binary that no longer repeats the effort in an engine's
-status line. Its five runs were fixed before the first and none was added.
-The [counted test again](../docs/harness-lower-tier-results-2026-10-11.md)
-reports five more counted runs under protocol version 2, 40 trials, seeds 6 to
-10, on the same binary and settings, with paired statistics over those runs
-and over all ten version 2 runs. Its runs were fixed before the first and none
-was added.
-The first measurement is never merged with the version 2 runs: the tools
-refuse manifests of two protocol versions.
-The [six-case comparison at medium effort](../docs/harness-bench-2026-10-11.md)
-reports 72 counted trials of the matched Haiku 5.5 and GPT-6 Luna
-medium-effort cells on `billing`, `semver`, `minilang`, `concurrent_v2`,
-`eventlog` and `leases`: three runs with seed 393, one runner invocation per
-model with `--jobs 2 --timeout 900`, under protocol version 2, with paired
-statistics. Its rules were committed before the first trial. A [first
-sitting](../docs/harness-bench-2026-10-10.md) of the same 72 trials was
-measured under protocol version 1; the two are reported side by side and
-never pooled.
+Dated reports of the counted runs (lower-tier Haiku 5.5 and GPT-6 Luna cells
+at low effort, and a six-case comparison at medium effort) are not published
+here, because they name tasks and hold per-trial tables; the aggregate means
+are in [docs/benchmarks.md](../docs/benchmarks.md). Each counted run was fixed
+before its first trial and is counted whole. The first measurement (protocol
+version 1) is never merged with the version 2 runs: the tools refuse manifests
+of two protocol versions.
 
 ## Model profiles (historical experiment)
 
@@ -247,7 +237,7 @@ opt-in. These old native commands do not measure the current API-only feature.
 VISION §4.4 makes the authored per-model-family model profile (the text
 injected as the `model_profile` context layer, and appended to an engine
 agent's system prompt) ship only with a recorded eval showing it helps or is
-neutral. `evals/model_profiles.py` is that eval: it runs `evals/tasks.json`
+neutral. `evals/model_profiles.py` is that eval: it runs the suite's `tasks.json`
 on the same model twice, once with the default config (`profile`, profiles
 on) and once with `[model] profiles = false` in `config.toml` (`plain`), each
 in its own throwaway isolated daemon, and compares them.
@@ -273,7 +263,7 @@ owns its own tools. So a `claude-code/...` or `codex/...` run measures the
 guidance half and nothing else. The tool half goes out on the API path only.
 
 The `mock-*` providers are that path without credentials: one per family,
-all answering from `scripts/mock_openai.py` under the `openai-responses`
+all using the suite's mock responses under the `openai-responses`
 adapter, which is the adapter the GPT family ships on.
 
 ```sh
@@ -317,7 +307,7 @@ delegation or silently retried.
 
 ## Ordinary-language delegation acceptance
 
-`natural_language.py` uses the requests in `natural_language_cases.json`
+`natural_language.py` uses the requests in `natural_language_cases.json` from the external suite
 without adding tool names, provider IDs, or repair messages. Cases include
 Codex asking for Sonnet reviewers and a deeper Sol → Luna low → Sonnet tree.
 A “few” allows 2–4 branches; the checker verifies each parent relationship,
@@ -494,7 +484,8 @@ opening the product's `/usage` window does not start a turn.
 
 ## First-turn delegation
 
-`python3 evals/natural_language.py --binary /path/to/aether --cases evals/first_turn_cases.json --output /tmp/first-turn.json`
+`python3 evals/natural_language.py --binary /path/to/aether --cases first_turn_cases.json --output /tmp/first-turn.json`
+`--cases` takes a filename inside the external suite's `evals` directory (or an absolute path within the suite), so it selects an alternate external case set.
 asks Haiku and Luna to start three researchers using ordinary language.
 The historical runs below used Spark and Terra, since retired.
 In addition to completed work, inherited models and zero failed tool outcomes,
