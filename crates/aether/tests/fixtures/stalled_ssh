@@ -1,0 +1,4 @@
+#!/bin/sh
+# An SSH that never connects; its pid shows the test whether it was left behind.
+echo $$ > "$(dirname "$0")/ssh.pid"
+exec sleep 30

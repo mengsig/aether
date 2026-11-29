@@ -42,11 +42,11 @@ bloat the database; messages and task objectives above 2 MiB are refused
 
 ## Restoring a backup
 
-`aether stop` returns once the daemon has accepted the request, before it has
-finished writing the database. The daemon holds an exclusive lock on
-`aether.db.lock` until its process exits, so run the restore under that lock:
-`flock` waits for the daemon to be gone and keeps a new one from starting
-until the restore is done.
+`aether stop` waits for the daemon to exit, up to `--timeout` seconds (10 by
+default), and exits with 124 if the stop has not finished by then. The daemon holds an
+exclusive lock on `aether.db.lock` until its process exits, so run the restore
+under that lock: `flock` waits for the daemon to be gone and keeps a new one
+from starting until the restore is done.
 
 ```sh
 aether stop

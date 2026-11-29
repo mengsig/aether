@@ -21,8 +21,8 @@ pub(crate) const PROCESSES_REAPED_EVENT: &str = "agent.processes_reaped";
 pub(crate) const PROCESSES_HANDED_UP_EVENT: &str = "agent.processes_handed_up";
 
 /// The longest a daemon stop waits between SIGTERM and SIGKILL to its agents'
-/// processes, whatever `reap_grace_secs` says: a stop must not hang for minutes.
-const SHUTDOWN_REAP_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+/// processes, whatever `reap_grace_secs` says, so `aether stop` ends within its limit.
+const SHUTDOWN_REAP_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 /// How often a daemon sweep goes back for agents it spared for a holder that
 /// may have ended again since; each pass needs another wake and end to race it.
 const SWEEP_PASSES: usize = 3;

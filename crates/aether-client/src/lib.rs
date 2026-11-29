@@ -232,10 +232,13 @@ impl std::fmt::Debug for Client {
 impl Client {
     /// Connect to the daemon socket at the newest protocol both sides speak.
     pub async fn connect(path: impl AsRef<Path>) -> Result<Client> {
-        let path = path.as_ref();
+        Self::connect_unix(path.as_ref(), Some(DEFAULT_REQUEST_TIMEOUT)).await
+    }
+
+    async fn connect_unix(path: &Path, request_timeout: Option<Duration>) -> Result<Client> {
         negotiation::newest_common(|version| async move {
             let stream = UnixStream::connect(path).await?;
-            Self::open_at(Transport::Unix(stream), None, version).await
+            Self::open_at(Transport::Unix(stream), None, version, request_timeout).await
         })
         .await
     }
@@ -250,7 +253,9 @@ impl Client {
             async move {
                 let stream = tokio::net::TcpStream::connect(addr).await?;
                 let _ = stream.set_nodelay(true);
-                Self::open_at(Transport::Tcp(stream), Some(token), version).await
+                let transport = Transport::Tcp(stream);
+                let request_timeout = Some(DEFAULT_REQUEST_TIMEOUT);
+                Self::open_at(transport, Some(token), version, request_timeout).await
             }
         })
         .await
@@ -259,11 +264,24 @@ impl Client {
     /// Wrap a transport and perform the handshake at this build's protocol.
     /// A transport is one connection, so there is no older version to retry.
     pub async fn open(transport: Transport) -> Result<Client> {
-        Self::open_at(transport, None, aether_protocol::PROTOCOL_VERSION).await
+        let version = aether_protocol::PROTOCOL_VERSION;
+        Self::open_at(transport, None, version, Some(DEFAULT_REQUEST_TIMEOUT)).await
     }
 
-    async fn open_at(transport: Transport, token: Option<String>, version: u32) -> Result<Client> {
+    /// [`Self::open`] with no request timeout, on the handshake or after it,
+    /// for a caller that holds one deadline over everything it does.
+    pub async fn open_unbounded(transport: Transport) -> Result<Client> {
+        Self::open_at(transport, None, aether_protocol::PROTOCOL_VERSION, None).await
+    }
+
+    async fn open_at(
+        transport: Transport,
+        token: Option<String>,
+        version: u32,
+        request_timeout: Option<Duration>,
+    ) -> Result<Client> {
         let mut client = Self::from_transport(transport);
+        client.request_timeout = request_timeout;
         let welcome = client.handshake_version(token, version).await?;
         client.keep_alive(welcome.idle_timeout_secs);
         client.welcome = Some(welcome);
