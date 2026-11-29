@@ -453,7 +453,7 @@ pub(crate) enum GithubWatcherCmd {
         /// Thread dispatch: turn limit for each spawned run.
         #[arg(long, requires = "spawn_role")]
         spawn_max_turns: Option<u32>,
-        /// Thread dispatch: host (default) or container:<image>.
+        /// Thread dispatch: `host` (default) or `container:<image>`.
         #[arg(long, requires = "spawn_role")]
         spawn_backend: Option<String>,
         /// Thread dispatch: override the network default; --spawn-network=false denies.
@@ -599,7 +599,7 @@ pub(crate) enum ScheduleCmd {
         /// Spawned runs: turn limit for each run.
         #[arg(long, requires = "objective")]
         max_turns: Option<u32>,
-        /// Spawned runs: host (default) or container:<image>.
+        /// Spawned runs: `host` (default) or `container:<image>`.
         #[arg(long, requires = "objective")]
         backend: Option<String>,
         /// Spawned runs: override the network default; --network=false denies.

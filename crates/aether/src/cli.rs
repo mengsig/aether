@@ -643,7 +643,7 @@ pub struct SetKnobs {
     /// Descendants running at once; 0 clears the cap.
     #[arg(long)]
     pub concurrency: Option<usize>,
-    /// host or container:<image>.
+    /// `host` or `container:<image>`.
     #[arg(long)]
     pub backend: Option<String>,
     /// denied or allowed.
