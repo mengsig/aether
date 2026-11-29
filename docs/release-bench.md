@@ -29,6 +29,8 @@ The release bench is a release-time regression check, not a calibrated gate.
   passed 45 % on Haiku and on Luna in calibration ([set v3](#set-v3)). Each
   v3 task bundles three hard tasks. The default `SET` stays v2 until v3 is
   adopted.
+- **The held-out set is opt-in.** Use `SET=held-out` for a diagnostic
+  release-time comparison against the native CLIs ([held-out set](#held-out-set)).
 - **The default set is off target.** On the default set, v2, native Haiku passes about
   95 % of the tasks and native Luna about 30 %. The goal was about 50 % for
   Haiku. Fair tasks of 5–15 tool calls with deterministic checks do not
@@ -392,7 +394,7 @@ mix the two.
 | --- | --- | --- |
 | `OLD` | required | aether binary of the last release |
 | `NEW` | `target/release/aether` | aether binary of the candidate |
-| `SET` | `bench/release-set/v2` | frozen task set |
+| `SET` | `bench/release-set/v2` | bundled set name or frozen set directory |
 | `ARMS` | `all` | `all`, `haiku`, `luna`, or comma-separated arm keys |
 | `JOBS` | host: cores − 2, ≤ 1 per 1.2 GB, 2–10 | trials at once |
 | `LOAD_MAX` | host: 1.25 × cores | start no trial above this 1-minute load |
@@ -411,15 +413,15 @@ Set `RELEASE_BENCH_WORK_ROOT` to move the workspaces. The default is
 
 ## The task set
 
-`bench/release-set/vN/` is frozen. `tasks.jsonl` holds every byte a trial
-sees, plus its hidden checks and reference solution. `manifest.json` holds a
-SHA-256 per task and one over the set, and a run refuses a set whose bytes
-changed. `calibration.md` records how the set was chosen.
+`bench/release-set/` holds the frozen sets. Each `tasks.jsonl` holds every byte
+a trial sees, plus its hidden checks and reference solution. `manifest.json`
+holds a SHA-256 per task and one over the set, and a run refuses a set whose
+bytes changed. `calibration.md` records how the set was chosen.
 
-Tasks come from parametrized templates in `evals/release_bench_families/`. A
-(template, seed) pair always yields the same task, while names, rules and
-defects vary by seed. Each task is 5–15 tool calls of work for a capable
-model:
+The v1–v3 tasks come from parametrized templates in
+`evals/release_bench_families/`. A (template, seed) pair always yields the same
+task, while names, rules and defects vary by seed. The original templates
+include the following work.
 
 | Family | Template | The work |
 | --- | --- | --- |
@@ -735,6 +737,21 @@ target. Twenty tasks keep one repeat of the ten-arm release run on 10
 workers at an estimated 79 minutes, within the 90-minute target. The task contents stay out of this document;
 [bench/README.md](../bench/README.md) gives the command that froze the set,
 and its [calibration.md](../bench/release-set/v3/calibration.md) the rates.
+
+### Held-out set
+
+The held-out pilot exceeded the target on the Claude tier. Use
+`ALLOW_OFF_TARGET=1` for a diagnostic comparison on the same tasks.
+
+```sh
+make bench-release SET=held-out OLD=path/to/last-release NEW=path/to/candidate ALLOW_OFF_TARGET=1
+```
+
+Compare `new` and `native` in the per-arm results on each model tier. See the
+[native pilot summary](../bench/release-set/held-out/calibration.md).
+
+Agents changing runtime code must not read the held-out task set or
+task-level results. Share aggregate results with those agents.
 
 ## The Archon arms
 

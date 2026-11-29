@@ -8,6 +8,11 @@ release is also the text of its GitHub release.
 
 ### Added
 
+- **Held-out release-bench tasks.** Select `SET=held-out` to compare Aether's
+  release candidate with the native CLIs on an independent 20-task coding set.
+  The pilot left the set in diagnostic mode (`ALLOW_OFF_TARGET=1`).
+  The default stays v2.
+
 - **Codex parity measured.** On the hard set v3, Aether on Luna (low effort)
   passed 92 of 220 paired trials against native `codex exec`'s 86 (+2.7
   points, one-sided 95% lower bound -4.1, no timeouts), so it meets the native

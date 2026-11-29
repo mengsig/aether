@@ -7,12 +7,16 @@ The frozen task sets and the recorded results of the release bench
 | --- | --- |
 | `release-set/v1`, `release-set/v2` | the earlier sets; v2 stays the default `SET` |
 | `release-set/v3` | the hard set, calibrated on plain Aether (`new`), not on the native CLIs |
+| `release-set/held-out` | the opt-in native-parity set, selected with `SET=held-out` |
 | `results-release-*` | reports of past release runs |
 | `memory-set` | the memory bench's set |
 
 Each set's `tasks.jsonl` holds its hidden checks and reference solutions. Keep
 it away from anyone working on Aether or Archon. Quote a run's
 `failure-digest.md`, which names no task, rather than its `report.md`.
+
+Agents changing runtime code must not read the held-out set or its task-level
+results. Share the aggregate [native pilot summary](release-set/held-out/calibration.md).
 
 ## One run gates both releases
 
