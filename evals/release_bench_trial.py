@@ -4,7 +4,7 @@ Every trial owns its directory: TMPDIR, XDG cache/state, logs and (for Aether
 arms) its own daemon, config, data and socket; its workspace lives under the
 run's work root, outside the repository that holds the reference solutions.
 Nothing in a trial touches another trial's files, so trials run side by side.
-Every process of a trial carries a marker, so its spend guard can stop them all.
+Solver descendants carry a marker for the spend guard; solver and grader run in bounded cgroups.
 """
 import os
 import re
