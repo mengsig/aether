@@ -39,11 +39,6 @@ pub(crate) fn tag(command: &mut tokio::process::Command) -> Option<String> {
     Some(token)
 }
 
-/// Take the token out of `command`'s child again (the parity bench's `engine_env` switch).
-pub(crate) fn untag(command: &mut tokio::process::Command) {
-    command.env_remove(TOKEN_ENV);
-}
-
 /// The fields of `/proc/<pid>/stat` from field 3 (state) on.
 #[cfg(target_os = "linux")]
 fn stat_fields(pid: u32) -> Option<Vec<String>> {

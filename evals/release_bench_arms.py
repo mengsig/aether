@@ -37,7 +37,7 @@ ABLATION_ENV = "AETHER_PARITY_ABLATE"
 ABLATIONS = {"new-no-sysprompt": ("system_prompt",), "new-no-envelope": ("envelope",), "new-no-mcp": ("mcp",),
              "new-no-compact": ("compaction",), "new-approval-never": ("approval",),
              "new-bare": ("system_prompt", "envelope", "mcp", "compaction", "approval"),
-             # The Claude launch path: the CLI's own tool list, no --settings, no Aether variables.
+             # Claude launch tuning, with the native tool restrictions and containment retained.
              "new-launch-off": ("native_tools", "settings", "engine_env"),
              "new-all-off": ("native_tools", "settings", "engine_env", "system_prompt", "envelope", "mcp")}
 ARCHON_REVIEWS = ("none", "standard", "strict")

@@ -285,19 +285,21 @@ the opt-in daemon variable `AETHER_PARITY_ABLATE` (unset, nothing changes):
 | Arm | Switched off |
 | --- | --- |
 | `<model>/new-no-sysprompt` | the appended system prompt (`--append-system-prompt`, Codex `developerInstructions`) |
-| `<model>/new-no-envelope` | Aether's harness blocks in the first user message; the task's objective is sent alone |
-| `<model>/new-no-mcp` | the Aether MCP server and so every Aether tool |
+| `<model>/new-no-envelope` | informational runtime status on the first task turn |
+| `<model>/new-no-mcp` | the Aether MCP server on turns with network and no approval gate |
 | `<model>/new-no-compact` | Aether's auto-compaction threshold; the CLI's own applies |
 | `<model>/new-approval-never` | Codex only: approval `never` on a bypass turn with network, as `codex exec` runs (read by the Codex adapter) |
 | `<model>/new-bare` | all five above |
-| `<model>/new-launch-off` | Claude Code only: the `--disallowedTools` list (`native_tools`), `--settings` (`settings`) and the variables Aether sets only on its side (`engine_env`: `TMPDIR`, `TMP`, `TEMP`, the build cache, `AETHER_ENGINE_AGENT`, `AETHER_ENGINE_RUN`) |
-| `<model>/new-all-off` | the `new-launch-off` switches plus the appended system prompt, the envelope and the MCP server: only how Aether drives the CLI differs from `native` |
+| `<model>/new-launch-off` | Claude Code only: cache and compaction tuning (`settings`) and build-cache environment variables (`engine_env`) on regular turns with network and no approval gate |
+| `<model>/new-all-off` | the `new-launch-off`, `new-no-sysprompt`, `new-no-envelope` and `new-no-mcp` switches together |
 
 The native reference is the plain CLI without `--max-budget-usd`. That flag
 adds a spend note to Claude requests that Aether does not receive; the external
 spend guard still caps every arm. Older results may name the separate
-`haiku/native-nobudget` ablation; it is now an alias of the native arm. `native_tools` and `settings` leave offline
-turns untouched, since their sandbox needs both flags.
+`haiku/native-nobudget` ablation; it is now an alias of the native arm. Every arm preserves the
+assignment's per-turn fence, quotes marker text in user input, and keeps
+sandbox settings, the native tool deny list, private temp directories and
+process ownership tags. Existing arms still accept `native_tools` as a no-op.
 
 A run started from inside an agent session removes that session's
 `CLAUDE_CODE_*`, `CLAUDECODE`, `ARCHON_*` and `AETHER_*` variables (and the

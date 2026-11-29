@@ -10,7 +10,7 @@ pub(super) const ENV: &str = "AETHER_PARITY_ABLATE";
 pub(super) struct Ablation {
     /// No appended system prompt (`--append-system-prompt`, `developerInstructions`).
     system_prompt: bool,
-    /// A first turn sends only the task's objective, without Aether's harness blocks.
+    /// Omit informational runtime status on the synthesized task turn.
     envelope: bool,
     /// No Aether MCP server, so no Aether tools.
     mcp: bool,
@@ -18,8 +18,7 @@ pub(super) struct Ablation {
     compaction: bool,
 }
 
-/// Read by the engine adapters themselves (`aether_engine::parity_ablated`): Codex approval `never`;
-/// no Claude disallow list; no `--settings`; none of Aether's variables in the CLI's environment.
+/// Adapter switches. `native_tools` is accepted for existing bench arms and keeps the deny list.
 const ENGINE_SWITCHES: [&str; 4] = ["approval", "native_tools", "settings", "engine_env"];
 
 impl Ablation {
@@ -50,25 +49,20 @@ impl Ablation {
         ablation
     }
 
-    pub(super) fn keeps_mcp(&self) -> bool {
-        !self.mcp
+    pub(super) fn keeps_runtime_status(&self, synthesized_task_message: bool) -> bool {
+        !(self.envelope && synthesized_task_message)
     }
 
-    /// Strips the switched-off additions from a turn. `first_objective` is the
-    /// task's objective on a turn whose whole user message Aether synthesized.
-    pub(super) fn apply(&self, turn: &mut EngineTurn, first_objective: Option<&str>) {
+    pub(super) fn keeps_mcp(&self, network_access: bool, bypass_permissions: bool) -> bool {
+        !self.mcp || !network_access || !bypass_permissions
+    }
+
+    pub(super) fn apply(&self, turn: &mut EngineTurn) {
         if self.system_prompt {
             turn.system_prompt.clear();
         }
         if self.compaction {
             turn.auto_compact_tokens = None;
-        }
-        if let (true, Some(objective)) = (self.envelope, first_objective) {
-            assert!(
-                !objective.trim().is_empty(),
-                "a task always has an objective"
-            );
-            turn.prompt = objective.to_owned();
         }
         debug_assert!(!self.system_prompt || turn.system_prompt.is_empty());
     }
@@ -86,8 +80,12 @@ mod tests {
             Ablation::default()
         );
         let all = Ablation::parse("system_prompt, envelope,mcp,compaction,approval");
-        assert!(all.system_prompt && all.envelope && all.compaction && !all.keeps_mcp());
-        assert!(Ablation::default().keeps_mcp());
+        assert!(all.system_prompt && all.envelope && all.compaction);
+        assert!(Ablation::default().keeps_mcp(true, true));
+        assert!(!all.keeps_mcp(true, true));
+        assert!(all.keeps_mcp(false, true));
+        assert!(all.keeps_mcp(true, false));
+        assert!(all.keeps_runtime_status(false));
     }
 
     #[test]

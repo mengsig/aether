@@ -161,7 +161,7 @@ fn a_sandboxed_claude_may_write_its_worktrees_git_directory() {
     let engine = ClaudeCodeEngine::new("claude", "2.1.265");
     let git_dir = Path::new("/srv/repo/.git");
     let settings = |t: &EngineTurn| -> Value {
-        let args = engine.args_with_git_dir(t, Some(git_dir));
+        let args = engine.args_with_git_dir(t, Some(git_dir), false);
         serde_json::from_str(&args[args.iter().position(|a| a == "--settings").unwrap() + 1])
             .unwrap()
     };
@@ -919,28 +919,45 @@ async fn run_reports_a_missing_program_when_the_workspace_exists() {
 }
 
 #[test]
-fn parity_switches_drop_only_their_own_flag_on_networked_turns() {
+fn parity_settings_keep_sandbox_and_permission_flags() {
     let engine = ClaudeCodeEngine::new("claude", "2.1.265");
-    let shipped = engine.args(&turn());
-    let unchanged = |t: &EngineTurn, ablated: fn(&str) -> bool| {
-        let mut args = engine.args(t);
-        ablate_args(&mut args, t, ablated);
-        args == engine.args(t)
-    };
-    assert!(unchanged(&turn(), |_| false));
+    let mut t = turn();
+    t.auto_compact_tokens = Some(200_000);
+    t.build_env = vec![("CARGO_TARGET_DIR".into(), "/build-cache".into())];
+    for (network, bypass, summary, compact) in [
+        (false, false, false, false),
+        (false, true, false, false),
+        (true, false, false, false),
+        (true, true, true, false),
+        (true, true, false, true),
+    ] {
+        t.network_access = network;
+        t.bypass_permissions = bypass;
+        t.summary_only = summary;
+        t.compact_session = compact;
+        assert_eq!(
+            engine.args_with_git_dir(&t, None, true),
+            engine.args_with_git_dir(&t, None, false)
+        );
+        assert!(!can_ablate_launch_tuning(&t));
+    }
 
-    let mut args = shipped.clone();
-    ablate_args(&mut args, &turn(), |_| true);
-    assert_eq!(args.len(), shipped.len() - 4);
-    assert!(
-        !args
-            .iter()
-            .any(|a| a == "--disallowedTools" || a == "--settings")
+    t.compact_session = false;
+    let mut shipped = engine.args_with_git_dir(&t, None, false);
+    let ablated = engine.args_with_git_dir(&t, None, true);
+    let at = shipped.iter().position(|arg| arg == "--settings").unwrap() + 1;
+    let mut settings: Value = serde_json::from_str(&shipped[at]).unwrap();
+    assert_eq!(
+        settings["sandbox"]["filesystem"]["allowWrite"],
+        serde_json::json!(["/build-cache"])
     );
-    assert!(args.iter().any(|a| a == "--mcp-config"));
-
-    // An offline turn keeps its disallow list and sandbox settings whatever is set.
-    let mut offline = turn();
-    offline.network_access = false;
-    assert!(unchanged(&offline, |_| true));
+    assert!(settings["env"]["BASH_MAX_TIMEOUT_MS"].is_string());
+    assert!(settings["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"].is_string());
+    settings["env"]
+        .as_object_mut()
+        .unwrap()
+        .remove("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
+        .unwrap();
+    shipped[at] = settings.to_string();
+    assert_eq!(ablated, shipped);
 }

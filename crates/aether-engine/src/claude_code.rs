@@ -128,13 +128,18 @@ impl ClaudeCodeEngine {
     }
 
     pub fn args(&self, turn: &EngineTurn) -> Vec<String> {
-        self.args_with_git_dir(turn, None)
+        self.args_with_git_dir(turn, None, crate::parity_ablated("settings"))
     }
 
     /// `args`, with `git_dir` (the repository's shared Git directory outside
     /// the workspace) writable in the network-denied sandbox, so a linked
     /// worktree can commit.
-    fn args_with_git_dir(&self, turn: &EngineTurn, git_dir: Option<&Path>) -> Vec<String> {
+    fn args_with_git_dir(
+        &self,
+        turn: &EngineTurn,
+        git_dir: Option<&Path>,
+        ablate_settings: bool,
+    ) -> Vec<String> {
         debug_assert!(
             git_dir.is_none_or(|dir| dir.is_absolute() && sandboxed(turn)),
             "only a sandboxed turn is given an absolute Git directory"
@@ -169,19 +174,23 @@ impl ClaudeCodeEngine {
                 args.push("--strict-mcp-config".into());
             }
         }
-        let mut settings = json!({"env": {}});
-        if let Some(ttl) = self.prompt_cache_ttl {
-            settings["env"]["CLAUDE_CODE_PROMPT_CACHE_TTL"] = json!(ttl.as_str());
-        }
-        if let Some(window) = turn.auto_compact_tokens.map(auto_compact_window) {
-            settings["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = json!(window.to_string());
-        }
-        // Hooks can perform their own I/O outside the requested sandbox.
         let toolless = turn.summary_only || turn.compact_session;
+        let drop_tuning = ablate_settings && can_ablate_launch_tuning(turn);
+        let mut settings = json!({});
+        if !drop_tuning {
+            settings["env"] = json!({});
+            if let Some(ttl) = self.prompt_cache_ttl {
+                settings["env"]["CLAUDE_CODE_PROMPT_CACHE_TTL"] = json!(ttl.as_str());
+            }
+            if let Some(window) = turn.auto_compact_tokens.map(auto_compact_window) {
+                settings["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = json!(window.to_string());
+            }
+        }
         if !toolless {
             settings["env"]["BASH_MAX_TIMEOUT_MS"] =
                 json!(BASH_MAX_TIMEOUT.as_millis().to_string());
         }
+        // Hooks can perform their own I/O outside the requested sandbox.
         if toolless || !turn.network_access {
             settings["disableAllHooks"] = json!(true);
         }
@@ -278,33 +287,13 @@ impl ClaudeCodeEngine {
             args.push("--add-dir".into());
             args.push(dir.to_string_lossy().into_owned());
         }
-        ablate_args(&mut args, turn, crate::parity_ablated);
         args
     }
 }
 
-/// The parity bench's opt-in switches: `native_tools` drops the disallow list, `settings`
-/// drops `--settings`. Offline and toolless turns keep both, which their sandbox needs.
-fn ablate_args(args: &mut Vec<String>, turn: &EngineTurn, ablated: impl Fn(&str) -> bool) {
-    if !turn.network_access || turn.summary_only || turn.compact_session {
-        return;
-    }
-    for (switch, flag) in [
-        ("native_tools", "--disallowedTools"),
-        ("settings", "--settings"),
-    ] {
-        if !ablated(switch) {
-            continue;
-        }
-        let at = args.iter().position(|arg| arg == flag);
-        assert!(
-            at.is_some_and(|at| at + 1 < args.len()),
-            "a networked turn passes {flag} with its value"
-        );
-        if let Some(at) = at {
-            args.drain(at..=at + 1);
-        }
-    }
+/// Launch tuning can be omitted on regular turns with network and no approval gate.
+fn can_ablate_launch_tuning(turn: &EngineTurn) -> bool {
+    turn.network_access && turn.bypass_permissions && !turn.summary_only && !turn.compact_session
 }
 
 /// Whether the turn runs its tools in Claude Code's network-denied sandbox.
@@ -438,7 +427,13 @@ impl ClaudeCodeEngine {
             self.validate_network_policy(turn.network_access)?;
         }
         let git_dir = sandbox_git_dir(&turn).await;
-        let args = self.args_with_git_dir(&turn, git_dir.as_deref());
+        let args =
+            self.args_with_git_dir(&turn, git_dir.as_deref(), crate::parity_ablated("settings"));
+        let build_env = if can_ablate_launch_tuning(&turn) && crate::parity_ablated("engine_env") {
+            &[][..]
+        } else {
+            &turn.build_env
+        };
         let cwd: PathBuf = turn.cwd.clone();
         let mut state = ParseState::for_turn(&turn);
         let outstanding = state.outstanding.clone();
@@ -462,7 +457,7 @@ impl ClaudeCodeEngine {
             cwd,
             &turn.hidden_env,
             turn.temp_dir.as_deref(),
-            &turn.build_env,
+            build_env,
             &environment,
             context.as_ref(),
             &redactor,

@@ -149,12 +149,16 @@ pub(crate) async fn execute(
         turn: ctx.turn,
         now: now(),
     };
-    let mut status = aether_context::render::engine_runtime_state(&context_inputs);
-    status.push_str(&crate::tool_interruption::resume_notes(
-        runtime,
-        ctx.agent.id,
-    )?);
+    let ablation = super::parity_ablation::Ablation::from_env();
+    let status = aether_context::render::engine_runtime_state(&context_inputs);
+    let resume_notes = crate::tool_interruption::resume_notes(runtime, ctx.agent.id)?;
     let assembled = runtime.context.assemble(context_inputs);
+    let mut status = if ablation.keeps_runtime_status(assembled.synthesized_task_message) {
+        status
+    } else {
+        String::new()
+    };
+    status.push_str(&resume_notes);
     let mut snapshot = assembled.snapshot;
     snapshot.memory_retrieval = memories.trace.clone();
     // Explicit (or model-default) effort is independent of registry capability
@@ -165,25 +169,23 @@ pub(crate) async fn execute(
         .provider
         .protocol
         .effective_effort(&resolved.model.capabilities, snapshot.params.effort);
-    if let Some(layer) = snapshot
-        .layers
-        .iter_mut()
-        .find(|layer| layer.kind == aether_core::snapshot::LayerKind::RuntimeState)
-    {
-        layer.text = Some(status);
-    }
-    let message = if assembled.synthesized_task_message {
-        // The hoisted assignment already carries the complete objective.
-        // Use provenance, never text matching, to distinguish real user input.
-        String::new()
-    } else {
-        assembled
+    let assignment = aether_context::render::engine_assignment(
+        &agent_for_link,
+        ctx.task.as_ref(),
+        parent.as_ref(),
+    );
+    set_engine_layers(&mut snapshot, status, assignment);
+    // A first turn's synthesized message is the task objective, which the
+    // brief already opens with; provenance, never text matching, says so.
+    let message = match assembled.synthesized_task_message {
+        true => String::new(),
+        false => assembled
             .new_user_message
             .as_ref()
             .map(|m| m.text())
-            .filter(|text| !text.trim().is_empty())
-            .unwrap_or_else(|| "Continue with your task.".into())
+            .unwrap_or_default(),
     };
+    let brief = aether_context::render::task_brief(&agent_for_link, ctx.task.as_ref());
     let message_images = assembled
         .new_user_message
         .as_ref()
@@ -195,7 +197,10 @@ pub(crate) async fn execute(
     let nonce = ulid::Ulid::generate().to_string();
     let prepared = contract::prepare_user_prompt(
         &mut snapshot,
-        &message,
+        contract::UserInput {
+            brief: &brief,
+            message: &message,
+        },
         contract::HoistPlan {
             retained: ctx.agent.engine_sent_layers(),
             nonce: &nonce,
@@ -296,12 +301,7 @@ pub(crate) async fn execute(
         build_env: Vec::new(),
         mcp: None,
     };
-    let ablation = super::parity_ablation::Ablation::from_env();
-    let first_objective = assembled
-        .synthesized_task_message
-        .then(|| ctx.task.as_ref().map(|task| task.objective.as_str()))
-        .flatten();
-    ablation.apply(&mut turn, first_objective);
+    ablation.apply(&mut turn);
 
     let mut effects = ToolEffects::default();
     // The last context size the engine reported, from the turn before this
@@ -336,18 +336,20 @@ pub(crate) async fn execute(
             return Ok(EngineLink::Done(Next::Cancelled(Some("cancelled".into()))));
         }
         let token = crate::engine_access::mint_engine_token();
-        turn.mcp = ablation.keeps_mcp().then(|| McpBridge {
-            command: bridge.command.clone(),
-            args: vec![
-                "--socket".into(),
-                bridge.socket.to_string_lossy().into_owned(),
-                "mcp-bridge".into(),
-                "--agent".into(),
-                ctx.agent.id.to_string(),
-                "--token".into(),
-                token.clone(),
-            ],
-        });
+        turn.mcp = ablation
+            .keeps_mcp(turn.network_access, turn.bypass_permissions)
+            .then(|| McpBridge {
+                command: bridge.command.clone(),
+                args: vec![
+                    "--socket".into(),
+                    bridge.socket.to_string_lossy().into_owned(),
+                    "mcp-bridge".into(),
+                    "--agent".into(),
+                    ctx.agent.id.to_string(),
+                    "--token".into(),
+                    token.clone(),
+                ],
+            });
         turn.temp_dir = crate::turn::agent_temp_dir(runtime, ctx.agent.id)?;
         turn.build_env = crate::build_cache::prepare(runtime, &ctx.agent)?;
         let (req_tx, mut req_rx) = mpsc::channel(16);
@@ -1030,6 +1032,27 @@ fn closing_shortfall_description(
     } else {
         "the missing part is left out of the billed cost"
     }
+}
+
+/// Replace the assembled status and assignment with their engine forms: the
+/// fleet summary, and the assignment without the brief the user turn opens with.
+fn set_engine_layers(
+    snapshot: &mut aether_core::snapshot::InvocationSnapshot,
+    status: String,
+    assignment: String,
+) {
+    use aether_core::snapshot::LayerKind;
+    let mut replaced = 0;
+    for layer in &mut snapshot.layers {
+        let text = match layer.kind {
+            LayerKind::RuntimeState => status.clone(),
+            LayerKind::RoleTask => assignment.clone(),
+            _ => continue,
+        };
+        layer.text = Some(text);
+        replaced += 1;
+    }
+    debug_assert_eq!(replaced, 2, "the assembler renders both layers every turn");
 }
 
 #[cfg(test)]
