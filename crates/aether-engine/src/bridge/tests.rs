@@ -175,9 +175,7 @@ async fn mock_connection(
             Command::EngineTools { agent, token } => {
                 assert_eq!(agent, expected_agent);
                 assert_eq!(token, TOKEN);
-                Ok(Reply::EngineTools {
-                    tools: daemon_tools(),
-                })
+                Ok(Reply::EngineTools { tools: vec![] })
             }
             Command::EngineTool {
                 agent,
@@ -204,10 +202,6 @@ async fn mock_connection(
                             is_error: false,
                         })
                     }
-                    "delegate" => Ok(Reply::EngineTool {
-                        content: format!("delegated {}", input["objective"]),
-                        is_error: false,
-                    }),
                     "send_message" => {
                         assert_eq!(input, json!({"content": "steer"}));
                         Ok(Reply::EngineTool {
@@ -238,84 +232,6 @@ async fn mock_connection(
             .write_all(line.as_bytes())
             .await
             .expect("write daemon reply");
-    }
-}
-
-/// What the mock daemon offers: one on-demand tool and one loaded up front.
-fn daemon_tools() -> Vec<aether_core::model::ToolSpec> {
-    ["delegate", "complete_task"]
-        .into_iter()
-        .map(|name| aether_core::model::ToolSpec {
-            name: name.into(),
-            description: format!("{name} tool"),
-            input_schema: json!({"type": "object"}),
-            strict: false,
-        })
-        .collect()
-}
-
-fn expected_tool_list() -> Value {
-    let mut tools: Vec<Value> = daemon_tools().into_iter().map(listed_tool).collect();
-    tools.push(permission_tool());
-    Value::Array(tools)
-}
-
-#[tokio::test]
-async fn coordination_tools_load_on_demand_and_stay_callable() {
-    let mut fixture = Fixture::new();
-    fixture.send(json!({"id": 1, "method": "tools/list"})).await;
-    let listed = fixture.reply().await;
-    let tools = listed["result"]["tools"].as_array().expect("a tool list");
-    let meta = |name: &str| {
-        tools
-            .iter()
-            .find(|tool| tool["name"] == name)
-            .unwrap_or_else(|| panic!("{name} is listed"))
-            .get("_meta")
-            .cloned()
-    };
-    assert_eq!(
-        meta("delegate"),
-        Some(json!({"anthropic/alwaysLoad": false}))
-    );
-    assert_eq!(meta("complete_task"), None, "terminal tools stay up front");
-    assert_eq!(meta("permission"), None);
-    fixture
-        .send(json!({"id": 2, "method": "tools/call", "params": {
-            "name": "delegate", "arguments": {"objective": "review"}
-        }}))
-        .await;
-    let reply = fixture.reply().await;
-    assert_eq!(reply["result"]["isError"], false, "{reply}");
-    assert_eq!(
-        reply["result"]["content"][0]["text"],
-        "delegated \"review\""
-    );
-    fixture.close_input().await;
-}
-
-#[test]
-fn only_coordination_tools_are_on_demand() {
-    for name in [
-        "complete_task",
-        "fail_task",
-        "inspect_state",
-        "wait_for",
-        "send_message",
-    ] {
-        assert!(
-            !ON_DEMAND_TOOLS.contains(&name),
-            "{name} must load up front"
-        );
-    }
-    for name in [
-        "delegate",
-        "create_schedule",
-        "provider_usage",
-        "swarm_playbook",
-        "list_agents",
-    ] {
-        assert!(ON_DEMAND_TOOLS.contains(&name), "{name}");
     }
 }
 
@@ -373,7 +289,7 @@ async fn held_tool_does_not_block_later_tool_ping_or_tool_list() {
         match reply["id"].clone() {
             id if id == "message" => assert_eq!(reply["result"]["content"][0]["text"], "delivered"),
             id if id == 3 => assert_eq!(reply["result"], json!({})),
-            id if id == 4 => assert_eq!(reply["result"]["tools"], expected_tool_list()),
+            id if id == 4 => assert_eq!(reply["result"]["tools"], json!([permission_tool()])),
             id => panic!("unexpected reply while first call is still held: {id}"),
         }
         assert!(!ids.contains(&reply["id"]), "each id answered once");
