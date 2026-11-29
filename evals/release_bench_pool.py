@@ -15,6 +15,7 @@ import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 from harness_bench_process import terminate_owned_process_groups
+from release_bench_containment import stop_contained_trials
 
 GATE_POLL_SECONDS = 5
 
@@ -214,7 +215,10 @@ def run_pool(order, run_one, reservation_of, *, jobs, gates, results_path, attem
             _collect(wait(state["running"]).done, state)
         except BaseException:
             state["stop"].set()
-            terminate_owned_process_groups()
+            try:
+                terminate_owned_process_groups()
+            finally:
+                stop_contained_trials()
             raise
     held = state["held_seconds"]
     log(f"a free worker waited {held['host'] / 60:.1f} min on the host gate and "

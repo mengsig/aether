@@ -149,12 +149,16 @@ pub(crate) async fn execute(
         turn: ctx.turn,
         now: now(),
     };
-    let mut status = aether_context::render::engine_runtime_state(&context_inputs);
-    status.push_str(&crate::tool_interruption::resume_notes(
-        runtime,
-        ctx.agent.id,
-    )?);
+    let ablation = runtime.parity_ablation;
+    let status = aether_context::render::engine_runtime_state(&context_inputs);
+    let resume_notes = crate::tool_interruption::resume_notes(runtime, ctx.agent.id)?;
     let assembled = runtime.context.assemble(context_inputs);
+    let mut status = if ablation.keeps_runtime_status(assembled.synthesized_task_message) {
+        status
+    } else {
+        String::new()
+    };
+    status.push_str(&resume_notes);
     let mut snapshot = assembled.snapshot;
     snapshot.memory_retrieval = memories.trace.clone();
     // Explicit (or model-default) effort is independent of registry capability
@@ -297,6 +301,7 @@ pub(crate) async fn execute(
         build_env: Vec::new(),
         mcp: None,
     };
+    ablation.apply(&mut turn);
 
     let mut effects = ToolEffects::default();
     // The last context size the engine reported, from the turn before this
@@ -331,18 +336,20 @@ pub(crate) async fn execute(
             return Ok(EngineLink::Done(Next::Cancelled(Some("cancelled".into()))));
         }
         let token = crate::engine_access::mint_engine_token();
-        turn.mcp = Some(McpBridge {
-            command: bridge.command.clone(),
-            args: vec![
-                "--socket".into(),
-                bridge.socket.to_string_lossy().into_owned(),
-                "mcp-bridge".into(),
-                "--agent".into(),
-                ctx.agent.id.to_string(),
-                "--token".into(),
-                token.clone(),
-            ],
-        });
+        turn.mcp = ablation
+            .keeps_mcp(turn.network_access, turn.bypass_permissions)
+            .then(|| McpBridge {
+                command: bridge.command.clone(),
+                args: vec![
+                    "--socket".into(),
+                    bridge.socket.to_string_lossy().into_owned(),
+                    "mcp-bridge".into(),
+                    "--agent".into(),
+                    ctx.agent.id.to_string(),
+                    "--token".into(),
+                    token.clone(),
+                ],
+            });
         turn.temp_dir = crate::turn::agent_temp_dir(runtime, ctx.agent.id)?;
         turn.build_env = crate::build_cache::prepare(runtime, &ctx.agent)?;
         let (req_tx, mut req_rx) = mpsc::channel(16);

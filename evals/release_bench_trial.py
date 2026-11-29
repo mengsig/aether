@@ -4,7 +4,7 @@ Every trial owns its directory: TMPDIR, XDG cache/state, logs and (for Aether
 arms) its own daemon, config, data and socket; its workspace lives under the
 run's work root, outside the repository that holds the reference solutions.
 Nothing in a trial touches another trial's files, so trials run side by side.
-Every process of a trial carries a marker, so its spend guard can stop them all.
+Solver descendants carry a marker for the spend guard; solver and grader run in bounded cgroups.
 """
 import os
 import re
@@ -18,9 +18,19 @@ from harness_bench import run_aether_trial, run_native_trial, save_json
 from harness_bench_report import trial_summary
 from harness_bench_reprice import rebuild_trial_usage
 from release_bench_archon import run_archon_trial
+from release_bench_arms import (
+    ABLATION_ENV,
+    archon_side,
+    is_ablation,
+    is_archon,
+    is_native,
+    is_release_label,
+    known_harness,
+)
+from release_bench_capture import capture_env, wants_capture
+from release_bench_containment import run_contained
 from release_bench_evidence import secret_values, write_bundle
-from release_bench_arms import archon_side, is_archon, is_release_label, known_harness
-from release_bench_grade import grade
+from release_bench_grade import GRADE_TIMEOUT_SECONDS
 from release_bench_spend import (
     ALLOWANCE_USD,
     MARKER,
@@ -69,7 +79,7 @@ def _guard(arm, trial_dir, context, marker):
     """The spend guard of one trial, reading whatever its harness writes as it runs."""
     model, harness = arm["model"], arm["harness"]
     price = price_of(context["price_manifest"]["price_table"], model)
-    if harness == "native":
+    if is_native(harness):
         stdout = Path(trial_dir, "native-stdout.jsonl")
         probe = ClaudeStreamProbe(stdout, price) if model == "haiku" else CodexRolloutProbe(stdout, price)
     elif is_archon(harness):
@@ -84,13 +94,20 @@ def _guard(arm, trial_dir, context, marker):
 def _solve(arm, task_text, workspace, trial_dir, context, result, marker):
     env = trial_env(trial_dir, marker)
     try:
-        _solve_in(arm, task_text, workspace, trial_dir, context, result, marker, env)
+        payload = {"operation": "solve", "arm": arm, "task_text": task_text, "workspace": str(workspace),
+                   "trial_dir": str(trial_dir), "context": context, "marker": marker, "env": env,
+                   "environment": dict(os.environ)}
+        result.update(run_contained(payload, trial_dir, context["timeout"]))
     finally:
-        # The harness's own temporary files are not evidence; a failure to remove them is reported.
         try:
-            shutil.rmtree(env["TMPDIR"])
-        except OSError as error:
-            result["tmpdir_cleanup_error"] = f"{env['TMPDIR']}: {error}"
+            leftover = stop_marked(marker)
+            if leftover:
+                result["leftover_pids"] = leftover
+        finally:
+            try:
+                shutil.rmtree(env["TMPDIR"])
+            except OSError as error:
+                result["tmpdir_cleanup_error"] = f"{env['TMPDIR']}: {error}"
 
 
 def _solve_in(arm, task_text, workspace, trial_dir, context, result, marker, env):
@@ -105,8 +122,13 @@ def _solve_in(arm, task_text, workspace, trial_dir, context, result, marker, env
 
 def _guarded_solve(arm, task_text, workspace, trial_dir, context, result, marker, env):
     condition, timeout = arm["condition"], context["timeout"]
+    real_claude = context.get("real_claude")
+    if wants_capture(trial_dir):
+        env, real_claude = capture_env(env, trial_dir, real_claude)
+    if condition.get("ablate"):
+        env = {**env, ABLATION_ENV: ",".join(condition["ablate"])}
     with _guard(arm, trial_dir, context, marker) as guard:
-        if arm["harness"] == "native":
+        if is_native(arm["harness"]):
             run_native_trial(condition, task_text, workspace, timeout, trial_dir, result, extra_env=env)
         elif is_archon(arm["harness"]):
             side = archon_side(arm["harness"])
@@ -115,7 +137,7 @@ def _guarded_solve(arm, task_text, workspace, trial_dir, context, result, marker
                              workspace, timeout, trial_dir, result, env, price)
         else:
             binary = context["binaries"][arm["binary_role"]]
-            run_aether_trial(binary, condition, task_text, workspace, timeout, trial_dir, context["real_claude"],
+            run_aether_trial(binary, condition, task_text, workspace, timeout, trial_dir, real_claude,
                              result, extra_env=env)
     result["spend_guard"] = {"allowance_usd": guard.allowance_usd, "peak_usd": round(guard.peak_usd, 6)}
     if guard.tripped:
@@ -130,11 +152,11 @@ def _price(row, arm, context):
         return usage.get("api_equivalent_usd"), usage.get("total_tokens")
     rebuild_trial_usage(row, context["price_manifest"])
     summary = trial_summary(row)
-    if summary["cost_priced"] and arm["harness"] == "native" and arm["model"] == "luna":
+    if summary["cost_priced"] and is_native(arm["harness"]) and arm["model"] == "luna":
         return _with_codex_descendants(row, arm, context, summary)
     if summary["cost_priced"]:
         return summary["api_equivalent_usd"], summary["tokens"]
-    if arm["harness"] in ("old", "new") or is_release_label(arm["harness"]):
+    if arm["harness"] in ("old", "new") or is_release_label(arm["harness"]) or is_ablation(arm["harness"]):
         return _price_from_store(row, arm, context), summary["tokens"]
     return None, summary["tokens"]
 
@@ -207,13 +229,15 @@ def infra_error(row, harness):
     assert known_harness(harness), f"unknown harness {harness!r}"
     if row.get("bench_error"):
         return f"bench: {str(row['bench_error'])[:300]}"
+    if row.get("memory_stop"):
+        return None
     if row.get("spend_stop"):
         # The native reference cannot be blamed for a spend source the bench could not read.
-        return f"bench: {row['spend_stop']}" if harness == "native" and row.get("spend_unobserved") else None
+        return f"bench: {row['spend_stop']}" if is_native(harness) and row.get("spend_unobserved") else None
     outage = _outage(row)
     if outage:
         return outage
-    if harness != "native":
+    if not is_native(harness):
         return None
     if row.get("workflow_status") == "failed" and not _model_output(row):
         return f"no model output: {str(row.get('workflow_error') or row.get('exit_code'))[:300]}"
@@ -222,9 +246,11 @@ def infra_error(row, harness):
 
 def harness_failure(row, harness):
     """Why the harness itself failed a trial (a counted failure whatever the grade), or None."""
+    if row.get("memory_stop"):
+        return f"memory limit: {row['memory_stop']}"
     if row.get("spend_stop"):
         return f"spend guard: {row['spend_stop']}"
-    if harness == "native":
+    if is_native(harness):
         return None
     for key in HARNESS_FAILURE_KEYS:
         if row.get(key):
@@ -336,7 +362,14 @@ def _grade_workspace(spec, workspace, trial_dir, row, ungraded):
     if not workspace.is_dir():
         return ungraded
     try:
-        return grade(workspace, spec["hidden"], spec["checks"], trial_dir / "grade")
+        payload = {"operation": "grade", "workspace": str(workspace), "hidden_source": spec["hidden"],
+                   "expected_checks": spec["checks"], "scratch_dir": str(trial_dir / "grade"),
+                   "environment": dict(os.environ)}
+        result = run_contained(payload, trial_dir, GRADE_TIMEOUT_SECONDS)
+        if result.get("memory_stop"):
+            row["memory_stop"] = result["memory_stop"]
+            return ungraded
+        return result
     except Exception as error:
         row["bench_error"] = row.get("bench_error") or f"grading: {type(error).__name__}: {error}"
         row["bench_traceback"] = row.get("bench_traceback") or traceback.format_exc()

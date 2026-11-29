@@ -90,6 +90,7 @@ class DigestTests(unittest.TestCase):
             DIGEST_CATEGORIES[8]: {"checks_passed": 0},
             DIGEST_CATEGORIES[9]: {"checks_passed": 1, "checks_total": 3},
             DIGEST_CATEGORIES[10]: {"checks_passed": 2, "checks_total": 3},
+            DIGEST_CATEGORIES[11]: {"harness_failure": "memory limit: exceeded"},
         }
         self.assertEqual(set(cases), set(DIGEST_CATEGORIES))
         for category, extra in cases.items():
@@ -115,8 +116,9 @@ ALL_HAIKU = ("haiku/native", "haiku/old", "haiku/new", "haiku/archon-old", "haik
 
 class ProductVerdictTests(unittest.TestCase):
     def _render(self, outcomes, arms=ALL_HAIKU, on_target=True):
-        records = matrix(outcomes)
-        return render(records, ["- header"], MODELS, {}, plan(arms), on_target=on_target)
+        # Ten repeats: "Aether >= native" needs 200 paired trials before it can pass.
+        records = [{**item, "repeat": repeat} for item in matrix(outcomes) for repeat in range(10)]
+        return render(records, ["- header"], MODELS, {}, {**plan(arms), "repeats": 10}, on_target=on_target)
 
     def test_one_run_judges_both_products(self):
         same = lambda i: i % 2 == 0  # noqa: E731

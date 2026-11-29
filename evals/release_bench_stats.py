@@ -184,16 +184,24 @@ def _unreliable(records, comparison, arms, settings):
 
 
 def _incomplete(records, arms, expected):
-    """Reasons the planned matrix did not finish: a missing tier, a budget stop or a partial repeat."""
+    """Reasons the planned matrix lacks usable results."""
     if expected is None:
         return []
     planned = len(expected["tasks"]) * expected["repeats"]
-    missing = {arm: missing_trials(records, arm, expected) for arm in arms}
-    return [f"{arm} ran {planned - count} of {planned} planned trials" for arm, count in missing.items() if count]
+    reasons = []
+    for arm in arms:
+        missing = missing_trials(records, arm, expected)
+        excluded = sum(1 for item in records if item["arm"] == arm and item["infra_error"])
+        assert 0 <= excluded <= planned - missing, "excluded trials occupy recorded cells"
+        if missing:
+            reasons.append(f"{arm} ran {planned - missing} of {planned} planned trials")
+        if excluded:
+            reasons.append(f"{arm} has {excluded} infrastructure exclusion(s) to rerun")
+    return reasons
 
 
 def matrix_gaps(records, expected):
-    """Reasons any planned arm, the native and Archon references included, did not finish its trials."""
+    """Reasons any planned arm lacks a counted result for every cell."""
     assert expected["arms"] and len(set(expected["arms"])) == len(expected["arms"]), "a plan has distinct arms"
     assert {item["arm"] for item in records} <= set(expected["arms"]), "every record belongs to a planned arm"
     return _incomplete(records, sorted(expected["arms"]), expected)
@@ -216,7 +224,7 @@ def gate(records, old_arm, new_arm, settings=None, seed=0, expected=None):
 
     FAIL when, at the configured confidence, the candidate's pass rate is more than
     `accuracy_margin` below the old release's, or its cost more than `cost_margin` above it.
-    `expected` ({"tasks", "repeats"}) is the planned matrix; trials missing from it make
+    `expected` ({"tasks", "repeats"}) is the planned matrix; missing or excluded trials make
     the verdict INCONCLUSIVE, unless a sequential look (settings["sequential"]) found a FAIL.
     Missing prices block only the PASS: a FAIL on the evidence there is stands."""
     settings = {**GATE_DEFAULTS, **(settings or {})}

@@ -145,6 +145,7 @@ use accounting::{
 mod execution;
 pub(crate) use execution::execute;
 mod outcome;
+pub(crate) mod parity_ablation;
 use outcome::{
     EngineVerdict, Uncommitted, engine_verdict, record_engine_failure, record_unanswered_prompt,
 };
