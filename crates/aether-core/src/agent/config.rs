@@ -302,6 +302,9 @@ pub struct AgentConfig {
     /// (a chat root or a long-lived steward). Delegated workers default to false.
     #[serde(default)]
     pub long_lived: bool,
+    /// Ask for one review of requirement evidence before settling a completion claim.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub completion_check: bool,
     /// A leaf cannot create children and receives fewer coordination instructions and tools.
     #[serde(default)]
     pub leaf: bool,
@@ -359,6 +362,7 @@ impl Default for AgentConfig {
             approval: ApprovalPolicy::default(),
             priority: Priority::Normal,
             long_lived: false,
+            completion_check: false,
             leaf: false,
             concurrency: None,
             host_context: HostContext::Full,

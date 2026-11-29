@@ -17,6 +17,7 @@ export interface AgentConfig {
   "approval"?: ApprovalPolicy;
   "build_cache"?: string | null;
   "compaction_tokens"?: number | null;
+  "completion_check"?: boolean;
   "concurrency"?: number | null;
   "cost_budget"?: number | null;
   "deadline"?: string | null;

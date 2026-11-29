@@ -99,6 +99,8 @@ pub struct RuntimeConfig {
     pub execution: ExecutionPolicy,
     /// Consecutive failed invocations before an agent is failed.
     pub max_consecutive_failures: u32,
+    /// Opt every agent into the completion check for daemon-side testing.
+    pub completion_check: bool,
     /// How external engines reach this daemon's harness tools.
     pub bridge: Option<BridgeConfig>,
     /// Optional operator-requested check-in for task/message waits.
@@ -211,6 +213,7 @@ impl Default for RuntimeConfig {
             network_default: aether_model::config::NetworkSection::default().default,
             execution: ExecutionPolicy::default(),
             max_consecutive_failures: 3,
+            completion_check: false,
             bridge: None,
             wait_timeout: None,
             resource_wait_timeout: DEFAULT_RESOURCE_WAIT_TIMEOUT,

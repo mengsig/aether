@@ -4,6 +4,27 @@ use crate::tool::ResourceKey;
 use super::*;
 
 #[test]
+fn completion_check_is_opt_in_and_omitted_when_off() {
+    let default: AgentConfig = serde_json::from_str("{}").unwrap();
+    let disabled: AgentConfig = serde_json::from_str(r#"{"completion_check":false}"#).unwrap();
+    assert_eq!(disabled, default);
+    assert_eq!(
+        serde_json::to_string(&disabled).unwrap(),
+        r#"{"tools":{"mode":"all"},"approval":{"require_for":["external"]},"priority":"normal","long_lived":false,"leaf":false}"#
+    );
+    let enabled = AgentConfig {
+        completion_check: true,
+        ..default
+    };
+    let wire = serde_json::to_value(&enabled).unwrap();
+    assert_eq!(wire["completion_check"], true);
+    assert_eq!(
+        serde_json::from_value::<AgentConfig>(wire).unwrap(),
+        enabled
+    );
+}
+
+#[test]
 fn leaf_config_defaults_off_and_round_trips() {
     let old: AgentConfig = serde_json::from_str("{}").unwrap();
     assert!(!old.leaf);

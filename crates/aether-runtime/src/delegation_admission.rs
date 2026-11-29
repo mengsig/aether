@@ -368,6 +368,7 @@ pub(crate) fn child_spec(parent: &Agent, request: ChildRequest) -> CreateAgentSp
     config.delegation_policy = None;
     // Chosen for the parent's model and context, not for the child's.
     config.compaction_tokens = None;
+    config.completion_check = false;
     // None at create_agent means inherit. Delegation instructions belong to
     // this task: an inherited "spawn a child" would repeat down the tree.
     config.instructions = Some(request.instructions.unwrap_or_default());

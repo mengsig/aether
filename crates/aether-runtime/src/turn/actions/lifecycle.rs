@@ -1,4 +1,6 @@
 use super::*;
+use crate::turn::completion::{record_completed, record_failed};
+use crate::turn::completion_check::{self, Decision};
 
 struct SettleVerb {
     imperative: &'static str,
@@ -107,23 +109,23 @@ fn complete_task(
         artifacts,
         structured,
     };
-    mark_completed(&mut task, result.clone(), now())?;
-    let mut commit = Commit::new()
-        .event(ctx.draft(EventKind::TaskCompleted {
-            result: result.clone(),
-        }))
-        .mutate(Mutation::UpsertTask(task.clone()));
-    runtime.notify_task_creator(
-        &hold,
-        &mut commit,
-        &task,
-        InboxKind::TaskCompleted {
-            task: task.id,
-            result: result.clone(),
-        },
-        ctx.base_actor.clone(),
-    )?;
-    runtime.apply_held(hold, commit)?;
+    let mut check = Commit::new();
+    match completion_check::before_settle(runtime, ctx, &hold, &mut check, &task, &result)? {
+        Decision::Continue => {
+            runtime.apply_held(hold, check)?;
+            effects.next.get_or_insert(Next::Ready);
+            return Ok(ToolOutcome::ok(format!(
+                "Task {} stays open for the completion check in the next turn. {TURN_ENDS_HERE}",
+                task.id
+            )));
+        }
+        Decision::Incomplete(reason) => {
+            let error = completion_check::incomplete(reason, &result.summary);
+            return finish_failed_task(runtime, ctx, effects, hold, task, error, result.structured);
+        }
+        Decision::Proceed => {}
+    }
+    record_completed(runtime, hold, ctx, &mut task, &result)?;
     ctx.task = Some(task.clone());
     end_or_park(ctx, effects, Next::Completed(Some(result.summary.clone())));
     Ok(ToolOutcome::ok(format!(
@@ -140,7 +142,7 @@ fn fail_task(
     structured: Option<serde_json::Value>,
 ) -> Result<ToolOutcome> {
     let hold = runtime.hold();
-    let mut task = match open_task(
+    let task = match open_task(
         runtime,
         ctx,
         effects,
@@ -154,31 +156,19 @@ fn fail_task(
         Ok(task) => task,
         Err(refusal) => return Ok(refusal),
     };
-    task.transition(
-        TaskStatus::Failed {
-            error: error.clone(),
-            structured: structured.clone(),
-        },
-        now(),
-    )?;
-    let mut commit = Commit::new()
-        .event(ctx.draft(EventKind::TaskFailed {
-            error: error.clone(),
-            structured: structured.clone(),
-        }))
-        .mutate(Mutation::UpsertTask(task.clone()));
-    runtime.notify_task_creator(
-        &hold,
-        &mut commit,
-        &task,
-        InboxKind::TaskFailed {
-            task: task.id,
-            error: error.clone(),
-            structured,
-        },
-        ctx.base_actor.clone(),
-    )?;
-    runtime.apply_held(hold, commit)?;
+    finish_failed_task(runtime, ctx, effects, hold, task, error, structured)
+}
+
+fn finish_failed_task(
+    runtime: &Runtime,
+    ctx: &mut TurnCtx,
+    effects: &mut ToolEffects,
+    hold: CommitHold<'_>,
+    mut task: Task,
+    error: String,
+    structured: Option<serde_json::Value>,
+) -> Result<ToolOutcome> {
+    record_failed(runtime, hold, ctx, &mut task, &error, structured)?;
     ctx.task = Some(task.clone());
     end_or_park(ctx, effects, Next::Failed(error));
     Ok(ToolOutcome::ok(format!(

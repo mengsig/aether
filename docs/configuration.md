@@ -65,6 +65,48 @@ completed_run_days = 10
 Daemon configuration changes generally require a restart. GitHub watcher
 settings are stored in the daemon database and can be changed live.
 
+### Completion check for unattended tasks
+
+Set `config.completion_check` to `true` in a protocol `create_agent` request
+to enable the check for that agent's tasks. The default is off and delegated
+agents need their own opt-in. Set `AETHER_COMPLETION_CHECK=1` in the daemon's
+environment at startup to enable it for all agents during testing.
+
+The first completion claim leaves the task open and schedules one follow-up.
+The agent reviews the original requirements and may resolve gaps using only
+the tools and checks its task permits. To finish successfully, it adds a
+`completion_check` report to the completion result's `structured` object,
+alongside any fields the task requires. For a prose completion, it can return
+the same result as a JSON object with `summary` and `structured`.
+
+```json
+{
+  "summary": "Documented the setting.",
+  "structured": {
+    "completion_check": {
+      "requirements": [{
+        "requirement": "Document the default",
+        "implementation": "Added the default to the configuration guide",
+        "verification": "verified",
+        "evidence": "Compared the guide with the configuration defaults"
+      }],
+      "last_check": {
+        "status": "passed",
+        "result": "The guide agrees with the configured default"
+      }
+    }
+  }
+}
+```
+
+List every material requirement. Use `not_required` for verification the task
+does not require and `not_applicable` when no check applies, with a reason in
+`evidence` or `result`. Missing evidence and a failing last check make a
+follow-up completion claim fail with an explicit incomplete result. Aether
+checks the report's fields. The agent supplies the evidence and determines
+which requirements and checks apply. Normal wait, tool, and budget rules
+continue to apply.
+
 ### Codex estimate rates
 
 `list_models` shows the rate used for each Codex model as

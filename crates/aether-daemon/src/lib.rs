@@ -419,6 +419,8 @@ pub async fn run(config: DaemonConfig, shutdown: CancellationToken) -> anyhow::R
                     .map_err(anyhow::Error::msg)?,
             ),
             max_concurrent_engine_turns,
+            completion_check: std::env::var_os("AETHER_COMPLETION_CHECK")
+                .is_some_and(|value| value == "1"),
             run_budget_usd,
             run_hard_stop,
             wait_timeout,
