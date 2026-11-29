@@ -176,7 +176,7 @@ impl ToolEffects {
     pub(crate) fn parked(&self) -> bool {
         matches!(
             self.next,
-            Some(Next::Waiting(_) | Next::Completed(_) | Next::Failed(_))
+            Some(Next::Ready | Next::Waiting(_) | Next::Completed(_) | Next::Failed(_))
         )
     }
 
@@ -198,6 +198,9 @@ impl ToolEffects {
         // not to the native process's reporting/wind-down window.
         if matches!(action, HarnessAction::CancelAgent { .. }) {
             return false;
+        }
+        if matches!(self.next, Some(Next::Ready)) {
+            return decides(action) == Decides::Nothing;
         }
         // A redundant wind-down wait must not disable a timer with an Inbox
         // conjunct, or extend it by adding another deadline. Untimed explicit
@@ -503,7 +506,11 @@ pub(super) async fn run_tool_calls(
                     runtime.apply(commit)?;
                 }
                 Ok(ToolExecution::Action(action))
-                    if effects.parked() && decides(&action) == Decides::Effect =>
+                    if effects.parked()
+                        && (decides(&action) == Decides::Effect
+                            || (matches!(effects.next, Some(Next::Ready))
+                                && !effects
+                                    .admits_after_park(&action, ctx.agent.config.long_lived))) =>
                 {
                     runtime.apply(Commit::new().event(ctx.draft(EventKind::ToolFailed {
                         call: result.call.id,

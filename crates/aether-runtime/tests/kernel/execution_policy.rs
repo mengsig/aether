@@ -1,9 +1,8 @@
 //! execution policy scenarios and fixtures.
 use super::*;
 
-/// Every config knob persists at creation; mutable knobs can then change on a
-/// live agent and emit an event. `leaf`, `host_context`, `build_cache` and
-/// `compaction_tokens` are intentionally creation-only.
+/// Creation persists every knob. Live updates preserve creation-only settings
+/// and record mutable changes in an event.
 #[tokio::test]
 async fn every_config_knob_persists_at_creation_and_mutable_knobs_update_live() {
     use aether_core::agent::{ExecutionBackend, HostContext, NetworkPolicy};
@@ -27,6 +26,7 @@ async fn every_config_knob_persists_at_creation_and_mutable_knobs_update_live() 
         approval: ApprovalPolicy::none(),
         priority: Priority::High,
         long_lived: true,
+        completion_check: true,
         leaf: true,
         concurrency: Some(3),
         host_context: HostContext::Lean,
@@ -105,6 +105,7 @@ async fn every_config_knob_persists_at_creation_and_mutable_knobs_update_live() 
     assert_eq!(c.approval, ApprovalPolicy::default());
     assert_eq!(c.priority, Priority::Low);
     assert!(!c.long_lived);
+    assert!(c.completion_check);
     assert!(
         c.leaf,
         "live updates must preserve the creation-only leaf setting"

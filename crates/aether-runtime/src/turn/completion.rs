@@ -10,9 +10,11 @@ use aether_core::model::ModelResponse;
 use aether_core::task::{Task, TaskResult, TaskStatus, TaskStatusKind};
 use aether_core::time::{Timestamp, now};
 use aether_store::{Commit, Mutation};
+use serde_json::Value;
 
+use super::completion_check::{self, Decision};
 use super::{Next, TurnCtx};
-use crate::{Result, Runtime, RuntimeError};
+use crate::{CommitHold, Result, Runtime, RuntimeError};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CompletionSource {
@@ -63,6 +65,17 @@ pub(crate) fn prose_only_next(
         return Ok(Next::Waiting(WaitCondition::Inbox));
     }
     let summary = response.text();
+    if completion_check::enabled(runtime, ctx) {
+        let needs_recovery = summary.trim().is_empty()
+            || matches!(
+                source,
+                CompletionSource::NativeTurn(AnswerJobs::Finished | AnswerJobs::Running)
+            );
+        // The check's follow-up ends with a result even if it has no answer.
+        if !needs_recovery || completion_check::was_requested(runtime, ctx, task)? {
+            return complete_from_prose(runtime, ctx, task, summary);
+        }
+    }
     // Nothing said is no answer: never a result, and never the nudged reply.
     if summary.trim().is_empty() {
         return silent_turn(runtime, ctx, task, ran_tools);
@@ -213,7 +226,7 @@ fn push_wake(runtime: &Runtime, ctx: &TurnCtx, reason: String) -> Result<()> {
 
 /// Completes the stored copy of the turn's task. Still Assigned or Blocked
 /// there, it is the task this turn works, so it is activated first.
-pub(super) fn mark_completed(task: &mut Task, result: TaskResult, at: Timestamp) -> Result<()> {
+fn mark_completed(task: &mut Task, result: TaskResult, at: Timestamp) -> Result<()> {
     if matches!(
         task.status.kind(),
         TaskStatusKind::Assigned | TaskStatusKind::Blocked
@@ -230,10 +243,6 @@ fn complete_from_prose(
     task: &Task,
     summary: String,
 ) -> Result<Next> {
-    debug_assert!(
-        !summary.trim().is_empty(),
-        "a blank reply is never a result"
-    );
     let hold = runtime.hold();
     let mut task = runtime
         .store
@@ -243,20 +252,55 @@ fn complete_from_prose(
         tracing::info!(task = %task.id, status = %task.status.kind(), "ignoring prose completion of a terminal task");
         return Ok(Next::Waiting(WaitCondition::Inbox));
     }
-    let mut commit = Commit::new();
-    let result = super::prose_result::prose_result(summary);
+    let result = if summary.trim().is_empty() {
+        debug_assert!(completion_check::enabled(runtime, ctx));
+        TaskResult::summary(summary)
+    } else {
+        super::prose_result::prose_result(summary)
+    };
+    let mut check = Commit::new();
+    match completion_check::before_settle(runtime, ctx, &hold, &mut check, &task, &result)? {
+        Decision::Continue => {
+            runtime.apply_held(hold, check)?;
+            return Ok(Next::Ready);
+        }
+        Decision::Incomplete(reason) => {
+            let error = completion_check::incomplete(reason, &result.summary);
+            record_failed(runtime, hold, ctx, &mut task, &error, result.structured)?;
+            return Ok(Next::Failed(error));
+        }
+        Decision::Proceed => {}
+    }
+    debug_assert!(
+        !result.summary.trim().is_empty(),
+        "a blank reply is never a result"
+    );
     if result.structured.is_some() {
         tracing::info!(task = %task.id, "the prose answer is a JSON object; kept as the structured result");
     }
-    mark_completed(&mut task, result.clone(), now())?;
-    commit.push_event(ctx.draft(EventKind::TaskCompleted {
-        result: result.clone(),
-    }));
-    commit.push_mutation(Mutation::UpsertTask(task.clone()));
+    record_completed(runtime, hold, ctx, &mut task, &result)?;
+    Ok(Next::Completed(Some(result.summary)))
+}
+
+pub(super) fn record_completed(
+    runtime: &Runtime,
+    hold: CommitHold<'_>,
+    ctx: &TurnCtx,
+    task: &mut Task,
+    result: &TaskResult,
+) -> Result<()> {
+    debug_assert_eq!(ctx.task.as_ref().map(|task| task.id), Some(task.id));
+    debug_assert!(!task.status.is_terminal());
+    mark_completed(task, result.clone(), now())?;
+    let mut commit = Commit::new()
+        .event(ctx.draft(EventKind::TaskCompleted {
+            result: result.clone(),
+        }))
+        .mutate(Mutation::UpsertTask(task.clone()));
     runtime.notify_task_creator(
         &hold,
         &mut commit,
-        &task,
+        task,
         InboxKind::TaskCompleted {
             task: task.id,
             result: result.clone(),
@@ -264,7 +308,45 @@ fn complete_from_prose(
         ctx.base_actor.clone(),
     )?;
     runtime.apply_held(hold, commit)?;
-    Ok(Next::Completed(Some(result.summary)))
+    Ok(())
+}
+
+pub(super) fn record_failed(
+    runtime: &Runtime,
+    hold: CommitHold<'_>,
+    ctx: &TurnCtx,
+    task: &mut Task,
+    error: &str,
+    structured: Option<Value>,
+) -> Result<()> {
+    debug_assert_eq!(ctx.task.as_ref().map(|task| task.id), Some(task.id));
+    debug_assert!(!task.status.is_terminal());
+    task.transition(
+        TaskStatus::Failed {
+            error: error.to_owned(),
+            structured: structured.clone(),
+        },
+        now(),
+    )?;
+    let mut commit = Commit::new()
+        .event(ctx.draft(EventKind::TaskFailed {
+            error: error.to_owned(),
+            structured: structured.clone(),
+        }))
+        .mutate(Mutation::UpsertTask(task.clone()));
+    runtime.notify_task_creator(
+        &hold,
+        &mut commit,
+        task,
+        InboxKind::TaskFailed {
+            task: task.id,
+            error: error.to_owned(),
+            structured,
+        },
+        ctx.base_actor.clone(),
+    )?;
+    runtime.apply_held(hold, commit)?;
+    Ok(())
 }
 
 #[cfg(test)]

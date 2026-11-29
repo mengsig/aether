@@ -43,8 +43,8 @@ use crate::resources::{ResourceGuard, WaitOutcome};
 use crate::{CommitHold, Result, Runtime, RuntimeError};
 
 mod completion;
+mod completion_check;
 mod prose_result;
-use completion::mark_completed;
 pub(crate) use completion::{AnswerJobs, CompletionSource, prose_only_next};
 
 mod state;
