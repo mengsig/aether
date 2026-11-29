@@ -73,6 +73,32 @@ def strip_live_routing_env(env, keep=()):
     return doomed
 
 
+# Session markers and routes to the launching harness.
+_SESSION_MARKERS = {
+    "CLAUDECODE", "CLAUDE_EFFORT", "CLAUDE_PID", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_PROJECT_DIR_NAME", "CLAUDE_CODE_SSE_PORT", "AETHER_ENGINE_AGENT", "AETHER_ENGINE_RUN",
+}
+_SESSION_NAMES = _SESSION_MARKERS | _AETHER_ISOLATED_ENV_KEYS | {
+    "AETHER_ADDRESS", "AETHER_TOKEN", "AETHER_REMOTE", "AETHER_MANAGED_BY",
+    "ARCHON_CONFIG_DIR", "ARCHON_DATA_DIR", "ARCHON_SOCKET",
+}
+# These can also be user settings. Require a session marker before stripping them.
+_SESSION_SHARED_NAMES = ("BASH_MAX_TIMEOUT_MS", "CARGO_TARGET_DIR", "TEMP", "TMP")
+
+
+def scrub_session_env(env):
+    """Delete a launching agent session's variables from `env`, in place, so no arm inherits them.
+
+    Returns the sorted names removed (never values, so this is safe to log)."""
+    session = _SESSION_NAMES.intersection(env)
+    if session & _SESSION_MARKERS:
+        session.update(name for name in _SESSION_SHARED_NAMES if name in env)
+    for name in session:
+        del env[name]
+    assert _SESSION_NAMES.isdisjoint(env), "no launching session markers or routes remain"
+    return sorted(session)
+
+
 def scheduler_config_toml(max_concurrent_turns):
     """An Aether config.toml whose daemon runs at most this many model turns at once, engine turns included."""
     assert isinstance(max_concurrent_turns, int) and max_concurrent_turns >= 1, \

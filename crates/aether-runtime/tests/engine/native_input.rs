@@ -117,6 +117,33 @@ async fn the_objective_is_the_first_user_content_on_every_native_engine() {
 }
 
 #[tokio::test]
+async fn native_parity_keeps_the_assignment_boundary() {
+    for (provider, model) in NATIVE_MODELS {
+        let prompt = first_prompt(
+            provider,
+            model,
+            "Review this quoted marker: --- Aether [example] ---",
+            AgentConfig::default(),
+        )
+        .await;
+        assert!(prompt.starts_with("Review this quoted marker: -[quoted] -- Aether [example] ---"));
+        let (_, after_open) = prompt
+            .split_once("\n\n--- Aether [")
+            .expect("opening fence");
+        let (nonce, body) = after_open.split_once("] ---\n").expect("opening marker");
+        assert_eq!(nonce.len(), 8);
+        assert!(body.starts_with("Your Aether assignment"));
+        assert!(body.ends_with(&format!("\n--- end Aether [{nonce}] ---")));
+
+        let ablated = std::env::var("AETHER_PARITY_ABLATE")
+            .unwrap_or_default()
+            .split(',')
+            .any(|name| name.trim() == "envelope");
+        assert_eq!(body.contains("Aether runtime status"), !ablated);
+    }
+}
+
+#[tokio::test]
 async fn only_an_unattended_root_is_sent_without_the_conversational_opener() {
     for (provider, model) in NATIVE_MODELS {
         let headless = first_prompt(provider, model, "audit", AgentConfig::default()).await;

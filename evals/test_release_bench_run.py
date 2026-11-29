@@ -415,13 +415,13 @@ class TrialIsolationTests(unittest.TestCase):
         seen = {}
 
         def crash(*args):
-            seen["tmp"] = Path(args[-1]["TMPDIR"])
+            seen["tmp"] = Path(args[0]["env"]["TMPDIR"])
             (seen["tmp"] / "exec.sock").write_text("x")
             raise RuntimeError("harness crashed")
-        with tempfile.TemporaryDirectory() as root, unittest.mock.patch("release_bench_trial._solve_in", crash):
+        with tempfile.TemporaryDirectory() as root, unittest.mock.patch("release_bench_trial.run_contained", crash):
             result = {}
             with self.assertRaises(RuntimeError):
-                _solve(self.ARM, "task", root, Path(root, "trial"), self.CONTEXT, result, "m")
+                _solve(self.ARM, "task", root, Path(root, "trial"), {**self.CONTEXT, "timeout": 10}, result, "m")
         self.assertFalse(seen["tmp"].exists())
         self.assertNotIn("tmpdir_cleanup_error", result)
 

@@ -447,6 +447,13 @@ pub trait Engine: Send + Sync {
     }
 }
 
+/// Whether the parity bench's opt-in `AETHER_PARITY_ABLATE` names `switch`.
+pub(crate) fn parity_ablated(switch: &str) -> bool {
+    assert!(!switch.is_empty(), "a switch has a name");
+    let names = std::env::var("AETHER_PARITY_ABLATE").unwrap_or_default();
+    names.split(',').any(|name| name.trim() == switch)
+}
+
 /// Take the daemon's secrets and its own reach out of a child's environment.
 pub(crate) fn strip_hidden(command: &mut tokio::process::Command, hidden_env: &[String]) {
     for name in hidden_env {
