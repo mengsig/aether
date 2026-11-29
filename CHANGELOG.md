@@ -58,14 +58,15 @@ release is also the text of its GitHub release.
   a 3 GiB cgroup memory limit; an OOM ends that trial and is reported separately.
   A user systemd manager and cgroup v2 memory controller are required.
 
-- **`aether stop` waits for the daemon to exit, quickly.** It returns once
-  the daemon has exited (`"stopped": true` in `--json`), within `--timeout`
-  seconds (10 by default; 0 returns once the stop is accepted, as before,
-  and gives the daemon 10 seconds to accept it). The limit covers the whole
-  stop: a stop that runs past it while connecting, in the handshake, the
-  request, confirming a refusal or waiting for the exit exits with 124, not
-  1, and says how far it got. A daemon that accepted the stop still ends
-  its agents' processes before it exits. The stop waits for the very
+- **`aether stop` waits for a local daemon to exit.** It reports
+  `"stopped": true` in `--json` once it confirms local exit. A remote stop
+  returns as soon as the daemon accepts the request (`"stopping": true`).
+  `--timeout` gives the command 10 seconds by default. Set it to 0 to
+  allow 10 seconds for acceptance and skip waiting for local exit.
+  The limit covers connecting, the handshake, the request, confirming a
+  refusal and waiting for local exit. If the deadline expires, the command
+  exits with code 124 and says how far it got. An accepted stop continues
+  in the daemon after the command returns. A local stop waits for the very
   process that accepted it, so a replacement daemon does not hold it
   up. A daemon that exits but records that its stop left agent processes,
   connections or store writes unfinished fails the stop with exit 1 and

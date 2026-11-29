@@ -688,19 +688,32 @@ background shell. It then sweeps processes carrying a tag or in an engine
 scope of any agent its store ran, including live agents and their completed
 children. Imported agents and other daemons' agents are spared. The grace is
 `reap_grace_secs` but at most 3 seconds, after a wait of at most 5 seconds
-for the cancelled turns to unwind, so a stop with hung processes still ends
-within `aether stop`'s default 10-second limit. The daemon log records what it
+for the cancelled turns to unwind. The daemon log records what it
 stopped. A process is signalled only through a pidfd opened before its tag,
 or its scope, and the keep entry are checked again, so a pid reused meanwhile
 is never hit. Mark a server as kept if it must outlive a clean stop.
 
-Shutdown gives the runtime, connections, store readers and writers,
-final store checkpoint and file cleanup separate deadlines. It names a phase that runs over its deadline
-in the log and skips the final checkpoint if an earlier phase is unfinished.
+Shutdown waits up to 30 seconds for the runtime (including the agent process
+sweep), then 3 seconds for connections to drain. The store has up to 2 seconds
+for readers and writers to finish, then a separate 2 seconds for the final
+store shutdown step, which includes the WAL checkpoint when earlier phases
+finished. Cleanup has another 2 seconds. These waits can add up to more than
+the default 10 seconds that `aether stop` waits for a local daemon. If the
+command times out after acceptance, the daemon continues shutting down.
+The daemon logs phases that exceed their deadlines and skips the final
+checkpoint if an earlier phase is unfinished.
 Committed data stays in the WAL and is recovered on the next open. A timed-out
 phase may finish in the background while the process remains alive; it keeps
 the daemon locks until it does. A reader outside the daemon can still leave
 frames in the WAL, which the daemon also reports.
+
+The `stop_record` feature in [`Welcome.features`](protocol.md#optional-features)
+advertises that the daemon records its shutdown result in
+`<socket>.stop.<pid>.json` beside its socket. After confirming local exit,
+`aether stop` reads that record to check whether shutdown was clean. A
+missing record from a daemon that advertised the feature, or a record that
+reports unfinished work, makes the command exit with code 1. A remote stop
+returns on acceptance and has no access to the record.
 
 The tag attributes processes; it is not a security boundary. Any process of
 the same user that sets `AETHER_ENGINE_AGENT` to one of the daemon's agents

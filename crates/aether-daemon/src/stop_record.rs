@@ -4,6 +4,8 @@
 //! Each daemon writes its own file, named by its pid, so a replacement that
 //! starts on the same socket never touches the record of the one it replaced.
 
+use std::fs::OpenOptions;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -61,13 +63,39 @@ pub(crate) fn write(socket: &Path, problems: Vec<String>) -> std::io::Result<()>
 pub fn read(socket: &Path, pid: u32) -> anyhow::Result<Option<StopRecord>> {
     use anyhow::Context as _;
     let path = path_for(socket, pid);
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A FIFO must not block before the open descriptor can be checked.
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    }
+    let file = match options.open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => {
-            return Err(error).with_context(|| format!("reading {}", path.display()));
+            return Err(error).with_context(|| format!("opening {}", path.display()));
         }
     };
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("checking the stop record {}", path.display()))?;
+    anyhow::ensure!(
+        metadata.is_file(),
+        "stop record {} must be a regular file",
+        path.display()
+    );
+    anyhow::ensure!(
+        metadata.len() <= MAX_RECORD_BYTES,
+        "{} is too large to be a stop record",
+        path.display()
+    );
+    let mut bytes = Vec::new();
+    // Read one extra byte to detect a file that grew after the size check.
+    file.take(MAX_RECORD_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("reading the stop record {}", path.display()))?;
     anyhow::ensure!(
         bytes.len() as u64 <= MAX_RECORD_BYTES,
         "{} is too large to be a stop record",
@@ -126,6 +154,45 @@ fn record_pid(prefix: &str, name: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_is_rejected_without_waiting_for_a_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("aetherd.sock");
+        let pid = std::process::id();
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            path_for(&socket, pid),
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .unwrap();
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        let reader = std::thread::spawn(move || send.send(read(&socket, pid)));
+        let error = receive
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reading a FIFO must return even with no writer")
+            .unwrap_err();
+        reader.join().unwrap().unwrap();
+        assert!(error.to_string().contains("regular file"), "{error:#}");
+    }
+
+    #[test]
+    fn a_stop_record_may_reach_but_not_exceed_the_size_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("aetherd.sock");
+        let pid = std::process::id();
+        let path = path_for(&socket, pid);
+        let mut bytes = format!(r#"{{"pid":{pid},"clean":true,"problems":[]}}"#).into_bytes();
+        bytes.resize(MAX_RECORD_BYTES as usize, b' ');
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(read(&socket, pid).unwrap().unwrap().clean);
+
+        bytes.push(b' ');
+        std::fs::write(&path, &bytes).unwrap();
+        let error = read(&socket, pid).unwrap_err();
+        assert!(error.to_string().contains("too large"), "{error:#}");
+    }
 
     #[test]
     fn a_record_round_trips_beside_its_socket_under_its_pid() {
