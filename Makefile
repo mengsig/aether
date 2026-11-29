@@ -18,7 +18,7 @@ NEW      ?= $(or $(CARGO_TARGET_DIR),target)/release/aether
 SET      ?= bench/release-set/v2
 # ARCHON_OLD / ARCHON_NEW (ARCHON_BIN is ARCHON_NEW's old name) add the archon-old / archon-new arms,
 # each over its own side's aether, so one run gates both an Aether and an Archon release.
-# REPEATS 2 gives v2 220 trials per arm; "Aether >= native" FAILs under 200 (docs/release-bench.md).
+# REPEATS 2 gives v2 220 trials per arm; a complete native comparison FAILs under 200 pairs.
 # JOBS and LOAD_MAX default to the host's size (release_bench_host.py).
 ARMS     ?= all
 BUDGET   ?= 40

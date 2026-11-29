@@ -219,9 +219,9 @@ more repeats.
 - **Per model:** pass rate, mean cost and mean wall time of every harness
   side by side (native, old, new, archon-old, archon-new).
 - **Aether against native**, per tier with both arms: the line
-  `Aether >= native within noise: PASS` or `FAIL`, with the point difference
+  `Aether >= native within noise: PASS`, `FAIL` or `INCONCLUSIVE`, with the point difference
   `new - native`, its one-sided 95 % lower bound and the paired trial count.
-  It fails the Aether release on its own; see
+  A FAIL fails the Aether release on its own; see
   [the native rule](#the-native-rule).
 - **Archon release gate** (with Archon arms): `archon-new` against
   `archon-old`, the same gate as Aether's, and the **parity** line per tier:

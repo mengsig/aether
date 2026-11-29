@@ -11,8 +11,10 @@ release is also the text of its GitHub release.
 - **The release bench holds Aether to the native CLIs.** A model passes only
   when the one-sided 95 % lower bound of Aether's paired pass rate minus the
   plain CLI's is above -10 points on at least 200 paired trials. A release
-  PASS requires a counted result for every planned cell. Missing and
-  infrastructure-excluded trials can be rerun by resuming the same run.
+  PASS requires a counted result for every planned cell. Missing or
+  infrastructure-excluded trials make the comparison INCONCLUSIVE and can
+  be rerun by resuming the same run after an outage. A complete comparison
+  that misses the bound or the 200-pair minimum is FAIL.
   `make bench-release` now defaults to `REPEATS=2` and `BUDGET=40`, about
   twice the run time and spend.
 
