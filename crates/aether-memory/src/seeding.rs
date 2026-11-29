@@ -30,7 +30,7 @@ impl MemoryService {
     /// A note that has left the repository's committed tree is retracted,
     /// because the label (`file@sha`) promises the fact can be checked
     /// against the line that states it, and a reverted commit leaves no such
-    /// line. See [`Self::retract_departed_notes`] for what "left" means when
+    /// line. See `Self::retract_departed_notes` for what "left" means when
     /// the scope is shared by every clone.
     ///
     /// Notes land in `repository`'s scope, or its role scopes for notes filed

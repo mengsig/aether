@@ -556,7 +556,7 @@ impl Client {
         self
     }
 
-    /// Wait for ever instead of failing at [`DEFAULT_REQUEST_TIMEOUT`]. For a
+    /// Wait for ever instead of failing at `DEFAULT_REQUEST_TIMEOUT`. For a
     /// request that blocks on a person by design - the MCP bridge's engine
     /// tool calls wait on the operator's approval verdict - failing at a
     /// fixed bound would turn a late but real answer into a dropped one.

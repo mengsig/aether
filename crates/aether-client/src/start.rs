@@ -55,7 +55,7 @@ pub async fn ensure_daemon(socket: impl AsRef<Path>, daemon_command: Command) ->
 }
 
 /// Wait for `starting` to either answer on `socket` or prove it never will,
-/// within [`START_TIMEOUT`]. Shared by `ensure_daemon` and `aether daemon`'s
+/// within `START_TIMEOUT`. Shared by `ensure_daemon` and `aether daemon`'s
 /// manual, detached start, so both report a dead child the same way.
 pub async fn watch_startup(starting: StartingDaemon, socket: &Path) -> Result<Client> {
     watch_startup_with_timeout(starting, socket, START_TIMEOUT).await

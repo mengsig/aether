@@ -592,7 +592,7 @@ pub struct ErrorReply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seq: Option<u64>,
     /// Why the command was refused, for a client that tells causes of one
-    /// code apart, e.g. [`CONFLICT`].
+    /// code apart, e.g. `CONFLICT`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }

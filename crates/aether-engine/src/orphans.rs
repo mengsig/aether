@@ -106,7 +106,7 @@ fn prepare_dir(dir: &Path) -> io::Result<()> {
 }
 
 /// Kill every recorded group whose leader still matches, and its token
-/// carriers but those [`spared`] given `interrupted`, and clear the records.
+/// carriers but those `spared` given `interrupted`, and clear the records.
 pub fn reap(dir: &Path, interrupted: &HashSet<AgentId>) -> io::Result<Vec<u32>> {
     let mut reaped = Vec::new();
     for entry in std::fs::read_dir(dir)? {

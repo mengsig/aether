@@ -16,7 +16,7 @@ pub struct AgentsSection {
     /// store. Taken as written: no `~` or environment expansion.
     pub temp_root: Option<PathBuf>,
     /// Seconds an ended agent's leftover processes get between SIGTERM and
-    /// SIGKILL. Unset means [`DEFAULT_REAP_GRACE_SECS`].
+    /// SIGKILL. Unset means `DEFAULT_REAP_GRACE_SECS`.
     pub reap_grace_secs: Option<u64>,
 }
 
