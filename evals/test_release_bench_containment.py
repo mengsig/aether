@@ -66,6 +66,32 @@ class ContainmentTests(unittest.TestCase):
             self.assertFalse(Path(tmp_record.read_text()).exists())
             self.assertIn("spend_guard", row)
 
+    def test_solver_oom_cleans_its_private_tmpdir(self):
+        try:
+            probe = subprocess.run(["systemd-run", "--user", "--wait", "--pipe", "--quiet", "true"],
+                                   capture_output=True, timeout=10, check=False)
+        except FileNotFoundError:
+            self.skipTest("systemd-run is unavailable")
+        if probe.returncode:
+            self.skipTest("a user systemd manager is unavailable")
+        with tempfile.TemporaryDirectory() as root:
+            trial = Path(root, "trial")
+            trial.mkdir()
+            tmp_record = Path(root, "solver-tmp")
+            fake = Path(root, "claude")
+            fake.write_text(f"#!/usr/bin/python3\nimport os\nopen({str(tmp_record)!r}, 'w').write(os.environ['TMPDIR'])\n"
+                            "data = os.urandom(200 * 1024 * 1024)\n")
+            fake.chmod(0o755)
+            context = {"timeout": 10, "price_manifest": {"price_table": PRICE_TABLE}}
+            row = {}
+            limited = lambda payload, path, timeout: run_contained(payload, path, timeout, 64 * 1024 ** 2)
+            with patch.dict(os.environ, {"PATH": f"{root}:{os.environ['PATH']}"}), \
+                    patch("release_bench_trial.run_contained", limited):
+                _solve(build_arm("haiku", "native"), "solve this", root, str(trial), context, row, "oom-marker-unique")
+            self.assertIn("memory_stop", row)
+            self.assertFalse(Path(tmp_record.read_text()).exists())
+            self.assertIsNone(infra_error(row, "native"))
+
     def test_interrupt_stops_a_running_trial_service(self):
         try:
             probe = subprocess.run(["systemd-run", "--user", "--wait", "--pipe", "--quiet", "true"],
