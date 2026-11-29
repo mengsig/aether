@@ -620,7 +620,7 @@ pub fn output_lines(text: &str) -> Vec<&str> {
     lines
 }
 
-/// [`format::amount`], with `~` in front when estimated: `$0.21`, `~$1.00`.
+/// `format::amount`, with `~` in front when estimated: `$0.21`, `~$1.00`.
 pub fn money(cost: Cost) -> String {
     let tilde = if cost.estimated { "~" } else { "" };
     format::cost_with_basis(format!("{tilde}{}", format::amount(cost.usd)), cost.basis)

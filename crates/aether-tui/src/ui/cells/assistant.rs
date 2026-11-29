@@ -57,7 +57,7 @@ fn gutter<'a>(
     }
 }
 
-/// [`gutter`] for rows that start at row `first` of the reply.
+/// `gutter` for rows that start at row `first` of the reply.
 pub fn gutter_from(
     first: usize,
     rows: Vec<Line<'static>>,

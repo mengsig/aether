@@ -83,7 +83,7 @@ impl IdMap {
 /// transaction, so a file that goes wrong on its last line imports nothing
 /// at all rather than leaving a partial run that no command can name or
 /// remove. That is what the rows are held in memory for, and what
-/// [`super::reader::MAX_RECORDS`] bounds.
+/// `super::reader::MAX_RECORDS` bounds.
 ///
 /// Artifact payloads are the exception, and are read in a second pass AFTER
 /// that commit: they are files rather than rows, they would put the largest
