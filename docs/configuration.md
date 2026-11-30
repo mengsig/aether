@@ -550,12 +550,15 @@ of agent directories under `agent_temp`. Storage GC removes directories created
 with a full agent ownership marker once the agent is completed, cancelled, or
 failed with a durable successor, and has no admitted turn, lease or resource.
 A failed agent without a successor can still resume, so its scratch is kept.
-`aether storage --gc --dry-run` previews these decisions. Cleanup never follows
-symlinks or removes history or artifacts. Existing unmarked directories and
-directories whose agent history is unavailable are kept: Aether cannot prove
-their ownership and finality. Each leaf is limited to 10,000 entries and 64
-levels for cleanup; exceeding either limit returns an error without deleting
-its contents. Inventory bytes describe the tree before cleanup.
+`aether storage gc --dry-run` previews these decisions. Cleanup never follows
+symlinks or crosses filesystems. It checks the leaf before deleting in batches
+and can resume a recorded claim after shutdown, even if the owner's history
+has expired. A receipt also permits removal of an empty leaf whose ownership
+marker is gone. If that leaf still has scratch, inspect it and move the
+remaining contents outside the agent temp root before retrying. Without a
+matching receipt, unmarked leaves and leaves with unavailable agent history
+are kept. Cleanup refuses trees deeper than 64 levels. The byte inventory is
+bounded and describes the tree before cleanup.
 
 ## Agent processes
 

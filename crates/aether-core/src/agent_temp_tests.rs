@@ -606,3 +606,30 @@ fn a_receipt_with_a_missing_claim_can_only_remove_an_empty_leaf() {
     assert_eq!(resumed.batch(false).unwrap(), Some("removed"));
     assert!(!leaf.exists());
 }
+
+#[test]
+fn a_preview_still_errors_when_the_root_loses_its_claim() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = prepare_root(&temp.path().join("t"), "gc-test").unwrap();
+    let agent = AgentId::new();
+    let leaf = leaf_path(&root, agent);
+    ensure_agent_leaf(&leaf, agent, "gc-test").unwrap();
+    let CleanupClaim::Owned(mut preview) =
+        LeafCleanup::open(&root, agent, "gc-test", None).unwrap()
+    else {
+        panic!("the leaf must have an exact claim");
+    };
+
+    fs::remove_file(root.join(MARKER)).unwrap();
+    let error = preview.batch(true).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    assert!(
+        error
+            .to_string()
+            .contains(root.join(MARKER).to_str().unwrap())
+    );
+    assert_eq!(
+        fs::read_to_string(leaf.join(MARKER)).unwrap(),
+        agent.to_string()
+    );
+}

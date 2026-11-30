@@ -55,12 +55,26 @@ impl LeafCleanup {
     ) -> io::Result<CleanupClaim> {
         let uid = rustix::process::geteuid().as_raw();
         let parent = match open_checked_root(root, instance, uid) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Err(error) if receipt.is_none() && error.kind() == io::ErrorKind::NotFound => {
                 return Ok(CleanupClaim::Kept("missing"));
             }
             result => result?,
         };
+        // An unavailable or replaced root says nothing about the saved leaf.
+        let root_stat = rustix::fs::fstat(&parent)?;
+        if receipt.is_some_and(|saved| saved.root != inode(&root_stat)) {
+            return Err(io::Error::other(format!(
+                "agent temp root identity changed at {}. Restore the original root before retrying cleanup",
+                root.display()
+            )));
+        }
         if read_marker(&parent, root)? != instance {
+            if receipt.is_some() {
+                return Err(io::Error::other(format!(
+                    "agent temp root {} no longer claims this instance. Verify the original root before retrying cleanup",
+                    root.display()
+                )));
+            }
             return Ok(CleanupClaim::Kept("foreign instance"));
         }
         let name = leaf_name(agent);
@@ -73,7 +87,7 @@ impl LeafCleanup {
             Err(error) => return Err(error.into()),
         };
         let path = root.join(&name);
-        let (identity, phase) = match inspect_leaf(&parent, &leaf, &path, agent, receipt)? {
+        let (identity, phase) = match inspect_leaf(&root_stat, &leaf, &path, agent, receipt)? {
             Ok(claim) => claim,
             Err(reason) => return Ok(CleanupClaim::Kept(reason)),
         };
@@ -100,19 +114,21 @@ impl LeafCleanup {
     /// At most one batch. The caller must check owner admission afresh and
     /// hold it until this call returns, even when resuming from a receipt.
     pub fn batch(&mut self, dry_run: bool) -> io::Result<Option<&'static str>> {
-        self.recheck()?;
+        if !self.recheck(dry_run)? {
+            return Ok(Some("missing"));
+        }
         if self.phase == Phase::FinishEmpty {
-            if dry_run {
-                ensure_empty(&self.leaf, false)?;
-                return Ok(Some("would_remove"));
-            }
-            rustix::fs::unlinkat(&self.parent, self.name.as_str(), AtFlags::REMOVEDIR)?;
-            return Ok(Some("removed"));
+            return self.finish_empty(dry_run).map(Some);
         }
         let removing = self.phase == Phase::Remove;
         assert!(!removing || !dry_run, "a removal cursor cannot preview");
-        if !self.walk.batch(removing)? {
-            return Ok(None);
+        match self.walk.batch(removing) {
+            Ok(false) => return Ok(None),
+            Ok(true) => {}
+            Err(error) if dry_run && error.kind() == io::ErrorKind::NotFound => {
+                return Ok(Some("contents changed during preview"));
+            }
+            Err(error) => return Err(error),
         }
         debug_assert!(self.walk.is_finished());
         if dry_run {
@@ -127,35 +143,64 @@ impl LeafCleanup {
         Ok(Some("removed"))
     }
 
-    fn recheck(&self) -> io::Result<()> {
+    fn recheck(&self, allow_missing_leaf: bool) -> io::Result<bool> {
+        debug_assert_eq!(self.name, leaf_name(self.agent));
+        debug_assert_eq!(self.identity.root.0, self.identity.leaf.0);
         let uid = rustix::process::geteuid().as_raw();
         let path = self.root.join(&self.name);
         check_ancestors(&self.root, uid)?;
         same_directory(rustix::fs::CWD, &self.root, &self.parent)?;
-        same_directory(&self.parent, self.name.as_str(), &self.leaf)?;
         check_root(&self.root, &rustix::fs::fstat(&self.parent)?, uid)?;
-        check_leaf(&path, &rustix::fs::fstat(&self.leaf)?, uid)?;
         if read_marker(&self.parent, &self.root)? != self.instance {
             return Err(io::Error::other("agent temp instance claim changed"));
         }
+        match same_directory(&self.parent, self.name.as_str(), &self.leaf) {
+            Err(error) if allow_missing_leaf && error.kind() == io::ErrorKind::NotFound => {
+                return Ok(false);
+            }
+            matched => matched?,
+        }
+        check_leaf(&path, &rustix::fs::fstat(&self.leaf)?, uid)?;
         match leaf_marker(&self.leaf, &path)? {
             Some((owner, stamp))
                 if self.phase != Phase::FinishEmpty
                     && owner == self.agent.to_string()
                     && stamp == self.identity.marker =>
             {
-                Ok(())
+                Ok(true)
             }
-            None if self.phase == Phase::FinishEmpty => Ok(()),
+            None if self.phase == Phase::FinishEmpty => Ok(true),
             _ => Err(io::Error::other("agent temp leaf claim changed")),
         }
+    }
+
+    fn finish_empty(&self, dry_run: bool) -> io::Result<&'static str> {
+        debug_assert_eq!(self.phase, Phase::FinishEmpty);
+        debug_assert_eq!(self.identity.root.0, self.identity.leaf.0);
+        let result = if dry_run {
+            ensure_empty(&self.leaf, false).map(|()| "would_remove")
+        } else {
+            rustix::fs::unlinkat(&self.parent, self.name.as_str(), AtFlags::REMOVEDIR)
+                .map(|()| "removed")
+                .map_err(io::Error::from)
+        };
+        result.map_err(|error| match error.kind() {
+            io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::AlreadyExists => io::Error::new(
+                error.kind(),
+                format!(
+                    "agent temp leaf {} is missing its {MARKER} ownership marker and still contains scratch. Inspect it and move the remaining contents outside the agent temp root before retrying `aether storage gc`",
+                    self.root.join(&self.name).display()
+                ),
+            ),
+            _ => error,
+        })
     }
 
     fn finish(&self) -> io::Result<()> {
         debug_assert_eq!(self.phase, Phase::Remove);
         debug_assert!(self.walk.is_finished());
         ensure_empty(&self.leaf, true)?;
-        self.recheck()?;
+        assert!(self.recheck(false)?);
         rustix::fs::unlinkat(&self.leaf, MARKER, AtFlags::empty())?;
         rustix::fs::unlinkat(&self.parent, self.name.as_str(), AtFlags::REMOVEDIR)?;
         Ok(())
@@ -174,17 +219,18 @@ fn open_checked_root(root: &Path, instance: &str, uid: u32) -> io::Result<OwnedF
 }
 
 fn inspect_leaf(
-    parent: &OwnedFd,
+    root_stat: &Stat,
     leaf: &OwnedFd,
     path: &Path,
     agent: AgentId,
     receipt: Option<CleanupIdentity>,
 ) -> io::Result<Result<(CleanupIdentity, Phase), &'static str>> {
-    let (root_stat, leaf_stat) = (rustix::fs::fstat(parent)?, rustix::fs::fstat(leaf)?);
+    let leaf_stat = rustix::fs::fstat(leaf)?;
     check_leaf(path, &leaf_stat, rustix::process::geteuid().as_raw())?;
-    same_filesystem(&root_stat, &leaf_stat)?;
-    let dirs = (inode(&root_stat), inode(&leaf_stat));
-    if receipt.is_some_and(|saved| dirs != (saved.root, saved.leaf)) {
+    same_filesystem(root_stat, &leaf_stat)?;
+    let dirs = (inode(root_stat), inode(&leaf_stat));
+    debug_assert!(receipt.is_none_or(|saved| saved.root == dirs.0));
+    if receipt.is_some_and(|saved| saved.leaf != dirs.1) {
         return Ok(Err("directory identity changed"));
     }
     let (marker, phase) = match leaf_marker(leaf, path)? {
@@ -255,7 +301,10 @@ fn ensure_empty(leaf: &OwnedFd, allow_marker: bool) -> io::Result<()> {
         let entry = entry?;
         let name = entry.file_name();
         if name != c"." && name != c".." && !(allow_marker && name == c".aether-instance") {
-            return Err(io::Error::other("agent temp leaf still contains entries"));
+            return Err(io::Error::new(
+                io::ErrorKind::DirectoryNotEmpty,
+                "agent temp leaf still contains entries",
+            ));
         }
     }
     Ok(())
