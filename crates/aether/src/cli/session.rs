@@ -106,9 +106,12 @@ pub async fn tui(
         })
         .transpose()?;
     validate_startup_display(&socket, ascii)?;
-    let client = connect_or_start(&socket).await;
+    let mut client = connect_or_start(&socket).await;
     if offer_updates {
-        super::update::offer(update_check, socket.clone(), explicit_socket).await?;
+        let restarted = super::update::offer(update_check, socket.clone(), explicit_socket).await?;
+        if restarted {
+            client = connect_or_start(&socket).await;
+        }
     }
     let client = client?;
     let instance_id = client.welcome().map(|w| w.instance_id.clone());

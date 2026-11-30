@@ -199,13 +199,14 @@ fn skip(state_path: &Path, version: Version) -> anyhow::Result<()> {
 
 /// Offer the newer release and reconnect with the installed client after an update.
 /// Without a newer release (or a check), daemons older than this client are still reconciled.
+/// Returns true when a daemon was restarted, so the caller's connection to it is stale.
 pub async fn offer(
     check: Option<LaunchCheck>,
     endpoint: aether_client::Endpoint,
     explicit_socket: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let Some(socket) = endpoint.local_path().map(Path::to_path_buf) else {
-        return Ok(());
+        return Ok(false);
     };
     let (latest, state_path) = match check {
         Some(check) => {
@@ -228,37 +229,42 @@ pub async fn offer(
             )
         };
         eprintln!("Aether {latest} is available. {command}");
-        return Ok(());
+        return Ok(false);
     }
     let command = super::update_command()?;
     if command != UPDATE_COMMAND {
         eprintln!("Aether {latest} is available; install it with `{command}`.");
-        return Ok(());
+        return Ok(false);
     }
     let answer = ask(&mut std::io::stdin().lock(), &mut std::io::stderr(), latest)?;
     match answer {
-        Answer::No => Ok(()),
+        Answer::No => Ok(false),
         Answer::Skip => {
             match skip(&state_path, latest) {
                 Ok(()) => eprintln!("Skipping {latest}; the next release will be offered."),
                 Err(error) => eprintln!("Could not remember skipping {latest}: {error:#}"),
             }
-            Ok(())
+            Ok(false)
         }
-        Answer::Yes => update_and_restart(socket, explicit_socket, latest).await,
+        Answer::Yes => update_and_restart(socket, explicit_socket, latest)
+            .await
+            .map(|()| false),
     }
 }
 
 /// Offer to restart daemons older than this client, with no release check involved.
-async fn reconcile_installed(socket: &Path) -> anyhow::Result<()> {
+async fn reconcile_installed(socket: &Path) -> anyhow::Result<bool> {
     if env_set(RESTARTED_VARIABLE) {
-        return Ok(());
+        return Ok(false);
     }
     let running = Version::parse(env!("CARGO_PKG_VERSION"))
         .context("could not read this client's version")?;
     let binary = std::env::current_exe().context("could not find this binary")?;
-    restart::reconcile(socket, &binary, running, false, false).await;
-    Ok(())
+    let report = restart::reconcile(socket, &binary, running, false, false).await;
+    let restarted = report["daemons"]
+        .as_array()
+        .is_some_and(|daemons| daemons.iter().any(|daemon| daemon["action"] == "restarted"));
+    Ok(restarted)
 }
 
 async fn update_and_restart(
@@ -452,6 +458,6 @@ mod tests {
         let outcome = tokio::time::timeout(Duration::from_secs(30), offer(None, endpoint, true))
             .await
             .expect("bounded reconcile");
-        assert!(outcome.is_ok());
+        assert!(!outcome.expect("no daemon to restart"));
     }
 }
