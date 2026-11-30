@@ -289,3 +289,20 @@ async fn a_failed_restart_of_a_daemon_that_still_runs_keeps_the_client() {
         .await
         .expect("a declined restart stopped nothing");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_exited_daemon_that_was_not_reaped_counts_as_gone() {
+    let mut child = std::process::Command::new("true").spawn().expect("spawn");
+    let pid = child.id();
+    assert!(process_exists(std::process::id()));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while process_exists(pid) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "never became a zombie"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    child.wait().expect("reap");
+}

@@ -150,14 +150,33 @@ pub(super) async fn ensure_selected_running(
     Err(not_relaunched(socket, reason))
 }
 
+/// A zombie has exited and counts as gone: nobody can talk to it any more.
 fn process_exists(pid: u32) -> bool {
     let Ok(raw) = i32::try_from(pid) else {
         return false;
     };
-    match nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw), None) {
+    let alive = match nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw), None) {
         Ok(()) => true,
         Err(error) => error != nix::errno::Errno::ESRCH,
-    }
+    };
+    alive && !is_zombie(pid)
+}
+
+#[cfg(target_os = "linux")]
+fn is_zombie(pid: u32) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    // The state follows the last `)`, which ends the command name.
+    let state = stat
+        .rsplit_once(')')
+        .and_then(|(_, rest)| rest.trim_start().chars().next());
+    matches!(state, Some('Z' | 'X'))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_zombie(_pid: u32) -> bool {
+    false
 }
 
 fn failed_selected(report: &Value, pid: u32) -> Option<String> {
