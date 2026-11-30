@@ -146,7 +146,7 @@ fn compress_snapshot(
     let length = check_snapshot(source)?;
     let compressed = NamedTempFile::new_in(backup_directory(destination))?;
     compress(source, compressed.as_file(), length, level, progress)?;
-    compressed.as_file().sync_data()?;
+    compressed.as_file().sync_all()?;
     Ok(compressed)
 }
 
@@ -232,7 +232,13 @@ fn compress(
         total: length,
     });
     let output = verify::VerifiedOutput::new(destination)?;
-    let mut encoder = zstd::stream::Encoder::new(output, level)?;
+    let compressor = zstd::stream::raw::Encoder::new(level)?;
+    let writer = zstd::stream::zio::Writer::new_with_capacity(
+        output,
+        compressor,
+        zstd::zstd_safe::CCtx::out_size(),
+    );
+    let mut encoder = zstd::stream::Encoder::with_writer(writer);
     let workers = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
     if workers > 1 {
         encoder.multithread(workers.min(MAX_COMPRESSION_WORKERS) as u32)?;
