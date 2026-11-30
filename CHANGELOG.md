@@ -6,6 +6,12 @@ release is also the text of its GitHub release.
 
 ## 1.5.1 (unreleased)
 
+**Agent memory throttling is off by default.** The first engine scope resets
+the shared slice's old 8 GiB runtime default to `MemoryHigh=infinity` when
+`agents_memory_high` is unset. Explicit limits still apply across all daemons
+in the same systemd user manager. `aether status` and `aether doctor` now
+report signs of throttling or high memory pressure when a limit is configured.
+
 ### Added
 
 - **A long-lived Claude token from a file.** With `[model] claude_oauth_token_file`
@@ -70,6 +76,12 @@ release is also the text of its GitHub release.
   shows progress while it waits. Pre-migration backups stream a checkpointed
   store into multithreaded compression when possible and verify the result
   before changing the schema.
+
+- **Agents can delegate to a stronger model.** `delegate` accepts any
+  model tier by default, including above the caller's tier. Explicit
+  delegation policy limits still apply, including model lists for exempt
+  roles. A child on the caller's own frontier model still needs a `reason`
+  unless the policy names the model for its role.
 
 - **A refused Claude sign-in is retried, then suspends as `provider_auth`.**
   "Failed to authenticate" and a token that "could not be refreshed" are now
