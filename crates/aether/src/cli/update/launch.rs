@@ -198,17 +198,24 @@ fn skip(state_path: &Path, version: Version) -> anyhow::Result<()> {
 }
 
 /// Offer the newer release and reconnect with the installed client after an update.
+/// Without a newer release (or a check), daemons older than this client are still reconciled.
 pub async fn offer(
-    check: LaunchCheck,
+    check: Option<LaunchCheck>,
     endpoint: aether_client::Endpoint,
     explicit_socket: bool,
 ) -> anyhow::Result<()> {
-    let state_path = check.state_path.clone();
-    let Some(latest) = check.newer().await else {
-        return Ok(());
-    };
     let Some(socket) = endpoint.local_path().map(Path::to_path_buf) else {
         return Ok(());
+    };
+    let (latest, state_path) = match check {
+        Some(check) => {
+            let state_path = check.state_path.clone();
+            (check.newer().await, state_path)
+        }
+        None => (None, PathBuf::new()),
+    };
+    let Some(latest) = latest else {
+        return reconcile_installed(&socket).await;
     };
     restart::preview(&socket, latest).await;
     if let Some(manager) = std::env::var_os(MANAGED_BY).filter(|name| !name.is_empty()) {
@@ -240,6 +247,18 @@ pub async fn offer(
         }
         Answer::Yes => update_and_restart(socket, explicit_socket, latest).await,
     }
+}
+
+/// Offer to restart daemons older than this client, with no release check involved.
+async fn reconcile_installed(socket: &Path) -> anyhow::Result<()> {
+    if env_set(RESTARTED_VARIABLE) {
+        return Ok(());
+    }
+    let running = Version::parse(env!("CARGO_PKG_VERSION"))
+        .context("could not read this client's version")?;
+    let binary = std::env::current_exe().context("could not find this binary")?;
+    restart::reconcile(socket, &binary, running, false, false).await;
+    Ok(())
 }
 
 async fn update_and_restart(
@@ -424,5 +443,15 @@ mod tests {
         .expect("write");
         assert!(LaunchCheck::start(config.path(), state.path()).is_none());
         assert!(!state.path().join(STATE_FILE).exists());
+    }
+
+    #[tokio::test]
+    async fn without_a_release_check_daemons_are_still_reconciled_against_this_client() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let endpoint = aether_client::Endpoint::from(dir.path().join("aether.sock"));
+        let outcome = tokio::time::timeout(Duration::from_secs(30), offer(None, endpoint, true))
+            .await
+            .expect("bounded reconcile");
+        assert!(outcome.is_ok());
     }
 }
