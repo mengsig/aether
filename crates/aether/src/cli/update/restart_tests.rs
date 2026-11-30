@@ -240,6 +240,7 @@ mod lifecycle {
         let result = fixture.apply(&old, "broken-aether", Some("y\n")).await;
         let daemon = &result["daemons"][0];
         assert_eq!(daemon["action"], "failed", "{result}");
+        assert_eq!(daemon["stopped"], true, "{result}");
         assert!(
             daemon["hint"]
                 .as_str()

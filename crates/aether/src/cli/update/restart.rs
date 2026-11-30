@@ -196,7 +196,9 @@ async fn restart_pending(
                         sane(&hint)
                     );
                 }
-                results.push(entry(&daemon, "failed", Some(hint)));
+                let mut row = entry(&daemon, "failed", Some(hint));
+                row["stopped"] = json!(error.downcast_ref::<StoppedBeforeRelaunch>().is_some());
+                results.push(row);
             }
         }
     }
@@ -301,6 +303,27 @@ async fn restart_one(
         );
     }
     lifecycle::stop_verified_for_update(socket, client, STOP_LIMIT).await?;
+    relaunch(command, socket, release, json)
+        .await
+        .map_err(|error| error.context(StoppedBeforeRelaunch))
+}
+
+/// Marks a restart failure that came after the old daemon was already stopped.
+#[derive(Debug)]
+struct StoppedBeforeRelaunch;
+
+impl std::fmt::Display for StoppedBeforeRelaunch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the old daemon was stopped but the new one did not start")
+    }
+}
+
+async fn relaunch(
+    command: std::process::Command,
+    socket: &Path,
+    release: Version,
+    json: bool,
+) -> anyhow::Result<()> {
     let startup = StartingDaemon::spawn(command, socket).context("starting the new daemon")?;
     let new = aether_client::watch_startup_with_progress(startup, socket, |progress| {
         if !json {
