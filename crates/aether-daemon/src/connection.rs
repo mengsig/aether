@@ -305,7 +305,12 @@ where
                 let Some((auth, operator)) = standing.as_ref() else {
                     let result = match &frame.command {
                         Command::Hello(hello) => match compat::negotiate(hello) {
-                            Err(refusal) => Err(refusal),
+                            Err(mut refusal) => {
+                                if policy.is_local() {
+                                    refusal.managed_by = crate::listen::managed_by_from_env();
+                                }
+                                Err(refusal)
+                            }
                             // The version is stored before the token is checked, so a
                             // refusal is written in the shape the client asked for.
                             // Deliberate, and it means an unauthorized peer can learn
@@ -439,6 +444,7 @@ where
                                                 submission_horizon: resolution::greeting_horizon(
                                                     &daemon, speaking,
                                                 ),
+                                                managed_by: crate::listen::managed_by_from_env(),
                                             }))
                                         }
                                     }

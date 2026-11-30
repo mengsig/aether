@@ -6421,6 +6421,13 @@
             "null"
           ]
         },
+        "managed_by": {
+          "description": "Set only on a hello refused over the local socket: the launcher\n(`AETHER_MANAGED_BY`) supervising the daemon, so the client can name\nthe right restart even though no `Welcome` was sent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "message": {
           "type": "string"
         },
@@ -18571,6 +18578,13 @@
         },
         "instance_id": {
           "type": "string"
+        },
+        "managed_by": {
+          "description": "The launcher that supervises this daemon (`AETHER_MANAGED_BY`), so a\nclient can name the restart that process owns. Absent when unmanaged\nor from a daemon built before the field.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "min_protocol_version": {
           "description": "Oldest version the daemon still serves.",

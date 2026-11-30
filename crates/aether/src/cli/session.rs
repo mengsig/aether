@@ -105,10 +105,11 @@ pub async fn tui(
         })
         .transpose()?;
     validate_startup_display(&socket, ascii)?;
-    let client = connect_or_start(&socket).await?;
+    let client = connect_or_start(&socket).await;
     if let Some(check) = update_check {
         super::update::offer(check, socket.clone(), explicit_socket).await?;
     }
+    let client = client?;
     let instance_id = client.welcome().map(|w| w.instance_id.clone());
     let definitions_dir = aether_tui::prefs::dir();
     let prefs_dir = aether_tui::prefs::session_dir(

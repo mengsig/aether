@@ -392,6 +392,7 @@ fn welcome() -> aether_protocol::Welcome {
         idle_timeout_secs: None,
         device: None,
         submission_horizon: None,
+        managed_by: None,
     }
 }
 

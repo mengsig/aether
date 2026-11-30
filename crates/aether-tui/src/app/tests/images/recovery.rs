@@ -199,6 +199,7 @@ async fn protocol_18_refuses_an_image_before_any_send_frame_and_restores_it() {
                     idle_timeout_secs: None,
                     device: None,
                     submission_horizon: None,
+                    managed_by: None,
                 })),
             })
             .await

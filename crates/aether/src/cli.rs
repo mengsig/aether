@@ -122,6 +122,7 @@ pub use settings::set;
 use settings::{parse_approval, ungated_writes};
 
 mod update;
+pub(crate) use update::list_daemons;
 pub use update::{UpdateOptions, Version as ReleaseVersion, update};
 
 use std::io;
@@ -162,14 +163,34 @@ use tokio_util::sync::CancellationToken;
 /// `workspace` must already be absolute: the child may not share our view of
 /// a relative path, and must not fall back to its own directory.
 fn daemon_command(
-    socket: &PathBuf,
+    socket: &Path,
     workspace: Option<&Path>,
     yolo: bool,
     max_concurrent: Option<usize>,
     allow_remote: bool,
 ) -> std::io::Result<std::process::Command> {
     let exe = std::env::current_exe()?;
-    let mut command = std::process::Command::new(exe);
+    Ok(daemon_command_at(
+        &exe,
+        socket,
+        workspace,
+        yolo,
+        max_concurrent,
+        allow_remote,
+    ))
+}
+
+fn daemon_command_at(
+    binary: &Path,
+    socket: &Path,
+    workspace: Option<&Path>,
+    yolo: bool,
+    max_concurrent: Option<usize>,
+    allow_remote: bool,
+) -> std::process::Command {
+    debug_assert!(binary.is_absolute());
+    debug_assert!(!socket.as_os_str().is_empty());
+    let mut command = std::process::Command::new(binary);
     command
         .arg("--socket")
         .arg(socket)
@@ -195,7 +216,7 @@ fn daemon_command(
     if allow_remote {
         command.arg("--allow-remote");
     }
-    Ok(command)
+    command
 }
 
 async fn connect_or_start(endpoint: impl Into<aether_client::Endpoint>) -> anyhow::Result<Client> {
@@ -287,11 +308,19 @@ fn connected(
 /// stays the cause either way, so `stop` still recognises a refusal by type.
 fn failed_connection(socket: &Path, error: ClientError, otherwise: String) -> anyhow::Error {
     let next = match &error {
-        ClientError::Incompatible(_) => format!(
-            "the daemon on {} is from another build; run `{} stop`, then retry",
-            socket.display(),
-            command_hint(socket, false)
-        ),
+        ClientError::Incompatible(_) => match error.managed_by() {
+            Some(manager) => format!(
+                "the daemon on {} is from another build; {}, then retry",
+                socket.display(),
+                aether_client::manager_restart_hint(manager)
+            ),
+            None => format!(
+                "the daemon on {} is from another build; if a launcher manages it, restart \
+                 it there, otherwise run `{} stop`, then retry",
+                socket.display(),
+                command_hint(socket, true)
+            ),
+        },
         _ if socket_path_too_long(socket) => long_socket_message(socket),
         _ => otherwise,
     };

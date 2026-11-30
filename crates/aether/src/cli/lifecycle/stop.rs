@@ -157,6 +157,36 @@ pub async fn stop_endpoint(
     }
 }
 
+/// Restart through the connection inspected by the updater. There is no signal fallback.
+pub(in crate::cli) async fn stop_verified_for_update(
+    socket: &Path,
+    client: aether_client::LocalPeer,
+    limit: Duration,
+) -> anyhow::Result<()> {
+    let welcome = client.welcome().context("daemon did not send a welcome")?;
+    anyhow::ensure!(
+        welcome.managed_by.as_deref().is_none_or(str::is_empty),
+        "the daemon is managed; hand it to its manager"
+    );
+    anyhow::ensure!(
+        welcome.pid != std::process::id(),
+        "refusing to stop this process"
+    );
+    let stopping = Stopping::answered(welcome);
+    tokio::time::timeout(limit, async {
+        client
+            .shutdown()
+            .await
+            .context("requesting a clean shutdown")?;
+        drop(client);
+        exited(socket, stopping.exit.as_ref()).await?;
+        stop_was_clean(socket, &stopping)?;
+        Ok::<(), anyhow::Error>(())
+    })
+    .await
+    .context("timed out waiting for the daemon to shut down")?
+}
+
 /// A remote daemon is asked only: its lock is not visible from here.
 async fn stop_remote(
     endpoint: aether_client::Endpoint,

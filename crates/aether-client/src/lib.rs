@@ -30,14 +30,18 @@ mod agents;
 mod daemon_log;
 mod delivery;
 mod host_pressure;
+mod local_peer;
 mod outbox;
 mod resolution;
 pub use delivery::key_command;
+pub use local_peer::LocalPeer;
 pub use outbox::{Unreadable, Unresolved};
 pub use resolution::{Settlement, Undecided};
+mod manager;
 mod memory_feedback;
 mod memory_v2;
 mod negotiation;
+pub use manager::manager_restart_hint;
 mod notifications;
 mod operations;
 mod records;
@@ -216,6 +220,7 @@ pub struct Client {
     /// host's load are worth naming when it does not answer.
     same_host: bool,
     outbox: Option<Arc<outbox::Outbox>>,
+    socket: Option<std::path::PathBuf>,
     recovered: Vec<(Command, std::result::Result<Reply, ErrorReply>)>,
 }
 
@@ -241,11 +246,12 @@ impl Client {
     }
 
     async fn connect_unix(path: &Path, request_timeout: Option<Duration>) -> Result<Client> {
-        negotiation::newest_common(|version| async move {
+        let connected = negotiation::newest_common(|version| async move {
             let stream = UnixStream::connect(path).await?;
             Self::open_at(Transport::Unix(stream), None, version, request_timeout).await
         })
-        .await
+        .await;
+        manager::name_socket(path, connected).map(|client| client.with_socket(path))
     }
 
     /// Connect to a daemon's TCP listener, which authorizes on the token
@@ -359,6 +365,7 @@ impl Client {
             carrier: None,
             same_host,
             outbox: None,
+            socket: None,
             recovered: Vec::new(),
         }
     }
@@ -431,9 +438,9 @@ impl Client {
                 w.protocol_version
             ))),
             Ok(other) => Err(unexpected("welcome", &other)),
-            Err(ClientError::Protocol(e)) if e.code == ErrorCode::Incompatible => {
-                Err(ClientError::Incompatible(version_skew(&e.message)))
-            }
+            Err(ClientError::Protocol(e)) if e.code == ErrorCode::Incompatible => Err(
+                ClientError::Incompatible(version_skew(&e.message, e.managed_by.as_deref())),
+            ),
             Err(ClientError::Protocol(e)) if e.code == ErrorCode::Unauthorized => {
                 Err(ClientError::Unauthorized(e.message))
             }
@@ -601,13 +608,17 @@ fn unexpected(expected: &'static str, got: &Reply) -> ClientError {
 /// of the message can never be improved from here; this half is added by the
 /// client that was refused. What to do about it belongs to whoever is driving
 /// this client - `aether`, an orchestration application - not to the library.
-fn version_skew(daemon_said: &str) -> String {
-    format!(
+fn version_skew(daemon_said: &str, managed_by: Option<&str>) -> String {
+    let skew = format!(
         "{daemon_said}. This build speaks protocol {} to {}, so the daemon answering that \
          socket is from a different build",
         aether_protocol::compat::MIN_PROTOCOL_VERSION,
         aether_protocol::PROTOCOL_VERSION
-    )
+    );
+    match managed_by {
+        Some(manager) => format!("{skew}. {}", manager::managed_sentence(manager)),
+        None => skew,
+    }
 }
 
 /// Routes incoming frames to waiting requests and subscriptions until the

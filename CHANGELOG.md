@@ -65,6 +65,13 @@ release is also the text of its GitHub release.
 
 ### Fixed
 
+- **Updates find older running daemons.** `aether update` offers to restart
+  unmanaged daemons on their own sockets. `--yes` skips the confirmation.
+  Managed daemons get their manager's restart command, such as
+  `archon daemon restart`. Version and feature mismatch hints name the
+  socket and the manager when known. `aether daemons` lists local processes,
+  versions, sockets and managers on Linux and macOS.
+
 - **Daemon startup shows progress through database upgrades.** The daemon
   appends phase updates and heartbeats to its startup log, and `aether`
   shows progress while it waits. Pre-migration backups stream a checkpointed
