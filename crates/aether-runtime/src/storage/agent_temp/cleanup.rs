@@ -49,10 +49,11 @@ enum TempOwners {
 
 enum TempOutcome {
     Finished(&'static str),
-    Paused,
+    Paused(&'static str),
 }
 
 const ADMISSION_REFUSED: &str = "owner is live, resumable or in flight";
+const SHUTDOWN_PAUSED: &str = "cleanup paused for shutdown";
 
 impl crate::Runtime {
     pub(in crate::storage) fn gc_agent_temp(
@@ -126,15 +127,23 @@ impl crate::Runtime {
     ) -> crate::Result<TempOutcome> {
         let mut cleanup = match self.begin_temp_cleanup(root, agent, pending, dry_run)? {
             CleanupClaim::Owned(cleanup) => cleanup,
+            CleanupClaim::Kept(SHUTDOWN_PAUSED) => {
+                return Ok(TempOutcome::Paused(SHUTDOWN_PAUSED));
+            }
             CleanupClaim::Kept(ADMISSION_REFUSED) if pending.is_some() && !dry_run => {
-                return Ok(TempOutcome::Paused);
+                return Ok(TempOutcome::Paused(ADMISSION_REFUSED));
             }
             CleanupClaim::Kept(reason) => return Ok(TempOutcome::Finished(reason)),
         };
         loop {
             match self.temp_cleanup_batch(agent, &mut cleanup, dry_run)? {
-                None => {}
-                Some(ADMISSION_REFUSED) if !dry_run => return Ok(TempOutcome::Paused),
+                None => {
+                    #[cfg(test)]
+                    gc_tests::pause_at_batch_boundary();
+                }
+                Some(reason @ (ADMISSION_REFUSED | SHUTDOWN_PAUSED)) if !dry_run => {
+                    return Ok(TempOutcome::Paused(reason));
+                }
                 Some(reason) => return Ok(TempOutcome::Finished(reason)),
             }
         }
@@ -159,6 +168,9 @@ impl crate::Runtime {
             .filter(|saved| saved.instance == self.config.instance_id.as_ref())
             .map(|saved| saved.identity);
         let admitted = self.with_temp_admission(agent, pending.is_some(), |hold| {
+            if !dry_run && self.shutdown.is_cancelled() {
+                return Ok(CleanupClaim::Kept(SHUTDOWN_PAUSED));
+            }
             let claim = if pending.is_some() && identity.is_none() {
                 CleanupClaim::Kept("foreign instance")
             } else {
@@ -200,7 +212,12 @@ impl crate::Runtime {
     ) -> crate::Result<Option<&'static str>> {
         // The pinned claim carries initial finality across history expiry.
         let decision = self.with_temp_admission(agent, true, |hold| {
+            if !dry_run && self.shutdown.is_cancelled() {
+                return Ok(Some(SHUTDOWN_PAUSED));
+            }
             let decision = cleanup.batch(dry_run).map_err(invalid)?;
+            debug_assert!(decision != Some("removed") || !dry_run);
+            debug_assert!(decision != Some("would_remove") || dry_run);
             if !dry_run && decision == Some("removed") {
                 self.clear_temp_cleanup(hold)?;
             }
@@ -254,9 +271,13 @@ impl crate::Runtime {
 
 impl TempCleanupReport {
     fn push(&mut self, root: &Path, agent: AgentId, outcome: TempOutcome) -> bool {
+        debug_assert!(self.entries.len() < MAX_ENTRIES);
+        debug_assert!(!matches!(
+            outcome,
+            TempOutcome::Paused("removed" | "would_remove")
+        ));
         let decision = match outcome {
-            TempOutcome::Finished(reason) => reason,
-            TempOutcome::Paused => ADMISSION_REFUSED,
+            TempOutcome::Finished(reason) | TempOutcome::Paused(reason) => reason,
         };
         let action = match decision {
             "removed" | "would_remove" => decision,
