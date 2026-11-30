@@ -204,6 +204,14 @@ the questions still unanswered.
 
 ### Delegated models
 
+Choose a tier that fits the work. A child can use any tier by default,
+including tiers above the caller's. A policy can list allowed `workers`
+or, with an empty worker list, set a ceiling with `default_tier`. Exempt
+roles skip worker limits and use the models in `exempt_models` when that
+list is set. An empty `exempt_models` list allows any model for those roles.
+Delegating to the caller's own frontier model requires a `reason` unless
+the policy names that model for the child's role.
+
 Pass `fallbacks` to `delegate` as an ordered array of `provider/model` IDs.
 The child tries its primary model first when available, then uses the
 fallbacks in order when a provider cannot carry the turn. The caller's

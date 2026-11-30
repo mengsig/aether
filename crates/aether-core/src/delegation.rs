@@ -74,11 +74,10 @@ pub struct WorkerChoice {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DelegationPolicy {
-    /// Allowed children. Empty: any model at or below `default_tier`, or
-    /// without that, any model not above the delegating agent's tier.
+    /// Allowed workers. Empty permits any model, subject to `default_tier`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workers: Vec<WorkerChoice>,
-    /// The tier a worker starts from when the lead has no better reason.
+    /// Suggested worker tier. With no `workers`, this sets the tier ceiling.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_tier: Option<ModelTier>,
     /// Highest effort for any child the policy bounds (exempt roles are not).
@@ -87,13 +86,10 @@ pub struct DelegationPolicy {
     /// Most direct children unfinished at once, exempt ones not counted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_parallel: Option<u32>,
-    /// Child roles the policy does not bound (list, effort, parallel limit),
-    /// such as `reviewer`. Such a child still may not be above the parent's
-    /// tier unless its model is in `exempt_models`.
+    /// Child roles exempt from worker model, effort, and parallel limits.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exempt_roles: Vec<String>,
-    /// The models an exempt-role child may use regardless of tier: the
-    /// orchestrator's own plan for those roles (Archon's `<stage>.review`).
+    /// Allowed models for exempt roles. An empty list permits any model.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exempt_models: Vec<ModelRef>,
     /// Every child model must have a known vendor different from its parent's.
@@ -169,18 +165,13 @@ impl DelegationPolicy {
 
     /// Check model, tier, effort and slots. Admission checks vendor identity
     /// against the daemon's model registry.
-    pub fn admits(
-        &self,
-        child: &Candidate<'_>,
-        parent_tier: Option<ModelTier>,
-        unfinished: usize,
-    ) -> Result<(), String> {
+    pub fn admits(&self, child: &Candidate<'_>, unfinished: usize) -> Result<(), String> {
         debug_assert!(self.validate().is_ok(), "a stored policy was validated");
         if self.exempts(child.role) {
-            if self.exempt_models.contains(child.model) {
+            if self.exempt_models.is_empty() || self.exempt_models.contains(child.model) {
                 return Ok(());
             }
-            return admits_without_policy(child, parent_tier);
+            return Err(self.refusal(child, "the model for your role is outside"));
         }
         if let Some(refusal) = self
             .max_parallel
@@ -194,7 +185,7 @@ impl DelegationPolicy {
             return Err(self.refusal(child, &format!("effort {} is above", child.effort)));
         }
         if self.workers.is_empty() {
-            return self.admits_by_tier(child, parent_tier);
+            return self.admits_by_tier(child);
         }
         let matching: Vec<&WorkerChoice> = self
             .workers
@@ -213,16 +204,10 @@ impl DelegationPolicy {
         Ok(())
     }
 
-    /// The rule for an empty `workers` list: no child above `default_tier`,
-    /// or without one, above the parent's own tier.
-    fn admits_by_tier(
-        &self,
-        child: &Candidate<'_>,
-        parent_tier: Option<ModelTier>,
-    ) -> Result<(), String> {
+    fn admits_by_tier(&self, child: &Candidate<'_>) -> Result<(), String> {
         debug_assert!(self.workers.is_empty());
         let Some(ceiling) = self.default_tier else {
-            return admits_without_policy(child, parent_tier);
+            return Ok(());
         };
         match child.tier {
             Some(tier) if tier <= ceiling => Ok(()),
@@ -273,7 +258,7 @@ impl DelegationPolicy {
         if self.workers.is_empty() {
             match self.default_tier {
                 Some(tier) => parts.push(format!("any model at tier {tier} or below")),
-                None => parts.push("any model not above your own tier".to_owned()),
+                None => parts.push("any model".to_owned()),
             }
         } else {
             let workers: Vec<String> = self.workers.iter().map(ToString::to_string).collect();
@@ -302,11 +287,11 @@ impl DelegationPolicy {
         debug_assert!(!self.exempt_roles.is_empty());
         let roles = self.exempt_roles.join(", ");
         if self.exempt_models.is_empty() {
-            return format!("roles {roles} exempt from worker limits, at your tier or below");
+            return format!("roles {roles} exempt from worker limits, with any model");
         }
         let models: Vec<String> = self.exempt_models.iter().map(ToString::to_string).collect();
         format!(
-            "roles {roles} exempt from worker limits, with any of {} at any tier or other models at your tier or below",
+            "roles {roles} exempt from worker limits, with models limited to {}",
             models.join(", ")
         )
     }
@@ -319,21 +304,6 @@ fn check_model_ref(model: &ModelRef, field: &str) -> Result<(), String> {
         ));
     }
     Ok(())
-}
-
-/// The rule without a policy: a child may not be above its parent's tier.
-/// Either tier unknown leaves nothing to compare, so it passes.
-pub fn admits_without_policy(
-    child: &Candidate<'_>,
-    parent_tier: Option<ModelTier>,
-) -> Result<(), String> {
-    match (child.tier, parent_tier) {
-        (Some(tier), Some(parent)) if tier > parent => Err(format!(
-            "delegation refused: {} is a {tier}-tier model, above your own {parent} tier; choose a model at tier {parent} or below",
-            child.model
-        )),
-        _ => Ok(()),
-    }
 }
 
 /// A child on its parent's own frontier-tier model must say why: the lead's
