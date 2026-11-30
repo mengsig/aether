@@ -71,6 +71,12 @@ report signs of throttling or high memory pressure when a limit is configured.
 
 ### Fixed
 
+- **Daemon startup shows progress through database upgrades.** The daemon
+  appends phase updates and heartbeats to its startup log, and `aether`
+  shows progress while it waits. Pre-migration backups stream a checkpointed
+  store into multithreaded compression when possible and verify the result
+  before changing the schema.
+
 - **Agents can delegate to a stronger model.** `delegate` accepts any
   model tier by default, including above the caller's tier. Explicit
   delegation policy limits still apply, including model lists for exempt

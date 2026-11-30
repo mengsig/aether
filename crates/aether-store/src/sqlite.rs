@@ -1,6 +1,6 @@
 //! SQLite implementation of [`Store`].
 
-use crate::{EventFilter, Result, StoreError, schema};
+use crate::{EventFilter, Result, StoreError, StoreOpenProgress, schema};
 use aether_core::{
     event::{Event, EventDraft},
     id::{ArtifactId, EventId},
@@ -115,13 +115,63 @@ impl SqliteStore {
     /// Open or create the database at `path`, storing artifact bytes in a
     /// sibling `artifacts/` directory.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_checkpointing(path.as_ref(), checkpoint::INTERVAL)
+        Self::open_reported(path.as_ref(), checkpoint::INTERVAL, false, &|_| {})
     }
 
+    /// Open a database and report startup progress. The caller must hold the
+    /// daemon's exclusive store lock and own all SQLite access in this process.
+    pub fn open_exclusive_with_progress(
+        path: impl AsRef<Path>,
+        progress: impl Fn(StoreOpenProgress),
+    ) -> Result<Self> {
+        Self::open_reported(path.as_ref(), checkpoint::INTERVAL, true, &progress)
+    }
+
+    #[cfg(test)]
     fn open_checkpointing(path: &Path, every: std::time::Duration) -> Result<Self> {
+        Self::open_reported(path, every, false, &|_| {})
+    }
+
+    fn open_reported(
+        path: &Path,
+        every: std::time::Duration,
+        exclusive: bool,
+        progress: &impl Fn(StoreOpenProgress),
+    ) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        let conn = Self::open_database(path)?;
+        let canonical_path = std::fs::canonicalize(path)?;
+        let backup_path = if exclusive { &canonical_path } else { path };
+        let backup =
+            crate::migration_backup::before_migration(conn, backup_path, exclusive, progress)
+                .map_err(|source| StoreError::MigrationBackup {
+                    database: path.to_path_buf(),
+                    source: Box::new(source),
+                })?;
+        let path = canonical_path.as_path();
+        let conn = match backup.connection {
+            Some(conn) => conn,
+            None => Self::open_database(path)?,
+        };
+        let artifact_dir = path.parent().map(|p| p.join("artifacts"));
+        if let Some(dir) = &artifact_dir {
+            std::fs::create_dir_all(dir)?;
+        }
+        if let Some(version) = backup.from_version {
+            progress(StoreOpenProgress::Migrating {
+                from: version,
+                to: schema::SCHEMA_VERSION,
+            });
+        }
+        let mut store = Self::init(conn, artifact_dir)?;
+        progress(StoreOpenProgress::Checking);
+        store.finish_open(path, every)?;
+        Ok(store)
+    }
+
+    fn open_database(path: &Path) -> Result<Connection> {
         let conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -139,33 +189,27 @@ impl SqliteStore {
              PRAGMA wal_autocheckpoint = 0;",
         )?;
         conn.execute_batch(KEEP_TEMP_IN_MEMORY)?;
-        crate::migration_backup::before_migration(&conn, path).map_err(|source| {
-            StoreError::MigrationBackup {
-                database: path.to_path_buf(),
-                source: Box::new(source),
-            }
-        })?;
-        let canonical_path = std::fs::canonicalize(path)?;
-        let path = canonical_path.as_path();
-        let artifact_dir = path.parent().map(|p| p.join("artifacts"));
-        if let Some(dir) = &artifact_dir {
-            std::fs::create_dir_all(dir)?;
-        }
-        let mut store = Self::init(conn, artifact_dir)?;
-        integrity::verify_memory_tables(&store.conn.lock())?;
+        debug_assert!(conn.is_autocommit());
+        Ok(conn)
+    }
+
+    fn finish_open(&mut self, path: &Path, every: std::time::Duration) -> Result<()> {
+        debug_assert!(path.is_absolute());
+        debug_assert!(self.reader.is_none() && self.checkpointer.is_none());
+        integrity::verify_memory_tables(&self.conn.lock())?;
         // Optional: a store that cannot be converted (a full disk) still
         // works, it just keeps its size; the next open tries again.
-        if let Err(error) = vacuum::convert_to_incremental(&store.conn.lock(), path) {
+        if let Err(error) = vacuum::convert_to_incremental(&self.conn.lock(), path) {
             tracing::warn!(%error, "could not convert the store to incremental vacuum; it will not shrink until it is");
         }
         // Canonical database identity separates stores sharing an artifact directory.
         use sha2::Digest;
-        store.staging_dir = store.artifact_dir.as_ref().map(|dir| {
+        self.staging_dir = self.artifact_dir.as_ref().map(|dir| {
             dir.join(".staging").join(hex::encode(sha2::Sha256::digest(
                 path.as_os_str().as_encoded_bytes(),
             )))
         });
-        if let Some(dir) = &store.staging_dir {
+        if let Some(dir) = &self.staging_dir {
             let root = dir.parent().ok_or(StoreError::NoArtifactDir)?;
             for owned in [root, dir.as_path()] {
                 std::fs::create_dir_all(owned)?;
@@ -177,16 +221,16 @@ impl SqliteStore {
                 }
             }
         }
-        store.recover_staged_blobs()?;
-        store.retry_evicted_blobs()?;
-        store.reader = Some(read_pool::ReadPool::open(path)?);
-        store.path = Some(path.to_path_buf());
-        store.checkpointer = Some(checkpoint::Checkpointer::start(
+        self.recover_staged_blobs()?;
+        self.retry_evicted_blobs()?;
+        self.reader = Some(read_pool::ReadPool::open(path)?);
+        self.path = Some(path.to_path_buf());
+        self.checkpointer = Some(checkpoint::Checkpointer::start(
             path,
             every,
-            store.changes.clone(),
+            self.changes.clone(),
         )?);
-        Ok(store)
+        Ok(())
     }
 
     /// An ephemeral store for tests and dry runs.

@@ -42,13 +42,18 @@ mod notifications;
 mod operations;
 mod records;
 mod ssh;
+mod start_log;
 mod subscription;
 mod workspace_review;
 pub use subscription::{Subscription, SubscriptionFrame};
 
 pub use endpoint::{Endpoint, SshRemote};
 pub use sink::{CommandSink, DaemonSink, DaemonUnavailable, ReconnectingSink};
-pub use start::{DAEMON_LOCK_BUSY_EXIT, StartingDaemon, ensure_daemon, watch_startup};
+pub use start::{
+    DAEMON_LOCK_BUSY_EXIT, StartingDaemon, ensure_daemon, ensure_daemon_with_progress,
+    watch_startup, watch_startup_with_progress,
+};
+pub use start_log::StartupProgress;
 pub use transport::{MemoryPeer, Transport};
 
 #[derive(Debug, thiserror::Error)]
