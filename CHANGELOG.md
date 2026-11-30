@@ -4,11 +4,7 @@ What each release of Aether brings, newest first. Aether follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The section of a
 release is also the text of its GitHub release.
 
-## Unreleased
-
-## 1.4.5
-
-The workspace and Python and TypeScript clients are 1.4.5.
+## 1.5.1 (unreleased)
 
 ### Added
 
@@ -129,6 +125,11 @@ The workspace and Python and TypeScript clients are 1.4.5.
   agent that asked its run node slept until its deadline. A message such a
   sender already delivered still wakes the wait, and waits on a live agent
   are unchanged.
+
+## 1.5.0
+
+Same code as 1.4.4. Minor version for the joint release with Archon 1.7.0,
+validated on release set v3 against the native CLIs.
 
 ## 1.4.4
 
