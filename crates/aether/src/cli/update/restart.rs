@@ -174,24 +174,28 @@ fn is_zombie(pid: u32) -> bool {
     matches!(state, Some('Z' | 'X'))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(not(target_os = "linux"))]
 fn is_zombie(pid: u32) -> bool {
-    use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
-    let mut system = System::new();
-    let pid = Pid::from_u32(pid);
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&[pid]),
-        true,
-        ProcessRefreshKind::everything(),
-    );
-    system
-        .process(pid)
-        .is_some_and(|process| process.status() == ProcessStatus::Zombie)
+    ps_reports_exited(pid)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn is_zombie(_pid: u32) -> bool {
-    false
+/// `ps` reports a zombie on every Unix. sysinfo cannot: on macOS it drops a process
+/// whose path it cannot read, and a zombie has none.
+#[cfg(any(test, not(target_os = "linux")))]
+fn ps_reports_exited(pid: u32) -> bool {
+    let output = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output();
+    let Ok(output) = output else {
+        // Without `ps` the state is unknown; `kill` already found the process.
+        return false;
+    };
+    if !output.status.success() {
+        // `ps -p` fails when no such process exists: it exited since `kill` saw it.
+        return true;
+    }
+    let state = String::from_utf8_lossy(&output.stdout);
+    matches!(state.trim_start().chars().next(), Some('Z' | 'X'))
 }
 
 fn failed_selected(report: &Value, pid: u32) -> Option<String> {

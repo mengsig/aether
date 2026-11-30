@@ -290,19 +290,42 @@ async fn a_failed_restart_of_a_daemon_that_still_runs_keeps_the_client() {
         .expect("a declined restart stopped nothing");
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[test]
-fn an_exited_daemon_that_was_not_reaped_counts_as_gone() {
-    let mut child = std::process::Command::new("true").spawn().expect("spawn");
-    let pid = child.id();
-    assert!(process_exists(std::process::id()));
+/// Spawn a child that exits at once and leave it unreaped until `exited` sees it.
+fn unreaped_child(exited: fn(u32) -> bool) -> std::process::Child {
+    let child = std::process::Command::new("true").spawn().expect("spawn");
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while process_exists(pid) {
+    while !exited(child.id()) {
         assert!(
             std::time::Instant::now() < deadline,
             "never became a zombie"
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+    child
+}
+
+#[tokio::test]
+async fn an_exited_daemon_that_was_not_reaped_counts_as_gone() {
+    assert!(process_exists(std::process::id()));
+    let mut child = unreaped_child(|pid| !process_exists(pid));
+    let pid = child.id();
+    let report = json!({
+        "selected_pid": pid,
+        "daemons": [{"pid": pid, "action": "failed", "hint": "refused"}],
+    });
+    let error = ensure_selected_running(&report, Path::new("/run/aether.sock"))
+        .await
+        .expect_err("a zombie daemon is gone");
+    assert!(error.to_string().contains("refused"), "{error}");
     child.wait().expect("reap");
+}
+
+#[test]
+fn ps_reports_an_exited_unreaped_daemon_as_gone() {
+    assert!(!ps_reports_exited(std::process::id()));
+    let mut child = unreaped_child(ps_reports_exited);
+    let pid = child.id();
+    assert!(!process_exists(pid), "kill and ps disagree on {pid}");
+    child.wait().expect("reap");
+    assert!(ps_reports_exited(pid), "a reaped pid is gone");
 }
