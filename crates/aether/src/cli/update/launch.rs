@@ -261,7 +261,7 @@ async fn reconcile_installed(socket: &Path) -> anyhow::Result<bool> {
         .context("could not read this client's version")?;
     let binary = std::env::current_exe().context("could not find this binary")?;
     let report = restart::reconcile(socket, &binary, running, false, false).await;
-    restart::ensure_selected_running(&report, socket).await?;
+    restart::ensure_selected_running(&report, socket)?;
     let daemons = report["daemons"]
         .as_array()
         .map(Vec::as_slice)
@@ -281,20 +281,30 @@ async fn update_and_restart(
         json: false,
         yes: false,
     };
-    if let Err(error) = super::update(socket, explicit_socket, options).await {
-        if error
-            .downcast_ref::<restart::DaemonNotRelaunched>()
-            .is_some()
-        {
-            return Err(error);
-        }
-        eprintln!(
-            "Update could not finish: {}",
-            super::super::sane(&format!("{error:#}"))
-        );
-        return Ok(());
+    let updated = super::update(socket, explicit_socket, options).await;
+    if updated_cleanly(updated)? {
+        restart_as(&binary)?;
     }
-    restart_as(&binary)
+    Ok(())
+}
+
+/// Whether to restart into the installed client. A selected daemon that was stopped
+/// and not relaunched fails startup; another update failure keeps this client.
+fn updated_cleanly(updated: anyhow::Result<i32>) -> anyhow::Result<bool> {
+    let Err(error) = updated else {
+        return Ok(true);
+    };
+    if error
+        .downcast_ref::<restart::DaemonNotRelaunched>()
+        .is_some()
+    {
+        return Err(error);
+    }
+    eprintln!(
+        "Update could not finish: {}",
+        super::super::sane(&format!("{error:#}"))
+    );
+    Ok(false)
 }
 
 /// Replace this process with `binary` run with the arguments this one got.
@@ -320,6 +330,26 @@ mod tests {
 
     fn version(text: &str) -> Version {
         Version::parse(text).expect("version")
+    }
+
+    #[test]
+    fn an_accepted_update_fails_when_the_stopped_daemon_did_not_relaunch() {
+        let report = serde_json::json!({
+            "selected_pid": 7,
+            "daemons": [{"pid": 7, "action": "failed", "hint": "exit status: 42", "stopped": true}],
+        });
+        let socket = Path::new("/run/aether.sock");
+        let stopped = restart::ensure_selected_running(&report, socket).expect_err("stopped");
+        let error = updated_cleanly(Err(stopped.into())).expect_err("startup must fail");
+        let message = error.to_string();
+        assert!(message.contains("exit status: 42"), "{message}");
+        assert!(message.contains("`aether --socket '/run/aether.sock' daemon`"));
+        let wrapped = restart::ensure_selected_running(&report, socket).expect_err("stopped");
+        let wrapped = anyhow::Error::from(wrapped).context("finishing the update");
+        updated_cleanly(Err(wrapped)).expect_err("context does not hide the stopped daemon");
+        let other = updated_cleanly(Err(anyhow!("download failed")));
+        assert!(!other.expect("another failure keeps this client"));
+        assert!(updated_cleanly(Ok(0)).expect("a finished update restarts the client"));
     }
 
     fn state_path() -> (tempfile::TempDir, PathBuf) {

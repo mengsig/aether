@@ -146,7 +146,7 @@ async fn finish_update(
     mut outcome: serde_json::Value,
 ) -> anyhow::Result<()> {
     let mut report = restart::reconcile(socket, binary, release, options.yes, options.json).await;
-    let selected = restart::ensure_selected_running(&report, socket).await;
+    let selected = restart::ensure_selected_running(&report, socket);
     if options.json {
         let report = report
             .as_object_mut()

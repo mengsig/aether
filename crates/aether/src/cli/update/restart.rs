@@ -1,7 +1,7 @@
 //! Offer a clean restart for each old daemon after installing the release.
 
 use std::io::BufRead;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use aether_client::StartingDaemon;
@@ -129,94 +129,40 @@ impl std::fmt::Display for DaemonNotRelaunched {
 
 impl std::error::Error for DaemonNotRelaunched {}
 
-/// Fail when the selected daemon's restart failed and the daemon is no longer running.
-pub(super) async fn ensure_selected_running(
+/// Fail when the selected daemon was asked to stop for a restart that then failed.
+/// The stop request decides, not a liveness probe: a stopping or unreaped daemon is gone too.
+pub(super) fn ensure_selected_running(
     report: &Value,
     socket: &Path,
 ) -> Result<(), DaemonNotRelaunched> {
-    let Some(pid) = report["selected_pid"]
-        .as_u64()
-        .and_then(|pid| u32::try_from(pid).ok())
-    else {
+    let Some(pid) = report["selected_pid"].as_u64() else {
         return Ok(());
     };
-    let failed = failed_selected(report, pid);
-    let Some(reason) = failed else {
+    let daemons = report["daemons"].as_array();
+    debug_assert!(daemons.is_some(), "a reconcile report lists its daemons");
+    let stopped = daemons.into_iter().flatten().find(|daemon| {
+        daemon["pid"] == pid && daemon["action"] == "failed" && daemon["stopped"] == true
+    });
+    let Some(daemon) = stopped else {
         return Ok(());
     };
-    if process_exists(pid) {
-        return Ok(());
-    }
+    let reason = daemon["hint"].as_str().unwrap_or("no reason was reported");
     Err(not_relaunched(socket, reason))
 }
 
-/// A zombie has exited and counts as gone: nobody can talk to it any more.
-fn process_exists(pid: u32) -> bool {
-    let Ok(raw) = i32::try_from(pid) else {
-        return false;
+fn not_relaunched(socket: &Path, reason: &str) -> DaemonNotRelaunched {
+    let aether = aether_protocol::command_hint::command_hint(socket, true);
+    debug_assert!(!aether.is_empty());
+    // An unprintable path yields a `#` comment, which cannot take `daemon` after it.
+    let start = match aether.strip_prefix("# ") {
+        Some(why) => format!("`aether --socket <path> daemon` ({why})"),
+        None => format!("`{aether} daemon`"),
     };
-    let alive = match nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw), None) {
-        Ok(()) => true,
-        Err(error) => error != nix::errno::Errno::ESRCH,
-    };
-    alive && !is_zombie(pid)
-}
-
-#[cfg(target_os = "linux")]
-fn is_zombie(pid: u32) -> bool {
-    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-        return false;
-    };
-    // The state follows the last `)`, which ends the command name.
-    let state = stat
-        .rsplit_once(')')
-        .and_then(|(_, rest)| rest.trim_start().chars().next());
-    matches!(state, Some('Z' | 'X'))
-}
-
-#[cfg(not(target_os = "linux"))]
-fn is_zombie(pid: u32) -> bool {
-    ps_reports_exited(pid)
-}
-
-/// `ps` reports a zombie on every Unix. sysinfo cannot: on macOS it drops a process
-/// whose path it cannot read, and a zombie has none.
-#[cfg(any(test, not(target_os = "linux")))]
-fn ps_reports_exited(pid: u32) -> bool {
-    let output = std::process::Command::new("ps")
-        .args(["-o", "stat=", "-p", &pid.to_string()])
-        .output();
-    let Ok(output) = output else {
-        // Without `ps` the state is unknown; `kill` already found the process.
-        return false;
-    };
-    if !output.status.success() {
-        // `ps -p` fails when no such process exists: it exited since `kill` saw it.
-        return true;
-    }
-    let state = String::from_utf8_lossy(&output.stdout);
-    matches!(state.trim_start().chars().next(), Some('Z' | 'X'))
-}
-
-fn failed_selected(report: &Value, pid: u32) -> Option<String> {
-    let daemons = report["daemons"].as_array()?;
-    let daemon = daemons
-        .iter()
-        .find(|daemon| daemon["pid"] == pid && daemon["action"] == "failed")?;
-    Some(
-        daemon["hint"]
-            .as_str()
-            .unwrap_or("no reason was reported")
-            .to_owned(),
-    )
-}
-
-fn not_relaunched(socket: &Path, reason: String) -> DaemonNotRelaunched {
     DaemonNotRelaunched(format!(
         "the older daemon on {socket} was stopped for the update, but the new daemon did not start: {reason}. \
-         Start it with `aether --socket {socket} daemon`, then run `aether` again.",
-        socket = socket.display(),
-        reason = sane(&reason),
+         Start it with {start}, then run `aether` again.",
+        socket = sane(&socket.display().to_string()),
+        reason = sane(reason),
     ))
 }
 
@@ -292,8 +238,8 @@ async fn restart_pending(
     for mut daemon in daemons {
         match restart_one(&mut daemon, binary, release, json).await {
             Ok(()) => results.push(entry(&daemon, "restarted", None)),
-            Err(error) => {
-                let hint = format!("{error:#}");
+            Err(failure) => {
+                let hint = format!("{:#}", failure.error);
                 if !json {
                     eprintln!(
                         "Could not restart {}: {}",
@@ -301,7 +247,9 @@ async fn restart_pending(
                         sane(&hint)
                     );
                 }
-                results.push(entry(&daemon, "failed", Some(hint)));
+                let mut row = entry(&daemon, "failed", Some(hint));
+                row["stopped"] = json!(failure.stopped);
+                results.push(row);
             }
         }
     }
@@ -379,12 +327,45 @@ async fn check_daemon_command(binary: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A failed restart, and whether the daemon had already been asked to stop.
+struct RestartFailure {
+    error: anyhow::Error,
+    stopped: bool,
+}
+
 async fn restart_one(
     daemon: &mut Running,
     binary: &Path,
     release: Version,
     json: bool,
-) -> anyhow::Result<()> {
+) -> Result<(), RestartFailure> {
+    let (socket, command, stop) =
+        prepare_restart(daemon, binary, release)
+            .await
+            .map_err(|error| RestartFailure {
+                error,
+                stopped: false,
+            })?;
+    if !json {
+        eprintln!(
+            "Restarting aetherd on {}…",
+            sane(&socket.display().to_string())
+        );
+    }
+    relaunch(stop, command, &socket, release, json)
+        .await
+        .map_err(|error| RestartFailure {
+            error,
+            stopped: true,
+        })
+}
+
+/// Verify everything a restart needs while the daemon still runs untouched.
+async fn prepare_restart(
+    daemon: &mut Running,
+    binary: &Path,
+    release: Version,
+) -> anyhow::Result<(PathBuf, std::process::Command, lifecycle::UpdateStop)> {
     ensure!(
         daemon.manager == Manager::Unmanaged,
         "daemon ownership was not verified as unmanaged"
@@ -393,19 +374,25 @@ async fn restart_one(
         daemon.older_than(release) == Some(true),
         "daemon version was not verified as older"
     );
-    let socket = daemon.socket.as_deref().context("missing socket")?;
+    let socket = daemon.socket.clone().context("missing socket")?;
     let client = daemon
         .restart
         .take()
         .context("missing verified daemon connection")?;
-    let command = verified_launch(daemon.pid, binary, socket).await?;
-    if !json {
-        eprintln!(
-            "Restarting aetherd on {}…",
-            sane(&socket.display().to_string())
-        );
-    }
-    lifecycle::stop_verified_for_update(socket, client, STOP_LIMIT).await?;
+    let command = verified_launch(daemon.pid, binary, &socket).await?;
+    let stop = lifecycle::verify_stop_for_update(client)?;
+    Ok((socket, command, stop))
+}
+
+/// Stop the daemon and start the installed release on its socket.
+async fn relaunch(
+    stop: lifecycle::UpdateStop,
+    command: std::process::Command,
+    socket: &Path,
+    release: Version,
+    json: bool,
+) -> anyhow::Result<()> {
+    stop.run(socket, STOP_LIMIT).await?;
     let startup = StartingDaemon::spawn(command, socket).context("starting the new daemon")?;
     let new = aether_client::watch_startup_with_progress(startup, socket, |progress| {
         if !json {

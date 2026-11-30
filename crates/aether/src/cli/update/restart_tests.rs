@@ -50,11 +50,14 @@ async fn a_managed_stale_daemon_gets_the_manager_command_even_with_restart_conse
     .await
     .expect("bounded")
     .expect_err("never restart a managed process");
+    assert!(!refusal.stopped, "a refused restart sends no stop");
     assert!(
         refusal
+            .error
             .to_string()
             .contains("ownership was not verified as unmanaged"),
-        "{refusal:#}"
+        "{:#}",
+        refusal.error
     );
 }
 
@@ -119,7 +122,15 @@ mod lifecycle {
         }
 
         async fn start_old(&self) -> tokio::process::Child {
-            let mut child = tokio::process::Command::new(self.cwd.join("old-aether"))
+            self.start_old_with(false).await
+        }
+
+        async fn start_old_with(&self, unclean_stop: bool) -> tokio::process::Child {
+            let mut command = tokio::process::Command::new(self.cwd.join("old-aether"));
+            if unclean_stop {
+                command.env("AETHER_FIXTURE_UNCLEAN_STOP", "1");
+            }
+            let mut child = command
                 .arg("--socket")
                 .arg(&self.socket)
                 .args([
@@ -248,15 +259,40 @@ mod lifecycle {
         );
         assert!(!fixture.socket.exists());
         assert_clean_shutdown(&mut old, &fixture).await;
+        assert_eq!(daemon["stopped"], true, "{result}");
         let error = ensure_selected_running(&result, &fixture.socket)
-            .await
             .expect_err("the stopped daemon is gone");
         let message = error.to_string();
         assert!(message.contains("was stopped"), "{message}");
         assert!(message.contains("did not start"), "{message}");
         assert!(message.contains("exit status: 42"), "{message}");
-        let command = format!("`aether --socket {} daemon`", fixture.socket.display());
+        let command = format!("`aether --socket '{}' daemon`", fixture.socket.display());
         assert!(message.contains(&command), "{message}");
+    }
+
+    #[tokio::test]
+    async fn an_unclean_stop_after_exit_fails_while_the_daemon_is_unreaped() {
+        let fixture = Fixture::compile().await;
+        let mut old = fixture.start_old_with(true).await;
+        let result = fixture.apply(&old, "new-aether", None).await;
+        let daemon = &result["daemons"][0];
+        assert_eq!(daemon["action"], "failed", "{result}");
+        assert_eq!(daemon["stopped"], true, "{result}");
+        let hint = daemon["hint"].as_str().expect("error");
+        assert!(hint.contains("fixture agent survived"), "{hint}");
+        // `old` has exited but nothing waited on it yet, so it can still be a zombie.
+        let error = ensure_selected_running(&result, &fixture.socket)
+            .expect_err("a daemon asked to stop is gone");
+        assert!(error.to_string().contains("was stopped"), "{error}");
+        assert!(
+            error.to_string().contains("fixture agent survived"),
+            "{error}"
+        );
+        let status = tokio::time::timeout(Duration::from_secs(2), old.wait())
+            .await
+            .expect("bounded exit wait")
+            .expect("shutdown status");
+        assert!(status.success());
     }
 
     async fn assert_clean_shutdown(child: &mut tokio::process::Child, fixture: &Fixture) {
@@ -273,59 +309,43 @@ mod lifecycle {
     }
 }
 
-#[tokio::test]
-async fn a_failed_restart_of_a_daemon_that_still_runs_keeps_the_client() {
+#[test]
+fn a_failed_restart_that_sent_no_stop_keeps_the_client() {
     let socket = Path::new("/run/aether.sock");
-    let pid = std::process::id();
-    let report = json!({
-        "selected_pid": pid,
-        "daemons": [{"pid": pid, "action": "failed", "hint": "refused"}],
+    let failed = |stopped| {
+        json!({
+            "selected_pid": 7,
+            "daemons": [{"pid": 7, "action": "failed", "hint": "refused", "stopped": stopped}],
+        })
+    };
+    ensure_selected_running(&failed(false), socket).expect("the daemon was never asked to stop");
+    ensure_selected_running(&failed(true), socket).expect_err("the daemon was asked to stop");
+    let declined = json!({"selected_pid": 7, "daemons": [{"pid": 7, "action": "declined"}]});
+    ensure_selected_running(&declined, socket).expect("a declined restart stopped nothing");
+    let other = json!({
+        "selected_pid": 8,
+        "daemons": [{"pid": 7, "action": "failed", "hint": "refused", "stopped": true}],
     });
-    ensure_selected_running(&report, socket)
-        .await
-        .expect("this process is alive");
-    let declined = json!({"selected_pid": 1, "daemons": [{"pid": 1, "action": "declined"}]});
-    ensure_selected_running(&declined, socket)
-        .await
-        .expect("a declined restart stopped nothing");
-}
-
-/// Spawn a child that exits at once and leave it unreaped until `exited` sees it.
-fn unreaped_child(exited: fn(u32) -> bool) -> std::process::Child {
-    let child = std::process::Command::new("true").spawn().expect("spawn");
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !exited(child.id()) {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "never became a zombie"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    child
-}
-
-#[tokio::test]
-async fn an_exited_daemon_that_was_not_reaped_counts_as_gone() {
-    assert!(process_exists(std::process::id()));
-    let mut child = unreaped_child(|pid| !process_exists(pid));
-    let pid = child.id();
-    let report = json!({
-        "selected_pid": pid,
-        "daemons": [{"pid": pid, "action": "failed", "hint": "refused"}],
-    });
-    let error = ensure_selected_running(&report, Path::new("/run/aether.sock"))
-        .await
-        .expect_err("a zombie daemon is gone");
-    assert!(error.to_string().contains("refused"), "{error}");
-    child.wait().expect("reap");
+    ensure_selected_running(&other, socket).expect("another daemon's failure");
 }
 
 #[test]
-fn ps_reports_an_exited_unreaped_daemon_as_gone() {
-    assert!(!ps_reports_exited(std::process::id()));
-    let mut child = unreaped_child(ps_reports_exited);
-    let pid = child.id();
-    assert!(!process_exists(pid), "kill and ps disagree on {pid}");
-    child.wait().expect("reap");
-    assert!(ps_reports_exited(pid), "a reaped pid is gone");
+fn the_recovery_command_quotes_the_socket_path() {
+    let report = json!({
+        "selected_pid": 7,
+        "daemons": [{"pid": 7, "action": "failed", "hint": "exit status: 42", "stopped": true}],
+    });
+    let socket = Path::new("/run/my sockets/it's;rm.sock");
+    let message = ensure_selected_running(&report, socket)
+        .expect_err("stopped")
+        .to_string();
+    let command = r#"`aether --socket '/run/my sockets/it'"'"'s;rm.sock' daemon`"#;
+    assert!(message.contains(command), "{message}");
+    let unprintable = ensure_selected_running(&report, Path::new("/run/a\nb.sock"))
+        .expect_err("stopped")
+        .to_string();
+    assert!(
+        unprintable.contains("`aether --socket <path> daemon` (socket path"),
+        "{unprintable}"
+    );
 }
