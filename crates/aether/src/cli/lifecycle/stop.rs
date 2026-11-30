@@ -157,12 +157,17 @@ pub async fn stop_endpoint(
     }
 }
 
-/// Restart through the connection inspected by the updater. There is no signal fallback.
-pub(in crate::cli) async fn stop_verified_for_update(
-    socket: &Path,
+/// A daemon the updater verified as safe to stop; nothing was sent to it yet.
+pub(in crate::cli) struct UpdateStop {
     client: aether_client::LocalPeer,
-    limit: Duration,
-) -> anyhow::Result<()> {
+    stopping: Stopping,
+}
+
+/// Check the connection inspected by the updater before stopping through it.
+/// There is no signal fallback.
+pub(in crate::cli) fn verify_stop_for_update(
+    client: aether_client::LocalPeer,
+) -> anyhow::Result<UpdateStop> {
     let welcome = client.welcome().context("daemon did not send a welcome")?;
     anyhow::ensure!(
         welcome.managed_by.as_deref().is_none_or(str::is_empty),
@@ -173,18 +178,27 @@ pub(in crate::cli) async fn stop_verified_for_update(
         "refusing to stop this process"
     );
     let stopping = Stopping::answered(welcome);
-    tokio::time::timeout(limit, async {
-        client
-            .shutdown()
-            .await
-            .context("requesting a clean shutdown")?;
-        drop(client);
-        exited(socket, stopping.exit.as_ref()).await?;
-        stop_was_clean(socket, &stopping)?;
-        Ok::<(), anyhow::Error>(())
-    })
-    .await
-    .context("timed out waiting for the daemon to shut down")?
+    Ok(UpdateStop { client, stopping })
+}
+
+impl UpdateStop {
+    /// Ask the daemon to stop and wait for its clean exit. After this is called the
+    /// daemon may be stopping or gone, even when it returns an error.
+    pub(in crate::cli) async fn run(self, socket: &Path, limit: Duration) -> anyhow::Result<()> {
+        let Self { client, stopping } = self;
+        tokio::time::timeout(limit, async {
+            client
+                .shutdown()
+                .await
+                .context("requesting a clean shutdown")?;
+            drop(client);
+            exited(socket, stopping.exit.as_ref()).await?;
+            stop_was_clean(socket, &stopping)?;
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .context("timed out waiting for the daemon to shut down")?
+    }
 }
 
 /// A remote daemon is asked only: its lock is not visible from here.

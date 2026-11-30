@@ -145,9 +145,12 @@ exit codes are the same. `--check --json` prints `current`, `latest`,
 `update_available` and `update_command` (the command that installs the newer
 release, or `null` when there is none). An update prints `current`, `version`
 and `action` (`none`, `upgraded` or `downgraded`), plus `binary` when it
-replaced the binary. `daemon_running` and `restart` describe the selected socket.
-The `daemons` array records each older or unverified daemon and its outcome,
-and `discovery_warning` describes any incomplete scan.
+replaced the binary. `daemon_running`, `selected_pid` and `restart` describe the
+selected socket. The `daemons` array records each older or unverified daemon and
+its outcome; a `failed` restart adds `stopped`, true once the daemon was asked to
+stop. When the selected daemon was stopped and did not come back, the command
+fails with the command that starts it. `discovery_warning` describes any
+incomplete scan.
 An upgrade adds `release_notes`: `published`, then either `url`, the release
 page, or `summary`, `before_updating` (`version` and `text` per release, oldest
 first) and `one_way_migration`.

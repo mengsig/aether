@@ -131,6 +131,9 @@ fn connection(stream: UnixStream, socket: &Path, version: &str) -> io::Result<bo
         } else if line.contains("\"cmd\":\"shutdown\"") {
             fs::remove_file(socket)?;
             fs::write(socket.with_extension("shutdown"), version)?;
+            if env::var_os("AETHER_FIXTURE_UNCLEAN_STOP").is_some() {
+                write_unclean_stop(socket)?;
+            }
             writeln!(
                 reader.get_mut(),
                 r#"{{"frame":"reply","id":{id},"result":{{"Ok":{{"reply":"ok"}}}}}}"#
@@ -142,6 +145,14 @@ fn connection(stream: UnixStream, socket: &Path, version: &str) -> io::Result<bo
         line.clear();
     }
     Ok(false)
+}
+
+/// The record a daemon leaves when its shutdown did not finish cleanly.
+fn write_unclean_stop(socket: &Path) -> io::Result<()> {
+    let pid = std::process::id();
+    let name = socket.file_name().unwrap().to_str().unwrap();
+    let record = format!(r#"{{"pid":{pid},"clean":false,"problems":["fixture agent survived"]}}"#);
+    fs::write(socket.with_file_name(format!("{name}.stop.{pid}.json")), record)
 }
 
 fn number(line: &str, key: &str) -> u32 {

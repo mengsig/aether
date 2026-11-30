@@ -50,11 +50,14 @@ async fn a_managed_stale_daemon_gets_the_manager_command_even_with_restart_conse
     .await
     .expect("bounded")
     .expect_err("never restart a managed process");
+    assert!(!refusal.stopped, "a refused restart sends no stop");
     assert!(
         refusal
+            .error
             .to_string()
             .contains("ownership was not verified as unmanaged"),
-        "{refusal:#}"
+        "{:#}",
+        refusal.error
     );
 }
 
@@ -119,7 +122,15 @@ mod lifecycle {
         }
 
         async fn start_old(&self) -> tokio::process::Child {
-            let mut child = tokio::process::Command::new(self.cwd.join("old-aether"))
+            self.start_old_with(false).await
+        }
+
+        async fn start_old_with(&self, unclean_stop: bool) -> tokio::process::Child {
+            let mut command = tokio::process::Command::new(self.cwd.join("old-aether"));
+            if unclean_stop {
+                command.env("AETHER_FIXTURE_UNCLEAN_STOP", "1");
+            }
+            let mut child = command
                 .arg("--socket")
                 .arg(&self.socket)
                 .args([
@@ -248,6 +259,40 @@ mod lifecycle {
         );
         assert!(!fixture.socket.exists());
         assert_clean_shutdown(&mut old, &fixture).await;
+        assert_eq!(daemon["stopped"], true, "{result}");
+        let error = ensure_selected_running(&result, &fixture.socket)
+            .expect_err("the stopped daemon is gone");
+        let message = error.to_string();
+        assert!(message.contains("was stopped"), "{message}");
+        assert!(message.contains("did not start"), "{message}");
+        assert!(message.contains("exit status: 42"), "{message}");
+        let command = format!("`aether --socket '{}' daemon`", fixture.socket.display());
+        assert!(message.contains(&command), "{message}");
+    }
+
+    #[tokio::test]
+    async fn an_unclean_stop_after_exit_fails_while_the_daemon_is_unreaped() {
+        let fixture = Fixture::compile().await;
+        let mut old = fixture.start_old_with(true).await;
+        let result = fixture.apply(&old, "new-aether", None).await;
+        let daemon = &result["daemons"][0];
+        assert_eq!(daemon["action"], "failed", "{result}");
+        assert_eq!(daemon["stopped"], true, "{result}");
+        let hint = daemon["hint"].as_str().expect("error");
+        assert!(hint.contains("fixture agent survived"), "{hint}");
+        // `old` has exited but nothing waited on it yet, so it can still be a zombie.
+        let error = ensure_selected_running(&result, &fixture.socket)
+            .expect_err("a daemon asked to stop is gone");
+        assert!(error.to_string().contains("was stopped"), "{error}");
+        assert!(
+            error.to_string().contains("fixture agent survived"),
+            "{error}"
+        );
+        let status = tokio::time::timeout(Duration::from_secs(2), old.wait())
+            .await
+            .expect("bounded exit wait")
+            .expect("shutdown status");
+        assert!(status.success());
     }
 
     async fn assert_clean_shutdown(child: &mut tokio::process::Child, fixture: &Fixture) {
@@ -262,4 +307,69 @@ mod lifecycle {
             "1.2.11"
         );
     }
+}
+
+#[test]
+fn a_failed_restart_that_sent_no_stop_keeps_the_client() {
+    let socket = Path::new("/run/aether.sock");
+    let failed = |stopped| {
+        json!({
+            "selected_pid": 7,
+            "daemons": [{"pid": 7, "action": "failed", "hint": "refused", "stopped": stopped}],
+        })
+    };
+    ensure_selected_running(&failed(false), socket).expect("the daemon was never asked to stop");
+    ensure_selected_running(&failed(true), socket).expect_err("the daemon was asked to stop");
+    let declined = json!({"selected_pid": 7, "daemons": [{"pid": 7, "action": "declined"}]});
+    ensure_selected_running(&declined, socket).expect("a declined restart stopped nothing");
+    let other = json!({
+        "selected_pid": 8,
+        "daemons": [{"pid": 7, "action": "failed", "hint": "refused", "stopped": true}],
+    });
+    ensure_selected_running(&other, socket).expect("another daemon's failure");
+}
+
+#[tokio::test]
+async fn a_failure_before_any_stop_reports_the_daemon_as_not_stopped() {
+    let release = Version::parse("1.5.0").expect("target");
+    let daemon = observed(Some("1.2.11"), Manager::Unmanaged);
+    let rows = restart_pending(
+        vec![daemon],
+        Path::new("/does-not-exist/aether"),
+        release,
+        true,
+        |_| panic!("a broken binary is refused before asking"),
+    )
+    .await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["action"], "failed", "{}", rows[0]);
+    assert_eq!(rows[0]["stopped"], false, "{}", rows[0]);
+    let declined = report_pending(
+        vec![observed(Some("1.2.11"), Manager::Unmanaged)],
+        "declined",
+        "no",
+        true,
+    );
+    assert!(declined[0].get("stopped").is_none(), "{}", declined[0]);
+}
+
+#[test]
+fn the_recovery_command_quotes_the_socket_path() {
+    let report = json!({
+        "selected_pid": 7,
+        "daemons": [{"pid": 7, "action": "failed", "hint": "exit status: 42", "stopped": true}],
+    });
+    let socket = Path::new("/run/my sockets/it's;rm.sock");
+    let message = ensure_selected_running(&report, socket)
+        .expect_err("stopped")
+        .to_string();
+    let command = r#"`aether --socket '/run/my sockets/it'"'"'s;rm.sock' daemon`"#;
+    assert!(message.contains(command), "{message}");
+    let unprintable = ensure_selected_running(&report, Path::new("/run/a\nb.sock"))
+        .expect_err("stopped")
+        .to_string();
+    assert!(
+        unprintable.contains("`aether --socket <path> daemon` (socket path"),
+        "{unprintable}"
+    );
 }
