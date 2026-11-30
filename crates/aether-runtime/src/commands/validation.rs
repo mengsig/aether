@@ -162,7 +162,7 @@ impl Runtime {
             let Some(kind) = crate::turn_engine::engine_kind(resolved.provider.protocol) else {
                 return Ok(());
             };
-            if let Some(engine) = self.engines.now()?.get(&kind) {
+            if let Some(engine) = self.engines.known_engine(&kind) {
                 engine
                     .validate_workspace_scope(
                         &cwd,
