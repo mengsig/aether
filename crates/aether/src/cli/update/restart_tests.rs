@@ -189,15 +189,30 @@ mod lifecycle {
 
     #[tokio::test]
     async fn declining_preserves_the_daemon_and_yes_relaunches_with_its_original_settings() {
+        use tokio::io::AsyncReadExt as _;
+
         let fixture = Fixture::compile().await;
         let mut old = fixture.start_old().await;
         let old_pid = old.id().expect("old PID");
+        let mut observer = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::net::UnixStream::connect(&fixture.socket),
+        )
+        .await
+        .expect("bounded observer connection")
+        .expect("observe old daemon");
         let declined = fixture.apply(&old, "new-aether", Some("n\n")).await;
         assert_eq!(declined["daemons"][0]["action"], "declined");
         assert_eq!(
             declined["restart"],
             json!(["aether update --version v1.5.0 --yes"])
         );
+        let mut byte = [0; 1];
+        let read = tokio::time::timeout(Duration::from_secs(3), observer.read(&mut byte))
+            .await
+            .expect("the idle observer's fixture connection closes")
+            .expect("observer EOF");
+        assert_eq!(read, 0, "the idle probe never sent a greeting");
         assert!(old.try_wait().expect("status").is_none());
 
         let result = fixture.apply(&old, "new-aether", None).await;

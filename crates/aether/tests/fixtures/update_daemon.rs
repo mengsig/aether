@@ -55,14 +55,19 @@ fn arg_value<'a>(args: &'a [String], flag: &str) -> &'a str {
     &args.windows(2).find(|pair| pair[0] == flag).unwrap()[1]
 }
 
-fn serve(listener: &UnixListener, socket: &Path, version: &str) -> io::Result<()> {
+fn serve(listener: &UnixListener, socket: &Path, version: &'static str) -> io::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(10);
+    let mut peers = Vec::new();
     while Instant::now() < deadline {
+        if finished_shutdown(&mut peers)? {
+            return Ok(());
+        }
         match listener.accept() {
             Ok((stream, _)) => {
-                if connection(stream, socket, version)? {
-                    return Ok(());
-                }
+                let socket = socket.to_owned();
+                peers.push(std::thread::spawn(move || {
+                    connection(stream, &socket, version)
+                }));
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(5));
@@ -75,6 +80,37 @@ fn serve(listener: &UnixListener, socket: &Path, version: &str) -> io::Result<()
         io::ErrorKind::TimedOut,
         "fixture was not stopped",
     ))
+}
+
+fn finished_shutdown(
+    peers: &mut Vec<std::thread::JoinHandle<io::Result<bool>>>,
+) -> io::Result<bool> {
+    let mut index = 0;
+    while index < peers.len() {
+        if !peers[index].is_finished() {
+            index += 1;
+            continue;
+        }
+        let result = peers
+            .swap_remove(index)
+            .join()
+            .map_err(|_| io::Error::other("fixture connection panicked"))?;
+        match result {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
 }
 
 fn connection(stream: UnixStream, socket: &Path, version: &str) -> io::Result<bool> {

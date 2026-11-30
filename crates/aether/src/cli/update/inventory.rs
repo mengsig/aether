@@ -243,32 +243,6 @@ pub(super) async fn inspect(process: Process) -> Running {
     found
 }
 
-#[cfg(test)]
-#[allow(clippy::expect_used)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_selected_alias_preserves_the_socket_that_keys_the_daemon_lock() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let socket = dir.path().join("real.sock");
-        let alias = dir.path().join("alias.sock");
-        let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
-        std::os::unix::fs::symlink(&socket, &alias).expect("alias");
-        let mut processes = vec![Process {
-            pid: 42,
-            socket: Some(socket.clone()),
-            manager: None,
-            environment_read: true,
-            launch: None,
-        }];
-        assert!(same_socket_node(&socket, &alias));
-        include_selected(&mut processes, 42, alias);
-        assert_eq!(processes.len(), 1);
-        assert_eq!(processes[0].socket.as_deref(), Some(socket.as_path()));
-    }
-}
-
 async fn probe(socket: &Path, pid: u32) -> anyhow::Result<LocalPeer> {
     let client = tokio::time::timeout(
         PROBE_TIMEOUT,
@@ -294,4 +268,30 @@ async fn probe(socket: &Path, pid: u32) -> anyhow::Result<LocalPeer> {
         "daemon greeted without a version"
     );
     Ok(client)
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_selected_alias_preserves_the_socket_that_keys_the_daemon_lock() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("real.sock");
+        let alias = dir.path().join("alias.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+        std::os::unix::fs::symlink(&socket, &alias).expect("alias");
+        let mut processes = vec![Process {
+            pid: 42,
+            socket: Some(socket.clone()),
+            manager: None,
+            environment_read: true,
+            launch: None,
+        }];
+        assert!(same_socket_node(&socket, &alias));
+        include_selected(&mut processes, 42, alias);
+        assert_eq!(processes.len(), 1);
+        assert_eq!(processes[0].socket.as_deref(), Some(socket.as_path()));
+    }
 }
