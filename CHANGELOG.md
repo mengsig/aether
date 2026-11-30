@@ -71,6 +71,11 @@ report signs of throttling or high memory pressure when a limit is configured.
 
 ### Fixed
 
+- **Large agent temp directories are collected in batches.** Preview and
+  cleanup handle leaves over 10,000 entries. Cleanup releases the daemon's
+  admission locks between batches and can finish a claimed leaf after its
+  owner history expires.
+
 - **Daemon startup shows progress through database upgrades.** The daemon
   appends phase updates and heartbeats to its startup log, and `aether`
   shows progress while it waits. Pre-migration backups stream a checkpointed
