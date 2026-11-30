@@ -329,6 +329,30 @@ fn a_failed_restart_that_sent_no_stop_keeps_the_client() {
     ensure_selected_running(&other, socket).expect("another daemon's failure");
 }
 
+#[tokio::test]
+async fn a_failure_before_any_stop_reports_the_daemon_as_not_stopped() {
+    let release = Version::parse("1.5.0").expect("target");
+    let daemon = observed(Some("1.2.11"), Manager::Unmanaged);
+    let rows = restart_pending(
+        vec![daemon],
+        Path::new("/does-not-exist/aether"),
+        release,
+        true,
+        |_| panic!("a broken binary is refused before asking"),
+    )
+    .await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["action"], "failed", "{}", rows[0]);
+    assert_eq!(rows[0]["stopped"], false, "{}", rows[0]);
+    let declined = report_pending(
+        vec![observed(Some("1.2.11"), Manager::Unmanaged)],
+        "declined",
+        "no",
+        true,
+    );
+    assert!(declined[0].get("stopped").is_none(), "{}", declined[0]);
+}
+
 #[test]
 fn the_recovery_command_quotes_the_socket_path() {
     let report = json!({

@@ -293,6 +293,10 @@ fn entry(daemon: &Running, action: &str, hint: Option<String>) -> Value {
     let mut row = daemon.json();
     row["action"] = json!(action);
     row["hint"] = json!(hint);
+    if action == "failed" {
+        // Every failed row says whether a stop was sent; only `restart_one` can send one.
+        row["stopped"] = json!(false);
+    }
     row
 }
 
