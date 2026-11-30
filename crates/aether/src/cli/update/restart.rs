@@ -109,10 +109,77 @@ async fn reconcile_inventory(
     let restart = selected_restart(&daemons, inventory.selected_pid, release);
     json!({
         "daemon_running": inventory.selected_pid.is_some(),
+        "selected_pid": inventory.selected_pid,
         "restart": restart,
         "daemons": daemons,
         "discovery_warning": inventory.scan_warning,
     })
+}
+
+/// The selected daemon was stopped for a restart and no replacement came up, so a
+/// client connected before the restart would talk to a daemon that is gone.
+#[derive(Debug)]
+pub(super) struct DaemonNotRelaunched(String);
+
+impl std::fmt::Display for DaemonNotRelaunched {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for DaemonNotRelaunched {}
+
+/// Fail when the selected daemon's restart failed and the daemon is no longer running.
+pub(super) async fn ensure_selected_running(
+    report: &Value,
+    socket: &Path,
+) -> Result<(), DaemonNotRelaunched> {
+    let Some(pid) = report["selected_pid"]
+        .as_u64()
+        .and_then(|pid| u32::try_from(pid).ok())
+    else {
+        return Ok(());
+    };
+    let failed = failed_selected(report, pid);
+    let Some(reason) = failed else {
+        return Ok(());
+    };
+    if process_exists(pid) {
+        return Ok(());
+    }
+    Err(not_relaunched(socket, reason))
+}
+
+fn process_exists(pid: u32) -> bool {
+    let Ok(raw) = i32::try_from(pid) else {
+        return false;
+    };
+    match nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw), None) {
+        Ok(()) => true,
+        Err(error) => error != nix::errno::Errno::ESRCH,
+    }
+}
+
+fn failed_selected(report: &Value, pid: u32) -> Option<String> {
+    let daemons = report["daemons"].as_array()?;
+    let daemon = daemons
+        .iter()
+        .find(|daemon| daemon["pid"] == pid && daemon["action"] == "failed")?;
+    Some(
+        daemon["hint"]
+            .as_str()
+            .unwrap_or("no reason was reported")
+            .to_owned(),
+    )
+}
+
+fn not_relaunched(socket: &Path, reason: String) -> DaemonNotRelaunched {
+    DaemonNotRelaunched(format!(
+        "the older daemon on {socket} was stopped for the update, but the new daemon did not start: {reason}. \
+         Start it with `aether --socket {socket} daemon`, then run `aether` again.",
+        socket = socket.display(),
+        reason = sane(&reason),
+    ))
 }
 
 fn selected_restart(daemons: &[Value], pid: Option<u32>, release: Version) -> Vec<String> {
@@ -196,9 +263,7 @@ async fn restart_pending(
                         sane(&hint)
                     );
                 }
-                let mut row = entry(&daemon, "failed", Some(hint));
-                row["stopped"] = json!(error.downcast_ref::<StoppedBeforeRelaunch>().is_some());
-                results.push(row);
+                results.push(entry(&daemon, "failed", Some(hint)));
             }
         }
     }
@@ -303,27 +368,6 @@ async fn restart_one(
         );
     }
     lifecycle::stop_verified_for_update(socket, client, STOP_LIMIT).await?;
-    relaunch(command, socket, release, json)
-        .await
-        .map_err(|error| error.context(StoppedBeforeRelaunch))
-}
-
-/// Marks a restart failure that came after the old daemon was already stopped.
-#[derive(Debug)]
-struct StoppedBeforeRelaunch;
-
-impl std::fmt::Display for StoppedBeforeRelaunch {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the old daemon was stopped but the new one did not start")
-    }
-}
-
-async fn relaunch(
-    command: std::process::Command,
-    socket: &Path,
-    release: Version,
-    json: bool,
-) -> anyhow::Result<()> {
     let startup = StartingDaemon::spawn(command, socket).context("starting the new daemon")?;
     let new = aether_client::watch_startup_with_progress(startup, socket, |progress| {
         if !json {

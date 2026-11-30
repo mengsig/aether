@@ -146,6 +146,7 @@ async fn finish_update(
     mut outcome: serde_json::Value,
 ) -> anyhow::Result<()> {
     let mut report = restart::reconcile(socket, binary, release, options.yes, options.json).await;
+    let selected = restart::ensure_selected_running(&report, socket).await;
     if options.json {
         let report = report
             .as_object_mut()
@@ -156,7 +157,7 @@ async fn finish_update(
         outcome.append(report);
         println!("{}", serde_json::to_string_pretty(outcome)?);
     }
-    Ok(())
+    Ok(selected?)
 }
 
 /// Say what is about to happen and, before an upgrade, what its release

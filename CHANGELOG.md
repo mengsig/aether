@@ -73,7 +73,7 @@ report signs of throttling or high memory pressure when a limit is configured.
 
 - **Bare `aether` no longer keeps a client for a daemon it stopped.** When the
   older daemon was stopped for a restart and its replacement fails to start,
-  startup now fails with what happened, why, and the `aether --socket <path>
+  startup and `aether update` now fail with what happened, why, and the `aether --socket <path>
   daemon` command to start it (#492, #504).
 - **Updates find older running daemons.** `aether update` offers to restart
   unmanaged daemons on their own sockets. `--yes` skips the confirmation.

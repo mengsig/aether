@@ -240,7 +240,6 @@ mod lifecycle {
         let result = fixture.apply(&old, "broken-aether", Some("y\n")).await;
         let daemon = &result["daemons"][0];
         assert_eq!(daemon["action"], "failed", "{result}");
-        assert_eq!(daemon["stopped"], true, "{result}");
         assert!(
             daemon["hint"]
                 .as_str()
@@ -249,6 +248,15 @@ mod lifecycle {
         );
         assert!(!fixture.socket.exists());
         assert_clean_shutdown(&mut old, &fixture).await;
+        let error = ensure_selected_running(&result, &fixture.socket)
+            .await
+            .expect_err("the stopped daemon is gone");
+        let message = error.to_string();
+        assert!(message.contains("was stopped"), "{message}");
+        assert!(message.contains("did not start"), "{message}");
+        assert!(message.contains("exit status: 42"), "{message}");
+        let command = format!("`aether --socket {} daemon`", fixture.socket.display());
+        assert!(message.contains(&command), "{message}");
     }
 
     async fn assert_clean_shutdown(child: &mut tokio::process::Child, fixture: &Fixture) {
@@ -263,4 +271,21 @@ mod lifecycle {
             "1.2.11"
         );
     }
+}
+
+#[tokio::test]
+async fn a_failed_restart_of_a_daemon_that_still_runs_keeps_the_client() {
+    let socket = Path::new("/run/aether.sock");
+    let pid = std::process::id();
+    let report = json!({
+        "selected_pid": pid,
+        "daemons": [{"pid": pid, "action": "failed", "hint": "refused"}],
+    });
+    ensure_selected_running(&report, socket)
+        .await
+        .expect("this process is alive");
+    let declined = json!({"selected_pid": 1, "daemons": [{"pid": 1, "action": "declined"}]});
+    ensure_selected_running(&declined, socket)
+        .await
+        .expect("a declined restart stopped nothing");
 }

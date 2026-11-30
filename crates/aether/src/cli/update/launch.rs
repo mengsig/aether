@@ -7,7 +7,7 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context as _, anyhow, bail, ensure};
+use anyhow::{Context as _, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::processes::MANAGED_BY;
@@ -261,31 +261,12 @@ async fn reconcile_installed(socket: &Path) -> anyhow::Result<bool> {
         .context("could not read this client's version")?;
     let binary = std::env::current_exe().context("could not find this binary")?;
     let report = restart::reconcile(socket, &binary, running, false, false).await;
+    restart::ensure_selected_running(&report, socket).await?;
     let daemons = report["daemons"]
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    ensure_relaunched(daemons, socket)?;
     Ok(daemons.iter().any(|daemon| daemon["action"] == "restarted"))
-}
-
-/// Fail when the daemon on `socket` was stopped and its replacement did not start:
-/// a client connected before the stop would talk to a daemon that is gone.
-fn ensure_relaunched(daemons: &[serde_json::Value], socket: &Path) -> anyhow::Result<()> {
-    let stopped = daemons
-        .iter()
-        .find(|daemon| daemon["stopped"] == true && daemon["socket"].as_str() == socket.to_str());
-    let Some(daemon) = stopped else {
-        return Ok(());
-    };
-    let reason = daemon["hint"].as_str().unwrap_or("no reason was reported");
-    bail!(
-        "the older daemon on {} was stopped for the update, but the new daemon did not start: {}. \
-         Start it with `aether --socket {} daemon`, then run `aether` again.",
-        socket.display(),
-        super::super::sane(reason),
-        socket.display()
-    )
 }
 
 async fn update_and_restart(
@@ -301,6 +282,12 @@ async fn update_and_restart(
         yes: false,
     };
     if let Err(error) = super::update(socket, explicit_socket, options).await {
+        if error
+            .downcast_ref::<restart::DaemonNotRelaunched>()
+            .is_some()
+        {
+            return Err(error);
+        }
         eprintln!(
             "Update could not finish: {}",
             super::super::sane(&format!("{error:#}"))
@@ -480,35 +467,5 @@ mod tests {
             .await
             .expect("bounded reconcile");
         assert!(!outcome.expect("no daemon to restart"));
-    }
-
-    #[test]
-    fn a_stopped_daemon_that_did_not_relaunch_fails_with_the_command_to_start_it() {
-        let socket = Path::new("/run/aether.sock");
-        let daemons = [serde_json::json!({
-            "socket": "/run/aether.sock", "action": "failed", "stopped": true,
-            "hint": "the old daemon was stopped but the new one did not start: waiting for the new daemon: exited",
-        })];
-        let message = ensure_relaunched(&daemons, socket)
-            .expect_err("a gone daemon")
-            .to_string();
-        assert!(message.contains("was stopped"), "{message}");
-        assert!(message.contains("did not start"), "{message}");
-        assert!(message.contains("exited"), "{message}");
-        assert!(
-            message.contains("`aether --socket /run/aether.sock daemon`"),
-            "{message}"
-        );
-    }
-
-    #[test]
-    fn a_failure_before_the_stop_or_on_another_socket_keeps_the_client() {
-        let socket = Path::new("/run/aether.sock");
-        let daemons = [
-            serde_json::json!({"socket": "/run/aether.sock", "action": "failed", "stopped": false}),
-            serde_json::json!({"socket": "/run/other.sock", "action": "failed", "stopped": true}),
-            serde_json::json!({"socket": "/run/aether.sock", "action": "restarted"}),
-        ];
-        ensure_relaunched(&daemons, socket).expect("the selected daemon is still there");
     }
 }
