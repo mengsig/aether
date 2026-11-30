@@ -290,7 +290,7 @@ async fn a_failed_restart_of_a_daemon_that_still_runs_keeps_the_client() {
         .expect("a declined restart stopped nothing");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn an_exited_daemon_that_was_not_reaped_counts_as_gone() {
     let mut child = std::process::Command::new("true").spawn().expect("spawn");
