@@ -71,6 +71,12 @@ report signs of throttling or high memory pressure when a limit is configured.
 
 ### Fixed
 
+- **Agent temp cleanup pauses for daemon shutdown.** Large leaves can resume
+  after restart, even if their owner's history has expired. A temporarily
+  missing or changed root keeps the cleanup receipt. Previews tolerate a leaf
+  disappearing during cleanup, and a leaf with scratch but no ownership
+  marker reports how to recover it safely.
+
 - **Large agent temp directories are collected in batches.** Preview and
   cleanup handle leaves over 10,000 entries. Cleanup releases the daemon's
   admission locks between batches and can finish a claimed leaf after its
