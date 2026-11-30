@@ -75,6 +75,14 @@ and per-turn `environments`) plus `bwrap` and `socat`, or they fail; other
 platforms keep Codex's network-disabled workspace sandbox. Legacy `codex exec`
 cannot enforce that scope and refuses the turn.
 
+For a Linux Codex workspace-write sandbox, an `allowed_paths` entry adds a
+writable root only when it names an existing directory. Codex can already
+read regular files, including a linked worktree's Git metadata. Passing a file
+as a writable root makes Codex try to mount protected children beneath it.
+Aether preserves the delegated scope for its own tools, including paths that
+will be created later. Delegation refuses invalid sandbox paths before it
+creates the child.
+
 Claude uses its native sandbox with a strict empty network allowlist,
 no unsandboxed retries, and isolated settings/MCP configuration so inherited
 exclusions cannot bypass the restriction. These Claude turns require version
