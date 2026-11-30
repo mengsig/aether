@@ -120,6 +120,7 @@ fn welcome(version: u32) -> Reply {
         idle_timeout_secs: None,
         device: None,
         submission_horizon: (version >= 18).then(|| HORIZON.to_owned()),
+        managed_by: None,
     })
 }
 

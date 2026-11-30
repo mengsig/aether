@@ -45,6 +45,7 @@ async fn answer_handshake(stream: UnixStream) {
                 idle_timeout_secs: None,
                 device: None,
                 submission_horizon: None,
+                managed_by: None,
             })),
         };
         let mut encoded = serde_json::to_string(&reply).expect("encode");

@@ -71,6 +71,13 @@ report signs of throttling or high memory pressure when a limit is configured.
 
 ### Fixed
 
+- **Updates find older running daemons.** `aether update` offers to restart
+  unmanaged daemons on their own sockets. `--yes` skips the confirmation.
+  Managed daemons get their manager's restart command, such as
+  `archon daemon restart`. Version and feature mismatch hints name the
+  socket and the manager when known. `aether daemons` lists local processes,
+  versions, sockets and managers on Linux and macOS.
+
 - **Agent temp cleanup pauses for daemon shutdown.** Large leaves can resume
   after restart, even if their owner's history has expired. A temporarily
   missing or changed root keeps the cleanup receipt. Previews tolerate a leaf

@@ -5,6 +5,7 @@ use anyhow::Context as _;
 
 mod stop;
 pub use stop::stop_endpoint;
+pub(super) use stop::stop_verified_for_update;
 #[cfg(test)]
 pub(super) use stop::{StopBudget, is_version_skew, stop_unaskable_daemon};
 

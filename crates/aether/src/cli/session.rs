@@ -96,7 +96,8 @@ pub async fn tui(
         std::io::IsTerminal::is_terminal(&std::io::stdout()),
         std::env::var("TERM").ok().as_deref(),
     );
-    let update_check = launch_update_check(&socket, plain);
+    let offer_updates = launch_offers_updates(&socket, plain);
+    let update_check = offer_updates.then(launch_update_check).flatten();
     let theme_flag = theme
         .as_deref()
         .map(|t| {
@@ -105,10 +106,14 @@ pub async fn tui(
         })
         .transpose()?;
     validate_startup_display(&socket, ascii)?;
-    let client = connect_or_start(&socket).await?;
-    if let Some(check) = update_check {
-        super::update::offer(check, socket.clone(), explicit_socket).await?;
+    let mut client = connect_or_start(&socket).await;
+    if offer_updates {
+        let restarted = super::update::offer(update_check, socket.clone(), explicit_socket).await?;
+        if restarted {
+            client = connect_or_start(&socket).await;
+        }
     }
+    let client = client?;
     let instance_id = client.welcome().map(|w| w.instance_id.clone());
     let definitions_dir = aether_tui::prefs::dir();
     let prefs_dir = aether_tui::prefs::session_dir(
@@ -258,14 +263,12 @@ pub async fn tui(
 
 /// The launch update check, for a person at a terminal on a local daemon:
 /// a remote daemon is not updated by this binary, and a prompt needs a person.
-fn launch_update_check(
-    socket: &aether_client::Endpoint,
-    plain: bool,
-) -> Option<super::update::LaunchCheck> {
+fn launch_offers_updates(socket: &aether_client::Endpoint, plain: bool) -> bool {
     let interactive = !plain && std::io::IsTerminal::is_terminal(&std::io::stdin());
-    if socket.is_remote() || !interactive {
-        return None;
-    }
+    !socket.is_remote() && interactive
+}
+
+fn launch_update_check() -> Option<super::update::LaunchCheck> {
     super::update::LaunchCheck::start(
         &aether_tui::prefs::dir(),
         &aether_protocol::paths::data_dir(),

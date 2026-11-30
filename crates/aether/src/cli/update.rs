@@ -4,12 +4,14 @@
 //! SHA-256. Requests are made because the person ran the command, or by the
 //! check `aether` makes on launch (`launch`), which only ever asks first.
 
-mod daemon;
 mod fetch;
 mod install;
+mod inventory;
 mod launch;
 mod notes;
+mod processes;
 mod release;
+mod restart;
 
 #[cfg(test)]
 #[allow(clippy::expect_used)]
@@ -23,12 +25,12 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail, ensure};
-use daemon::Daemon;
 use install::{Installation, Refusal};
 pub use launch::{LaunchCheck, offer};
 use notes::Notes;
 pub use release::Version;
 use release::{Archive, ReleaseSource};
+pub(crate) use restart::list as list_daemons;
 
 use super::command_hint;
 
@@ -45,7 +47,7 @@ pub struct UpdateOptions {
     pub version: Option<Version>,
     /// Print the outcome as one object, with no progress lines.
     pub json: bool,
-    /// Install a release with a one-way migration without asking first.
+    /// Confirm one-way migrations and unmanaged daemon restarts.
     pub yes: bool,
 }
 
@@ -89,17 +91,6 @@ pub async fn update(
     explicit_socket: bool,
     options: UpdateOptions,
 ) -> anyhow::Result<i32> {
-    run_update(socket, explicit_socket, options)
-        .await
-        .map(|(code, _)| code)
-}
-
-/// Run an update and return its exit code and whether the binary was replaced.
-async fn run_update(
-    socket: PathBuf,
-    explicit_socket: bool,
-    options: UpdateOptions,
-) -> anyhow::Result<(i32, bool)> {
     let running = Version::parse(env!("CARGO_PKG_VERSION"))
         .context("this build's own version is not a release version")?;
     let pinned = options.version;
@@ -111,7 +102,7 @@ async fn run_update(
     let client = fetch::client(&source)?;
     if options.check {
         let latest = latest_version(&client, &source).await?;
-        return Ok((report_check(running, latest, options.json)?, false));
+        return report_check(running, latest, options.json);
     }
     // Refused before any request: a binary that is not ours to replace needs no download.
     let installation = Installation::of_running_binary()?;
@@ -121,37 +112,51 @@ async fn run_update(
     };
     let plan = plan(running, wanted, pinned.is_some());
     if !plan.replaces_the_binary() {
+        if !options.json {
+            println!("{}", announcement(plan, running, wanted));
+        }
         let outcome = outcome(plan, running, wanted);
-        super::acted(options.json, &announcement(plan, running, wanted), outcome)?;
-        return Ok((0, false));
+        finish_update(&socket, installation.binary(), running, &options, outcome).await?;
+        return Ok(0);
     }
     let aether = command_hint(&socket, explicit_socket);
-    // Asked while this is still the build the daemon accepts, so it can still be stopped.
-    let daemon_before = daemon::probe(&socket).await;
-    if let Daemon::AskOnly(reason) = &daemon_before {
-        bail!(stop_first(&socket, &aether, pinned, reason));
-    }
     let target = release::target_for(std::env::consts::OS, std::env::consts::ARCH)?;
     let archive = source.archive(wanted, target);
-    let outcome = announce(&client, &source, plan, running, wanted, &options, &aether).await?;
+    let mut outcome = announce(&client, &source, plan, running, wanted, &options, &aether).await?;
     if !options.json {
         println!("Downloading {}", archive.url);
     }
     if let Some(left_behind) = replace_binary(&client, &installation, wanted, &archive).await? {
         eprintln!("Warning: {}", super::sane(&left_behind));
     }
-    let installed = Installed {
-        outcome,
-        binary: installation.binary(),
-        daemon_before,
-        daemon: daemon::probe(&socket).await,
-        pid_file: aether_protocol::paths::pid_path_for(&socket),
-        aether,
-        old: running,
-        new: wanted,
-    };
-    installed.print(options.json)?;
-    Ok((0, true))
+    let binary = installation.binary();
+    if !options.json {
+        println!("Installed aether {wanted} at {}.", binary.display());
+    }
+    outcome["binary"] = serde_json::json!(binary.to_string_lossy());
+    finish_update(&socket, binary, wanted, &options, outcome).await?;
+    Ok(0)
+}
+
+async fn finish_update(
+    socket: &Path,
+    binary: &Path,
+    release: Version,
+    options: &UpdateOptions,
+    mut outcome: serde_json::Value,
+) -> anyhow::Result<()> {
+    let mut report = restart::reconcile(socket, binary, release, options.yes, options.json).await;
+    if options.json {
+        let report = report
+            .as_object_mut()
+            .context("daemon report must be an object")?;
+        let outcome = outcome
+            .as_object_mut()
+            .context("update outcome must be an object")?;
+        outcome.append(report);
+        println!("{}", serde_json::to_string_pretty(outcome)?);
+    }
+    Ok(())
 }
 
 /// Say what is about to happen and, before an upgrade, what its release
@@ -268,24 +273,12 @@ fn pin_argument(pinned: Option<Version>) -> String {
     })
 }
 
-/// Why nothing was installed: where a refusing daemon cannot be signalled,
-/// replacing the binary would remove the only build that can still stop it.
-fn stop_first(socket: &Path, aether: &str, pinned: Option<Version>, reason: &str) -> String {
-    let pin = pin_argument(pinned);
-    format!(
-        "aether was not updated: the daemon on {} has to be stopped first, because here a \
-         build with another protocol version cannot stop it ({reason}). Run `{aether} stop`, \
-         then `{aether} update{pin}` again; agents resume when a daemon next starts.",
-        socket.display()
-    )
-}
-
 /// What is about to happen, or why nothing will.
 fn announcement(plan: Plan, running: Version, wanted: Version) -> String {
     match plan {
-        Plan::UpToDate => format!("aether {running} is already installed; nothing to do."),
+        Plan::UpToDate => format!("aether {running} is already installed."),
         Plan::AheadOfLatest => format!(
-            "aether {running} is newer than the latest release, {wanted}; nothing to do. \
+            "aether {running} is newer than the latest release, {wanted}. \
              `aether update --version {}` installs that release.",
             wanted.tag()
         ),
@@ -416,87 +409,4 @@ async fn stage_and_swap(
     let unpacked = install::unpack(&archive_path, staging).await?;
     install::check_runs_as(&unpacked, version).await?;
     installation.replace_with(&unpacked)
-}
-
-/// A finished update, said as two lines or as one `--json` object.
-struct Installed<'a> {
-    outcome: serde_json::Value,
-    binary: &'a Path,
-    /// What held the socket before anything was downloaded.
-    daemon_before: Daemon,
-    /// What holds the socket now that the binary is replaced.
-    daemon: Daemon,
-    pid_file: PathBuf,
-    /// How this daemon's `aether` is typed, `--socket` included.
-    aether: String,
-    old: Version,
-    new: Version,
-}
-
-impl Installed<'_> {
-    fn print(mut self, json: bool) -> anyhow::Result<()> {
-        if !json {
-            println!(
-                "Installed aether {} at {}.",
-                self.new,
-                self.binary.display()
-            );
-            let notice = restart_notice(
-                &self.daemon_before,
-                &self.daemon,
-                &self.aether,
-                &self.pid_file,
-                self.old,
-                self.new,
-            );
-            println!("{}", super::sane(&notice));
-            return Ok(());
-        }
-        let restart = if self.daemon.is_running() {
-            vec![format!("{} stop", self.aether), self.aether.clone()]
-        } else {
-            Vec::new()
-        };
-        self.outcome["binary"] = serde_json::json!(self.binary.display().to_string());
-        self.outcome["daemon_running"] = serde_json::json!(self.daemon.is_running());
-        self.outcome["restart"] = serde_json::json!(restart);
-        println!("{}", serde_json::to_string_pretty(&self.outcome)?);
-        Ok(())
-    }
-}
-
-/// The one thing left to do after the binary changed: a running daemon is
-/// still the old build, and serves only its own protocol version and older.
-/// `before` is what held the socket when the update began, `now` what holds it.
-fn restart_notice(
-    before: &Daemon,
-    now: &Daemon,
-    aether: &str,
-    pid_file: &Path,
-    old: Version,
-    new: Version,
-) -> String {
-    let by_hand = format!(
-        "run `{aether} stop`, then `{aether}`. On a headless host (no TUI), use \
-         `{aether} stop && {aether} daemon`. If `stop` cannot signal it, end the process whose ID is in {} first.",
-        pid_file.display()
-    );
-    match (before, now) {
-        (_, Daemon::Absent) => format!(
-            "No daemon is running: the next `{aether}` starts {new}; on a headless host (no TUI), run `{aether} daemon`."
-        ),
-        (_, Daemon::Signallable) => format!(
-            "The running daemon is still aether {old}: run `{aether} stop`, then `{aether}` to \
-             start {new} (agents resume when it starts again). On a headless host (no TUI), \
-             use `{aether} stop && {aether} daemon`."
-        ),
-        (Daemon::Absent, Daemon::AskOnly(_)) => {
-            format!("A daemon started during the update and is not aether {new}: {by_hand}")
-        }
-        // A daemon was there before the update, so nothing says this one is new.
-        (_, Daemon::AskOnly(reason)) => format!(
-            "The daemon could not be checked again after the update ({reason}) and is not \
-             aether {new}: {by_hand}"
-        ),
-    }
 }

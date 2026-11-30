@@ -405,6 +405,7 @@ fn execute(args: Args, socket: PathBuf) -> anyhow::Result<i32> {
                 };
                 return cli::update(socket, explicit_socket, options).await;
             }
+            Cmd::Daemons { json } => cli::list_daemons(&socket, json).await,
             Cmd::Models { json, retired } => cli::models(endpoint, json, retired).await,
             Cmd::Providers { json } => cli::providers(endpoint, json).await,
             Cmd::Runs { command } => match command {
@@ -647,6 +648,7 @@ async fn settle_outbox(
 fn check_remote_command(command: Option<&Cmd>) -> anyhow::Result<()> {
     let feature = match command {
         Some(Cmd::Daemon { .. }) => Some("daemon"),
+        Some(Cmd::Daemons { .. }) => Some("daemons"),
         Some(Cmd::Serve { .. }) => Some("serve"),
         Some(Cmd::Login { .. }) => Some("provider login"),
         Some(Cmd::Logout { .. }) => Some("provider logout"),

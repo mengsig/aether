@@ -10,8 +10,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context as _, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 
+use super::processes::MANAGED_BY;
 use super::release::ReleaseSource;
-use super::{Installation, UPDATE_COMMAND, UpdateOptions, Version, fetch, latest_version};
+use super::{Installation, UPDATE_COMMAND, UpdateOptions, Version, fetch, latest_version, restart};
 
 /// The state file's name, kept in the data directory.
 pub const STATE_FILE: &str = "update-check.json";
@@ -19,13 +20,8 @@ pub const STATE_FILE: &str = "update-check.json";
 const FRESH_FOR_SECS: u64 = 6 * 60 * 60;
 /// The whole request for the latest version.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(2);
-/// How long a stopping daemon has to release its socket.
-const STOP_WAIT: Duration = Duration::from_secs(10);
-const STOP_POLL: Duration = Duration::from_millis(100);
 /// Set on the restart after an update so a stale answer cannot offer it twice.
 const RESTARTED_VARIABLE: &str = "AETHER_UPDATE_RESTARTED";
-/// Set by whatever manages this Aether, such as Archon, which then owns updates.
-const MANAGED_VARIABLE: &str = "AETHER_MANAGED_BY";
 
 /// What the last check learned and what the person turned down.
 #[derive(Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -118,16 +114,12 @@ pub struct LaunchCheck {
 }
 
 impl LaunchCheck {
-    /// Begin the check, unless the config turns it off or something else
-    /// manages updates. Never fails: a check that cannot start is no check.
+    /// Begin the check unless the config turns it off or this launch follows an update.
     pub fn start(config_dir: &Path, state_dir: &Path) -> Option<Self> {
         let off = |why: &str| {
             tracing::debug!("no update check on launch: {why}");
             None
         };
-        if env_set(MANAGED_VARIABLE) {
-            return off("another tool manages updates");
-        }
         if env_set(RESTARTED_VARIABLE) {
             return off("this launch follows an update");
         }
@@ -148,12 +140,8 @@ impl LaunchCheck {
         Some(Self { task, state_path })
     }
 
-    /// The newer release, if the check has already found one. Startup never
-    /// waits: an answer that is late is cached for the next launch.
+    /// Collect the bounded release check before entering the terminal UI.
     async fn newer(self) -> Option<Version> {
-        if !self.task.is_finished() {
-            return None;
-        }
         match self.task.await {
             Ok(found) => found,
             Err(error) => {
@@ -184,7 +172,7 @@ fn ask(
 ) -> anyhow::Result<Answer> {
     write!(
         prompt,
-        "Aether {latest} is available. Update and restart now? [Y/n] (s = skip {latest}) "
+        "Aether {latest} is available. Update now? [Y/n] (s = skip {latest}) "
     )
     .and_then(|()| prompt.flush())
     .context("could not ask about the update")?;
@@ -209,96 +197,96 @@ fn skip(state_path: &Path, version: Version) -> anyhow::Result<()> {
     state.save(state_path)
 }
 
-/// Offer the newer release the check found, if any, and on a yes update,
-/// stop the daemon and start the new build with the same arguments. Returns
-/// only when the launch carries on with this build.
+/// Offer the newer release and reconnect with the installed client after an update.
+/// Without a newer release (or a check), daemons older than this client are still reconciled.
+/// Returns true when a daemon was restarted, so the caller's connection to it is stale.
 pub async fn offer(
-    check: LaunchCheck,
+    check: Option<LaunchCheck>,
     endpoint: aether_client::Endpoint,
     explicit_socket: bool,
-) -> anyhow::Result<()> {
-    let state_path = check.state_path.clone();
-    let Some(latest) = check.newer().await else {
-        return Ok(());
-    };
+) -> anyhow::Result<bool> {
     let Some(socket) = endpoint.local_path().map(Path::to_path_buf) else {
-        return Ok(());
+        return Ok(false);
     };
+    let (latest, state_path) = match check {
+        Some(check) => {
+            let state_path = check.state_path.clone();
+            (check.newer().await, state_path)
+        }
+        None => (None, PathBuf::new()),
+    };
+    let Some(latest) = latest else {
+        return reconcile_installed(&socket).await;
+    };
+    restart::preview(&socket, latest).await;
+    if let Some(manager) = std::env::var_os(MANAGED_BY).filter(|name| !name.is_empty()) {
+        let command = if manager == "archon" {
+            "Run `archon update` to install it.".to_owned()
+        } else {
+            format!(
+                "Install it through {}.",
+                super::super::sane(&manager.to_string_lossy())
+            )
+        };
+        eprintln!("Aether {latest} is available. {command}");
+        return Ok(false);
+    }
     let command = super::update_command()?;
     if command != UPDATE_COMMAND {
         eprintln!("Aether {latest} is available; install it with `{command}`.");
-        return Ok(());
+        return Ok(false);
     }
     let answer = ask(&mut std::io::stdin().lock(), &mut std::io::stderr(), latest)?;
     match answer {
-        Answer::No => Ok(()),
+        Answer::No => Ok(false),
         Answer::Skip => {
             match skip(&state_path, latest) {
                 Ok(()) => eprintln!("Skipping {latest}; the next release will be offered."),
                 Err(error) => eprintln!("Could not remember skipping {latest}: {error:#}"),
             }
-            Ok(())
+            Ok(false)
         }
-        Answer::Yes => update_and_restart(endpoint, socket, explicit_socket).await,
+        Answer::Yes => update_and_restart(socket, explicit_socket, latest)
+            .await
+            .map(|()| false),
     }
 }
 
-/// Stop the daemon with this (still compatible) build, update with nothing
-/// holding the socket, then start the new build. A failed update restarts
-/// the current build, since its daemon is gone.
+/// Offer to restart daemons older than this client, with no release check involved.
+async fn reconcile_installed(socket: &Path) -> anyhow::Result<bool> {
+    if env_set(RESTARTED_VARIABLE) {
+        return Ok(false);
+    }
+    let running = Version::parse(env!("CARGO_PKG_VERSION"))
+        .context("could not read this client's version")?;
+    let binary = std::env::current_exe().context("could not find this binary")?;
+    let report = restart::reconcile(socket, &binary, running, false, false).await;
+    let restarted = report["daemons"]
+        .as_array()
+        .is_some_and(|daemons| daemons.iter().any(|daemon| daemon["action"] == "restarted"));
+    Ok(restarted)
+}
+
 async fn update_and_restart(
-    endpoint: aether_client::Endpoint,
     socket: PathBuf,
     explicit_socket: bool,
+    latest: Version,
 ) -> anyhow::Result<()> {
     let binary = Installation::of_running_binary()?.binary().to_path_buf();
-    if let Err(error) = stop_daemon(endpoint, &socket).await {
-        // The daemon may be gone or going, so this client cannot be trusted: start afresh.
-        eprintln!("Not updated: {error:#}\nRestarting the current build.");
-        return restart_as(&binary);
-    }
     let options = UpdateOptions {
         check: false,
-        version: None,
+        version: Some(latest),
         json: false,
         yes: false,
     };
-    if let Err(error) = super::run_update(socket, explicit_socket, options).await {
-        eprintln!("Not updated: {error:#}\nStarting the current build.");
+    if let Err(error) = super::update(socket, explicit_socket, options).await {
+        eprintln!(
+            "Update could not finish: {}",
+            super::super::sane(&format!("{error:#}"))
+        );
+        return Ok(());
     }
     restart_as(&binary)
-}
-
-/// Whether a daemon still listens on `socket` or holds its lock: it keeps
-/// the lock through its own cleanup, after the listener is gone.
-async fn stopping(socket: &Path) -> anyhow::Result<bool> {
-    if super::daemon::probe(socket).await.is_running() {
-        return Ok(true);
-    }
-    aether_daemon::socket_lock_is_held(socket).context("could not check the daemon's lock")
-}
-
-/// Ask the daemon to stop and wait, boundedly, until nothing listens.
-async fn stop_daemon(endpoint: aether_client::Endpoint, socket: &Path) -> anyhow::Result<()> {
-    // Waited for below, where a daemon still listening also counts.
-    let code = super::super::stop_endpoint(endpoint, false, Duration::ZERO)
-        .await
-        .context("could not stop the daemon")?;
-    ensure!(
-        code == 0,
-        "the daemon did not accept the stop (exit {code})"
-    );
-    let deadline = tokio::time::Instant::now() + STOP_WAIT;
-    while stopping(socket).await? {
-        ensure!(
-            tokio::time::Instant::now() < deadline,
-            "the daemon on {} did not stop within {}s",
-            socket.display(),
-            STOP_WAIT.as_secs()
-        );
-        tokio::time::sleep(STOP_POLL).await;
-    }
-    Ok(())
 }
 
 /// Replace this process with `binary` run with the arguments this one got.
@@ -417,7 +405,7 @@ mod tests {
         let mut prompt = Vec::new();
         let answer = ask(&mut input.as_bytes(), &mut prompt, version("1.3.0")).expect("ask");
         let shown = String::from_utf8(prompt).expect("utf8");
-        assert!(shown.contains("Aether 1.3.0 is available. Update and restart now? [Y/n]"));
+        assert!(shown.contains("Aether 1.3.0 is available. Update now? [Y/n]"));
         answer
     }
 
@@ -433,19 +421,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn startup_does_not_wait_for_an_unfinished_check() {
-        let task = tokio::spawn(std::future::pending::<Option<Version>>());
+    async fn startup_collects_a_release_found_after_connecting() {
+        let task = tokio::spawn(async {
+            tokio::task::yield_now().await;
+            Some(version("1.3.0"))
+        });
         let check = LaunchCheck {
             task,
             state_path: PathBuf::new(),
         };
-        let started = std::time::Instant::now();
-        assert_eq!(check.newer().await, None);
-        assert!(started.elapsed() < Duration::from_millis(100));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), check.newer())
+                .await
+                .expect("bounded check"),
+            Some(version("1.3.0"))
+        );
     }
 
     #[tokio::test]
-    async fn config_off_and_managed_installs_start_no_check() {
+    async fn config_off_starts_no_check() {
         let config = tempfile::tempdir().expect("tempdir");
         let state = tempfile::tempdir().expect("tempdir");
         std::fs::write(
@@ -455,5 +449,15 @@ mod tests {
         .expect("write");
         assert!(LaunchCheck::start(config.path(), state.path()).is_none());
         assert!(!state.path().join(STATE_FILE).exists());
+    }
+
+    #[tokio::test]
+    async fn without_a_release_check_daemons_are_still_reconciled_against_this_client() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let endpoint = aether_client::Endpoint::from(dir.path().join("aether.sock"));
+        let outcome = tokio::time::timeout(Duration::from_secs(30), offer(None, endpoint, true))
+            .await
+            .expect("bounded reconcile");
+        assert!(!outcome.expect("no daemon to restart"));
     }
 }
