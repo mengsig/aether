@@ -6,6 +6,11 @@ release is also the text of its GitHub release.
 
 ## Unreleased
 
+## 1.5.0
+
+Same code as 1.4.4. Minor version for the joint release with Archon 1.7.0,
+validated on release set v3 against the native CLIs.
+
 ## 1.4.4
 
 Released 2026-11-27. A new, opt-in engine: Antigravity, Google's `agy` CLI
