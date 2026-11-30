@@ -65,6 +65,12 @@ release is also the text of its GitHub release.
 
 ### Fixed
 
+- **Agents can delegate to a stronger model.** `delegate` accepts any
+  model tier by default, including above the caller's tier. Explicit
+  delegation policy limits still apply, including model lists for exempt
+  roles. A child on the caller's own frontier model still needs a `reason`
+  unless the policy names the model for its role.
+
 - **A refused Claude sign-in is retried, then suspends as `provider_auth`.**
   "Failed to authenticate" and a token that "could not be refreshed" are now
   classified as auth failures. A Claude Code turn refused its sign-in relaunches

@@ -27,7 +27,7 @@ pub(super) fn fast_only() -> DelegationPolicy {
     }
 }
 
-/// Any worker the tier ceiling allows, `limit` of them unfinished at once.
+/// Any worker model, with at most `limit` unfinished at once.
 pub(super) fn at_most(limit: u32) -> DelegationPolicy {
     DelegationPolicy {
         max_parallel: Some(limit),
@@ -231,13 +231,6 @@ async fn a_template_delegate_would_refuse_is_refused_when_scheduled() {
     let too_hard = refused(&runtime, &bounded, child_template(FAST, Effort::High));
     assert!(too_hard.contains("effort high is above"), "{too_hard}");
 
-    let fast_lead = creator_with(&runtime, FAST, AgentConfig::default());
-    let above_tier = refused(&runtime, &fast_lead, child_template(BALANCED, Effort::Low));
-    assert!(
-        above_tier.contains("above your own fast tier"),
-        "{above_tier}"
-    );
-
     let frontier = creator_with(&runtime, FRONTIER, AgentConfig::default());
     let clone = refused(&runtime, &frontier, child_template(FRONTIER, Effort::Low));
     assert!(
@@ -308,15 +301,17 @@ async fn a_policy_tightened_after_creation_ends_the_schedule_with_delegates_refu
 }
 
 #[tokio::test]
-async fn the_tier_ceiling_is_the_creators_tier_when_the_occurrence_fires() {
+async fn a_schedule_can_spawn_above_its_creators_current_tier() {
     let (runtime, _dir) = fixture().await;
     let lead = creator(&runtime, None);
     let job = schedule(&runtime, &lead, child_template(BALANCED, Effort::Low));
     change(&runtime, lead.id, |lead| lead.model = model(FAST));
 
-    let error = ended_with(&fire(&runtime, job.id));
-    assert!(error.contains("above your own fast tier"), "{error}");
-    assert!(children(&runtime, lead.id).is_empty());
+    let fired = fire(&runtime, job.id);
+    let born = children(&runtime, lead.id);
+    assert_eq!(born.len(), 1);
+    assert_eq!(born[0].model, model(BALANCED));
+    assert_eq!(spawned(&fired), Some(born[0].id));
 }
 
 #[tokio::test]
