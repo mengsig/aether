@@ -23,6 +23,18 @@ startup fails before migration begins. The backup directory is private on
 Unix, temporary files are discarded, and existing snapshots are never
 overwritten.
 
+The ignored `pre_migration_backup_5gb` test measures three backup and
+reference pairs on one synthetic store and reports their medians. Keep
+`AETHER_BACKUP_BENCH_DIR` on the volume you want to measure and allow room for
+the fixture and temporary copies. The reference is plain `cp`, `zstd -T0`, and
+an output file sync. On Linux, optionally set `AETHER_BACKUP_BENCH_DISK_STATS`
+to the block device's `/sys/class/block/<device>/stat` to wait for an idle
+window before each pair.
+
+```sh
+cargo test -p aether-store --lib pre_migration_backup_5gb -- --ignored --nocapture
+```
+
 ## Following daemon startup
 
 `aether` prints phase changes and progress to stderr while waiting for
