@@ -327,8 +327,7 @@ pub struct AgentConfig {
     /// always stores it, so `None` is a row stored before it existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interactive: Option<bool>,
-    /// Which children this agent may delegate to; absent bounds a child only
-    /// by this agent's tier. Never inherited by a child.
+    /// Explicit limits on this agent's delegation. Never inherited by a child.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation_policy: Option<crate::delegation::DelegationPolicy>,
     /// Context size at which this agent compacts, in place of its model's

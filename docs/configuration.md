@@ -582,26 +582,32 @@ alone; the engine is already running, so this never delays or fails it. Set
 
 Every engine scope joins `aether-agents.slice` (inside `aether.slice`), so
 the builds and tests agents run yield CPU and disk to the person's own
-programs. `[resources]` sets its limits:
+programs. Every `aetherd` on the machine using the same systemd user manager
+shares this slice and its memory limit. Use the same `[resources]` settings
+across those daemons:
 
 ```toml
 [resources]
 agents_cpu_weight = 20    # 1-10000; app.slice has 100
 agents_io_weight = 20     # 1-10000
-agents_memory_high = "8G" # bytes, or with K, M, G, T or %
+agents_memory_high = "off" # opt in with bytes or a size such as "16G" or "50%"
 ```
 
 These are the defaults. `"off"` turns one limit off; with all three off,
 scopes stay where they ran before, and the first engine resets whatever an
-earlier configuration left on the slices. `MemoryHigh` throttles and reclaims the
-agents' memory above the limit, all agents together, and never kills an
-agent. The weights sit on `aether.slice` too, since cgroup weights only
+earlier configuration left on the slices. When memory throttling is off, the
+first engine sets `MemoryHigh=infinity`, clearing the old 1.5.0 default.
+An explicit limit accepts bytes or a K, M, G, T or % suffix. `MemoryHigh`
+throttles and reclaims memory across all agents above their shared limit.
+The weights sit on `aether.slice` too, since cgroup weights only
 compare siblings. The daemon sets the slice with `systemctl --user
 set-property --runtime` when it starts its first engine, so a reboot forgets
 it. If that fails, engines run outside the slice, as before, and the daemon
 logs a warning once. `IOWeight` needs the user manager to delegate the `io`
 controller, which systemd does not by default. `aether status` shows the slice
-and its limits on its `slice` line, and `aether doctor` shows the configured
+and its limits on its `slice` line. With a memory limit configured, both
+`aether status` and `aether doctor` report increasing `memory.events` high
+counts or elevated slice memory PSI. `aether doctor` shows the configured
 limits beside what systemd holds, says which controller a limit lacks, and
 says once when there is no systemd user manager.
 

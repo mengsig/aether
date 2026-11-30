@@ -40,7 +40,9 @@ pub use claude_code::ClaudeCodeEngine;
 pub use codex::CodexEngine;
 pub use codex_app::CodexAppEngine;
 pub use detect::{DetectError, EngineVersion};
-pub use scope::{agent_slice_status, set_agent_slice};
+#[cfg(target_os = "linux")]
+pub use scope::probe_agent_slice_memory_pressure;
+pub use scope::{agent_slice_status, agent_slice_status_with_pressure, set_agent_slice};
 pub use usage::{RequestUsage, UsageRequestId};
 
 /// Encode the native override used by Codex exec and app-server launches.

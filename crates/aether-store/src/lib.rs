@@ -237,6 +237,9 @@ pub enum Mutation {
         key: String,
         value: String,
     },
+    DeleteMeta {
+        key: String,
+    },
     /// Insert a paired device, or replace its record and revocation. Never
     /// moves `last_seen_at`: that belongs to [`Mutation::TouchDevice`].
     PutDevice(DeviceRow),

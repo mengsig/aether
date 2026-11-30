@@ -447,7 +447,7 @@
               "type": "null"
             }
           ],
-          "description": "Which children this agent may delegate to; absent bounds a child only\nby this agent's tier. Never inherited by a child."
+          "description": "Explicit limits on this agent's delegation. Never inherited by a child."
         },
         "effort": {
           "anyOf": [
@@ -5890,17 +5890,17 @@
               "type": "null"
             }
           ],
-          "description": "The tier a worker starts from when the lead has no better reason."
+          "description": "Suggested worker tier. With no `workers`, this sets the tier ceiling."
         },
         "exempt_models": {
-          "description": "The models an exempt-role child may use regardless of tier: the\norchestrator's own plan for those roles (Archon's `<stage>.review`).",
+          "description": "Allowed models for exempt roles. An empty list permits any model.",
           "items": {
             "$ref": "#/$defs/ModelRef"
           },
           "type": "array"
         },
         "exempt_roles": {
-          "description": "Child roles the policy does not bound (list, effort, parallel limit),\nsuch as `reviewer`. Such a child still may not be above the parent's\ntier unless its model is in `exempt_models`.",
+          "description": "Child roles exempt from worker model, effort, and parallel limits.",
           "items": {
             "type": "string"
           },
@@ -5931,7 +5931,7 @@
           "type": "boolean"
         },
         "workers": {
-          "description": "Allowed children. Empty: any model at or below `default_tier`, or\nwithout that, any model not above the delegating agent's tier.",
+          "description": "Allowed workers. Empty permits any model, subject to `default_tier`.",
           "items": {
             "$ref": "#/$defs/WorkerChoice"
           },
