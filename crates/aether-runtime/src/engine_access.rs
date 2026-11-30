@@ -261,6 +261,11 @@ impl EngineCatalog {
         Ok(self.detected.read().clone())
     }
 
+    /// The last known usable adapter, even while startup detection is pending.
+    pub(crate) fn known_engine(&self, kind: &EngineKind) -> Option<Arc<dyn Engine>> {
+        self.detected.read().get(kind)
+    }
+
     /// [`EngineCatalog::ready`], after probing `kind` again when it was
     /// unusable, suspect, or its CLI has left `PATH` since. Probes of one
     /// engine are at least [`RECHECK_INTERVAL`] apart; a caller arriving

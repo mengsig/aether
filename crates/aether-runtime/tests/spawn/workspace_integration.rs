@@ -19,7 +19,7 @@ fn process_umask() -> u32 {
             & 0o777)
 }
 
-fn git(root: &std::path::Path, args: &[&str]) {
+pub(super) fn git(root: &std::path::Path, args: &[&str]) {
     let output = std::process::Command::new("git")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_SYSTEM", "/dev/null")
