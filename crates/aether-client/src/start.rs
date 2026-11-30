@@ -520,6 +520,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_launcher_follows_a_competing_daemon_and_reports_its_failure() {
+        for writes_error in [true, false] {
+            check_competing_failure(writes_error).await;
+        }
+    }
+
+    async fn check_competing_failure(writes_error: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("absent.sock");
+        let mut command = Command::new("sh");
+        command.args(["-c", &format!("exit {DAEMON_LOCK_BUSY_EXIT}")]);
+        let starting = StartingDaemon::spawn(command, &socket).unwrap();
+        let log = starting.startup_log().to_owned();
+        let mut winner = tokio::process::Command::new("sleep")
+            .arg("5")
+            .kill_on_drop(true)
+            .spawn()
+            .expect("competing daemon");
+        let pid = winner.id().expect("winner pid");
+        append(&log, &record(pid, now_ms(), "migrating", 0));
+
+        let (seen, observed) = tokio::sync::oneshot::channel();
+        let mut seen = Some(seen);
+        let wait = watch_startup_timed(
+            starting,
+            &socket,
+            timing(Duration::from_millis(200)),
+            |progress| {
+                assert_eq!(progress.pid, pid);
+                assert_eq!(progress.phase, "migrating");
+                seen.take()
+                    .expect("one observed step")
+                    .send(())
+                    .expect("observer");
+            },
+        );
+        let stop_winner = async {
+            observed.await.expect("observe the winner's progress");
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            if writes_error {
+                append(
+                    &log,
+                    &format!(
+                        "AETHER_STARTUP_ERROR_V1 {{\"pid\":{pid},\"error\":\"winner failed\"}}\n"
+                    ),
+                );
+            }
+            winner.kill().await.expect("reap the winner");
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(wait, stop_winner)
+        })
+        .await
+        .expect("the losing launcher sees the winner stop");
+        let error = result.unwrap_err();
+        let reason = if writes_error {
+            "winner failed"
+        } else {
+            "the process exited"
+        };
+        assert!(matches!(error, ClientError::DaemonStartup(_)), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("PID {pid}) stopped before it listened: {reason}")),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
     async fn stale_or_dead_progress_does_not_extend_the_wait() {
         let mut dead = Command::new("true").spawn().unwrap();
         dead.wait().unwrap();

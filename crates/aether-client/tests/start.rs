@@ -134,6 +134,23 @@ async fn a_daemon_that_dies_without_a_word_does_not_borrow_an_older_one() {
 async fn a_client_whose_daemon_lost_the_race_waits_for_the_winner() {
     let dir = tempfile::tempdir().expect("tempdir");
     let socket = socket_in(&dir);
+    let starting = aether_client::StartingDaemon::spawn(
+        shell(&format!("exit {}", aether_client::DAEMON_LOCK_BUSY_EXIT)),
+        &socket,
+    )
+    .expect("spawn a daemon that loses the lock race");
+    let record = serde_json::json!({
+        "timestamp_ms": chrono::Utc::now().timestamp_millis(),
+        "pid": std::process::id(),
+        "phase": "opening_store",
+        "done": null,
+        "total": null,
+    });
+    std::fs::write(
+        startup_log_in(&dir),
+        format!("AETHER_STARTUP_V1 {record}\n"),
+    )
+    .expect("the winner is still starting");
     let binding = socket.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -141,17 +158,17 @@ async fn a_client_whose_daemon_lost_the_race_waits_for_the_winner() {
         std::future::pending::<()>().await;
     });
 
-    // Exits at once, exactly as a daemon that lost the instance lock does.
-    let client = ensure_daemon(
-        &socket,
-        shell(&format!(
-            "printf 'Error: another aether daemon is already running\\n' > {}; exit {}",
-            startup_log_in(&dir).display(),
-            aether_client::DAEMON_LOCK_BUSY_EXIT
-        )),
+    let mut phases = Vec::new();
+    let client = tokio::time::timeout(
+        Duration::from_secs(3),
+        aether_client::watch_startup_with_progress(starting, &socket, |p| {
+            phases.push(p.phase.clone());
+        }),
     )
     .await
+    .expect("the winner serves quickly")
     .expect("the winner answers, so the loser's exit is not the failure");
+    assert_eq!(phases, ["opening_store"]);
     assert_eq!(
         client.welcome().map(|w| w.daemon_version.as_str()),
         Some("stub")

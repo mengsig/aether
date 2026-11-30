@@ -339,7 +339,7 @@ fn record_startup_failure_writes_a_user_only_log() {
 
 #[cfg(unix)]
 #[test]
-fn startup_diagnostics_harden_existing_public_file_before_replacing_contents() {
+fn startup_diagnostics_harden_an_existing_log_and_append_a_separate_record() {
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o1777)).unwrap();
@@ -352,10 +352,18 @@ fn startup_diagnostics_harden_existing_public_file_before_replacing_contents() {
         std::fs::metadata(&log).unwrap().permissions().mode() & 0o777,
         0o600
     );
-    assert_eq!(
-        std::fs::read_to_string(log).unwrap(),
-        "Error: replacement\n"
-    );
+    let contents = std::fs::read_to_string(log).unwrap();
+    let mut lines = contents.lines();
+    assert_eq!(lines.next(), Some("old diagnostics"));
+    let json = lines
+        .next()
+        .unwrap()
+        .strip_prefix("AETHER_STARTUP_ERROR_V1 ")
+        .unwrap();
+    let record: serde_json::Value = serde_json::from_str(json).unwrap();
+    assert_eq!(record["pid"], std::process::id());
+    assert_eq!(record["error"], "Error: replacement");
+    assert!(lines.next().is_none());
     assert_eq!(
         std::fs::metadata(root.path()).unwrap().permissions().mode() & 0o7777,
         0o1777

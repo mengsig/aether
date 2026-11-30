@@ -152,7 +152,7 @@ pub fn append_startup_failure(socket: &Path, error: &anyhow::Error) -> anyhow::R
         "pid": std::process::id(),
         "error": format!("Error: {ellipsis}{}", &text[cut..]),
     });
-    log.write_all(format!("AETHER_STARTUP_ERROR_V1 {json}\n").as_bytes())?;
+    log.write_all(format!("\nAETHER_STARTUP_ERROR_V1 {json}\n").as_bytes())?;
     Ok(())
 }
 
@@ -160,6 +160,23 @@ pub fn append_startup_failure(socket: &Path, error: &anyhow::Error) -> anyhow::R
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn long_multibyte_startup_failures_keep_the_cause_on_one_line() {
+        let dir = tempfile::tempdir().expect("directory");
+        let socket = dir.path().join("aetherd.sock");
+        let error = anyhow::anyhow!("{}\nlast cause", "λ💥".repeat(600));
+        append_startup_failure(&socket, &error).expect("log failure");
+
+        let log = std::fs::read_to_string(startup_log_path_for(&socket)).expect("log");
+        let (_, record) = log.trim().split_once(' ').expect("record prefix");
+        let record: serde_json::Value = serde_json::from_str(record).expect("complete JSON");
+        let text = record["error"].as_str().expect("error text");
+        assert_eq!(record["pid"], std::process::id());
+        assert!(text.starts_with("Error: …") && text.ends_with("\nlast cause"));
+        assert_eq!(log.trim().lines().count(), 1);
+        assert!(log.len() < 8 * 1024);
+    }
 
     #[test]
     fn heartbeat_grows_the_log_during_a_long_phase_and_stops_at_listening() {
