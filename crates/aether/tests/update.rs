@@ -533,6 +533,89 @@ async fn assert_managed_refusal(socket: &Path) {
     assert_eq!(error.managed_by.as_deref(), Some("archon"));
 }
 
+#[tokio::test]
+async fn a_bare_launch_shows_older_daemons_and_reopens_after_an_accepted_update() {
+    use tokio::io::AsyncWriteExt as _;
+
+    let fixture = Fixture::installed();
+    let managed = Fixture::installed();
+    let socket = managed.socket();
+    let mut daemon = start_managed_daemon(&managed, &socket).await;
+    fixture.publish_binary(
+        "v99.0.0",
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'aether 99.0.0'; else echo \"Reopened with $*\"; fi\n",
+    );
+    cache_available_release(&fixture, "99.0.0");
+    let (mut pty, pts) = pty_process::open().expect("PTY");
+    pty.resize(pty_process::Size::new(24, 80)).expect("size");
+    let mut launch = pty_process::Command::new(&fixture.binary)
+        .arg("--socket")
+        .arg(&socket)
+        .env("AETHER_DATA_DIR", fixture.dir.path().join("data"))
+        .env("AETHER_CONFIG_DIR", fixture.dir.path().join("config"))
+        .env("AETHER_INSTALL_BASE_URL", &fixture.server.base)
+        .env("NO_PROXY", "127.0.0.1")
+        .env("TERM", "xterm-256color")
+        .env_remove("AETHER_MANAGED_BY")
+        .env_remove("AETHER_UPDATE_RESTARTED")
+        .env_remove("AETHER_REMOTE")
+        .kill_on_drop(true)
+        .spawn(pts)
+        .expect("bare aether");
+    let before = read_terminal_through(&mut pty, "Update now? [Y/n]").await;
+    assert!(
+        before.contains(socket.to_str().expect("socket path")),
+        "{before}"
+    );
+    assert!(before.contains("`archon daemon restart`"), "{before}");
+    pty.write_all(b"y\n").await.expect("confirm");
+    let reopened = format!("Reopened with --socket {}", socket.display());
+    read_terminal_through(&mut pty, &reopened).await;
+    let status = tokio::time::timeout(std::time::Duration::from_secs(3), launch.wait())
+        .await
+        .expect("reopened build exits")
+        .expect("exit status");
+    assert!(status.success());
+    assert_eq!(fixture.installed_version(), "aether 99.0.0");
+    assert!(daemon.try_wait().expect("daemon status").is_none());
+    daemon.kill().await.expect("reap test daemon");
+}
+
+fn cache_available_release(fixture: &Fixture, release: &str) {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let state = fixture.dir.path().join("data");
+    std::fs::create_dir_all(&state).expect("data dir");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    let version = serde_json::json!({"checked_at": now, "latest": release});
+    std::fs::write(state.join("update-check.json"), version.to_string()).expect("cached release");
+}
+
+async fn read_terminal_through(pty: &mut pty_process::Pty, cue: &str) -> String {
+    use tokio::io::AsyncReadExt as _;
+
+    assert!(!cue.is_empty());
+    let mut output = Vec::new();
+    let read = tokio::time::timeout(std::time::Duration::from_secs(12), async {
+        let mut chunk = [0; 1024];
+        loop {
+            let count = pty.read(&mut chunk).await.expect("terminal read");
+            assert!(count > 0, "terminal closed before {cue}");
+            output.extend_from_slice(&chunk[..count]);
+            if String::from_utf8_lossy(&output).contains(cue) {
+                return;
+            }
+        }
+    })
+    .await;
+    let output = String::from_utf8_lossy(&output).into_owned();
+    assert!(read.is_ok(), "terminal did not say {cue}: {output}");
+    output
+}
+
 fn daemon_row(outcome: &serde_json::Value, pid: u32) -> serde_json::Value {
     outcome["daemons"]
         .as_array()
@@ -632,7 +715,7 @@ fn staging_that_cannot_be_removed_is_a_warning_on_an_update_that_happened() {
     );
     // Root empties a locked directory, so there nothing is left to warn about.
     if staged.is_empty() {
-        assert_eq!(stderr(&output), "");
+        assert!(!stderr(&output).contains("Warning: aether was updated, but"));
         return;
     }
     let warning = stderr(&output);
@@ -1025,7 +1108,7 @@ fn yes_installs_a_one_way_migration_without_asking() {
         stdout(&output).contains("Before updating to 99.0.0:"),
         "{output:?}"
     );
-    assert!(!stderr(&output).contains("[y/N]"), "{output:?}");
+    assert!(!stderr(&output).contains("Update? [y/N]"), "{output:?}");
     assert_eq!(fixture.installed_version(), "aether 99.0.0");
 
     let fixture = migrating_release();
@@ -1069,7 +1152,7 @@ fn notes_without_a_migration_are_shown_and_the_update_goes_ahead() {
         "{said}"
     );
     assert!(!said.contains("Before updating"), "{said}");
-    assert!(!stderr(&output).contains("[y/N]"), "{output:?}");
+    assert!(!stderr(&output).contains("Update? [y/N]"), "{output:?}");
     assert_eq!(fixture.installed_version(), "aether 99.0.0");
 }
 

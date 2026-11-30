@@ -131,8 +131,16 @@ fn include_selected(processes: &mut Vec<Process>, pid: u32, socket: PathBuf) {
     assert!(socket.is_absolute());
     assert!(pid > 0);
     if let Some(process) = processes.iter_mut().find(|process| process.pid == pid) {
-        // A working socket takes precedence over an inferred path.
+        if process
+            .socket
+            .as_ref()
+            .is_some_and(|original| original == &socket || same_socket_node(original, &socket))
+        {
+            return;
+        }
+        // The peer answered here, but we could not verify its launch path.
         process.socket = Some(socket);
+        process.launch = None;
     } else {
         processes.push(Process {
             pid,
@@ -142,6 +150,18 @@ fn include_selected(processes: &mut Vec<Process>, pid: u32, socket: PathBuf) {
             launch: None,
         });
     }
+}
+
+fn same_socket_node(first: &Path, second: &Path) -> bool {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+
+    let (Ok(first), Ok(second)) = (std::fs::metadata(first), std::fs::metadata(second)) else {
+        return false;
+    };
+    first.file_type().is_socket()
+        && second.file_type().is_socket()
+        && first.dev() == second.dev()
+        && first.ino() == second.ino()
 }
 
 async fn selected_peer(socket: &Path) -> io::Result<Option<u32>> {
@@ -179,7 +199,7 @@ fn peer_pid(stream: &UnixStream) -> io::Result<u32> {
         .ok_or_else(|| io::Error::new(ErrorKind::Unsupported, "socket peer has no process ID"))
 }
 
-async fn inspect(process: Process) -> Running {
+pub(super) async fn inspect(process: Process) -> Running {
     let Process {
         pid,
         socket,
@@ -221,6 +241,32 @@ async fn inspect(process: Process) -> Running {
         Err(error) => found.issue = Some(format!("{error:#}")),
     }
     found
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_selected_alias_preserves_the_socket_that_keys_the_daemon_lock() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("real.sock");
+        let alias = dir.path().join("alias.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+        std::os::unix::fs::symlink(&socket, &alias).expect("alias");
+        let mut processes = vec![Process {
+            pid: 42,
+            socket: Some(socket.clone()),
+            manager: None,
+            environment_read: true,
+            launch: None,
+        }];
+        assert!(same_socket_node(&socket, &alias));
+        include_selected(&mut processes, 42, alias);
+        assert_eq!(processes.len(), 1);
+        assert_eq!(processes[0].socket.as_deref(), Some(socket.as_path()));
+    }
 }
 
 async fn probe(socket: &Path, pid: u32) -> anyhow::Result<LocalPeer> {

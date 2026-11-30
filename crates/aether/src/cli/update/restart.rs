@@ -65,6 +65,20 @@ pub(super) async fn reconcile(
     json: bool,
 ) -> Value {
     let inventory = inventory::discover(socket).await;
+    reconcile_inventory(inventory, binary, release, yes, json, |count| {
+        authorize(yes, count)
+    })
+    .await
+}
+
+async fn reconcile_inventory(
+    inventory: inventory::Inventory,
+    binary: &Path,
+    release: Version,
+    yes: bool,
+    json: bool,
+    confirm: impl FnOnce(usize) -> anyhow::Result<bool>,
+) -> Value {
     if !json {
         report_warning(inventory.scan_warning.as_deref());
     }
@@ -90,7 +104,7 @@ pub(super) async fn reconcile(
         }
     }
     if !pending.is_empty() {
-        daemons.extend(restart_pending(pending, binary, release, yes, json).await);
+        daemons.extend(restart_pending(pending, binary, release, json, confirm).await);
     }
     let restart = selected_restart(&daemons, inventory.selected_pid, release);
     json!({
@@ -146,8 +160,8 @@ async fn restart_pending(
     daemons: Vec<Running>,
     binary: &Path,
     release: Version,
-    yes: bool,
     json: bool,
+    confirm: impl FnOnce(usize) -> anyhow::Result<bool>,
 ) -> Vec<Value> {
     debug_assert!(!daemons.is_empty());
     debug_assert!(
@@ -155,7 +169,10 @@ async fn restart_pending(
             .iter()
             .all(|daemon| daemon.manager == Manager::Unmanaged)
     );
-    match authorize(yes, daemons.len()) {
+    if let Err(error) = check_daemon_command(binary).await {
+        return report_pending(daemons, "failed", &format!("{error:#}"), json);
+    }
+    match confirm(daemons.len()) {
         Ok(false) => {
             let hint = format!(
                 "Run `aether update --version {} --yes` to restart the older daemons.",
@@ -165,9 +182,6 @@ async fn restart_pending(
         }
         Err(error) => return report_pending(daemons, "failed", &format!("{error:#}"), json),
         Ok(true) => {}
-    }
-    if let Err(error) = check_daemon_command(binary).await {
-        return report_pending(daemons, "failed", &format!("{error:#}"), json);
     }
     let mut results = Vec::with_capacity(daemons.len());
     for mut daemon in daemons {

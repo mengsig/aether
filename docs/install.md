@@ -195,6 +195,7 @@ the background with their original socket, working directory, environment
 and daemon flags. `--yes` skips this confirmation. Agents resume when the
 daemon starts again. A daemon that declares `AETHER_MANAGED_BY=archon` is
 handed to `archon daemon restart`. Other managers handle their own restarts.
+Launchers should set `AETHER_MANAGED_BY` in the daemon's environment.
 
 `aether daemons` (or `aether daemons --json`) reads the same user's process
 table on Linux and macOS. Starting from the process finds custom sockets

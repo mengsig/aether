@@ -71,3 +71,180 @@ fn closing_input_or_declining_does_not_approve_restarts() {
         assert!(text.contains("[y/N]"));
     }
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod lifecycle {
+    use super::*;
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        cwd: std::path::PathBuf,
+        socket: std::path::PathBuf,
+    }
+
+    impl Fixture {
+        async fn compile() -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let cwd = dir.path().canonicalize().expect("fixture cwd");
+            let old = cwd.join("old-aether");
+            let source =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/update_daemon.rs");
+            let mut rustc = tokio::process::Command::new(option_env!("RUSTC").unwrap_or("rustc"));
+            rustc
+                .arg("--edition=2024")
+                .arg(&source)
+                .arg("-o")
+                .arg(&old)
+                .kill_on_drop(true);
+            let output = tokio::time::timeout(Duration::from_secs(15), rustc.output())
+                .await
+                .expect("bounded fixture compilation")
+                .expect("rustc");
+            assert!(
+                output.status.success(),
+                "{:?}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            for name in ["new-aether", "broken-aether"] {
+                std::fs::hard_link(&old, cwd.join(name)).expect("fixture alias");
+            }
+            std::fs::create_dir(cwd.join("project")).expect("workspace");
+            let socket = cwd.join("test.sock");
+            assert!(!socket.exists());
+            Self {
+                _dir: dir,
+                cwd,
+                socket,
+            }
+        }
+
+        async fn start_old(&self) -> tokio::process::Child {
+            let mut child = tokio::process::Command::new(self.cwd.join("old-aether"))
+                .arg("--socket")
+                .arg(&self.socket)
+                .args([
+                    "daemon",
+                    "--foreground",
+                    "--workspace",
+                    "project",
+                    "--max-concurrent",
+                    "2",
+                    "--yolo",
+                    "--allow-remote",
+                ])
+                .current_dir(&self.cwd)
+                .env_remove(processes::MANAGED_BY)
+                .env("AETHER_FIXTURE_CWD", &self.cwd)
+                .env("AETHER_FIXTURE_MARKER", "value = preserved ")
+                .kill_on_drop(true)
+                .spawn()
+                .expect("older daemon process");
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !self.socket.exists() {
+                    assert!(child.try_wait().expect("daemon status").is_none());
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("older daemon bound its socket");
+            child
+        }
+
+        async fn apply(
+            &self,
+            old: &tokio::process::Child,
+            binary: &str,
+            answer: Option<&str>,
+        ) -> Value {
+            let pid = old.id().expect("daemon still running");
+            let process = processes::find(pid).expect("only the fixture process");
+            let daemon = inventory::inspect(process).await;
+            let release = Version::parse("1.5.0").expect("target release");
+            assert_eq!(daemon.older_than(release), Some(true));
+            assert_eq!(daemon.socket.as_deref(), Some(self.socket.as_path()));
+            let inventory = inventory::Inventory {
+                daemons: vec![daemon],
+                selected_pid: Some(pid),
+                scan_warning: None,
+            };
+            let consent = |count| match answer {
+                None => authorize(true, count),
+                Some(answer) => confirm(count, &mut answer.as_bytes(), &mut Vec::new()),
+            };
+            tokio::time::timeout(
+                Duration::from_secs(8),
+                reconcile_inventory(
+                    inventory,
+                    &self.cwd.join(binary),
+                    release,
+                    answer.is_none(),
+                    true,
+                    consent,
+                ),
+            )
+            .await
+            .expect("bounded restart")
+        }
+    }
+
+    #[tokio::test]
+    async fn declining_preserves_the_daemon_and_yes_relaunches_with_its_original_settings() {
+        let fixture = Fixture::compile().await;
+        let mut old = fixture.start_old().await;
+        let old_pid = old.id().expect("old PID");
+        let declined = fixture.apply(&old, "new-aether", Some("n\n")).await;
+        assert_eq!(declined["daemons"][0]["action"], "declined");
+        assert_eq!(
+            declined["restart"],
+            json!(["aether update --version v1.5.0 --yes"])
+        );
+        assert!(old.try_wait().expect("status").is_none());
+
+        let result = fixture.apply(&old, "new-aether", None).await;
+        assert_eq!(result["daemons"][0]["action"], "restarted", "{result}");
+        assert_eq!(result["restart"], json!([]));
+        assert_clean_shutdown(&mut old, &fixture).await;
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let client = aether_client::Client::connect(&fixture.socket)
+                .await
+                .expect("relaunch");
+            let welcome = client.welcome().expect("new greeting");
+            assert_ne!(welcome.pid, old_pid);
+            assert_eq!(welcome.daemon_version, "1.5.0");
+            client.shutdown().await.expect("stop owned replacement");
+        })
+        .await
+        .expect("relaunch verification is bounded");
+    }
+
+    #[tokio::test]
+    async fn a_failed_relaunch_is_reported_after_a_clean_shutdown() {
+        let fixture = Fixture::compile().await;
+        let mut old = fixture.start_old().await;
+        let result = fixture.apply(&old, "broken-aether", Some("y\n")).await;
+        let daemon = &result["daemons"][0];
+        assert_eq!(daemon["action"], "failed", "{result}");
+        assert!(
+            daemon["hint"]
+                .as_str()
+                .expect("error")
+                .contains("exit status: 42")
+        );
+        assert!(!fixture.socket.exists());
+        assert_clean_shutdown(&mut old, &fixture).await;
+    }
+
+    async fn assert_clean_shutdown(child: &mut tokio::process::Child, fixture: &Fixture) {
+        let status = tokio::time::timeout(Duration::from_secs(2), child.wait())
+            .await
+            .expect("bounded exit wait")
+            .expect("shutdown status");
+        assert!(status.success());
+        assert_eq!(
+            std::fs::read_to_string(fixture.socket.with_extension("shutdown"))
+                .expect("shutdown record"),
+            "1.2.11"
+        );
+    }
+}
