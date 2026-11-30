@@ -6,6 +6,12 @@ release is also the text of its GitHub release.
 
 ## 1.5.1 (unreleased)
 
+**Agent memory throttling is off by default.** The first engine scope resets
+the shared slice's old 8 GiB runtime default to `MemoryHigh=infinity` when
+`agents_memory_high` is unset. Explicit limits still apply across all daemons
+in the same systemd user manager. `aether status` and `aether doctor` now
+report signs of throttling or high memory pressure when a limit is configured.
+
 ### Added
 
 - **A long-lived Claude token from a file.** With `[model] claude_oauth_token_file`
