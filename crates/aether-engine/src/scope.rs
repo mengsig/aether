@@ -99,8 +99,12 @@ pub(crate) async fn adopt(pid: Option<u32>, adoption: Adoption) {
     drop(adoption);
 }
 
+#[cfg(target_os = "linux")]
+mod memory_pressure;
+#[cfg(target_os = "linux")]
+pub use memory_pressure::probe_agent_slice_memory_pressure;
 mod slice;
-pub use slice::{agent_slice_status, set_agent_slice};
+pub use slice::{agent_slice_status, agent_slice_status_with_pressure, set_agent_slice};
 
 #[cfg(target_os = "linux")]
 pub(crate) use linux::{Unit, agent_units, agents_with_units, belongs_to, in_unit};
@@ -483,7 +487,7 @@ mod tests {
                 "aether-agents.slice",
                 "CPUWeight=20",
                 "IOWeight=20",
-                "MemoryHigh=8G"
+                "MemoryHigh=infinity"
             ]
         );
         assert_eq!(

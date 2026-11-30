@@ -14,6 +14,7 @@ pub struct SliceProbe {
     pub shown: String,
     /// The controllers the user manager hands its units, when readable.
     pub controllers: Option<String>,
+    pub pressure: Result<Option<String>, String>,
 }
 
 /// The configured slice limits against the user manager. Informational: no
@@ -56,7 +57,18 @@ pub fn check_agent_slice(
             "; the user manager has no {missing} controller, so that limit has no effect"
         ));
     }
-    Check::ok(NAME, detail)
+    match probe.pressure {
+        Ok(Some(pressure)) => Check::warn(
+            NAME,
+            format!("{detail}; {pressure}"),
+            "Review the shared agents_memory_high setting across your daemons",
+        ),
+        Ok(None) => Check::ok(NAME, detail),
+        Err(error) => Check::ok(
+            NAME,
+            format!("{detail}; memory pressure unavailable ({error})"),
+        ),
+    }
 }
 
 fn one_line(shown: &str) -> String {
@@ -89,7 +101,7 @@ fn missing_controllers(limits: &AgentSliceLimits, controllers: Option<&str>) -> 
 
 /// Ask the user manager what the slice carries and which controllers it
 /// delegates; why not, where there is no user manager.
-pub async fn probe_agent_slice() -> Result<SliceProbe, String> {
+pub async fn probe_agent_slice(limits: Option<&AgentSliceLimits>) -> Result<SliceProbe, String> {
     if !cfg!(target_os = "linux") {
         return Err("systemd slices exist only on Linux".to_owned());
     }
@@ -105,7 +117,21 @@ pub async fn probe_agent_slice() -> Result<SliceProbe, String> {
                 .join("cgroup.subtree_control");
             std::fs::read_to_string(path).ok()
         });
-    Ok(SliceProbe { shown, controllers })
+    let pressure = if limits.is_some_and(|limits| limits.memory_high.is_some()) {
+        #[cfg(target_os = "linux")]
+        {
+            aether_engine::probe_agent_slice_memory_pressure().await
+        }
+        #[cfg(not(target_os = "linux"))]
+        Ok(None)
+    } else {
+        Ok(None)
+    };
+    Ok(SliceProbe {
+        shown,
+        controllers,
+        pressure,
+    })
 }
 
 async fn systemctl(args: &[&str]) -> Result<String, String> {
@@ -137,13 +163,17 @@ mod tests {
         Ok(SliceProbe {
             shown: "CPUWeight=20\nIOWeight=20\nMemoryHigh=8589934592\n".into(),
             controllers: Some(controllers.into()),
+            pressure: Ok(None),
         })
     }
 
     #[test]
     fn reports_what_is_configured_beside_what_systemd_holds() {
         let check = check_agent_slice(
-            Some(&AgentSliceLimits::default()),
+            Some(&AgentSliceLimits {
+                memory_high: Some("8G".into()),
+                ..AgentSliceLimits::default()
+            }),
             probe("cpu io memory pids"),
         );
         assert_eq!(check.level, Level::Ok);
@@ -152,6 +182,26 @@ mod tests {
             "configured CPUWeight=20 IOWeight=20 MemoryHigh=8G; aether-agents.slice now has \
              CPUWeight=20 IOWeight=20 MemoryHigh=8589934592"
         );
+    }
+
+    #[test]
+    fn warns_when_the_slice_is_throttling() {
+        let limits = AgentSliceLimits {
+            memory_high: Some("8G".into()),
+            ..AgentSliceLimits::default()
+        };
+        let mut probe = probe("cpu io memory pids").unwrap();
+        probe.pressure = Ok(Some(
+            "MemoryHigh throttling (memory.events high increased by 15 to 11982200)".into(),
+        ));
+        let check = check_agent_slice(Some(&limits), Ok(probe));
+        assert_eq!(check.level, Level::Warn);
+        assert!(
+            check.detail.contains("MemoryHigh throttling"),
+            "{}",
+            check.detail
+        );
+        assert!(check.fix.unwrap().contains("agents_memory_high"));
     }
 
     #[test]
@@ -199,6 +249,7 @@ mod tests {
         let earlier = Ok(SliceProbe {
             shown: "CPUWeight=[not set]\nIOWeight=[not set]\nMemoryHigh=infinity\n".into(),
             controllers: None,
+            pressure: Ok(None),
         });
         let check = check_agent_slice(Some(&off), earlier);
         assert!(
