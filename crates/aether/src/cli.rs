@@ -127,7 +127,9 @@ pub use update::{UpdateOptions, Version as ReleaseVersion, update};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use aether_client::{Client, ClientError, StartingDaemon, SubscriptionFrame, ensure_daemon};
+use aether_client::{
+    Client, ClientError, StartingDaemon, SubscriptionFrame, ensure_daemon_with_progress,
+};
 use aether_core::agent::ArchiveTarget;
 use aether_core::agent::{
     AgentConfig, ApprovalDefault, ApprovalPolicy, DeadlineUpdate, ExecutionBackend, NetworkPolicy,
@@ -206,16 +208,18 @@ async fn connect_or_start(endpoint: impl Into<aether_client::Endpoint>) -> anyho
         .ok_or_else(|| anyhow!("missing local socket"))?
         .to_path_buf();
     let command = daemon_command(&socket, None, false, None, false)?;
-    ensure_daemon(&socket, command).await.map_err(|e| {
-        failed_connection(
-            &socket,
-            e,
-            format!(
-                "could not reach or start the daemon at {}",
-                socket.display()
-            ),
-        )
-    })
+    ensure_daemon_with_progress(&socket, command, lifecycle::show_startup_progress)
+        .await
+        .map_err(|e| {
+            failed_connection(
+                &socket,
+                e,
+                format!(
+                    "could not reach or start the daemon at {}",
+                    socket.display()
+                ),
+            )
+        })
 }
 
 async fn connect(endpoint: impl Into<aether_client::Endpoint>) -> anyhow::Result<Client> {

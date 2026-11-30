@@ -173,7 +173,8 @@ pub async fn daemon(
         let starting = StartingDaemon::spawn(command, &socket)?;
         // Watched the same way auto-start watches its own child: a detached
         // daemon that dies before it listens must not be reported as started.
-        aether_client::watch_startup(starting, &socket).await?;
+        aether_client::watch_startup_with_progress(starting, &socket, show_startup_progress)
+            .await?;
         println!("aetherd started (socket {})", socket.display());
         return Ok(());
     }
@@ -186,6 +187,31 @@ pub async fn daemon(
         allow_remote,
     )
     .await
+}
+
+pub(super) fn show_startup_progress(progress: &aether_client::StartupProgress) {
+    let phase = progress.phase.as_str();
+    let (done, total) = (progress.done, progress.total);
+    let message = match (phase, done, total) {
+        ("migrating", Some(from), Some(to)) => format!("migrating schema {from} → {to}"),
+        ("compressing" | "verifying", Some(done), Some(total)) => {
+            format!(
+                "{phase} backup {}/{}",
+                super::units::bytes(done),
+                super::units::bytes(total)
+            )
+        }
+        ("preflight", _, _) => "checking startup prerequisites".into(),
+        ("config", _, _) => "loading configuration".into(),
+        ("opening_store", _, _) => "opening store".into(),
+        ("backing_up", _, _) => "backing up store".into(),
+        ("recovering", _, _) => "recovering previous work".into(),
+        ("containers", _, _) => "checking containers".into(),
+        ("runtime", _, _) => "starting runtime".into(),
+        ("binding", _, _) => "binding listeners".into(),
+        _ => phase.replace('_', " "),
+    };
+    eprintln!("aetherd: {message}");
 }
 
 /// A group leader cannot setsid; a session leader may still own a PTY.
@@ -263,13 +289,9 @@ pub(super) fn report_startup_result(socket: &Path, detached: bool, result: &anyh
 
 /// Leave `error` where the client that started this daemon looks for it.
 ///
-/// The startup log is not appended to: it answers "why did the daemon I just
-/// started not come up", and the client clears it before each start.
 pub(super) fn record_startup_failure(socket: &Path, error: &anyhow::Error) {
     let path = aether_protocol::paths::startup_log_path_for(socket);
-    // Only this user: a daemon that will not start quotes its configuration.
-    let written =
-        aether_daemon::write_private_file(&path, format!("Error: {error:#}\n").as_bytes());
+    let written = aether_daemon::append_startup_failure(socket, error);
     if let Err(e) = written {
         // `error` is still returned to the caller; losing this file costs the
         // client only the words, and it reports the exit status regardless.

@@ -38,6 +38,7 @@ use tokio_util::sync::CancellationToken;
 pub use instance_lock::{LockBusy, socket_lock_is_held, write_private_file};
 pub use listen::{ConnectionPolicy, TcpListen};
 pub use projections::build_tree;
+pub use startup::append_startup_failure;
 
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
@@ -209,6 +210,7 @@ pub async fn run(config: DaemonConfig, shutdown: CancellationToken) -> anyhow::R
     let socket_lock = Arc::new(instance_lock::InstanceLock::for_socket(&config.socket)?);
     // Pin the same target as the lock: a configured directory alias can change later.
     let socket = socket_lock.target();
+    let mut progress = startup::StartupProgress::start(socket);
     let (socket_address, socket_alias) = pinned_socket_address(socket)?;
     remove_stale_socket(socket, &socket_address).await?;
     if let Err(error) = stop_record::clear_stale(socket) {
@@ -217,6 +219,7 @@ pub async fn run(config: DaemonConfig, shutdown: CancellationToken) -> anyhow::R
     let pid_path = aether_protocol::paths::pid_path_for(socket);
     instance_lock::check_private_file_replacement(&pid_path)?;
     clock.finished("preflight");
+    progress.phase("config", None);
     let config_dir = aether_model::config::config_dir(config.config_dir.clone());
     match aether_model::config::ensure_templates(&config_dir) {
         Ok(written) => {
@@ -360,11 +363,18 @@ pub async fn run(config: DaemonConfig, shutdown: CancellationToken) -> anyhow::R
         .github_watcher
         .review_sweep_prs()
         .map_err(config_error)?;
+    progress.phase("opening_store", None);
     let store_path = instance.prepare_store()?;
     crash::report_previous(&store_path);
     crash::begin_run(&store_path);
-    let store = Arc::new(SqliteStore::open(&store_path)?);
+    let store = Arc::new(SqliteStore::open_exclusive_with_progress(
+        &store_path,
+        |phase| {
+            progress.store(phase);
+        },
+    )?);
     clock.finished("store");
+    progress.phase("recovering", None);
     let instance_id = aether_store::Store::instance_id(store.as_ref())?;
     push_config.instance_id.clone_from(&instance_id);
 
@@ -400,6 +410,7 @@ pub async fn run(config: DaemonConfig, shutdown: CancellationToken) -> anyhow::R
         &instance_id,
     )?;
     clock.finished("config");
+    progress.phase("containers", None);
     // Before any turn can start a container of its own, and before a resumed
     // turn can race one its interrupted call left running.
     if !aether_tools::exec::sweep_orphan_containers(&instance_id).await {
@@ -407,6 +418,7 @@ pub async fn run(config: DaemonConfig, shutdown: CancellationToken) -> anyhow::R
         unstopped_calls.extend(interrupted.iter().copied());
     }
     clock.finished("containers");
+    progress.phase("runtime", None);
     let runtime = Runtime::start(
         RuntimeConfig {
             holder: format!("aetherd-{}-{}", instance_id, std::process::id()),
@@ -474,6 +486,7 @@ pub async fn run(config: DaemonConfig, shutdown: CancellationToken) -> anyhow::R
     )
     .await?;
     clock.finished("runtime");
+    progress.phase("binding", None);
 
     let mut connections = tokio::task::JoinSet::new();
     let mut socket_published = None;
@@ -530,6 +543,7 @@ pub async fn run(config: DaemonConfig, shutdown: CancellationToken) -> anyhow::R
 
         background::github(&mut connections, &runtime, &shutdown);
         clock.finished("serving");
+        progress.listening();
         loop {
             tokio::select! {
                 accepted = listener.accept() => match accepted {

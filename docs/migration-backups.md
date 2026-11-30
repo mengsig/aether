@@ -7,15 +7,54 @@ databases already on the current schema do not create another snapshot.
 Backups written by older versions are plain `.sqlite` files and are managed
 the same way.
 
-The snapshot uses SQLite's backup API, preserving committed WAL data and row
-IDs used by memory search. Aether checks that the SQLite header accounts for
-every byte of the copy, compresses it, then decompresses the result and
-compares its SHA-256 with the copy. The compressed file is published under its
-final name only after that check passes and it is synced; the uncompressed
-copy is then deleted. The backup directory is private on Unix. If copying,
-checking or syncing fails, startup fails before migration begins; Aether does
-not silently proceed without the backup. Existing snapshots are never
+The daemon checkpoints committed WAL data and streams the main database
+directly into multithreaded zstd while holding the SQLite write lock. If
+SQLite cannot pin the checkpointed image, it uses SQLite's backup API to
+copy the database in one step. Both paths preserve the row IDs used by
+memory search. On supported Linux systems, the backup runs at reduced I/O
+priority.
+
+Aether checks that the SQLite header accounts for every byte of the snapshot.
+The encoder writes a zstd content checksum, and a decoder verifies the
+compressed bytes and decoded length as the frame is written. The compressed
+file is published under its final name once the checks and file sync pass.
+If copying, checking or syncing fails,
+startup fails before migration begins. The backup directory is private on
+Unix, temporary files are discarded, and existing snapshots are never
 overwritten.
+
+## Following daemon startup
+
+`aether` prints phase changes and progress to stderr while waiting for
+autostart or a detached `aether daemon`. A failed child is reported with its
+exit status and the error it left in the startup log.
+
+### Startup log contract (v1)
+
+The daemon replaces the socket's extension with `.startup.log` (for example,
+`aetherd.sock` becomes `aetherd.startup.log`). The socket lock holder resets
+the log once per start and appends UTF-8 lines. A progress line starts with
+`AETHER_STARTUP_V1 ` and ends with a single JSON object and a newline.
+
+```text
+AETHER_STARTUP_V1 {"timestamp_ms":1796035410000,"pid":1234,"phase":"compressing","done":134217728,"total":5368709120}
+```
+
+- `timestamp_ms` is Unix time in integer milliseconds. `pid` is the
+  reporting daemon's process ID.
+- `phase` is a string. Current phases are `preflight`, `config`,
+  `opening_store`, `backing_up`, `compressing`, `verifying`, `migrating`,
+  `checking_store`, `recovering`, `containers`, `runtime`, `binding`, and
+  `listening`.
+- `done` and `total` are uncompressed bytes for compression and verification,
+  the old and new schema versions for migration, and JSON `null` otherwise.
+- Updates are written at phase changes and every five seconds during long
+  phases, including when the phase or counts have not changed. `listening`
+  ends the heartbeat. Readers can skip unrecognized fields and line prefixes,
+  and should wait for the newline before parsing a line.
+- Detached failures append `AETHER_STARTUP_ERROR_V1 ` followed by a JSON
+  object with `pid` and a human-readable `error` string, then a newline. Long
+  errors retain the end of the message.
 
 Background storage maintenance, which runs at startup and hourly, keeps at
 most the newest `[storage] migration_backups_keep` snapshots (two by default),
@@ -28,9 +67,9 @@ decision for each file. See [storage configuration](configuration.md#storage).
 
 `aether storage backup` writes a verified, zstd-compressed snapshot of the
 database to `backups/` beside it (`--output DIR` chooses another directory),
-whether or not the daemon runs. It uses the same copy, header check and
-decompress-and-compare steps as a pre-migration snapshot, and never
-overwrites an existing file. Storage maintenance does not delete these
+whether or not the daemon runs. It copies with SQLite's online backup API and
+uses the same header and zstd checks as a pre-migration snapshot. Storage
+maintenance does not delete these
 files; remove them yourself when you no longer need them. Take one before an
 upgrade you are unsure about, or on a schedule from cron.
 

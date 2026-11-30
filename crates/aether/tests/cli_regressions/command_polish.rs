@@ -119,8 +119,14 @@ async fn malformed_config_fails_auto_start_before_creating_the_store() {
         .spawn()
         .unwrap();
     let began = Instant::now();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while !startup_log.exists() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match std::fs::read_to_string(&startup_log) {
+                Ok(log) if log.contains("AETHER_STARTUP_ERROR_V1 ") => break,
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => panic!("reading startup log: {error}"),
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -137,6 +143,9 @@ async fn malformed_config_fails_auto_start_before_creating_the_store() {
         failure_seen.elapsed()
     );
     assert!(!output.status.success());
+    let log = std::fs::read_to_string(startup_log).unwrap();
+    assert!(log.contains("AETHER_STARTUP_V1 ") && log.contains("\"phase\":\"config\""));
+    assert!(log.contains("AETHER_STARTUP_ERROR_V1 ") && log.contains("bad_startup_key"));
     let message = stderr(&output);
     assert!(message.contains("bad_startup_key"), "{message}");
     assert!(message.contains("before it listened"), "{message}");

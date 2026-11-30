@@ -65,6 +65,12 @@ release is also the text of its GitHub release.
 
 ### Fixed
 
+- **Daemon startup shows progress through database upgrades.** The daemon
+  appends phase updates and heartbeats to its startup log, and `aether`
+  shows progress while it waits. Pre-migration backups stream a checkpointed
+  store into multithreaded compression when possible and verify the result
+  before changing the schema.
+
 - **A refused Claude sign-in is retried, then suspends as `provider_auth`.**
   "Failed to authenticate" and a token that "could not be refreshed" are now
   classified as auth failures. A Claude Code turn refused its sign-in relaunches
