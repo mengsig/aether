@@ -258,6 +258,80 @@ async fn wait_for_refuses_an_ancestors_task() {
     );
 }
 
+fn park_for_test(runtime: &Runtime, id: AgentId, condition: WaitCondition) {
+    let mut agent = runtime.store.agent(id).expect("read").expect("agent");
+    agent.status = aether_core::agent::AgentStatus::Waiting { condition };
+    runtime
+        .store
+        .commit(aether_store::Commit::new().mutate(aether_store::Mutation::UpsertAgent(agent)))
+        .expect("park");
+}
+
+/// A child may ask a parent that waits on its task: `wait_for` accepts it and
+/// the next pass wakes the parent to answer, while the parent's re-wait is refused.
+#[tokio::test]
+async fn a_child_asking_a_parent_that_waits_on_it_wakes_the_parent() {
+    let (mut harness, _dir) = ComposeHarness::new().await;
+    let runtime = harness.runtime.clone();
+    runtime.shutdown.cancel();
+    let spec = |parent| CreateAgentSpec {
+        role: "worker".into(),
+        parent,
+        objective: Some("work".into()),
+        start: false,
+        config: Some(aether_core::agent::AgentConfig {
+            effort: Some(aether_core::model::Effort::Low),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let (parent, parent_task) = runtime
+        .create_agent(spec(None), Actor::user())
+        .expect("parent");
+    let (child, child_task) = runtime
+        .create_agent(spec(Some(parent.id)), Actor::agent(parent.id))
+        .expect("child");
+    let child_task = child_task.expect("child task");
+    let awaiting = WaitCondition::Task { id: child_task.id };
+    park_for_test(&runtime, parent.id, awaiting.clone());
+    harness.ctx.agent = child.clone();
+    harness.ctx.task = Some(child_task);
+
+    let ask = WaitCondition::MessageFrom { agent: parent.id };
+    let refusal = validate_wait(&runtime, &harness.ctx, &ask, false).expect("validate");
+    assert!(refusal.is_none(), "{:?}", refusal.map(|r| r.content));
+    park_for_test(&runtime, child.id, ask);
+    crate::scheduler::tick(&runtime).expect("tick");
+
+    let notes: Vec<String> = runtime
+        .store
+        .inbox(parent.id, 0)
+        .expect("inbox")
+        .into_iter()
+        .filter_map(|item| match item.kind {
+            InboxKind::Wake { reason } => Some(reason),
+            _ => None,
+        })
+        .collect();
+    let asks = format!("{} waits for a message from {}", child.id, parent.id);
+    assert!(notes.iter().any(|note| note.contains(&asks)), "{notes:?}");
+
+    harness.ctx.agent = runtime
+        .store
+        .agent(parent.id)
+        .expect("read")
+        .expect("parent");
+    harness.ctx.task = parent_task;
+    let refusal = validate_wait(&runtime, &harness.ctx, &awaiting, false)
+        .expect("validate")
+        .expect("the parent's re-wait closes the cycle");
+    assert!(
+        refusal.content.contains("This wait would never end"),
+        "{}",
+        refusal.content
+    );
+}
+
 /// Stored parent links are data, not a guarantee: a chain deeper than the
 /// bound, a cycle or a dangling link must all end the walk.
 #[test]

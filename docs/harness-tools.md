@@ -194,14 +194,14 @@ holds inside its turn for live background jobs; a held wait that ends before
 the answer says so.
 
 `wait_for` refuses at once a wait on the caller's own task or on an ancestor's
-task, which cannot finish while the caller waits, and a wait that would close a
-cycle with waits others hold now: the parent waits on the child's task while
-the child waits for a message from the parent without having sent it
-anything, say. Two waits
-that each pass this check at the same moment can still form a cycle; the
-scheduler finds it on its next pass and ends every wait in it, parked or held
-by an engine, with a notice naming who waits on whom. Such a wait is ended,
-not interrupted, so it is not restored after the turn. No
+task, which cannot finish while the caller waits. A child may wait for a
+message from a parent that waits on its task: the scheduler's next pass finds
+the cycle, parked or held by an engine, and ends the waits on a task in it with
+a notice naming who waits on whom, so the parent can answer or cancel; the
+child keeps waiting. A cycle of message waits alone ends every wait in it. A
+wait that would close a cycle with an agent below the caller, such as the
+parent waiting on that task again before answering, is refused. A wait a cycle
+ends is not restored after the turn, which would rebuild the cycle. No
 count caps questions; only an exhausted budget or a cancel stops an agent from
 asking. Each `ask_user` is its own question under its own sequence, never
 refused for being a second: one asked while an engine holds a native wait for

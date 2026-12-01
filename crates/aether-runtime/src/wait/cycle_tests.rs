@@ -95,8 +95,70 @@ fn live(runtime: &Runtime) -> Vec<Agent> {
         .expect("agents")
 }
 
+fn status(runtime: &Runtime, id: AgentId) -> AgentStatus {
+    runtime
+        .store
+        .agent(id)
+        .expect("read")
+        .expect("agent")
+        .status
+}
+
 #[tokio::test]
-async fn a_two_agent_wait_cycle_wakes_both_saying_who_waits_on_whom() {
+async fn a_two_agent_wait_cycle_wakes_the_task_waiter_saying_who_waits_on_whom() {
+    let (runtime, _dir) = runtime().await;
+    let (parent, child, child_task) = family(&runtime);
+    park(&runtime, parent.id, WaitCondition::Task { id: child_task });
+    let ask = WaitCondition::MessageFrom { agent: parent.id };
+    park(&runtime, child.id, ask.clone());
+
+    scheduler::tick(&runtime).expect("tick");
+
+    let notes = wake_notes(&runtime, parent.id);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].starts_with("Wait cycle:"), "{}", notes[0]);
+    let parent_waits = format!("{} waits on task {child_task} of {}", parent.id, child.id);
+    let child_waits = format!("{} waits for a message from {}", child.id, parent.id);
+    assert!(notes[0].contains(&parent_waits), "{}", notes[0]);
+    assert!(notes[0].contains(&child_waits), "{}", notes[0]);
+    assert_eq!(resumed(&runtime, parent.id), ["wait cycle"]);
+    // The child's question now reaches the parent, so its wait can end.
+    assert!(wake_notes(&runtime, child.id).is_empty());
+    assert_eq!(
+        status(&runtime, child.id),
+        AgentStatus::Waiting { condition: ask }
+    );
+}
+
+#[tokio::test]
+async fn a_cycle_of_message_waits_wakes_everyone_in_it() {
+    let (runtime, _dir) = runtime().await;
+    let (lead, _) = agent_with_task(&runtime, None);
+    let (left, _) = agent_with_task(&runtime, Some(lead.id));
+    let (right, _) = agent_with_task(&runtime, Some(lead.id));
+    park(
+        &runtime,
+        left.id,
+        WaitCondition::MessageFrom { agent: right.id },
+    );
+    park(
+        &runtime,
+        right.id,
+        WaitCondition::MessageFrom { agent: left.id },
+    );
+
+    scheduler::tick(&runtime).expect("tick");
+
+    for (me, other) in [(left.id, right.id), (right.id, left.id)] {
+        let notes = wake_notes(&runtime, me);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains(&format!("{me} waits for a message from {other}")));
+        assert_eq!(resumed(&runtime, me), ["wait cycle"]);
+    }
+}
+
+#[tokio::test]
+async fn a_failed_cycle_check_is_reported_and_retried() {
     let (runtime, _dir) = runtime().await;
     let (parent, child, child_task) = family(&runtime);
     park(&runtime, parent.id, WaitCondition::Task { id: child_task });
@@ -105,19 +167,25 @@ async fn a_two_agent_wait_cycle_wakes_both_saying_who_waits_on_whom() {
         child.id,
         WaitCondition::MessageFrom { agent: parent.id },
     );
+    runtime
+        .sched
+        .lock()
+        .step_faults
+        .insert("detect wait cycles", scheduler::StepFault::FailOnce);
+
+    scheduler::tick(&runtime).expect_err("the failed check is the tick's error");
+    let problems = runtime.problems().expect("problems");
+    assert!(
+        problems.iter().any(|p| p.contains("detect wait cycles")),
+        "{problems:?}"
+    );
+    assert!(
+        wake_notes(&runtime, parent.id).is_empty(),
+        "nothing guessed"
+    );
 
     scheduler::tick(&runtime).expect("tick");
-
-    let parent_waits = format!("{} waits on task {child_task} of {}", parent.id, child.id);
-    let child_waits = format!("{} waits for a message from {}", child.id, parent.id);
-    for id in [parent.id, child.id] {
-        let notes = wake_notes(&runtime, id);
-        assert_eq!(notes.len(), 1, "{notes:?}");
-        assert!(notes[0].starts_with("Wait cycle:"), "{}", notes[0]);
-        assert!(notes[0].contains(&parent_waits), "{}", notes[0]);
-        assert!(notes[0].contains(&child_waits), "{}", notes[0]);
-        assert_eq!(resumed(&runtime, id), ["wait cycle"]);
-    }
+    assert_eq!(resumed(&runtime, parent.id), ["wait cycle"]);
 }
 
 #[tokio::test]
@@ -194,63 +262,126 @@ async fn a_childs_message_reaches_a_parent_waiting_on_its_task() {
 }
 
 #[tokio::test]
-async fn a_wait_that_would_close_a_cycle_is_refused_until_it_would_not() {
+async fn only_the_ancestor_side_of_a_cycle_is_refused() {
     let (runtime, _dir) = runtime().await;
     let (parent, child, child_task) = family(&runtime);
-    park(&runtime, parent.id, WaitCondition::Task { id: child_task });
+    let awaiting = WaitCondition::Task { id: child_task };
+    park(&runtime, parent.id, awaiting.clone());
     let ask = WaitCondition::MessageFrom { agent: parent.id };
 
-    let refusal = closed_by(&runtime, &child, &ask)
+    // The child may ask: the next pass wakes the parent to answer.
+    assert_eq!(closed_by(&runtime, &child, &ask).expect("check"), None);
+    park(&runtime, child.id, ask);
+
+    let refusal = closed_by(&runtime, &parent, &awaiting)
         .expect("check")
-        .expect("the child's wait closes a cycle");
+        .expect("the parent's wait closes a cycle");
     assert!(
         refusal.starts_with("This wait would never end:"),
         "{refusal}"
     );
+    assert!(refusal.contains(&format!("{} waits on task {child_task}", parent.id)));
     assert!(refusal.contains(&format!(
         "{} waits for a message from {}",
         child.id, parent.id
     )));
-    assert!(refusal.contains(&format!("{} waits on task {child_task}", parent.id)));
 
-    // Asked first, the parent is reached at once, so the wait can end.
-    message(&runtime, parent.id, child.id, "sqlite or postgres?");
-    assert_eq!(closed_by(&runtime, &child, &ask).expect("check"), None);
+    // Answered first, the child's wait can end, so the parent may wait.
+    message(&runtime, child.id, parent.id, "use sqlite");
+    assert_eq!(
+        closed_by(&runtime, &parent, &awaiting).expect("check"),
+        None
+    );
 }
 
-#[tokio::test]
-async fn a_native_wait_in_a_cycle_gets_its_notice_once() {
-    let (runtime, _dir) = runtime().await;
-    let (parent, child, child_task) = family(&runtime);
-    park(&runtime, parent.id, WaitCondition::Task { id: child_task });
-    let entry = NativeEntry {
-        condition: WaitCondition::MessageFrom { agent: parent.id },
-        inbox_cursor: 0,
-        wakes: Wakes::OnAnyItem,
-    };
-    let serial = runtime.native_waits.lock().register(child.id, entry);
-
-    let parked = detect(&runtime, &live(&runtime)).expect("detect");
-    assert_eq!(parked.keys().copied().collect::<Vec<_>>(), [parent.id]);
-    let notice = runtime.native_waits.lock().notice(child.id, serial);
-    let notice = notice.expect("the native waiter's notice");
-    assert!(notice.contains(&format!(
-        "{} waits for a message from {}",
-        child.id, parent.id
-    )));
-
-    detect(&runtime, &live(&runtime)).expect("detect again");
-    let reported = runtime
+fn cycle_events(runtime: &Runtime, id: AgentId) -> usize {
+    runtime
         .store
-        .events(0, 10_000, &EventFilter::for_agent(child.id))
+        .events(0, 10_000, &EventFilter::for_agent(id))
         .expect("events")
         .into_iter()
         .filter(|event| {
             matches!(&event.kind, EventKind::Custom { name, .. } if name == "scheduler.wait_cycle")
         })
-        .count();
-    assert_eq!(reported, 1, "one event per notice, not one per pass");
+        .count()
+}
 
-    runtime.native_waits.lock().remove(child.id, serial);
-    assert_eq!(runtime.native_waits.lock().notice(child.id, serial), None);
+#[tokio::test]
+async fn a_native_wait_in_a_cycle_gets_its_notice_once_per_registration() {
+    let (runtime, _dir) = runtime().await;
+    let (parent, child, child_task) = family(&runtime);
+    park(
+        &runtime,
+        child.id,
+        WaitCondition::MessageFrom { agent: parent.id },
+    );
+    let entry = NativeEntry {
+        condition: WaitCondition::Task { id: child_task },
+        inbox_cursor: 0,
+        wakes: Wakes::Urgently,
+    };
+    let first = runtime
+        .native_waits
+        .lock()
+        .register(parent.id, entry.clone());
+
+    let parked = detect(&runtime, &live(&runtime)).expect("detect");
+    assert!(parked.is_empty(), "the child keeps waiting: {parked:?}");
+    let notice = runtime.native_waits.lock().notice(parent.id, first);
+    let notice = notice.expect("the native waiter's notice");
+    assert!(notice.contains(&format!("{} waits on task {child_task}", parent.id)));
+    detect(&runtime, &live(&runtime)).expect("detect again");
+    assert_eq!(cycle_events(&runtime, parent.id), 1, "one event per notice");
+
+    // A notice for an ended wait never reaches the wait that replaced it.
+    runtime.native_waits.lock().remove(parent.id, first);
+    let second = runtime.native_waits.lock().register(parent.id, entry);
+    assert_ne!(first, second);
+    assert!(!runtime.native_waits.lock().note(parent.id, first, "stale"));
+    assert_eq!(runtime.native_waits.lock().notice(parent.id, second), None);
+    detect(&runtime, &live(&runtime)).expect("detect the new wait");
+    assert!(
+        runtime
+            .native_waits
+            .lock()
+            .notice(parent.id, second)
+            .is_some()
+    );
+    assert_eq!(cycle_events(&runtime, parent.id), 2);
+}
+
+#[test]
+fn a_notice_whose_event_fails_to_commit_is_published_again() {
+    let waits = parking_lot::Mutex::new(NativeWaits::default());
+    let agent = AgentId::new();
+    let entry = NativeEntry {
+        condition: WaitCondition::Inbox,
+        inbox_cursor: 0,
+        wakes: Wakes::OnAnyItem,
+    };
+    let serial = waits.lock().register(agent, entry.clone());
+
+    let failed = super::cycles::publish_native_for_test(&waits, agent, serial, |_| {
+        Err(crate::RuntimeError::Internal("store is down".into()))
+    });
+    assert!(failed.is_err(), "the commit failure is returned");
+    assert_eq!(waits.lock().notice(agent, serial), None, "withdrawn");
+
+    let mut committed = 0;
+    super::cycles::publish_native_for_test(&waits, agent, serial, |commit| {
+        committed += 1;
+        assert!(!commit.is_empty());
+        Ok(())
+    })
+    .expect("retry");
+    assert_eq!(committed, 1);
+    assert!(waits.lock().notice(agent, serial).is_some());
+
+    waits.lock().remove(agent, serial);
+    let replaced = waits.lock().register(agent, entry);
+    super::cycles::publish_native_for_test(&waits, agent, serial, |_| {
+        panic!("a stale serial publishes nothing")
+    })
+    .expect("stale");
+    assert_eq!(waits.lock().notice(agent, replaced), None);
 }

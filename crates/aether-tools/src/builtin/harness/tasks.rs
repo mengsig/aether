@@ -201,10 +201,8 @@ impl Tool for WaitFor {
              A bare wait with nothing pending on an assigned task is refused for non-long-lived agents. \
              To ask your parent: send_message the question to it, then wait_for message_from it. \
              message_from a sender that cannot reply (never started, finished, unknown) is refused. \
-             A message from the agent whose task you wait on wakes you, and the wait resumes after \
-             your turn. Waiting on your own task or an ancestor's, or a wait that would close a \
-             cycle (you wait on an agent that waits on you), is refused at once; a cycle that \
-             forms anyway ends every wait in it with a notice naming who waits on whom.",
+             A message from an agent whose task you wait on wakes you. Your own or an ancestor's \
+             task is refused; a task wait in a wait cycle ends with a notice naming who waits on whom.",
             json!({
                 "type": "object",
                 "properties": {

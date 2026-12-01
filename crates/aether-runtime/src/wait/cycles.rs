@@ -1,6 +1,7 @@
 //! Wait cycles: agents that each wait on another's task or message, in a ring
-//! no wait in it can leave. A scheduler pass ends every wait in such a ring
-//! with a notice naming who waits on whom; `wait_for` refuses to close one.
+//! no wait in it can leave. A scheduler pass ends the task waits in such a
+//! ring with a notice naming who waits on whom; `wait_for` refuses an
+//! ancestor's wait that would close one.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -8,99 +9,51 @@ use aether_core::agent::{Agent, AgentStatus, WaitCondition};
 use aether_core::event::{EventDraft, EventKind};
 use aether_core::id::RunId;
 
+use super::native_waits::{NativeWaits, Wakes};
 use super::*;
 use crate::{Result, Runtime};
 
-/// How a wait ends early, besides its own condition.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Wakes {
-    /// A parked agent, or an engine-held `delegate`: on an urgent inbox item.
-    Urgently,
-    /// An engine-held `wait_for`: on any inbox item.
-    OnAnyItem,
-}
-
-/// One wait an engine holds inside its live turn.
-#[derive(Debug, Clone)]
-pub(crate) struct NativeEntry {
-    pub condition: WaitCondition,
-    pub inbox_cursor: u64,
-    pub wakes: Wakes,
-}
-
-/// The native waits by agent, each under the serial it was registered with,
-/// and the cycle notices found for them.
-#[derive(Debug, Default)]
-pub(crate) struct NativeWaits {
-    serial: u64,
-    waits: HashMap<AgentId, (u64, NativeEntry)>,
-    notices: HashMap<AgentId, (u64, String)>,
-}
-
-impl NativeWaits {
-    pub(crate) fn register(&mut self, agent: AgentId, entry: NativeEntry) -> u64 {
-        debug_assert!(
-            !self.waits.contains_key(&agent),
-            "one native wait per agent"
-        );
-        self.serial += 1;
-        self.waits.insert(agent, (self.serial, entry));
-        self.serial
-    }
-
-    /// Forget the wait registered as `serial`, never a later one.
-    pub(crate) fn remove(&mut self, agent: AgentId, serial: u64) {
-        if self.waits.get(&agent).is_some_and(|(s, _)| *s == serial) {
-            self.waits.remove(&agent);
-        }
-        if self.notices.get(&agent).is_some_and(|(s, _)| *s == serial) {
-            self.notices.remove(&agent);
-        }
-        debug_assert!(self.waits.get(&agent).is_none_or(|(s, _)| *s != serial));
-    }
-
-    /// The senders `agent`'s native wait expects a message from.
-    pub(crate) fn senders(&self, agent: AgentId) -> BTreeSet<AgentId> {
-        self.waits
-            .get(&agent)
-            .map(|(_, entry)| entry.condition.message_senders())
-            .unwrap_or_default()
-    }
-
-    /// The cycle notice that ends the wait registered as `serial`.
-    pub(crate) fn notice(&self, agent: AgentId, serial: u64) -> Option<String> {
-        self.notices
-            .get(&agent)
-            .filter(|(s, _)| *s == serial)
-            .map(|(_, notice)| notice.clone())
-    }
-
-    /// Record a notice for the current wait; true when it is news.
-    fn note(&mut self, agent: AgentId, notice: &str) -> bool {
-        let Some((serial, _)) = self.waits.get(&agent) else {
-            return false;
-        };
-        let fresh = self.notices.get(&agent).is_none_or(|(s, _)| s != serial);
-        if fresh {
-            self.notices.insert(agent, (*serial, notice.to_owned()));
-        }
-        fresh
-    }
-}
-
-/// An agent in a wait: its record with the cursor the wait reads from.
+/// An agent in a wait: its record with the cursor the wait reads from, and
+/// for an engine-held wait the serial it was registered under.
 #[derive(Debug, Clone)]
 struct Waiter {
     agent: Agent,
     condition: WaitCondition,
     wakes: Wakes,
+    serial: Option<u64>,
 }
 
-/// A waiter's open dependence on another agent.
+/// What one waiter's wait depends on, read once with every failure returned.
 #[derive(Debug, Default)]
-struct Dependence {
-    tasks: BTreeSet<TaskId>,
-    message: bool,
+struct Facts {
+    terminal: BTreeSet<TaskId>,
+    /// Open awaited tasks, by owner.
+    owned: BTreeMap<AgentId, BTreeSet<TaskId>>,
+    any_item: bool,
+    senders: BTreeSet<AgentId>,
+}
+
+impl WaitOracle for Facts {
+    fn task_is_terminal(&self, task: TaskId) -> bool {
+        self.terminal.contains(&task)
+    }
+
+    /// Approval waits are never cycle members; met, so no cycle is inferred.
+    fn approval_is_resolved(&self, _: ApprovalId) -> bool {
+        true
+    }
+
+    fn has_unconsumed_inbox(&self) -> bool {
+        self.any_item
+    }
+
+    fn has_unconsumed_message_from(&self, agent: AgentId) -> bool {
+        self.senders.contains(&agent)
+    }
+
+    fn now(&self) -> Timestamp {
+        now()
+    }
 }
 
 /// One edge of a cycle: `waiter` cannot go on without `on`.
@@ -120,61 +73,80 @@ impl Link {
     }
 }
 
-/// The notices for every wait that is part of a cycle, by agent. Native waits
-/// get theirs through [`NativeWaits::notice`]; a new one is committed as an
-/// event, which also wakes the engine loop holding it.
+/// The notices for the parked waits a cycle ends, by agent. Engine-held waits
+/// get theirs through [`NativeWaits::notice`], each published once as an event
+/// that also wakes the engine loop holding it.
 pub(crate) fn detect(runtime: &Runtime, live: &[Agent]) -> Result<HashMap<AgentId, String>> {
     let mut waiters: Vec<Waiter> = live.iter().filter_map(parked_waiter).collect();
-    let native = native_waiters(runtime, live);
-    let native_ids: BTreeMap<AgentId, RunId> =
-        native.iter().map(|w| (w.agent.id, w.agent.run)).collect();
-    waiters.extend(native);
+    waiters.extend(native_waiters(runtime, live));
     if waiters.len() < 2 {
         return Ok(HashMap::new());
     }
     let edges = links(runtime, &waiters)?;
-    let mut notices = HashMap::new();
+    let mut ended: HashMap<AgentId, String> = HashMap::new();
+    let mut in_cycle = BTreeSet::new();
     for start in edges.keys() {
-        if notices.contains_key(start) {
+        if in_cycle.contains(start) {
             continue;
         }
         let Some(cycle) = cycle_through(*start, &edges) else {
             continue;
         };
         debug_assert!(cycle.len() >= 2, "a wait on oneself is refused: {cycle:?}");
-        for link in &cycle {
-            notices.insert(link.waiter, cycle_notice(&cycle, link.waiter));
+        in_cycle.extend(cycle.iter().map(|link| link.waiter));
+        for waiter in woken(&cycle) {
+            ended.insert(waiter, cycle_notice(&cycle, waiter));
         }
     }
-    report_native(runtime, &native_ids, &mut notices)?;
-    debug_assert!(notices.keys().all(|id| !native_ids.contains_key(id)));
-    Ok(notices)
+    let native: Vec<&Waiter> = waiters.iter().filter(|w| w.serial.is_some()).collect();
+    let mut fresh = Vec::new();
+    for waiter in native {
+        if let Some(notice) = ended.remove(&waiter.agent.id) {
+            fresh.push((waiter.agent.id, waiter.agent.run, waiter.serial, notice));
+        }
+    }
+    publish_native(&runtime.native_waits, fresh, |commit| {
+        runtime.apply(commit).map(|_| ())
+    })?;
+    Ok(ended)
 }
 
-/// The cycle a new wait of `caller` on `condition` would close with the waits
-/// others hold now, as a refusal.
+/// Who a cycle wakes: those waiting on a task, who can answer or cancel. A
+/// wait for a message from one of them stays, since its sender now hears of
+/// it. A cycle of message waits only wakes everyone in it.
+fn woken(cycle: &[Link]) -> Vec<AgentId> {
+    let on_tasks: Vec<AgentId> = cycle
+        .iter()
+        .filter(|link| link.task.is_some())
+        .map(|link| link.waiter)
+        .collect();
+    let woken = if on_tasks.is_empty() {
+        cycle.iter().map(|link| link.waiter).collect()
+    } else {
+        on_tasks
+    };
+    debug_assert!(!woken.is_empty(), "every cycle wakes someone");
+    woken
+}
+
+/// The refusal for a wait of `caller` on `condition` that would close a cycle
+/// with waits held now, on an agent below it. A wait on an ancestor is never
+/// refused here: the next pass wakes the ancestor to answer instead.
 pub(crate) fn closed_by(
     runtime: &Runtime,
     caller: &Agent,
     condition: &WaitCondition,
 ) -> Result<Option<String>> {
-    if !names_others(condition) {
+    if !names_others(condition) || condition.involves_approval() {
         return Ok(None);
     }
     let live = runtime.store.agents(&aether_store::AgentFilter {
         live_only: true,
         ..Default::default()
     })?;
-    let mut waiters: Vec<Waiter> = live
-        .iter()
-        .filter(|agent| agent.id != caller.id)
-        .filter_map(parked_waiter)
-        .collect();
-    waiters.extend(
-        native_waiters(runtime, &live)
-            .into_iter()
-            .filter(|w| w.agent.id != caller.id),
-    );
+    let mut waiters: Vec<Waiter> = live.iter().filter_map(parked_waiter).collect();
+    waiters.extend(native_waiters(runtime, &live));
+    waiters.retain(|w| w.agent.id != caller.id);
     if waiters.is_empty() {
         return Ok(None);
     }
@@ -182,17 +154,22 @@ pub(crate) fn closed_by(
         agent: caller.clone(),
         condition: condition.clone(),
         wakes: Wakes::Urgently,
+        serial: None,
     });
     let edges = links(runtime, &waiters)?;
     let Some(cycle) = cycle_through(caller.id, &edges) else {
         return Ok(None);
     };
-    debug_assert_eq!(cycle.first().map(|l| l.waiter), Some(caller.id));
+    let first = &cycle[0];
+    debug_assert_eq!(first.waiter, caller.id, "the path starts at the caller");
+    if first.on == caller.id || !runtime.store.is_descendant(caller.id, first.on)? {
+        return Ok(None);
+    }
     Ok(Some(format!(
-        "This wait would never end: {}. Do first what the others wait for from you \
-         (send_message the answer, or finish or fail your task), or cancel the work you \
-         wait on; then wait for something that can happen.",
-        chain(&cycle)
+        "This wait would never end: {}. Do first what {} waits for from you \
+         (send_message the answer, or cancel its work); then wait for something that can happen.",
+        chain(&cycle),
+        first.on
     )))
 }
 
@@ -208,23 +185,24 @@ fn parked_waiter(agent: &Agent) -> Option<Waiter> {
         agent: agent.clone(),
         condition: condition.clone(),
         wakes: Wakes::Urgently,
+        serial: None,
     })
 }
 
 fn native_waiters(runtime: &Runtime, live: &[Agent]) -> Vec<Waiter> {
-    let waits = runtime.native_waits.lock();
-    live.iter()
-        .filter_map(|agent| {
-            let (_, entry) = waits
-                .waits
-                .get(&agent.id)
-                .filter(|(_, e)| names_others(&e.condition))?;
-            let mut agent = agent.clone();
+    let current = runtime.native_waits.lock().current();
+    let by_id: HashMap<AgentId, &Agent> = live.iter().map(|agent| (agent.id, agent)).collect();
+    current
+        .into_iter()
+        .filter(|(_, _, entry)| names_others(&entry.condition))
+        .filter_map(|(id, serial, entry)| {
+            let mut agent = (*by_id.get(&id)?).clone();
             agent.inbox_cursor = entry.inbox_cursor;
             Some(Waiter {
                 agent,
-                condition: entry.condition.clone(),
+                condition: entry.condition,
                 wakes: entry.wakes,
+                serial: Some(serial),
             })
         })
         .collect()
@@ -240,32 +218,15 @@ fn names_others(condition: &WaitCondition) -> bool {
 fn links(runtime: &Runtime, waiters: &[Waiter]) -> Result<BTreeMap<AgentId, Vec<Link>>> {
     let mut stuck = Vec::new();
     for waiter in waiters {
-        if !wakes_now(runtime, waiter)? {
-            stuck.push(waiter);
+        let facts = read_facts(runtime, waiter)?;
+        if !wakes_now(runtime, waiter, &facts)? {
+            stuck.push((waiter, facts));
         }
     }
-    let ids: BTreeSet<AgentId> = stuck.iter().map(|w| w.agent.id).collect();
+    let ids: BTreeSet<AgentId> = stuck.iter().map(|(w, _)| w.agent.id).collect();
     let mut edges = BTreeMap::new();
-    for waiter in stuck {
-        let mut out = Vec::new();
-        for (on, dependence) in dependences(runtime, waiter)? {
-            if !ids.contains(&on) || on == waiter.agent.id {
-                continue;
-            }
-            let blocked = |leaf: &WaitCondition| match leaf {
-                WaitCondition::Task { id } => dependence.tasks.contains(id),
-                WaitCondition::MessageFrom { agent } => dependence.message && *agent == on,
-                _ => false,
-            };
-            if !waiter.condition.could_end_without(&blocked) {
-                let task = dependence.tasks.first().copied();
-                out.push(Link {
-                    waiter: waiter.agent.id,
-                    on,
-                    task,
-                });
-            }
-        }
+    for (waiter, facts) in &stuck {
+        let out = waiter_links(waiter, facts, &ids);
         edges.insert(waiter.agent.id, out);
     }
     debug_assert!(
@@ -282,51 +243,92 @@ fn links(runtime: &Runtime, waiters: &[Waiter]) -> Result<BTreeMap<AgentId, Vec<
     Ok(edges)
 }
 
+/// The stuck waiters among `ids` that `waiter`'s wait cannot end without.
+fn waiter_links(waiter: &Waiter, facts: &Facts, ids: &BTreeSet<AgentId>) -> Vec<Link> {
+    let awaited = waiter.condition.message_senders();
+    let mut partners: BTreeSet<AgentId> = facts.owned.keys().copied().collect();
+    partners.extend(awaited.iter().filter(|s| !facts.senders.contains(s)));
+    let mut out = Vec::new();
+    for on in partners {
+        if on == waiter.agent.id || !ids.contains(&on) {
+            continue;
+        }
+        let tasks = facts.owned.get(&on);
+        let blocked = |leaf: &WaitCondition| match leaf {
+            WaitCondition::Task { id } => tasks.is_some_and(|t| t.contains(id)),
+            WaitCondition::MessageFrom { agent } => *agent == on && !facts.senders.contains(&on),
+            _ => false,
+        };
+        if waiter.condition.could_end_without(&blocked) {
+            continue;
+        }
+        let task = tasks.and_then(|t| t.first().copied());
+        out.push(Link {
+            waiter: waiter.agent.id,
+            on,
+            task,
+        });
+    }
+    out
+}
+
+/// The awaited tasks' states and the inbox the wait reads, from the store.
+fn read_facts(runtime: &Runtime, waiter: &Waiter) -> Result<Facts> {
+    let mut facts = Facts::default();
+    for id in waiter.condition.task_ids() {
+        // A missing task can never complete: as for the scheduler, it is met.
+        let Some(task) = runtime.store.task(id)? else {
+            facts.terminal.insert(id);
+            continue;
+        };
+        if task.status.is_terminal() {
+            if !task_turn_running(runtime, id) {
+                facts.terminal.insert(id);
+            }
+            continue;
+        }
+        if let Some(owner) = task.owner {
+            facts.owned.entry(owner).or_default().insert(id);
+        }
+    }
+    let items = runtime
+        .store
+        .inbox(waiter.agent.id, waiter.agent.inbox_cursor)?;
+    facts.any_item = items
+        .iter()
+        .any(|item| !settlement_in_flight(runtime, &item.kind));
+    facts.senders = items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            InboxKind::Message {
+                from: Actor::Agent { id },
+                ..
+            } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    debug_assert!(
+        facts
+            .owned
+            .values()
+            .flatten()
+            .all(|t| !facts.terminal.contains(t))
+    );
+    Ok(facts)
+}
+
 /// Whether the wait ends at the next look anyway: met, or reached by its inbox.
-fn wakes_now(runtime: &Runtime, waiter: &Waiter) -> Result<bool> {
-    let oracle = RuntimeOracle {
-        runtime,
-        agent: waiter.agent.id,
-        inbox_cursor: waiter.agent.inbox_cursor,
-    };
-    if waiter.condition.is_satisfied(&oracle) {
+fn wakes_now(runtime: &Runtime, waiter: &Waiter, facts: &Facts) -> Result<bool> {
+    if waiter.condition.is_satisfied(facts) {
         return Ok(true);
     }
     Ok(match waiter.wakes {
-        Wakes::OnAnyItem => oracle.has_unconsumed_inbox(),
+        Wakes::OnAnyItem => facts.any_item,
         Wakes::Urgently => {
             crate::scheduler::urgent_inbox(runtime, &waiter.agent, Some(&waiter.condition))?
                 .is_some()
         }
     })
-}
-
-/// The agents a waiter waits on, through an open task they own or a message
-/// it has not received from them.
-fn dependences(runtime: &Runtime, waiter: &Waiter) -> Result<BTreeMap<AgentId, Dependence>> {
-    let mut out: BTreeMap<AgentId, Dependence> = BTreeMap::new();
-    for id in waiter.condition.task_ids() {
-        let Some(task) = runtime.store.task(id)? else {
-            continue;
-        };
-        if task.status.is_terminal() {
-            continue;
-        }
-        if let Some(owner) = task.owner {
-            out.entry(owner).or_default().tasks.insert(id);
-        }
-    }
-    let oracle = StoreOracle {
-        store: runtime.store.as_ref(),
-        agent: waiter.agent.id,
-        inbox_cursor: waiter.agent.inbox_cursor,
-    };
-    for sender in waiter.condition.message_senders() {
-        if !oracle.has_unconsumed_message_from(sender) {
-            out.entry(sender).or_default().message = true;
-        }
-    }
-    Ok(out)
 }
 
 /// A path of links from `start` back to it, if there is one.
@@ -374,24 +376,27 @@ fn cycle_notice(cycle: &[Link], me: AgentId) -> String {
     )
 }
 
-/// Hand native members their notices and commit each new one as an event.
-fn report_native(
-    runtime: &Runtime,
-    native_ids: &BTreeMap<AgentId, RunId>,
-    notices: &mut HashMap<AgentId, String>,
+/// A native wait's notice to publish: agent, run, serial, text.
+type Fresh = (AgentId, RunId, Option<u64>, String);
+
+/// Record each notice for its exact registration, then commit one event per
+/// recorded notice. Recorded first, so the engine loop the event wakes finds
+/// it; withdrawn when the commit fails, so the next pass publishes it again.
+fn publish_native(
+    waits: &parking_lot::Mutex<NativeWaits>,
+    fresh: Vec<Fresh>,
+    commit_events: impl FnOnce(aether_store::Commit) -> Result<()>,
 ) -> Result<()> {
     let mut commit = aether_store::Commit::new();
-    let mut fresh = 0;
+    let mut recorded = Vec::new();
     {
-        let mut waits = runtime.native_waits.lock();
-        for (agent, run) in native_ids {
-            let Some(notice) = notices.remove(agent) else {
-                continue;
-            };
-            if !waits.note(*agent, &notice) {
+        let mut waits = waits.lock();
+        for (agent, run, serial, notice) in fresh {
+            let Some(serial) = serial else { continue };
+            if !waits.note(agent, serial, &notice) {
                 continue;
             }
-            fresh += 1;
+            recorded.push((agent, serial));
             commit.push_event(
                 EventDraft::new(
                     Actor::Scheduler,
@@ -400,13 +405,31 @@ fn report_native(
                         payload: serde_json::json!({ "notice": notice }),
                     },
                 )
-                .agent(*agent)
-                .run(*run),
+                .agent(agent)
+                .run(run),
             );
         }
     }
-    if fresh > 0 {
-        runtime.apply(commit)?;
+    if recorded.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    let result = commit_events(commit);
+    if result.is_err() {
+        let mut waits = waits.lock();
+        for (agent, serial) in recorded {
+            waits.withdraw(agent, serial);
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+pub(super) fn publish_native_for_test(
+    waits: &parking_lot::Mutex<NativeWaits>,
+    agent: AgentId,
+    serial: u64,
+    commit_events: impl FnOnce(aether_store::Commit) -> Result<()>,
+) -> Result<()> {
+    let fresh = vec![(agent, RunId::new(), Some(serial), "notice".to_owned())];
+    publish_native(waits, fresh, commit_events)
 }
