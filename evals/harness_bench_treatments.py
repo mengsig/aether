@@ -6,6 +6,7 @@ def lower_tier_conditions(suffix):
     for label, provider, model in (
         ("sonnet", "claude", "sonnet"),
         ("luna", "codex", "gpt-6-luna"),
+        ("sol", "codex", "gpt-6.2-sol"),
         # The pinned id, not the floating `haiku` alias: both CLIs must resolve one model.
         ("haiku", "claude", "claude-haiku-5-5"),
     ):

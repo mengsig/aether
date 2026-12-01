@@ -20,8 +20,10 @@ from pathlib import Path
 from harness_bench_pricing import estimate_cost, resolve_price
 from harness_bench_usage import UsageError, normalize_usage
 
-ALLOWANCE_USD = {"haiku": 0.50, "luna": 0.15}
-PRICED_MODEL = {"haiku": ("claude-code", "claude-haiku-5-5"), "luna": ("codex", "gpt-6-luna")}
+# Sol's allowance is Luna's scaled by their price ratio (USD 2.00 against 0.10 per million input tokens).
+ALLOWANCE_USD = {"haiku": 0.50, "luna": 0.15, "sol": 3.00}
+PRICED_MODEL = {"haiku": ("claude-code", "claude-haiku-5-5"), "luna": ("codex", "gpt-6-luna"),
+                "sol": ("codex", "gpt-6.2-sol")}
 MARKER = "RELEASE_BENCH_TRIAL"
 POLL_SECONDS = 1.0
 # One call finished since the last poll plus the one in flight at the stop, per model-calling agent.

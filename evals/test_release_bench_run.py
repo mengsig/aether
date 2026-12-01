@@ -22,7 +22,8 @@ import release_bench_pool
 import release_bench_spend
 import release_bench_trial
 from harness_bench_config import scheduler_config_toml
-from release_bench_archon import archon_layout, run_archon_trial
+from release_bench_archon import archon_layout, config_toml, run_archon_trial
+from harness_bench_pricing import PROVIDERS
 from release_bench_arms import ARCHON_DEFAULTS, agent_cap, build_arm
 from release_bench_pool import Gates, read_attempts, read_results, run_pool, schedule
 from release_bench_spend import (
@@ -138,6 +139,56 @@ class ScheduleTests(unittest.TestCase):
                 for model in ("haiku", "luna"):
                     first[model] += block.index(f"{model}/old") < block.index(f"{model}/new")
             self.assertEqual(first, Counter({"haiku": 10, "luna": 10}), seed)
+
+
+    def test_fewer_repeats_pick_the_same_blocks_every_time(self):
+        arms = ["haiku/native", "haiku/old", "haiku/new", "sol/native", "sol/old", "sol/new"]
+        tasks = [f"t{index:02d}" for index in range(20)]
+        half = schedule(tasks, arms, 5, seed=0)
+        self.assertEqual(half, schedule(tasks, arms, 5, seed=0), "the subset is deterministic")
+        self.assertEqual(half, schedule(tasks, arms, 11, seed=0)[:len(half)], "it is the full run's first blocks")
+        self.assertEqual({(task, repeat) for task, repeat, _ in half}, {(t, r) for t in tasks for r in range(5)})
+        first = Counter()
+        for start in range(0, len(half), len(arms)):
+            block = [arm for _, _, arm in half[start:start + len(arms)]]
+            self.assertEqual(sorted(block), sorted(arms), "a block runs its arms back to back")
+            for model in ("haiku", "sol"):
+                first[model] += block.index(f"{model}/old") < block.index(f"{model}/new")
+        self.assertEqual(first, Counter({"haiku": 50, "sol": 50}))
+
+
+class ArchonConfigTests(unittest.TestCase):
+    def test_archon_runs_every_agent_at_the_arm_s_effort(self):
+        low = config_toml("codex/gpt-6-luna")
+        self.assertIn('effort = "low"', low)
+        self.assertIn('max_effort = "low"', low)
+        sol = build_arm("sol", "archon-new")["condition"]
+        medium = config_toml(sol["model"], sol["effort"])
+        self.assertIn('[orchestrator]\nmodel = "codex/gpt-6.2-sol"\neffort = "medium"', medium)
+        self.assertIn('allow = ["codex/gpt-6.2-sol"]\nmax_effort = "medium"', medium)
+        with self.assertRaises(AssertionError):
+            config_toml("codex/gpt-6.2-sol", "max")
+
+
+class DryRunTests(unittest.TestCase):
+    def test_a_dry_run_lists_the_sol_arms_and_runs_nothing(self):
+        argv = ["run", "--set", "v3", "--old", "/nonexistent/old", "--new", "/nonexistent/new",
+                "--archon-new", "/nonexistent/archon", "--arms", "sol", "--repeats", "5", "--run-memory", "4G",
+                "--dry-run"]
+        output = io.StringIO()
+        with unittest.mock.patch.object(release_bench, "_run_exclusively") as run, \
+                contextlib.redirect_stdout(output):
+            self.assertEqual(release_bench.main(argv), 0)
+        run.assert_not_called()
+        lines = [line for line in output.getvalue().splitlines() if line.startswith("sol/")]
+        self.assertEqual([line.split(":")[0] for line in lines], ["sol/native", "sol/old", "sol/new", "sol/archon-new"])
+        self.assertTrue(all("gpt-6.2-sol effort medium" in line for line in lines), lines)
+        self.assertIn("20 tasks x 5 repeats = 100 blocks, 400 trials", output.getvalue())
+
+    def test_calibration_refuses_a_tier_it_records_no_rates_for(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            release_bench.parse_args(["calibrate", "--price-binary", "/x", "--arms", "sol/native",
+                                      "--select-harness", "native", "--run-memory", "4G"])
 
 
 class PoolTests(unittest.TestCase):
@@ -271,6 +322,18 @@ class SpendTests(unittest.TestCase):
         self.assertAlmostEqual(reservation_usd(PRICE_TABLE, "haiku", agents=3) - one, 4 * 0.57)
         with self.assertRaises(ValueError):
             price_of({"models": []}, "luna")
+
+    def test_sol_is_priced_on_gpt_6_2_sol(self):
+        table = {"models": [
+            {"model": {"provider": "codex", "model": "gpt-6.2-sol"},
+             "capabilities": {"context_window": 272_000, "max_output_tokens": 128_000}},
+            {"model": {"provider": PROVIDERS["codex"], "model": "gpt-6.2-sol"},
+             "capabilities": {"cost": {"input_per_mtok": 2.0, "output_per_mtok": 10.0}}}]}
+        self.assertAlmostEqual(max_call_usd(table, "sol"), (272_000 * 2.0 + 128_000 * 10.0) / 1e6)
+        self.assertAlmostEqual(reservation_usd(table, "sol"), ALLOWANCE_USD["sol"] + 2 * max_call_usd(table, "sol"))
+        self.assertEqual(ALLOWANCE_USD["sol"], 3.0)
+        with self.assertRaises(ValueError):
+            price_of(PRICE_TABLE, "sol")
 
     def test_the_guard_stops_a_trial_at_its_allowance(self):
         readings, stopped = iter([0.1, 0.3, 0.6, 0.9]), []
@@ -413,24 +476,26 @@ class CodexDescendantTests(unittest.TestCase):
             self.assertAlmostEqual(probe(), 1.0015)
 
     def test_settlement_charges_the_children_and_counts_them(self):
-        price = price_of(PRICE_TABLE, "haiku")
-        arm = {"model": "luna", "harness": "native"}
-        summary = {"cost_priced": True, "api_equivalent_usd": 0.0015, "tokens": 1100}
-        with tempfile.TemporaryDirectory() as root, \
-                unittest.mock.patch.object(release_bench_trial, "rebuild_trial_usage", lambda *_: None), \
-                unittest.mock.patch.object(release_bench_trial, "trial_summary", lambda _row: dict(summary)), \
-                unittest.mock.patch.object(release_bench_trial, "price_of", lambda *_: price):
-            stdout, home, folder = self._session(root)
-            codex_rollout(folder, "2026-10-18T05-08-46", "child", {"session_id": "root"}, [(10**6, 10**5)])
-            row = {"raw_logs": {"stdout": str(stdout)}}
-            with unittest.mock.patch.dict(os.environ, {"CODEX_HOME": str(home)}):
-                cost, tokens = release_bench_trial._price(row, arm, {"price_manifest": {"price_table": {}}})
-                self.assertAlmostEqual(cost, 1.5015)
-                self.assertEqual((tokens, row["descendant_count"]), (1100 + 1_100_000, 1))
-                (folder / "rollout-2026-10-18T05-08-37-root.jsonl").unlink()
-                cost, _ = release_bench_trial._price(row, arm, {"price_manifest": {"price_table": {}}})
-        self.assertIsNone(cost, "without the root's rollout the subagents' spend is unknown")
-        self.assertIn("subagents' spend is unknown", row["price_note"])
+        for model in ("luna", "sol"):
+            with self.subTest(model=model):
+                price = price_of(PRICE_TABLE, "haiku")
+                arm = {"model": model, "harness": "native"}
+                summary = {"cost_priced": True, "api_equivalent_usd": 0.0015, "tokens": 1100}
+                with tempfile.TemporaryDirectory() as root, \
+                        unittest.mock.patch.object(release_bench_trial, "rebuild_trial_usage", lambda *_: None), \
+                        unittest.mock.patch.object(release_bench_trial, "trial_summary", lambda _row: dict(summary)), \
+                        unittest.mock.patch.object(release_bench_trial, "price_of", lambda *_: price):
+                    stdout, home, folder = self._session(root)
+                    codex_rollout(folder, "2026-10-18T05-08-46", "child", {"session_id": "root"}, [(10**6, 10**5)])
+                    row = {"raw_logs": {"stdout": str(stdout)}}
+                    with unittest.mock.patch.dict(os.environ, {"CODEX_HOME": str(home)}):
+                        cost, tokens = release_bench_trial._price(row, arm, {"price_manifest": {"price_table": {}}})
+                        self.assertAlmostEqual(cost, 1.5015)
+                        self.assertEqual((tokens, row["descendant_count"]), (1100 + 1_100_000, 1))
+                        (folder / "rollout-2026-10-18T05-08-37-root.jsonl").unlink()
+                        cost, _ = release_bench_trial._price(row, arm, {"price_manifest": {"price_table": {}}})
+                self.assertIsNone(cost, "without the root's rollout the subagents' spend is unknown")
+                self.assertIn("subagents' spend is unknown", row["price_note"])
 
 
 def write_store(data_dir, agents):

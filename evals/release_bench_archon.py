@@ -9,7 +9,7 @@ a link to its side's pinned Aether binary, with its config seeded from an
 operator config that holds only the trial's cap on model turns at once:
 nothing from the machine's Archon or Aether is read or reached. The task goes
 in as one item of the arm's pipeline and review family (`adaptive` with
-`standard` review by default), on the arm's model at low effort for every
+`standard` review by default), on the arm's model at its tier's effort for every
 agent, reviewers included, with Archon's own budget cap where the provider
 reports dollar cost. Archon ships it locally, and the
 newest run branch holding commits becomes the graded workspace. Usage is read
@@ -33,6 +33,8 @@ COMMAND_SECONDS = 120
 # A daemon stop that failed is retried once with a longer timeout before its error is flagged.
 STOP_RETRY_SECONDS = 2 * COMMAND_SECONDS
 WAIT_SLACK_SECONDS = 60
+# The efforts an arm may run Archon's agents at; Archon's `max_effort` caps them at the arm's own.
+ARCHON_EFFORTS = ("low", "medium")
 
 
 class ArchonError(RuntimeError):
@@ -53,20 +55,21 @@ def archon_layout(trial_dir):
     return layout
 
 
-def config_toml(model_ref):
-    """Archon's config: dedicated Aether, the arm's model only, at low effort, budgets enforced, nothing extra."""
+def config_toml(model_ref, effort="low"):
+    """Archon's config: dedicated Aether, the arm's model only, at the arm's effort, budgets enforced, nothing extra."""
     assert "/" in model_ref, "an Archon model names its engine and variant"
+    assert effort in ARCHON_EFFORTS, f"unknown Archon effort {effort!r}"
     model = json.dumps(model_ref)
     return "\n".join([
         "[aether]", 'mode = "dedicated"', "",
-        "[orchestrator]", f"model = {model}", 'effort = "low"', "wake_on_success = false", "",
-        "[models]", f"allow = [{model}]", 'max_effort = "low"', "",
+        "[orchestrator]", f"model = {model}", f"effort = {json.dumps(effort)}", "wake_on_success = false", "",
+        "[models]", f"allow = [{model}]", f"max_effort = {json.dumps(effort)}", "",
         "[limits]", "budgets_enabled = true", "",
         "[lavish]", 'enabled = "off"', "",
         "[worktrees]", "keep_on_success = true", ""])
 
 
-def prepare(layout, aether_binary, model_ref, max_concurrent_turns):
+def prepare(layout, aether_binary, model_ref, max_concurrent_turns, effort="low"):
     """Write the trial's Archon config and put the candidate binary first on its PATH.
 
     The operator config Archon seeds its Aether from holds only the trial's turn cap."""
@@ -76,7 +79,7 @@ def prepare(layout, aether_binary, model_ref, max_concurrent_turns):
         layout[key].mkdir(parents=True, exist_ok=False)
     (layout["bin"] / "aether").symlink_to(aether_binary)
     (layout["operator"] / "config.toml").write_text(scheduler_config_toml(max_concurrent_turns), encoding="utf-8")
-    (layout["config"] / "config.toml").write_text(config_toml(model_ref), encoding="utf-8")
+    (layout["config"] / "config.toml").write_text(config_toml(model_ref, effort), encoding="utf-8")
     assert (layout["bin"] / "aether").resolve() == aether_binary, "PATH's aether is the candidate"
 
 
@@ -220,7 +223,7 @@ def run_archon_trial(archon_bin, aether_binary, condition, task_text, workspace,
     assert condition["kind"] == "archon", "an Archon arm runs through Archon"
     assert condition["budget_usd"] is None or condition["budget_usd"] > 0, "an Archon item budget is positive"
     layout = archon_layout(trial_dir)
-    prepare(layout, aether_binary, condition["model"], condition["max_concurrent_turns"])
+    prepare(layout, aether_binary, condition["model"], condition["max_concurrent_turns"], condition["effort"])
     env, stripped = archon_env(layout, extra_env)
     log = []
     result["env_isolation"] = {"stripped_vars": stripped, "socket_in_runtime_dir": layout["socket_dir"] is not None}
