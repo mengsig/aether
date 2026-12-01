@@ -37,7 +37,9 @@ pub(crate) enum AnswerJobs {
 const MAX_JOB_WAKES: usize = 2;
 
 /// A response without tool calls: answer delivered, or a worker that forgot
-/// to close its task. `ran_tools`: the turn called tools before this final reply.
+/// to close its task, which is reminded once on any engine before its next
+/// prose-only answer completes the task implicitly. `ran_tools`: the turn
+/// called tools before this final reply.
 pub(crate) fn prose_only_next(
     runtime: &Runtime,
     ctx: &TurnCtx,
@@ -67,22 +69,21 @@ pub(crate) fn prose_only_next(
     if summary.trim().is_empty() {
         return silent_turn(runtime, ctx, task, ran_tools);
     }
-    // Native engines already own the tool loop and have ended it. Asking
-    // them to close the same task again adds an otherwise unnecessary turn.
-    if let CompletionSource::NativeTurn(jobs) = source {
-        if jobs != AnswerJobs::Idle
-            && let Some(next) = wake_for_jobs(runtime, ctx, task, jobs)?
-        {
-            return Ok(next);
-        }
-        return complete_from_prose(runtime, ctx, task, summary);
+    if let CompletionSource::NativeTurn(jobs) = source
+        && jobs != AnswerJobs::Idle
+        && let Some(next) = wake_for_jobs(runtime, ctx, task, jobs)?
+    {
+        return Ok(next);
     }
+    // Decided by the missing tool call alone, never by what the prose says:
+    // one reminder, then the next prose-only end is the task's implicit result.
     let nudge = completion_nudge(task);
-    if !wake_reasons(runtime, ctx.agent.id)?.contains(&nudge) {
+    if !wake_reasons(runtime, ctx.agent.id)?.contains(&nudge)
+        && !stored_task_is_terminal(runtime, task)?
+    {
         push_wake(runtime, ctx, nudge)?;
         return Ok(Next::Ready);
     }
-    // Second prose-only answer: treat it as the result rather than looping.
     complete_from_prose(runtime, ctx, task, summary)
 }
 
@@ -90,9 +91,22 @@ pub(crate) fn prose_only_next(
 /// counts as this task's.
 fn completion_nudge(task: &Task) -> String {
     format!(
-        "Your task {} is still active. Call `complete_task` with a summary if it is done, `fail_task` if it cannot be done, or keep working.",
+        "Your task {} is still active: you have not completed it. Finish the work and call \
+         `complete_task` with a summary, or `fail_task` if you are blocked. Ending another turn \
+         without either records your final answer as the result.",
         task.id
     )
+}
+
+/// The stored copy settled while the turn ran (a cancel, a budget stop):
+/// nothing is left to remind the agent of.
+fn stored_task_is_terminal(runtime: &Runtime, task: &Task) -> Result<bool> {
+    let stored = runtime
+        .store
+        .task(task.id)?
+        .ok_or_else(|| RuntimeError::NotFound(task.id.to_string()))?;
+    debug_assert_eq!(stored.id, task.id, "the store returns the task asked for");
+    Ok(stored.status.is_terminal())
 }
 
 /// Names its task and how many such wakes it has had, so the bound counts
@@ -125,11 +139,7 @@ fn wake_for_jobs(
     );
     // Settled while the turn ran (a cancel): nothing is left to wake for, and
     // `complete_from_prose` leaves such a task as it is.
-    let stored = runtime
-        .store
-        .task(task.id)?
-        .ok_or_else(|| RuntimeError::NotFound(task.id.to_string()))?;
-    if stored.status.is_terminal() {
+    if stored_task_is_terminal(runtime, task)? {
         return Ok(None);
     }
     let reasons = wake_reasons(runtime, ctx.agent.id)?;
@@ -224,6 +234,8 @@ pub(super) fn mark_completed(task: &mut Task, result: TaskResult, at: Timestamp)
     Ok(())
 }
 
+/// Records a prose answer given after the completion reminder as the task's
+/// result, marked implicit so the creator can tell no `complete_task` closed it.
 fn complete_from_prose(
     runtime: &Runtime,
     ctx: &TurnCtx,
@@ -244,7 +256,10 @@ fn complete_from_prose(
         return Ok(Next::Waiting(WaitCondition::Inbox));
     }
     let mut commit = Commit::new();
-    let result = super::prose_result::prose_result(summary);
+    let result = TaskResult {
+        implicit: true,
+        ..super::prose_result::prose_result(summary)
+    };
     if result.structured.is_some() {
         tracing::info!(task = %task.id, "the prose answer is a JSON object; kept as the structured result");
     }

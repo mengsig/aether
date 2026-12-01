@@ -108,6 +108,9 @@ fn deadline_waits(h: &Harness, agent: AgentId) -> usize {
         .count()
 }
 
+/// What the one completion reminder after a prose-only end says.
+const NUDGE: &str = "you have not completed it";
+
 fn task_summary(h: &Harness, task: aether_core::id::TaskId) -> Option<String> {
     let task = h.store.task(task).unwrap().unwrap();
     task.result().map(|result| result.summary.clone())
@@ -119,6 +122,7 @@ async fn an_answer_while_a_job_runs_keeps_the_task_open_until_the_bounded_wake()
         false,
         vec![
             answered_over_job("`make ci` is running; I'll report when it finishes."),
+            answered("CI is green."),
             answered("CI passed."),
         ],
     );
@@ -156,8 +160,9 @@ async fn an_answer_while_a_job_runs_keeps_the_task_open_until_the_bounded_wake()
     assert!(notices[0].contains(&task.to_string()) && notices[0].contains("reminder 1 of 2"));
     assert_eq!(deadline_waits(&h, agent), 1);
     let prompts = engine.prompts();
-    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert_eq!(prompts.len(), 3, "{prompts:?}");
     assert!(prompts[1].contains("reminder 1 of 2"), "{}", prompts[1]);
+    assert!(prompts[2].contains(NUDGE), "{}", prompts[2]);
     h.runtime.shutdown().await;
 }
 
@@ -165,7 +170,10 @@ async fn an_answer_while_a_job_runs_keeps_the_task_open_until_the_bounded_wake()
 async fn a_job_that_finished_unanswered_wakes_the_agent_at_once() {
     let mut first = answered_over_job("CI started; I'll report.");
     first.push(job("ci", false));
-    let engine = JobEngine::new(true, vec![first, answered("CI passed.")]);
+    let engine = JobEngine::new(
+        true,
+        vec![first, answered("CI is green."), answered("CI passed.")],
+    );
     let h = job_harness(engine.clone()).await;
     let (agent, task) = engine_worker(&h, "run the checks");
     let done = wait_for(h.store.as_ref(), agent, |a| a.status.is_terminal()).await;
@@ -182,18 +190,21 @@ async fn a_job_that_finished_unanswered_wakes_the_agent_at_once() {
         0,
         "a finished job needs no bound"
     );
-    assert_eq!(engine.prompts().len(), 2);
+    assert_eq!(engine.prompts().len(), 3);
     h.runtime.shutdown().await;
 }
 
+/// Past its job reminders an answer over running jobs gets the one
+/// completion nudge every prose end gets; the answer after it completes.
 #[tokio::test]
-async fn the_third_answer_over_running_jobs_completes_the_task() {
+async fn the_answer_after_the_job_reminders_and_the_nudge_completes_the_task() {
     let engine = JobEngine::new(
         false,
         vec![
             answered_over_job("first: still running"),
             answered_over_job("second: still running"),
             answered_over_job("third: still running"),
+            answered_over_job("fourth: still running"),
         ],
     );
     let h = job_harness(engine.clone()).await;
@@ -202,33 +213,39 @@ async fn the_third_answer_over_running_jobs_completes_the_task() {
     assert_eq!(
         done.status,
         AgentStatus::Completed {
-            summary: Some("third: still running".into())
+            summary: Some("fourth: still running".into())
         }
     );
     assert_eq!(
         task_summary(&h, task).as_deref(),
-        Some("third: still running")
+        Some("fourth: still running")
     );
     let notices = job_notices(&h, agent);
     assert_eq!(notices.len(), 2, "{notices:?}");
     assert!(notices[0].contains("reminder 1 of 2") && notices[1].contains("reminder 2 of 2"));
-    assert_eq!(engine.prompts().len(), 3);
+    let prompts = engine.prompts();
+    assert_eq!(prompts.len(), 4);
+    assert!(prompts[3].contains(NUDGE), "{}", prompts[3]);
     h.runtime.shutdown().await;
 }
 
+/// Jobs that finished before the answer need no job reminder: only the
+/// completion nudge any prose end gets.
 #[tokio::test]
-async fn an_answer_after_its_jobs_finished_completes_as_before() {
+async fn an_answer_after_its_jobs_finished_gets_only_the_completion_nudge() {
     let mut run = vec![job("ci", true), job("ci", false)];
-    run.extend(answered("CI passed."));
+    run.extend(answered("CI is green."));
     for steerable in [false, true] {
-        let engine = JobEngine::new(steerable, vec![run.clone()]);
+        let engine = JobEngine::new(steerable, vec![run.clone(), answered("CI passed.")]);
         let h = job_harness(engine.clone()).await;
         let (agent, task) = engine_worker(&h, "run the checks");
         let done = wait_for(h.store.as_ref(), agent, |a| a.status.is_terminal()).await;
-        assert_eq!(done.stats.turns, 1, "steerable {steerable}");
+        assert_eq!(done.stats.turns, 2, "steerable {steerable}");
         assert_eq!(task_summary(&h, task).as_deref(), Some("CI passed."));
         assert!(job_notices(&h, agent).is_empty());
-        assert_eq!(engine.prompts().len(), 1);
+        let prompts = engine.prompts();
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts[1].contains(NUDGE), "{}", prompts[1]);
         h.runtime.shutdown().await;
     }
 }

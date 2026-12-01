@@ -3,6 +3,7 @@ use aether_core::id::TaskId;
 
 mod auth_answer;
 mod compaction;
+mod completion_nudge;
 mod delegation_policy;
 mod heartbeat;
 mod lifecycle;

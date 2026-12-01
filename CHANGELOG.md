@@ -6,6 +6,17 @@ release is also the text of its GitHub release.
 
 ## Unreleased
 
+### Changed
+
+- **A prose-only end is no longer an immediate task completion.** A one-shot
+  agent's turn that ends in prose without `complete_task` or `fail_task`,
+  native or API, is reminded once; only the next such end completes the
+  task, and its result carries `"implicit": true` so the creator can resume
+  the agent warm instead of retrying cold.
+- **`wait_for` no longer parks under open calls.** A native `wait_for` sent
+  while other calls of its turn have no result yet is refused with an error
+  naming them, rather than ending the turn and dropping them.
+
 ## 1.5.1
 
 Released 2026-12-02. Fixes for parent and child wait deadlocks, daemon

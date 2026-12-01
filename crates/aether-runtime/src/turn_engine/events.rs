@@ -1,6 +1,6 @@
 //! Native engine events.
 use super::{
-    Arc, BTreeMap, Commit, ContentBlock, DeltaKind, DeltaStream, EngineEvent, EngineKind,
+    Arc, BTreeMap, BTreeSet, Commit, ContentBlock, DeltaKind, DeltaStream, EngineEvent, EngineKind,
     EventKind, IdempotencyKey, Instant, Invocation, InvocationId, InvocationSnapshot,
     MAX_ENGINE_ERROR, MessageRole, Mutation, PendingAccounting, ResolvedModel, Result, Runtime,
     StreamEvent, ToolCall, ToolCallId, ToolOutcome, TurnCtx, TurnPricing, Usage, clamp,
@@ -141,6 +141,22 @@ impl StreamState {
             .iter()
             .find(|reply| reply.matches(call))
             .map(|reply| &reply.result)
+    }
+
+    /// The tools of this turn's calls still open beside a `wait_for`: started
+    /// by the engine, with no result yet, not a background job and not served
+    /// by the bridge already. Every `wait_for` itself is left out.
+    pub(super) fn open_beside_wait(&self, background: &BTreeSet<String>) -> Vec<&str> {
+        let open: Vec<&str> = self
+            .calls
+            .iter()
+            .filter(|(id, _)| !background.contains(*id))
+            .filter(|(_, call)| super::bridge::bridge_tool_name(&call.tool) != "wait_for")
+            .filter(|(_, call)| self.bridge_reply(call).is_none())
+            .map(|(_, call)| call.tool.as_str())
+            .collect();
+        debug_assert!(open.len() <= self.calls.len());
+        open
     }
 
     pub(super) fn is_bridge_reply(&self, id: &str, name: &str, input: &serde_json::Value) -> bool {

@@ -842,6 +842,16 @@ pub(super) async fn drive(
                         let _ = req.reply.send((refusal.into(), true));
                         continue;
                     }
+                    // Only an idle session's wait parks; beside jobs it is held in the turn.
+                    if req.name == "wait_for"
+                        && park.is_none()
+                        && native_state(&native_wait, &background) == super::bridge::Native::Idle
+                        && let Some(refusal) = super::native_wait::open_calls_refusal(&state.open_beside_wait(&background))
+                    {
+                        tracing::info!(agent = %ctx.agent.id, "wait_for refused beside open calls of its turn");
+                        let _ = req.reply.send((refusal, true));
+                        continue;
+                    }
                     let name = req.name.clone();
                     // The grant is checked before the engine acts, not after
                     // the turn: discovering the overrun at the end is one

@@ -19,12 +19,19 @@ Native Claude and Codex agents retain their own guidance even when profiles
 are enabled globally; task instructions and Aether orchestration tools remain
 available.
 
-For a one-shot agent with an active task, a nonblank native final answer
-completes that task directly. Aether does not spend another native turn asking
-for `complete_task`. An outstanding wait still takes precedence, and long-lived
-agents return to waiting for input without implicitly closing their task.
-Blank or unanswered turns retain bounded recovery rather than being reported
-as successful completion. Explicit Aether task-completion tools remain available.
+For a one-shot agent with an active task, a native turn that ends in nonblank
+prose without calling `complete_task` or `fail_task` does not complete the
+task at once. The agent is woken once, warm, with a reminder naming the task:
+it has not completed it, so it should finish the work and call `complete_task`,
+or `fail_task` if blocked. Only a second such ending completes the task with
+that final answer as the result, marked `"implicit": true` in the task record
+(and in the result its creator receives), so the creator can resume the agent
+rather than retry the task cold. The decision is structural: Aether checks only
+whether a task-settling tool was called, never what the prose says. API agents
+get the same single reminder and marker. An outstanding wait still takes
+precedence, and long-lived agents return to waiting for input without
+implicitly closing their task. Blank or unanswered turns retain bounded
+recovery rather than being reported as successful completion.
 
 A final answer given while native background jobs still ran (a `make ci`
 started in the background, then "I'll report when it finishes") does not
@@ -33,8 +40,9 @@ naming the task: at once when the jobs finished after the answer without the
 engine answering again, and 2 minutes after the turn
 (`RuntimeConfig::native_job_wake_after`) when they were still running as it
 ended, since the ended turn no longer tracks them. A task gets at most 2 such
-wakes; after that such an answer completes it as before. Long-lived agents,
-and answers given once every job had finished, are unaffected.
+wakes; after that such an answer gets the single completion reminder above
+like any other. Long-lived agents, and answers given once every job had
+finished, get no job wakes.
 
 ## Which tools Aether owns
 
@@ -477,6 +485,16 @@ it started as running. A Codex `wait_for`, `ask_user` or waiting `delegate`
 that sees no running job therefore waits up to 500 ms for one to be
 reported. It goes ahead as soon as a job starts or the window passes, so
 a turn with no command pays at most 500 ms per such call and never hangs.
+
+With no job running, a `wait_for` parks the turn, which ends the engine's
+session. So a `wait_for` sent while another call of the same turn has had no
+result yet (a foreground shell command in the same parallel batch, or a
+harness call still queued behind it) is refused with an error that names
+those calls, and nothing parks. The agent collects their results and calls
+`wait_for` again. Refusing rather than waiting for them keeps the bridge's one
+call at a time free for the very calls the wait would otherwise block. Only
+calls Aether has seen the engine report count; a call reported after the
+wait arrives is not known to it.
 
 The agent's final answer still ends the turn and stops the session's jobs
 with it; for a one-shot agent, an answer given while jobs ran keeps its

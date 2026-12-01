@@ -106,6 +106,7 @@ fn complete_task(
         summary,
         artifacts,
         structured,
+        implicit: false,
     };
     mark_completed(&mut task, result.clone(), now())?;
     let mut commit = Commit::new()
