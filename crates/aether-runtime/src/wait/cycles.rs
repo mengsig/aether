@@ -79,10 +79,37 @@ impl Link {
 pub(crate) fn detect(runtime: &Runtime, live: &[Agent]) -> Result<HashMap<AgentId, String>> {
     let mut waiters: Vec<Waiter> = live.iter().filter_map(parked_waiter).collect();
     waiters.extend(native_waiters(runtime, live));
-    let mut ended = if waiters.len() < 2 {
-        HashMap::new()
+    let found = if waiters.len() < 2 {
+        Ok(HashMap::new())
     } else {
-        cycle_notices(runtime, &waiters)?
+        cycle_notices(runtime, &waiters)
+    };
+    let ended = settle(&runtime.native_waits, &waiters, found, |commit| {
+        runtime.apply(commit).map(|_| ())
+    })?;
+    debug_assert!(ended.keys().all(|id| live.iter().any(|a| a.id == *id)));
+    Ok(ended)
+}
+
+/// Publish the native waits' notices among `found` and every event still
+/// queued, then return the parked waits' notices. Queued events are committed
+/// even when the cycle reads failed, and that failure is still returned.
+fn settle(
+    waits: &parking_lot::Mutex<NativeWaits>,
+    waiters: &[Waiter],
+    found: Result<HashMap<AgentId, String>>,
+    commit_events: impl FnOnce(aether_store::Commit) -> Result<()>,
+) -> Result<HashMap<AgentId, String>> {
+    let mut ended = match found {
+        Ok(ended) => ended,
+        Err(read) => {
+            return match publish_native(waits, Vec::new(), commit_events) {
+                Ok(()) => Err(read),
+                Err(publish) => Err(crate::RuntimeError::Internal(format!(
+                    "{read}; committing queued wait-cycle events also failed: {publish}"
+                ))),
+            };
+        }
     };
     let fresh: Vec<Fresh> = waiters
         .iter()
@@ -92,10 +119,12 @@ pub(crate) fn detect(runtime: &Runtime, live: &[Agent]) -> Result<HashMap<AgentI
             Some((waiter.agent.id, waiter.agent.run, serial, notice))
         })
         .collect();
-    publish_native(&runtime.native_waits, fresh, |commit| {
-        runtime.apply(commit).map(|_| ())
-    })?;
-    debug_assert!(ended.keys().all(|id| live.iter().any(|a| a.id == *id)));
+    publish_native(waits, fresh, commit_events)?;
+    debug_assert!(
+        waiters
+            .iter()
+            .all(|w| w.serial.is_none() || !ended.contains_key(&w.agent.id))
+    );
     Ok(ended)
 }
 
@@ -437,4 +466,13 @@ pub(super) fn publish_native_for_test(
 ) -> Result<()> {
     let fresh = vec![(agent, RunId::new(), serial, "notice".to_owned())];
     publish_native(waits, fresh, commit_events)
+}
+
+#[cfg(test)]
+pub(super) fn settle_for_test(
+    waits: &parking_lot::Mutex<NativeWaits>,
+    found: Result<HashMap<AgentId, String>>,
+    commit_events: impl FnOnce(aether_store::Commit) -> Result<()>,
+) -> Result<HashMap<AgentId, String>> {
+    settle(waits, &[], found, commit_events)
 }

@@ -413,3 +413,36 @@ fn a_notice_whose_event_fails_to_commit_is_published_again() {
     })
     .expect("nothing left");
 }
+
+/// A queued event commits on the next pass even when that pass's cycle reads
+/// fail, whose error is still returned, and it commits only once.
+#[test]
+fn a_queued_notice_event_commits_while_cycle_reads_fail() {
+    let waits = parking_lot::Mutex::new(NativeWaits::default());
+    let agent = AgentId::new();
+    let entry = NativeEntry {
+        condition: WaitCondition::Inbox,
+        inbox_cursor: 0,
+        wakes: Wakes::OnAnyItem,
+    };
+    let serial = waits.lock().register(agent, entry);
+    let down = || Err(crate::RuntimeError::Internal("store is down".into()));
+    super::cycles::publish_native_for_test(&waits, agent, serial, |_| down())
+        .expect_err("the first commit fails");
+    let read_failed = || Err(crate::RuntimeError::Internal("inbox read failed".into()));
+
+    let mut committed = Vec::new();
+    let error = super::cycles::settle_for_test(&waits, read_failed(), |commit| {
+        committed = cycle_event_serials(&commit);
+        Ok(())
+    })
+    .expect_err("the read failure is still returned");
+    assert!(error.to_string().contains("inbox read failed"), "{error}");
+    assert_eq!(committed, [serial], "the queued event committed anyway");
+
+    let error = super::cycles::settle_for_test(&waits, read_failed(), |_| {
+        panic!("a committed event is never published again")
+    })
+    .expect_err("still failing reads");
+    assert!(error.to_string().contains("inbox read failed"), "{error}");
+}
