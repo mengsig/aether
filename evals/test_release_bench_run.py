@@ -1,4 +1,6 @@
 """Release bench execution without a model: scheduling, the pool, resume, spend caps and the Archon launcher."""
+import contextlib
+import io
 import json
 import os
 import sqlite3
@@ -15,10 +17,13 @@ from pathlib import Path
 
 import harness_bench as hb
 import release_bench
+import release_bench_archon
 import release_bench_pool
+import release_bench_spend
 import release_bench_trial
 from harness_bench_config import scheduler_config_toml
-from release_bench_archon import archon_layout, run_archon_trial
+from release_bench_archon import archon_layout, config_toml, run_archon_trial
+from harness_bench_pricing import PROVIDERS
 from release_bench_arms import agent_cap, build_arm
 from release_bench_pool import Gates, read_attempts, read_results, run_pool, schedule
 from release_bench_spend import (
@@ -28,6 +33,8 @@ from release_bench_spend import (
     CodexRolloutProbe,
     ProbeError,
     SpendGuard,
+    guard_allowance_usd,
+    marked_pids,
     max_call_usd,
     price_of,
     reservation_usd,
@@ -59,6 +66,61 @@ def rec(task, arm, repeat, cost):
             "family": "f", "checks_passed": 1, "checks_total": 1, "seconds": 1}
 
 
+class MemorySettingsTests(unittest.TestCase):
+    RUN = ["run", "--old", "old", "--new", "new", "--arms", "haiku/new"]
+    GIB = 1024 ** 3
+
+    def test_defaults_and_overrides(self):
+        with unittest.mock.patch.object(release_bench, "total_memory_bytes", return_value=15 * self.GIB):
+            args = release_bench.parse_args(self.RUN)
+        self.assertEqual((args.trial_memory, args.run_memory), (10 * self.GIB, 12 * self.GIB))
+        args = release_bench.parse_args(["calibrate", "--price-binary", "binary",
+                                        "--trial-memory", "512M", "--run-memory", "1073741824"])
+        self.assertEqual((args.trial_memory, args.run_memory), (self.GIB // 2, self.GIB))
+
+    def test_rejects_invalid_sizes_and_missing_default(self):
+        for value in ("0", "3.5G", "1", "8T"):
+            with self.subTest(value=value), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                release_bench.parse_args(self.RUN + ["--trial-memory", value])
+        with unittest.mock.patch.object(release_bench, "total_memory_bytes", return_value=3 * self.GIB), \
+                contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            release_bench.parse_args(self.RUN)
+
+    def test_run_records_provenance_and_refuses_either_changed_limit(self):
+        mock = unittest.mock.Mock
+        with tempfile.TemporaryDirectory() as directory, unittest.mock.patch.multiple(
+                release_bench,
+                load_set=mock(return_value=({"acceptance": {"accepted": True}, "set_sha256": "set"},
+                                            [{"id": "synthetic"}])),
+                _pin=mock(return_value=("binary", "hash")), native_cli_provenance=mock(return_value={"version": "fake"}),
+                _versions=mock(return_value={}), _price_manifest=mock(return_value={}), execute=mock(return_value=([], None)),
+                _write_report=mock()):
+            run_dir = Path(directory)
+            flags = self.RUN + ["--work-root", directory, "--trial-memory", "9G", "--run-memory", "11G"]
+            release_bench.command_run(release_bench.parse_args(flags), run_dir)
+            config = json.loads((run_dir / "config.json").read_text())
+            self.assertEqual(config["trial_memory_bytes"], 9 * self.GIB)
+            self.assertEqual(config["run_memory_bytes"], 11 * self.GIB)
+            self.assertIn(f"- Memory ceilings (bytes): trial {9 * self.GIB}, run {11 * self.GIB}",
+                          release_bench._header(config, [], None, None))
+            for flag in ("--trial-memory", "--run-memory"):
+                with self.subTest(flag=flag), self.assertRaisesRegex(SystemExit, f"{flag} was .*new --run-id"):
+                    release_bench.command_run(release_bench.parse_args(flags + [flag, "8G"]), run_dir)
+            release_bench.execute.assert_called_once()
+            self.assertEqual(json.loads((run_dir / "config.json").read_text()), config)
+
+    def test_run_lock_rejects_a_second_invocation_and_releases_afterward(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run_dir = Path(directory)
+            handler = unittest.mock.Mock()
+            with self.assertRaisesRegex(SystemExit, "already running"):
+                release_bench._run_exclusively(None, run_dir,
+                                               lambda args, path: release_bench._run_exclusively(args, path, handler))
+            handler.assert_not_called()
+            release_bench._run_exclusively(None, run_dir, handler)
+            handler.assert_called_once_with(None, run_dir)
+
+
 class ScheduleTests(unittest.TestCase):
     def test_a_task_s_arms_stay_together_and_rotate(self):
         arms = ["haiku/native", "haiku/old", "haiku/new"]
@@ -78,6 +140,56 @@ class ScheduleTests(unittest.TestCase):
                 for model in ("haiku", "luna"):
                     first[model] += block.index(f"{model}/old") < block.index(f"{model}/new")
             self.assertEqual(first, Counter({"haiku": 10, "luna": 10}), seed)
+
+
+    def test_fewer_repeats_pick_the_same_blocks_every_time(self):
+        arms = ["haiku/native", "haiku/old", "haiku/new", "sol/native", "sol/old", "sol/new"]
+        tasks = [f"t{index:02d}" for index in range(20)]
+        half = schedule(tasks, arms, 5, seed=0)
+        self.assertEqual(half, schedule(tasks, arms, 5, seed=0), "the subset is deterministic")
+        self.assertEqual(half, schedule(tasks, arms, 11, seed=0)[:len(half)], "it is the full run's first blocks")
+        self.assertEqual({(task, repeat) for task, repeat, _ in half}, {(t, r) for t in tasks for r in range(5)})
+        first = Counter()
+        for start in range(0, len(half), len(arms)):
+            block = [arm for _, _, arm in half[start:start + len(arms)]]
+            self.assertEqual(sorted(block), sorted(arms), "a block runs its arms back to back")
+            for model in ("haiku", "sol"):
+                first[model] += block.index(f"{model}/old") < block.index(f"{model}/new")
+        self.assertEqual(first, Counter({"haiku": 50, "sol": 50}))
+
+
+class ArchonConfigTests(unittest.TestCase):
+    def test_archon_runs_every_agent_at_the_arm_s_effort(self):
+        low = config_toml("codex/gpt-6-luna")
+        self.assertIn('effort = "low"', low)
+        self.assertIn('max_effort = "low"', low)
+        sol = build_arm("sol", "archon-new")["condition"]
+        medium = config_toml(sol["model"], sol["effort"])
+        self.assertIn('[orchestrator]\nmodel = "codex/gpt-6.2-sol"\neffort = "medium"', medium)
+        self.assertIn('allow = ["codex/gpt-6.2-sol"]\nmax_effort = "medium"', medium)
+        with self.assertRaises(AssertionError):
+            config_toml("codex/gpt-6.2-sol", "max")
+
+
+class DryRunTests(unittest.TestCase):
+    def test_a_dry_run_lists_the_sol_arms_and_runs_nothing(self):
+        argv = ["run", "--set", "v3", "--old", "/nonexistent/old", "--new", "/nonexistent/new",
+                "--archon-new", "/nonexistent/archon", "--arms", "sol", "--repeats", "5", "--run-memory", "4G",
+                "--dry-run"]
+        output = io.StringIO()
+        with unittest.mock.patch.object(release_bench, "_run_exclusively") as run, \
+                contextlib.redirect_stdout(output):
+            self.assertEqual(release_bench.main(argv), 0)
+        run.assert_not_called()
+        lines = [line for line in output.getvalue().splitlines() if line.startswith("sol/")]
+        self.assertEqual([line.split(":")[0] for line in lines], ["sol/native", "sol/old", "sol/new", "sol/archon-new"])
+        self.assertTrue(all("gpt-6.2-sol effort medium" in line for line in lines), lines)
+        self.assertIn("20 tasks x 5 repeats = 100 blocks, 400 trials", output.getvalue())
+
+    def test_calibration_refuses_a_tier_it_records_no_rates_for(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            release_bench.parse_args(["calibrate", "--price-binary", "/x", "--arms", "sol/native",
+                                      "--select-harness", "native", "--run-memory", "4G"])
 
 
 class PoolTests(unittest.TestCase):
@@ -102,14 +214,14 @@ class PoolTests(unittest.TestCase):
 
     def test_runaway_trials_cannot_spend_past_the_budget(self):
         # Every trial spends its whole worst case: the allowance plus the overshoot its reservation bounds.
-        worst = reservation_usd(PRICE_TABLE, "haiku")
+        worst = reservation_usd(PRICE_TABLE, "haiku", 1, guard_allowance_usd("haiku"))
         order = schedule([f"t{index}" for index in range(40)], ["haiku/old"], 1, seed=0)
         run_one = lambda triple: rec(triple[0], triple[2], triple[1], worst)  # noqa: E731
         with tempfile.TemporaryDirectory() as directory:
-            records, stopped, gates = self._pool(directory, order, run_one, budget=5.0, reserve=worst, jobs=4)
+            records, stopped, gates = self._pool(directory, order, run_one, budget=50.0, reserve=worst, jobs=4)
         self.assertIn("budget", stopped)
-        self.assertLessEqual(sum(item["cost_usd"] for item in records), 5.0)
-        self.assertEqual(len(records), int(5.0 // worst))
+        self.assertLessEqual(sum(item["cost_usd"] for item in records), 50.0)
+        self.assertEqual(len(records), int(50.0 // worst))
         self.assertAlmostEqual(gates.reserved_usd, 0.0)
 
     def test_an_unpriced_trial_is_charged_its_whole_reservation(self):
@@ -206,11 +318,30 @@ class HostRecheckTests(unittest.TestCase):
 class SpendTests(unittest.TestCase):
     def test_the_reservation_covers_the_allowance_and_the_overshoot(self):
         self.assertAlmostEqual(max_call_usd(PRICE_TABLE, "haiku"), (200_000 * 1.25 + 64_000 * 5.0) / 1e6)
-        one = reservation_usd(PRICE_TABLE, "haiku")
-        self.assertAlmostEqual(one, ALLOWANCE_USD["haiku"] + 2 * 0.57)
-        self.assertAlmostEqual(reservation_usd(PRICE_TABLE, "haiku", agents=3) - one, 4 * 0.57)
+        allowance = guard_allowance_usd("haiku")
+        self.assertEqual((allowance, guard_allowance_usd("luna"), guard_allowance_usd("sol")), (5.0, 1.5, 30.0))
+        one = reservation_usd(PRICE_TABLE, "haiku", 1, allowance)
+        self.assertAlmostEqual(one, allowance + 2 * 0.57)
+        self.assertAlmostEqual(reservation_usd(PRICE_TABLE, "haiku", 3, allowance) - one, 4 * 0.57)
+        with self.assertRaises(AssertionError):
+            reservation_usd(PRICE_TABLE, "haiku", 1, ALLOWANCE_USD["haiku"] / 2)
+        with self.assertRaises(AssertionError):
+            guard_allowance_usd("haiku", 0.5)
         with self.assertRaises(ValueError):
             price_of({"models": []}, "luna")
+
+    def test_sol_is_priced_on_gpt_6_2_sol(self):
+        table = {"models": [
+            {"model": {"provider": "codex", "model": "gpt-6.2-sol"},
+             "capabilities": {"context_window": 272_000, "max_output_tokens": 128_000}},
+            {"model": {"provider": PROVIDERS["codex"], "model": "gpt-6.2-sol"},
+             "capabilities": {"cost": {"input_per_mtok": 2.0, "output_per_mtok": 10.0}}}]}
+        self.assertAlmostEqual(max_call_usd(table, "sol"), (272_000 * 2.0 + 128_000 * 10.0) / 1e6)
+        self.assertAlmostEqual(reservation_usd(table, "sol", 1, guard_allowance_usd("sol")),
+                               30.0 + 2 * max_call_usd(table, "sol"))
+        self.assertEqual(ALLOWANCE_USD["sol"], 3.0)
+        with self.assertRaises(ValueError):
+            price_of(PRICE_TABLE, "sol")
 
     def test_the_guard_stops_a_trial_at_its_allowance(self):
         readings, stopped = iter([0.1, 0.3, 0.6, 0.9]), []
@@ -353,24 +484,26 @@ class CodexDescendantTests(unittest.TestCase):
             self.assertAlmostEqual(probe(), 1.0015)
 
     def test_settlement_charges_the_children_and_counts_them(self):
-        price = price_of(PRICE_TABLE, "haiku")
-        arm = {"model": "luna", "harness": "native"}
-        summary = {"cost_priced": True, "api_equivalent_usd": 0.0015, "tokens": 1100}
-        with tempfile.TemporaryDirectory() as root, \
-                unittest.mock.patch.object(release_bench_trial, "rebuild_trial_usage", lambda *_: None), \
-                unittest.mock.patch.object(release_bench_trial, "trial_summary", lambda _row: dict(summary)), \
-                unittest.mock.patch.object(release_bench_trial, "price_of", lambda *_: price):
-            stdout, home, folder = self._session(root)
-            codex_rollout(folder, "2026-10-18T05-08-46", "child", {"session_id": "root"}, [(10**6, 10**5)])
-            row = {"raw_logs": {"stdout": str(stdout)}}
-            with unittest.mock.patch.dict(os.environ, {"CODEX_HOME": str(home)}):
-                cost, tokens = release_bench_trial._price(row, arm, {"price_manifest": {"price_table": {}}})
-                self.assertAlmostEqual(cost, 1.5015)
-                self.assertEqual((tokens, row["descendant_count"]), (1100 + 1_100_000, 1))
-                (folder / "rollout-2026-10-18T05-08-37-root.jsonl").unlink()
-                cost, _ = release_bench_trial._price(row, arm, {"price_manifest": {"price_table": {}}})
-        self.assertIsNone(cost, "without the root's rollout the subagents' spend is unknown")
-        self.assertIn("subagents' spend is unknown", row["price_note"])
+        for model in ("luna", "sol"):
+            with self.subTest(model=model):
+                price = price_of(PRICE_TABLE, "haiku")
+                arm = {"model": model, "harness": "native"}
+                summary = {"cost_priced": True, "api_equivalent_usd": 0.0015, "tokens": 1100}
+                with tempfile.TemporaryDirectory() as root, \
+                        unittest.mock.patch.object(release_bench_trial, "rebuild_trial_usage", lambda *_: None), \
+                        unittest.mock.patch.object(release_bench_trial, "trial_summary", lambda _row: dict(summary)), \
+                        unittest.mock.patch.object(release_bench_trial, "price_of", lambda *_: price):
+                    stdout, home, folder = self._session(root)
+                    codex_rollout(folder, "2026-10-18T05-08-46", "child", {"session_id": "root"}, [(10**6, 10**5)])
+                    row = {"raw_logs": {"stdout": str(stdout)}}
+                    with unittest.mock.patch.dict(os.environ, {"CODEX_HOME": str(home)}):
+                        cost, tokens = release_bench_trial._price(row, arm, {"price_manifest": {"price_table": {}}})
+                        self.assertAlmostEqual(cost, 1.5015)
+                        self.assertEqual((tokens, row["descendant_count"]), (1100 + 1_100_000, 1))
+                        (folder / "rollout-2026-10-18T05-08-37-root.jsonl").unlink()
+                        cost, _ = release_bench_trial._price(row, arm, {"price_manifest": {"price_table": {}}})
+                self.assertIsNone(cost, "without the root's rollout the subagents' spend is unknown")
+                self.assertIn("subagents' spend is unknown", row["price_note"])
 
 
 def write_store(data_dir, agents):
@@ -410,14 +543,14 @@ class TrialIsolationTests(unittest.TestCase):
     def test_the_tmpdir_is_removed_when_the_harness_crashes(self):
         seen = {}
 
-        def crash(*args):
-            seen["tmp"] = Path(args[-1]["TMPDIR"])
+        def crash(payload, *_args, **_kwargs):
+            seen["tmp"] = Path(payload["env"]["TMPDIR"])
             (seen["tmp"] / "exec.sock").write_text("x")
             raise RuntimeError("harness crashed")
-        with tempfile.TemporaryDirectory() as root, unittest.mock.patch("release_bench_trial._solve_in", crash):
+        with tempfile.TemporaryDirectory() as root, unittest.mock.patch("release_bench_trial.run_contained", crash):
             result = {}
             with self.assertRaises(RuntimeError):
-                _solve(self.ARM, "task", root, Path(root, "trial"), self.CONTEXT, result, "m")
+                _solve(self.ARM, "task", root, Path(root, "trial"), {**self.CONTEXT, "timeout": 10}, result, "m")
         self.assertFalse(seen["tmp"].exists())
         self.assertNotIn("tmpdir_cleanup_error", result)
 
@@ -473,19 +606,40 @@ class AgentCapTests(unittest.TestCase):
             seen["reserve"] = {triple: reservation_of(triple) for triple in order}
             seen["arms"] = {triple: run_one(triple) for triple in order}
             return [], None
-        args = unittest.mock.Mock(repeats=1, seed=0, load_max=16, mem_min_gb=0, budget=100, jobs=1)
+        args = unittest.mock.Mock(repeats=1, seed=0, load_max=16, mem_min_gb=0, budget=100, jobs=1,
+                                  runaway_factor=10)
         keys = ["haiku/native", "haiku/old", "haiku/archon"]
         context = {"price_manifest": {"price_table": PRICE_TABLE}}
         with tempfile.TemporaryDirectory() as directory, \
+                unittest.mock.patch.object(release_bench, "run_memory_slice"), \
                 unittest.mock.patch.object(release_bench, "run_pool", pool), \
                 unittest.mock.patch.object(release_bench, "run_release_trial", lambda spec, arm, *_: arm):
             release_bench.execute([self.SOLO, self.DELEGATION], keys, args, Path(directory), context)
         self.assertEqual(len(seen["reserve"]), 6)
         for triple, arm in seen["arms"].items():
-            self.assertEqual(seen["reserve"][triple], reservation_usd(PRICE_TABLE, "haiku", arm["max_agents"]))
+            self.assertEqual(seen["reserve"][triple],
+                             reservation_usd(PRICE_TABLE, "haiku", arm["max_agents"], arm["allowance_usd"]))
         caps = {(task, key): arm["max_agents"] for (task, _, key), arm in seen["arms"].items()}
         self.assertEqual(caps[("team-0", "haiku/old")], 5)
-        self.assertEqual(caps[("solo-0", "haiku/archon")], 2)
+        self.assertEqual(caps[("solo-0", "haiku/archon")], 3, "orchestrator, stage agent and its reviewer")
+
+    def test_a_budget_below_one_reservation_refuses_the_run(self):
+        sol = reservation_usd(PRICE_TABLE, "haiku", 3, guard_allowance_usd("sol"))
+        with self.assertRaises(SystemExit) as refused:
+            release_bench.check_budget(20.0, 4, [1.0, sol])
+        self.assertIn(f"--budget {4 * sol:.2f}", str(refused.exception))
+        logged = []
+        with unittest.mock.patch.object(release_bench, "log", logged.append):
+            release_bench.check_budget(2 * sol, 4, [1.0, sol])
+            release_bench.check_budget(4 * sol, 4, [1.0, sol])
+        self.assertEqual(len(logged), 1, "only a budget short of --jobs reservations warns")
+        self.assertIn("wait for budget headroom", logged[0])
+
+    def test_the_report_names_the_guards_of_the_run(self):
+        line = release_bench.guards_line({"runaway_factor": 10.0, "timeout": 14400})
+        self.assertIn("haiku USD 5.00, luna USD 1.50, sol USD 30.00", line)
+        self.assertIn("hang guard 14400s", line)
+        self.assertIn("predates", release_bench.guards_line({"timeout": 900}))
 
     def test_an_aether_trial_s_daemon_starts_under_the_cap(self):
         condition = build_arm("haiku", "new", allow_delegation=True)["condition"]
@@ -540,14 +694,15 @@ state.setdefault("aether_env", sorted(key for key in os.environ if key.startswit
 code, out = 0, {}
 if args[0] == "setup":
     config = open(os.path.join(os.environ["ARCHON_CONFIG_DIR"], "config.toml")).read()
-    assert 'mode = "dedicated"' in config and "budgets_enabled = true" in config
+    assert 'mode = "dedicated"' in config and "budget" not in config
     state["operator_config"] = open(os.path.join(os.environ["AETHER_CONFIG_DIR"], "config.toml")).read()
 elif args[:2] == ["daemon", "run"]:
     state["aether"] = os.path.realpath(shutil.which("aether"))
+    state["engine_scope"] = os.environ.get("AETHER_ENGINE_SCOPE")
 elif args[:2] == ["repo", "add"]:
     state["repo"] = args[2]
 elif args[:2] == ["queue", "add"]:
-    state["budget"] = args[args.index("--budget-usd") + 1]
+    state["budget"] = [arg for arg in args if "budget" in arg]
     out = {"item": {"id": "qi_fake"}}
 elif args[:2] == ["queue", "wait"]:
     code = int(os.environ.get("FAKE_WAIT_CODE", "0"))
@@ -566,6 +721,19 @@ elif args[:2] == ["queue", "wait"]:
         body = {"agent_id": agent, "kind": {"type": "agent.usage_updated", "total": total}}
         db.execute("INSERT INTO events VALUES (?, ?)", (seq, json.dumps(body)))
     db.commit()
+elif args[:2] == ["daemon", "stop"] and os.environ.get("FAKE_STOP_FAILS") == "once":
+    code = 0 if state.get("stop_failed") else 1
+    state["stop_failed"] = True
+elif args[:2] == ["daemon", "stop"] and os.environ.get("FAKE_STOP_FAILS"):
+    if not state.get("survivor_started"):
+        survivor = ["sh", "-c", "trap '' TERM; exec sleep 30"] if os.environ.get("FAKE_STOP_FAILS") == "deaf" \
+            else ["sleep", "30"]
+        subprocess.Popen(survivor, start_new_session=True, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        state["survivor_started"] = True
+    code = 1
+elif args[:2] == ["queue", "cancel"] and os.environ.get("FAKE_CANCEL_FAILS"):
+    code = 1
 elif args[:2] == ["queue", "show"]:
     out = {"item": {"id": "qi_fake", "state": {"state": "succeeded"}},
            "runs": [{"branch": "archon/fake", "started_at": "2026-10-18T00:00:00Z", "cost_usd": 0.0045}]}
@@ -580,7 +748,7 @@ class ArchonLauncherTests(unittest.TestCase):
             "files": {"a.py": "x = 1\n"}, "history": [], "tags": {}, "meta": {}, "hidden": "import unittest\n",
             "checks": 2, "solution": {"a.py": "x = 2\n"}}
 
-    def _run(self, directory, wait_code="0"):
+    def _run(self, directory, wait_code="0", model="haiku", extra_env=None):
         root = Path(directory)
         fake = root / "archon"
         fake.write_text(f"#!{sys.executable}\n{FAKE_ARCHON}")
@@ -591,22 +759,37 @@ class ArchonLauncherTests(unittest.TestCase):
         workspace, trial_dir = root / "work" / "workspace", root / "trial"
         materialize(self.SPEC, workspace)
         trial_dir.mkdir()
-        condition = build_arm("haiku", "archon")["condition"]
+        condition = build_arm(model, "archon")["condition"]
         result = {}
         run_archon_trial(fake, candidate, condition, "fix it", workspace, 30, str(trial_dir), result,
-                         {"FAKE_WAIT_CODE": wait_code}, price_of(PRICE_TABLE, "haiku"))
+                         {"FAKE_WAIT_CODE": wait_code, **(extra_env or {})}, price_of(PRICE_TABLE, "haiku"))
         state = json.loads(Path(archon_layout(str(trial_dir))["data"], "fake-state.json").read_text())
         return result, state, workspace, candidate
 
+    def test_no_archon_item_is_queued_with_a_budget(self):
+        for model in ("haiku", "luna"):
+            with self.subTest(model=model), tempfile.TemporaryDirectory() as directory:
+                result, state, _, _ = self._run(directory, model=model)
+                self.assertEqual(result["workflow_status"], "completed")
+                self.assertEqual(state["budget"], [], "the bench hands Archon no item budget")
+                add = next(call for call in state["calls"] if call[:2] == ["queue", "add"])
+                self.assertEqual(add[add.index("--review") + 1], "standard")
+            add = next(call for call in state["calls"] if call[:2] == ["queue", "add"])
+            self.assertEqual(add[add.index("--review") + 1], "standard")
+
     def test_a_task_runs_on_a_private_archon_bound_to_the_candidate(self):
         with tempfile.TemporaryDirectory() as directory:
-            result, state, workspace, candidate = self._run(directory)
+            result, state, workspace, candidate = self._run(directory, extra_env={"AETHER_ENGINE_SCOPE": "0"})
             self.assertEqual(result["workflow_status"], "completed")
             self.assertEqual(state["aether"], str(candidate.resolve()))
-            self.assertEqual(state["aether_env"], ["AETHER_CONFIG_DIR"])
-            self.assertEqual(state["operator_config"], "[scheduler]\nmax_concurrent_turns = 2\n",
-                             "Archon seeds its Aether with the orchestrator and the stage agent as the turn cap")
-            self.assertEqual(state["budget"], f"{ALLOWANCE_USD['haiku']:.2f}")
+            self.assertEqual(state["aether_env"], ["AETHER_CONFIG_DIR", "AETHER_ENGINE_SCOPE"])
+            self.assertEqual(state["engine_scope"], "0")
+            self.assertEqual(state["operator_config"], "[scheduler]\nmax_concurrent_turns = 3\n",
+                             "Archon seeds its Aether with the orchestrator, the stage agent and its reviewer")
+            self.assertEqual(state["budget"], [])
+            add = next(call for call in state["calls"] if call[:2] == ["queue", "add"])
+            self.assertEqual(add[add.index("--review") + 1], "standard")
+            self.assertEqual(add[add.index("--pipeline") + 1], "adaptive")
             self.assertEqual((workspace / "fixed.txt").read_text(), "done\n")
             self.assertEqual(result["archon_result_ref"], "archon/fake")
             self.assertEqual(state["calls"][-1], ["daemon", "stop", "--json"])
@@ -622,6 +805,27 @@ class ArchonLauncherTests(unittest.TestCase):
             self.assertIn(["queue", "cancel", "qi_fake", "--json"], state["calls"])
             self.assertEqual(state["calls"][-1], ["daemon", "stop", "--json"])
 
+    def test_a_timed_out_item_stays_a_timeout_when_its_cancel_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result, state, _, _ = self._run(directory, wait_code="4", extra_env={"FAKE_CANCEL_FAILS": "1"})
+            self.assertEqual(result["workflow_status"], "timeout")
+            self.assertIn("ArchonError", result["cancel_error"])
+            self.assertIn(["queue", "cancel", "qi_fake", "--json"], state["calls"])
+            self.assertEqual(state["calls"][-1], ["daemon", "stop", "--json"])
+
+    def test_a_wait_command_that_hangs_is_a_timeout(self):
+        real = release_bench_archon.archon
+
+        def hanging(archon_bin, env, args, log, **options):
+            if args[:2] == ["queue", "wait"]:
+                raise subprocess.TimeoutExpired(args, options.get("timeout"))
+            return real(archon_bin, env, args, log, **options)
+        with tempfile.TemporaryDirectory() as directory, \
+                unittest.mock.patch.object(release_bench_archon, "archon", hanging):
+            result, state, _, _ = self._run(directory)
+        self.assertEqual(result["workflow_status"], "timeout")
+        self.assertIn(["queue", "cancel", "qi_fake", "--json"], state["calls"])
+
     def test_a_failing_archon_is_a_failed_workflow_not_a_crash(self):
         with tempfile.TemporaryDirectory() as directory:
             result, state, workspace, _ = self._run(directory, wait_code="1")
@@ -629,12 +833,83 @@ class ArchonLauncherTests(unittest.TestCase):
             self.assertIn("ArchonError", result["workflow_error"])
             self.assertEqual(state["calls"][-1], ["daemon", "stop", "--json"])
 
+    def _run_with_failed_stop(self, survivor, patches=()):
+        """Run a trial whose daemon stop fails and leaves a marked survivor; (result, marked pids at snapshot)."""
+        marker = f"test-archon-stop-{time.monotonic_ns()}"
+        alive_at_snapshot = []
+        real_usage = release_bench_archon.store_usage
+
+        def snapshot(*args):
+            alive_at_snapshot.append(marked_pids(marker))
+            return real_usage(*args)
+
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            stack.enter_context(unittest.mock.patch.object(release_bench_archon, "store_usage", snapshot))
+            stack.enter_context(unittest.mock.patch.object(release_bench_spend, "STOP_GRACE_SECONDS", 0.5))
+            for patch in patches:
+                stack.enter_context(patch(marker))
+            try:
+                result, _, _, _ = self._run(directory, extra_env={MARKER: marker, "FAKE_STOP_FAILS": survivor})
+            finally:
+                stop_marked(marker)
+        self.assertIn("stopping archon", result["cleanup_error"])
+        self.assertIn("retry after", result["cleanup_error"], "a failed stop is retried before it is flagged")
+        self.assertEqual(len(result["leftover_pids"]), 1, "the survivor of the failed stop was stopped")
+        return result, alive_at_snapshot
+
+    def test_a_stop_that_succeeds_on_its_retry_is_no_cleanup_error(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                unittest.mock.patch.object(release_bench_archon, "STOP_RETRY_SECONDS", 7):
+            result, state, _, _ = self._run(directory, extra_env={"FAKE_STOP_FAILS": "once"})
+        stops = [call for call in state["calls"] if call[:2] == ["daemon", "stop"]]
+        self.assertEqual(len(stops), 2, "the failed stop was retried once")
+        self.assertIsNone(result["cleanup_error"])
+
+    def test_a_failed_daemon_stop_is_cleaned_up_before_usage_is_read(self):
+        result, alive_at_snapshot = self._run_with_failed_stop("polite")
+        self.assertEqual(alive_at_snapshot, [[]], "usage is read only once no trial process can spend")
+        self.assertIsNotNone(result["archon_usage"]["api_equivalent_usd"])
+        self.assertNotIn("usage_unconfirmed", result)
+
+    def test_a_survivor_that_ignores_sigterm_is_killed_before_usage_is_read(self):
+        result, alive_at_snapshot = self._run_with_failed_stop("deaf")
+        self.assertEqual(alive_at_snapshot, [[]], "the SIGKILLed survivor had exited before the snapshot")
+        self.assertIsNotNone(result["archon_usage"]["api_equivalent_usd"])
+
+    def test_a_survivor_that_cannot_be_confirmed_dead_leaves_the_trial_unpriced(self):
+        real = release_bench_archon.marked_pids
+        immortal = lambda marker: unittest.mock.patch.object(  # noqa: E731
+            release_bench_archon, "marked_pids", lambda value: real(value) or [2 ** 22 + 1])
+        result, _ = self._run_with_failed_stop("polite", patches=(immortal,))
+        self.assertIn("after SIGKILL", result["usage_unconfirmed"])
+        self.assertIsNone(result["archon_usage"]["api_equivalent_usd"], "the pool charges the full reservation")
+
+    def test_stop_marked_returns_only_once_killed_processes_have_exited(self):
+        state = {"killed": False, "scans_after_kill": 0}
+
+        def scan(value):
+            if not state["killed"]:
+                return [7]  # Ignores SIGTERM.
+            state["scans_after_kill"] += 1
+            return [7] if state["scans_after_kill"] < 4 else []  # Takes a few polls to die after SIGKILL.
+
+        def signal_all(pids, number):
+            state["killed"] = state["killed"] or number == release_bench_spend.signal.SIGKILL
+
+        with unittest.mock.patch.object(release_bench_spend, "marked_pids", scan), \
+                unittest.mock.patch.object(release_bench_spend, "_signal_all", signal_all), \
+                unittest.mock.patch.object(release_bench_spend, "STOP_GRACE_SECONDS", 0.2):
+            self.assertEqual(release_bench_spend.stop_marked("m"), [7])
+        self.assertTrue(state["killed"])
+        self.assertEqual(state["scans_after_kill"], 4, "it polled until the killed process was gone")
+
     def test_the_guard_reads_the_archon_trial_s_own_store(self):
         with tempfile.TemporaryDirectory() as directory:
             context = {"price_manifest": {"price_table": PRICE_TABLE}}
             guard = _guard(build_arm("haiku", "archon"), directory, context, "m")
             self.assertEqual(guard.probe.database.parent.resolve(), archon_layout(directory)["aether_data"])
-            self.assertEqual(guard.allowance_usd, ALLOWANCE_USD["haiku"])
+            self.assertEqual(guard.allowance_usd, build_arm("haiku", "native")["allowance_usd"],
+                             "an Archon trial runs under the same guard as the native one")
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,6 +12,7 @@ export interface Welcome {
   "features"?: Array<string>;
   "idle_timeout_secs"?: number | null;
   "instance_id": string;
+  "managed_by"?: string | null;
   "min_protocol_version"?: number | null;
   "pid": number;
   "protocol_version": number;

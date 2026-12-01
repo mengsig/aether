@@ -218,6 +218,16 @@ pub(crate) struct SchedulerState {
     pub errors: HashMap<String, ErrorWindow>,
     /// Where a turn last went after giving up on each provider.
     pub fallbacks: HashMap<String, FallbackRecord>,
+    /// Providers whose sign-in was refused, since when, until a turn on one
+    /// is answered. While set, a refused turn suspends without relaunching.
+    pub auth_failed: HashMap<String, Timestamp>,
+    /// When each provider last refused a sign-in: an answer older than that
+    /// does not clear the mark.
+    pub auth_refused_last: HashMap<String, Timestamp>,
+    /// When a turn on each provider last answered while it was known
+    /// refused, read once from the store (`None`: never). A suspended row
+    /// older than that no longer says the provider refuses its sign-in.
+    pub auth_answered: HashMap<String, Option<Timestamp>>,
     /// When the orphan sweep last ran; `None` before the first.
     pub last_orphan_sweep: Option<Timestamp>,
     /// Scheduler steps that panicked and were contained since startup.
@@ -257,6 +267,10 @@ impl SchedulerState {
 /// Nothing can commit between the reads the build makes and the commit it
 /// produces. Shared with [`MemoryService`], which curates the same way.
 pub(crate) type CommitHold<'a> = aether_store::Hold<'a>;
+
+/// How long a daemon stop waits for cancelled turns to unwind: past an
+/// engine's interrupt drain and group stop, then the process sweep takes over.
+const SHUTDOWN_TURN_WAIT: Duration = Duration::from_secs(5);
 
 /// Coordination tools a leaf agent never sees: it cannot delegate, so
 /// the fleet, task, schedule and swarm-lead surfaces would only cost it prefix tokens.
@@ -320,6 +334,7 @@ pub struct Runtime {
     /// External engines found on this machine, once detection finishes.
     /// Engines supplied via `start_with_engines` carry no unavailable reasons.
     pub(crate) engines: engine_access::EngineCatalog,
+    parity_ablation: turn_engine::parity_ablation::Ablation,
     /// Engine turns in flight, keyed by agent, for routing bridge calls.
     pub(crate) engine_turns: parking_lot::Mutex<HashMap<AgentId, turn_engine::EngineTurnHandle>>,
     /// Closed by [`Runtime::shutdown`] before it sweeps agent processes, so
@@ -328,10 +343,9 @@ pub struct Runtime {
     /// Ended agents whose reap has not run yet, which still hold what is
     /// handed to them. Changed only under the commit hold.
     pub(crate) awaiting_reap: parking_lot::Mutex<std::collections::HashSet<AgentId>>,
-    /// Senders each agent waits on inside a live engine turn (a native wait
-    /// held for background jobs), which its stored status does not show.
-    pub(crate) native_message_waits:
-        parking_lot::Mutex<HashMap<AgentId, std::collections::BTreeSet<AgentId>>>,
+    /// The waits engines hold inside a live turn (for background jobs), which
+    /// stored statuses do not show, and the wait-cycle notices ending them.
+    pub(crate) native_waits: parking_lot::Mutex<wait::NativeWaits>,
     /// Each completed agent whose processes were handed up, to the agent it
     /// handed them to, until a stop takes them. Changed only under the commit hold.
     pub(crate) handed_to: parking_lot::Mutex<std::collections::HashMap<AgentId, AgentId>>,
@@ -350,6 +364,9 @@ pub struct Runtime {
     /// scheduler loop waits on: sharing it would let a queued turn swallow a
     /// dispatch wake-up.
     pub(crate) engine_slot: Notify,
+    /// Woken when a provider is marked as refusing its sign-in, so turns
+    /// waiting to relaunch on it suspend instead.
+    pub(crate) auth_refused: Notify,
     pub(crate) shutdown: CancellationToken,
     pub(crate) started_at: Timestamp,
     commit_lock: aether_store::WriteGate,
@@ -402,17 +419,23 @@ impl Runtime {
         tools: Arc<ToolRegistry>,
         client_override: Option<Arc<dyn ModelClient>>,
     ) -> Result<Arc<Self>> {
-        let prompt_cache_ttl = models.config().model.prompt_cache_ttl;
+        let model_section = &models.config().model;
+        let claude = engine_access::ClaudeSettings {
+            prompt_cache_ttl: model_section.prompt_cache_ttl,
+            oauth_token_file: model_section
+                .claude_oauth_token_path()
+                .map_err(RuntimeError::Invalid)?,
+        };
         let runtime = Self::start_with_engines_inner(
             config,
             store,
             models,
             tools,
             client_override,
-            engine_access::EngineCatalog::probing(prompt_cache_ttl),
+            engine_access::EngineCatalog::probing(claude.clone()),
         )
         .await?;
-        engine_access::spawn_startup_probes(&runtime, prompt_cache_ttl);
+        engine_access::spawn_startup_probes(&runtime, claude);
         Ok(runtime)
     }
 
@@ -450,6 +473,7 @@ impl Runtime {
         client_override: Option<Arc<dyn ModelClient>>,
         engines: engine_access::EngineCatalog,
     ) -> Result<Arc<Self>> {
+        let parity_ablation = turn_engine::parity_ablation::Ablation::from_env()?;
         attachments::check_attachment_dir(config.attachment_dir.as_deref())?;
         // One gate for the whole daemon: memory curation is a read-modify-write
         // against the same store a turn commits to, so both take this.
@@ -474,6 +498,7 @@ impl Runtime {
             sign_in_read_wanted: std::sync::atomic::AtomicBool::new(false),
             client_override,
             engines,
+            parity_ablation,
             engine_turns: parking_lot::Mutex::new(HashMap::new()),
             store,
             models,
@@ -486,6 +511,7 @@ impl Runtime {
             sched: parking_lot::Mutex::new(SchedulerState::default()),
             notify: Notify::new(),
             engine_slot: Notify::new(),
+            auth_refused: Notify::new(),
             shutdown: CancellationToken::new(),
             started_at: now(),
             commit_lock,
@@ -496,7 +522,7 @@ impl Runtime {
             workspace_gc_active: Default::default(),
             engine_spawns: Default::default(),
             awaiting_reap: Default::default(),
-            native_message_waits: Default::default(),
+            native_waits: Default::default(),
             handed_to: Default::default(),
             storage_gc_lock: parking_lot::Mutex::new(()),
             storage_last_run: parking_lot::Mutex::new(None),
@@ -822,7 +848,7 @@ impl Runtime {
         for token in tokens {
             token.cancel();
         }
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + SHUTDOWN_TURN_WAIT;
         while !self.sched.lock().running.is_empty() && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -887,6 +913,18 @@ pub(crate) async fn test_runtime_in(
     config_dir: tempfile::TempDir,
     configure: impl FnOnce(&mut RuntimeConfig),
 ) -> (Arc<Runtime>, tempfile::TempDir) {
+    let store = Arc::new(aether_store::SqliteStore::open_in_memory().expect("store"));
+    test_runtime_on(store, config_dir, configure).await
+}
+
+/// [`test_runtime_in`] over a store the caller keeps, so a test can start a
+/// second runtime on it as a daemon restart would.
+#[cfg(test)]
+pub(crate) async fn test_runtime_on(
+    store: Arc<aether_store::SqliteStore>,
+    config_dir: tempfile::TempDir,
+    configure: impl FnOnce(&mut RuntimeConfig),
+) -> (Arc<Runtime>, tempfile::TempDir) {
     let mut config = RuntimeConfig {
         holder: "unit-test".into(),
         max_concurrent_turns: 4,
@@ -896,7 +934,7 @@ pub(crate) async fn test_runtime_in(
     configure(&mut config);
     let runtime = Runtime::start_with_engines(
         config,
-        Arc::new(aether_store::SqliteStore::open_in_memory().expect("store")),
+        store,
         Arc::new(
             aether_model::Models::load(Some(config_dir.path().to_path_buf())).expect("models"),
         ),

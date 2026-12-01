@@ -9,7 +9,6 @@ pub const AGENT_SLICE_PARENT: &str = "aether.slice";
 
 pub const DEFAULT_CPU_WEIGHT: u64 = 20;
 pub const DEFAULT_IO_WEIGHT: u64 = 20;
-pub const DEFAULT_MEMORY_HIGH: &str = "8G";
 /// systemd's range for `CPUWeight=` and `IOWeight=`.
 pub const WEIGHTS: std::ops::RangeInclusive<u64> = 1..=10_000;
 
@@ -28,7 +27,7 @@ impl Default for AgentSliceLimits {
         Self {
             cpu_weight: Some(DEFAULT_CPU_WEIGHT),
             io_weight: Some(DEFAULT_IO_WEIGHT),
-            memory_high: Some(DEFAULT_MEMORY_HIGH.to_owned()),
+            memory_high: None,
         }
     }
 }
@@ -128,15 +127,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_weight_the_slice_and_throttle_its_memory() {
+    fn defaults_weight_the_slice_and_leave_memory_high_off() {
         let limits = AgentSliceLimits::default();
         assert!(!limits.is_off());
         assert_eq!(
             limits.slice_properties(),
-            ["CPUWeight=20", "IOWeight=20", "MemoryHigh=8G"]
+            ["CPUWeight=20", "IOWeight=20", "MemoryHigh=infinity"]
         );
         assert_eq!(limits.weight_properties(), ["CPUWeight=20", "IOWeight=20"]);
-        assert_eq!(limits.to_string(), "CPUWeight=20 IOWeight=20 MemoryHigh=8G");
+        assert_eq!(
+            limits.to_string(),
+            "CPUWeight=20 IOWeight=20 MemoryHigh=off"
+        );
     }
 
     #[test]

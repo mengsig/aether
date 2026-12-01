@@ -47,6 +47,7 @@ fn inspect_state(runtime: &Arc<Runtime>, ctx: &TurnCtx) -> Result<ToolOutcome> {
         "model": agent.model,
         "fallbacks": agent.fallbacks,
         "model_tier": runtime.models.tier(&agent.model),
+        "provider_auth": runtime.provider_auth(&agent.model.provider)?,
         "effort": agent.config.effort,
         "task": ctx.task,
         "delegation": delegation_state(&agent),
@@ -95,7 +96,7 @@ fn delegation_state(agent: &Agent) -> serde_json::Value {
         }),
         None => serde_json::json!({
             "policy": null,
-            "rule": "No policy: workers default to the balanced or fast tier; a child may not be above your tier, and one on your own frontier-tier model needs a `reason`.",
+            "rule": "Any model tier is allowed. A child on your own frontier-tier model needs a `reason`.",
         }),
     }
 }
@@ -210,7 +211,7 @@ async fn list_models(
         .map(|(model, successor)| serde_json::json!({"model": model, "successor": successor}))
         .collect();
     let data = serde_json::json!({"retired": retired, "providers": statuses, "models": models, "configured_alternatives": alternatives, "current_model": ctx.agent.model,
-        "guidance": "Choose a connection with available=true. configured reports credentials; available also checks the engine and your current network policy. Inspect configured_alternatives before declaring a model family unavailable. Each model has a tier (fast, balanced, strong, frontier; null when unranked), a capability band within its provider; a provider may lack a tier. Prefer capability first, then cost within a suitable tier: frontier or strong for the hardest work, balanced for demanding work, fast for focused, low-cost work. Select by tier, never by model name. Give workers the balanced or fast tier, not current_model; a delegation policy (inspect_state) bounds what you may choose. Respect explicit model choices and budgets. API-equivalent prices are not subscription charges. Reasoning with tools on an OpenAI model requires the openai-responses provider on the API path."});
+        "guidance": "Choose a connection with available=true. configured reports credentials; available also checks the engine and your current network policy. Inspect configured_alternatives before declaring a model family unavailable. Each model has a tier (fast, balanced, strong, frontier; null when unranked), a capability band within its provider; a provider may lack a tier. Prefer capability first, then cost within a suitable tier: frontier or strong for the hardest work, balanced for demanding work, fast for focused, low-cost work. Select by tier, never by model name. Apply the same guidance to workers within your delegation policy (inspect_state). Respect explicit model choices and budgets. API-equivalent prices are not subscription charges. Reasoning with tools on an OpenAI model requires the openai-responses provider on the API path."});
     Ok(crate::inspection::outcome(runtime, data))
 }
 
@@ -238,8 +239,11 @@ async fn refresh_provider_usage(
     Ok(crate::inspection::outcome(runtime, data))
 }
 
-fn provider_usage(runtime: &Arc<Runtime>) -> ToolOutcome {
-    crate::inspection::outcome(runtime, runtime.provider_usage())
+fn provider_usage(runtime: &Arc<Runtime>) -> Result<ToolOutcome> {
+    Ok(crate::inspection::outcome(
+        runtime,
+        runtime.provider_usage()?,
+    ))
 }
 
 /// Read-only listing and inspection actions.
@@ -277,7 +281,7 @@ pub(super) async fn apply(
         HarnessAction::RefreshProviderUsage { provider } => {
             refresh_provider_usage(runtime, provider).await
         }
-        HarnessAction::ProviderUsage => Ok(provider_usage(runtime)),
+        HarnessAction::ProviderUsage => provider_usage(runtime),
         HarnessAction::InspectState => inspect_state(runtime, ctx),
         HarnessAction::ListModels { provider } => list_models(runtime, ctx, provider).await,
         other => unreachable!("not an inspection action: {other:?}"),

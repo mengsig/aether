@@ -6,6 +6,199 @@ release is also the text of its GitHub release.
 
 ## Unreleased
 
+## 1.5.1
+
+Released 2026-12-02. Fixes for parent and child wait deadlocks, daemon
+restarts after updates, agent temp cleanup, the Codex sandbox on Linux and
+daemon stop, plus a long-lived Claude token file and agent memory throttling
+off by default. The workspace and Python and TypeScript clients are 1.5.1.
+
+**Measured.** On the hard set v3 against the native CLIs, 220 paired trials on
+Haiku passed: native 90, Aether 1.5.0 105, Aether 1.5.1 candidate 98. A
+Luna run, stopped after 129 of 220 trials, passed: native 47, Aether 1.5.0
+55, Aether 1.5.1 candidate 56, Archon 56. The candidate is not worse than
+native; its comparison with 1.5.0 is inconclusive.
+
+**Agent memory throttling is off by default (#500).** The first engine scope resets
+the shared slice's old 8 GiB runtime default to `MemoryHigh=infinity` when
+`agents_memory_high` is unset. Explicit limits still apply across all daemons
+in the same systemd user manager. `aether status` and `aether doctor` now
+report signs of throttling or high memory pressure when a limit is configured.
+
+### Added
+
+- **A long-lived Claude token from a file (#477).** With `[model] claude_oauth_token_file`
+  set, every Claude Code child gets that token (from `claude setup-token`) as
+  `CLAUDE_CODE_OAUTH_TOKEN`, so concurrent children no longer race on the
+  shared login's refresh-token rotation. The file is read at each spawn and
+  must be a regular file owned by you with no group or other permissions. The
+  token never reaches argv or settings, and is masked in the child's output.
+  Unset, nothing changes. See [docs/engines.md](docs/engines.md).
+
+- **Held-out release-bench tasks (#485).** Select `SET=held-out` to compare Aether's
+  release candidate with the native CLIs on an independent 20-task coding set.
+  The pilot left the set in diagnostic mode (`ALLOW_OFF_TARGET=1`).
+  The default stays v2.
+
+- **Codex parity measured (#484).** On the hard set v3, Aether on Luna (low effort)
+  passed 92 of 220 paired trials against native `codex exec`'s 86 (+2.7
+  points, one-sided 95% lower bound -4.1, no timeouts), so it meets the native
+  rule; it takes about 1.5x the time and 1.7x the cost
+  ([bench/results-codex-parity](bench/results-codex-parity/README.md)).
+
+- **The release bench holds Aether to the native CLIs (#482).** A model passes only
+  when the one-sided 95 % lower bound of Aether's paired pass rate minus the
+  plain CLI's is above -10 points on at least 200 paired trials. A release
+  PASS requires a counted result for every planned cell. Missing or
+  infrastructure-excluded trials make the comparison INCONCLUSIVE and can
+  be rerun by resuming the same run after an outage. A complete comparison
+  that misses the bound or the 200-pair minimum is FAIL.
+  `make bench-release` now defaults to `REPEATS=2` and `BUDGET=40`, about
+  twice the run time and spend.
+
+- **Native-parity ablation (#482).** Release-bench arms such as `new-no-mcp` run the
+  candidate with one of Aether's additions off, through the opt-in daemon
+  variable `AETHER_PARITY_ABLATE` (unset, nothing changes).
+  `evals/release_bench_parity.py` diffs what each engine is launched with and
+  tabulates the arms.
+
+- **Launch-path ablation and a clean bench environment (#482).** The arms
+  `new-launch-off` and `new-all-off` bisect what Aether
+  changes when it starts Claude Code, and a bench started inside an agent
+  session no longer passes that session's variables to any arm.
+
+- **One release bench for Aether and Archon (#478).** `make bench-release` takes
+  `ARCHON_OLD` and `ARCHON_NEW` and runs the native CLIs, Aether old and new,
+  and Archon old and new on the same tasks in one parallel run, sized to the
+  host. The report gates both releases, holds Archon to at least plain
+  Aether's pass rate (the parity line), and adds a failure digest by category
+  that names no task. A harder task set is added beside the default one.
+
+- **Release-bench trials keep their evidence (#481).** Each trial of every arm now
+  writes a bounded `evidence/` bundle (2 MiB at most), with the bench's known
+  credential values redacted, beside its result: the agent transcripts (per
+  agent for Aether and Archon), every hidden check's name and verdict with the
+  failing output, the final diff, the workflow's status and error, and for
+  Archon its stage, agent and review records. The report directory gains `failure-details.md`, listing the failing
+  checks and last status message of each failed trial.
+
+- **Release-bench harness (#508, #509, #510).** A run caps the combined
+  memory of its trials, a `sol` tier runs `gpt-6.2-sol` at medium
+  effort, and every arm gets the same runaway and hang guard instead of a
+  spend budget inside the harness under test.
+
+### Fixed
+
+- **Codex sandbox scopes on Linux (#506).** A file in a delegated
+  `allowed_paths` no longer becomes a Codex writable root, which made the
+  Linux sandbox fail before it ran a shell, including in linked worktrees.
+  Directory roots still reach Codex, and invalid sandbox paths are refused
+  before the child is created.
+- **Parents and children no longer wait on each other forever (#507).** A parent
+  waiting on a child's task now wakes when that child messages it, and its wait
+  resumes after the turn. `wait_for` refuses a wait on an ancestor's task, as it
+  already did for the caller's own. A child may still wait for a message from a
+  parent that waits on its task: the scheduler's next pass finds the cycle and
+  ends the parent's wait with a notice naming who waits on whom, while the
+  child keeps waiting for the answer. A parent's wait that would close such a
+  cycle again is refused. Cycles of message waits alone end every wait in them.
+
+- **Bare `aether` no longer keeps a client for a daemon it stopped (#505).** When the
+  older daemon was stopped for a restart and its replacement fails to start,
+  startup and `aether update` now fail with what happened, why, and the `aether --socket <path>
+  daemon` command to start it.
+- **Updates find older running daemons (#504).** `aether update` offers to restart
+  unmanaged daemons on their own sockets. `--yes` skips the confirmation.
+  Managed daemons get their manager's restart command, such as
+  `archon daemon restart`. Version and feature mismatch hints name the
+  socket and the manager when known. `aether daemons` lists local processes,
+  versions, sockets and managers on Linux and macOS.
+
+- **Agent temp cleanup pauses for daemon shutdown (#503).** Large leaves can resume
+  after restart, even if their owner's history has expired. A temporarily
+  missing or changed root keeps the cleanup receipt. Previews tolerate a leaf
+  disappearing during cleanup, and a leaf with scratch but no ownership
+  marker reports how to recover it safely.
+
+- **Large agent temp directories are collected in batches (#502).** Preview and
+  cleanup handle leaves over 10,000 entries. Cleanup releases the daemon's
+  admission locks between batches and can finish a claimed leaf after its
+  owner history expires.
+
+- **Daemon startup shows progress through database upgrades (#501).** The daemon
+  appends phase updates and heartbeats to its startup log, and `aether`
+  shows progress while it waits. Pre-migration backups stream a checkpointed
+  store into multithreaded compression when possible and verify the result
+  before changing the schema.
+
+- **Agents can delegate to a stronger model (#499).** `delegate` accepts any
+  model tier by default, including above the caller's tier. Explicit
+  delegation policy limits still apply, including model lists for exempt
+  roles. A child on the caller's own frontier model still needs a `reason`
+  unless the policy names the model for its role.
+
+- **A refused Claude sign-in is retried, then suspends as `provider_auth` (#477).**
+  "Failed to authenticate" and a token that "could not be refreshed" are now
+  classified as auth failures. A Claude Code turn refused its sign-in relaunches
+  the CLI up to four times after jittered waits before suspending, and once
+  one turn gave up the others suspend at once. The suspension, its block
+  reason, `provider_usage` and a failed task carry `provider_auth` and the
+  provider. Before, such turns failed as unknown.
+
+- **Fair native reference and bounded trials (#482).** Native parity now compares
+  against the CLI without its model-visible spend note, while the external
+  spend guard remains in force. Solver and grader process trees each run under
+  a cgroup memory limit (10 GiB by default since #508); an OOM ends that
+  trial and is reported separately.
+  A user systemd manager and cgroup v2 memory controller are required.
+
+- **`aether stop` waits for a local daemon to exit (#483).** It reports
+  `"stopped": true` in `--json` once it confirms local exit. A remote stop
+  returns as soon as the daemon accepts the request (`"stopping": true`).
+  `--timeout` gives the command 10 seconds by default. Set it to 0 to
+  allow 10 seconds for acceptance and skip waiting for local exit.
+  The limit covers connecting, the handshake, the request, confirming a
+  refusal and waiting for local exit. If the deadline expires, the command
+  exits with code 124 and says how far it got. An accepted stop continues
+  in the daemon after the command returns. A local stop waits for the very
+  process that accepted it, so a replacement daemon does not hold it
+  up. A daemon that exits but records that its stop left agent processes,
+  connections or store writes unfinished fails the stop with exit 1 and
+  names what was left. The daemon writes that record, per process, to
+  `<socket>.stop.<pid>.json` beside its socket; every stop waiting on that
+  daemon reads it, and the next daemon start drops records over 2 hours old. The daemon now gives
+  cancelled turns at most 5 seconds and its agents' processes at most 3
+  seconds between SIGTERM and SIGKILL. Before, `aether stop` returned at
+  once while the daemon could take over 10 seconds to exit after a run,
+  waiting out the 10-second grace of a process that ignored SIGTERM.
+
+- **A teardown error no longer fails a graded release-bench trial (#479).** A
+  trial whose workspace passed every hidden check counted as failed when its
+  daemon's stop timed out. The workspace is now graded whatever teardown did,
+  the stop is retried once with a longer timeout, and a teardown error that
+  remains is a `harness_cleanup` flag, shown in the report and the failure
+  digest, that changes no grade. It drops the trial as an infrastructure
+  error only when the workspace could not be graded.
+- **`wait_for` refuses a wait on yourself (#474).** A `tasks` list holding the
+  caller's own task id, or a `message_from` of its own agent id, is refused at
+  once with an error saying to finish the task with `complete_task` or wait on
+  a child's task id. Before, the agent slept until its deadline, since its own
+  task cannot finish while it waits.
+- **An agent under a run node is no longer told to ask its parent (#476).** The
+  asking guidance names the parent only while it is a live agent that can
+  answer. Under a never-started run node, a finished parent or a missing
+  record it says to decide, state the assumption, and finish or fail the
+  task, or use the host's question tool. Before, it still told the agent to
+  `send_message` the parent and `wait_for` its reply.
+- **`wait_for` refuses a sender that can never reply (#475).** A `message_from`
+  naming an agent that was never started (such as a pipeline's run node),
+  has finished, or is unknown is refused at once, saying to decide and state
+  the assumption, finish the task, or ask through the host's question tool.
+  A refused bare wait also names a parent that cannot answer. Before, a stage
+  agent that asked its run node slept until its deadline. A message such a
+  sender already delivered still wakes the wait, and waits on a live agent
+  are unchanged.
+
 ## 1.5.0
 
 Same code as 1.4.4. Minor version for the joint release with Archon 1.7.0,

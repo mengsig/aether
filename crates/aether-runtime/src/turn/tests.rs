@@ -1,6 +1,7 @@
 use super::*;
 use aether_core::id::TaskId;
 
+mod auth_answer;
 mod compaction;
 mod delegation_policy;
 mod heartbeat;
@@ -8,6 +9,7 @@ mod lifecycle;
 mod prose_structured;
 mod resources;
 mod scheduled_children;
+mod silent_senders;
 mod stale_completion;
 mod subtree_reads;
 mod tool_results;

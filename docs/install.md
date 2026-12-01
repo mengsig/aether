@@ -41,14 +41,14 @@ sh install.sh
 
 | Variable | Meaning | Default |
 | --- | --- | --- |
-| `AETHER_VERSION` | Release tag to install, such as `v1.5.0` | the latest release |
+| `AETHER_VERSION` | Release tag to install, such as `v1.5.1` | the latest release |
 | `AETHER_INSTALL_DIR` | Directory the binary goes into (an absolute path) | `$HOME/.local/bin` |
 | `AETHER_INSTALL_BASE_URL` | Download base, for a mirror | `https://github.com/mengsig/aether/releases` |
 
 A variable goes on the `sh` side of the pipe:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mengsig/aether/main/install.sh | AETHER_VERSION=v1.5.0 sh
+curl -fsSL https://raw.githubusercontent.com/mengsig/aether/main/install.sh | AETHER_VERSION=v1.5.1 sh
 curl -fsSL https://raw.githubusercontent.com/mengsig/aether/main/install.sh | AETHER_INSTALL_DIR="$HOME/bin" sh
 ```
 
@@ -106,7 +106,8 @@ gh attestation verify "aether-$target.tar.gz" --repo mengsig/aether
 aether update                    # install the latest release, if it is newer
 aether update --check            # only report; changes nothing
 aether update --version v1.2.3   # install exactly this release
-aether update --yes              # do not ask before a one-way migration
+aether update --yes              # confirm migrations and older unmanaged daemon restarts
+aether daemons                   # list local daemons, versions, sockets and managers
 ```
 
 `aether update` downloads the same assets as the installer and applies the same
@@ -142,9 +143,14 @@ snapshot taken before that migration is described in
 With `--json` the outcome is one object on stdout and no progress lines; the
 exit codes are the same. `--check --json` prints `current`, `latest`,
 `update_available` and `update_command` (the command that installs the newer
-release, or `null` when there is none). An update prints `current`, `version` and `action` (`none`,
-`upgraded` or `downgraded`), and after replacing the binary also `binary`,
-`daemon_running` and `restart`, the commands that restart a running daemon.
+release, or `null` when there is none). An update prints `current`, `version`
+and `action` (`none`, `upgraded` or `downgraded`), plus `binary` when it
+replaced the binary. `daemon_running`, `selected_pid` and `restart` describe the
+selected socket. The `daemons` array records each older or unverified daemon and
+its outcome; a `failed` restart adds `stopped`, true once the daemon was asked to
+stop. When the selected daemon was stopped and did not come back, the command
+fails with the command that starts it. `discovery_warning` describes any
+incomplete scan.
 An upgrade adds `release_notes`: `published`, then either `url`, the release
 page, or `summary`, `before_updating` (`version` and `text` per release, oldest
 first) and `one_way_migration`.
@@ -155,19 +161,18 @@ checksum and its archive. Every request has a deadline.
 
 ### The check on launch
 
-When you start `aether` in a terminal against a local daemon, it also looks at
-the latest release's `VERSION` beside startup (2 s at most; startup never waits for it,
-so the first launch after the cache expires is offered on the next one) and remembers the answer for 6 hours in
-`update-check.json` in the data directory. Offline, or on any error, it says
-nothing. If a newer release exists and `aether update` can replace this binary,
-it asks `Aether X.Y.Z is available. Update and restart now? [Y/n]`: `y` or
-Enter stops the daemon, runs `aether update` and starts the new build with the
-same arguments; `n` carries on; `s` skips that version, and the next release is
-offered again. Nothing is installed without a yes, and a closed stdin is a no.
+When you start `aether` in a terminal against a local daemon, it checks the
+latest release's `VERSION` beside startup (2 s at most) and remembers the answer
+for 6 hours in `update-check.json` in the data directory. Offline, or on any
+error checking the release, it says nothing. When it finds a newer release,
+it reports older local daemons. If it can replace this binary, it asks
+`Aether X.Y.Z is available. Update now? [Y/n]`. Enter or `y` installs the
+release and offers the daemon restarts before reopening with the same
+arguments. `n` carries on, and `s` skips that release. A closed stdin is a no.
 
-Turn it off with `[update]` `check = false` in `config.toml`. It is also off
-when `AETHER_MANAGED_BY` is set (a tool such as Archon that manages this Aether
-and owns its updates), and for `--plain`, pipes and remote daemons.
+When `AETHER_MANAGED_BY` is set, the check directs you to the manager to
+install the update. Turn the check off with `[update]` `check = false` in
+`config.toml`. It is also off for `--plain`, pipes and remote daemons.
 
 ### Binaries it will not replace
 
@@ -187,59 +192,26 @@ changes nothing and prints the command to use instead, and `aether update
 
 ### Restarting the daemon
 
-Replacing the binary does not replace a daemon that is already running: it stays
-the old build until it is stopped. After an update, `aether update` says whether
-one is running and prints the restart commands. On a desktop, start the TUI:
+After installing a release, `aether update` checks local daemons even when the
+binary is already current. It offers to restart older unmanaged daemons in
+the background with their original socket, working directory, environment
+and daemon flags. `--yes` skips this confirmation. Agents resume when the
+daemon starts again. A daemon that declares `AETHER_MANAGED_BY=archon` is
+handed to `archon daemon restart`. Other managers handle their own restarts.
+Launchers should set `AETHER_MANAGED_BY` in the daemon's environment.
 
-```sh
-aether stop
-aether
-```
+`aether daemons` (or `aether daemons --json`) reads the same user's process
+table on Linux and macOS. Starting from the process finds custom sockets
+outside the default directory and avoids mistaking stale PID files for
+live daemons. The socket peer's process ID and the daemon's greeting verify
+the daemon before a restart. If process discovery or verification is
+unavailable, Aether reports the gap and leaves that daemon alone.
 
-On a server or headless host, start only the daemon (no TUI):
-
-```sh
-aether stop && aether daemon
-```
-
-Agents resume when the daemon starts again.
-
-Until then `aether status` and `aether doctor` show both versions, such as
-`running 1.0.9, installed 1.0.10`, where installed is the version of the
-`aether` you ran; doctor warns while they differ. `aether status --json` adds
-`installed_version` beside the daemon's `version` for a daemon on this machine.
-
-Until then, the old daemon keeps launching its own build as each agent's MCP
-bridge, not the new binary, so its engines keep their Aether tools. At startup
-a daemon links (or copies, where it cannot link) the executable it runs to
-`bin/aether-<version>-<id>` beside its database, and `aether status` prints that
-path on its `bridge` line. A clean shutdown removes the copy, and storage
-maintenance removes the copy of a daemon that has gone.
-
-A client and a daemon from different builds talk only when their protocol
-versions allow it: a daemon serves its own protocol version and a few before
-it, never a newer one, and refuses any other client ([Protocol](protocol.md)).
-So when a release changes the protocol version, the new `aether` cannot ask
-the old daemon to shut down. `aether stop` then signals that daemon instead,
-which needs Linux 6.5 or newer.
-
-On macOS and on older Linux kernels there is no such signal, so `aether update`
-looks at the daemon's socket before it downloads anything. If a daemon is
-running, it installs nothing, exits with code 1 and prints the two commands to
-run, while the installed build is still the one that daemon accepts:
-
-```sh
-aether stop
-aether update
-```
-
-The same happens on any system when the socket is there but cannot be reached or
-does not answer. With nothing to install, a running daemon is no obstacle.
-
-The installer does not make this check. If a binary was replaced another way
-while its daemon ran, and `aether stop` reports that it cannot signal that
-daemon, end the daemon's process yourself: its process ID is kept beside the
-socket, in `aetherd.pid`.
+Until a restart, `aether status` and `aether doctor` show both versions, such
+as `running 1.0.9, installed 1.0.10`. The old daemon keeps using its own build
+for each agent's MCP bridge. At startup it links or copies its executable to
+`bin/aether-<version>-<id>` beside its database. A clean shutdown removes the
+copy. Storage maintenance removes copies from daemons that have gone.
 
 ## Uninstalling
 

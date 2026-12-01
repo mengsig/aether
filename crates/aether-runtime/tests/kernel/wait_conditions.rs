@@ -1,5 +1,6 @@
 //! wait conditions scenarios and fixtures.
 use super::*;
+use aether_core::agent::WaitCondition;
 
 /// An operator-configured wait timeout adds a deadline, and at it the
 /// agent wakes with a note of what is still open.
@@ -357,4 +358,163 @@ async fn wait_for_rejects_a_task_outside_the_callers_scope() {
     let text = rejection.expect("wait_for on a foreign task was accepted, not rejected");
     assert!(text.contains(&foreign.id.to_string()), "{text}");
     assert!(text.contains("may not wait on"), "{text}");
+}
+
+/// The silent-sender check reads the caller's inbox; when that read fails the
+/// wait is an error the model sees, never a guess that nothing was delivered.
+#[tokio::test]
+async fn a_failed_inbox_read_during_wait_validation_fails_the_turn_visibly() {
+    let inner: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let store = Arc::new(CommitsMidPass::new(inner, Hook::InboxRead));
+    let h = harness_full(
+        Vec::new(),
+        |_| {},
+        |_| {},
+        None,
+        None,
+        Some(store.clone()),
+        |_| {},
+    )
+    .await;
+    let (node, _) = h
+        .runtime
+        .create_agent(
+            CreateAgentSpec {
+                role: "pipeline:run".into(),
+                start: false,
+                ..Default::default()
+            },
+            Actor::user(),
+        )
+        .expect("run node");
+    h.client.push(ScriptedClient::tool_call(
+        "wait_for",
+        json!({"message_from": node.id.to_string()}),
+    ));
+    let gate = h.client.hold_response_at(1);
+    let (agent, _) = h
+        .runtime
+        .create_agent(spec("wait on the node"), Actor::user())
+        .expect("create");
+    h.wait_for("the turn reached the model", || {
+        h.client.requests().len() == 1
+    })
+    .await;
+    store.fail_inbox_reads();
+    gate.cancel();
+
+    let events = wait_until_events(h.store.as_ref(), agent.id, |events| {
+        events.iter().any(|e| e.type_name() == "agent.failed")
+    })
+    .await;
+    let error = events
+        .iter()
+        .find_map(|e| match &e.kind {
+            EventKind::AgentFailed { error } => Some(error.clone()),
+            _ => None,
+        })
+        .expect("agent.failed");
+    assert!(error.contains("simulated inbox read failure"), "{error}");
+    assert!(store.read_failed());
+    assert!(
+        !events.iter().any(|e| e.type_name() == "tool.succeeded"),
+        "a failed read must not settle as a wait or a refusal"
+    );
+}
+
+fn park_in_store(store: &dyn Store, id: AgentId, condition: WaitCondition) {
+    let mut agent = store.agent(id).expect("read").expect("agent");
+    agent.status = AgentStatus::Waiting { condition };
+    store
+        .commit(Commit::new().mutate(Mutation::UpsertAgent(agent)))
+        .expect("park");
+}
+
+/// Cycle detection reads the awaited tasks and the waiters' inboxes. A failed
+/// read is that step's reported error, never a guess, and once reads work
+/// again the next pass ends the parent's wait with the cycle notice.
+async fn a_failed_read_during_cycle_detection(hook: Hook, error: &str) {
+    let inner: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let store = Arc::new(CommitsMidPass::new(inner.clone(), hook));
+    let h = harness_full(
+        Vec::new(),
+        |_| {},
+        |_| {},
+        None,
+        None,
+        Some(store.clone()),
+        |_| {},
+    )
+    .await;
+    let quiet = |parent| CreateAgentSpec {
+        role: "worker".into(),
+        parent,
+        objective: Some("work".into()),
+        start: false,
+        config: Some(AgentConfig {
+            effort: Some(aether_core::model::Effort::Low),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let runtime = &h.runtime;
+    let (parent, _) = runtime
+        .create_agent(quiet(None), Actor::user())
+        .expect("parent");
+    let (child, task) = runtime
+        .create_agent(quiet(Some(parent.id)), Actor::agent(parent.id))
+        .expect("child");
+    let task = task.expect("child task").id;
+    match hook {
+        Hook::TaskRead => store.fail_task_reads(),
+        _ => store.fail_inbox_reads(),
+    }
+    park_in_store(inner.as_ref(), parent.id, WaitCondition::Task { id: task });
+    let ask = WaitCondition::MessageFrom { agent: parent.id };
+    park_in_store(inner.as_ref(), child.id, ask);
+
+    let step_failed =
+        |problem: &String| problem.contains("detect wait cycles") && problem.contains(error);
+    h.wait_for("the cycle check reported the failed read", || {
+        runtime
+            .problems()
+            .expect("problems")
+            .iter()
+            .any(step_failed)
+    })
+    .await;
+    assert!(store.read_failed());
+    let woken = |inbox: Vec<aether_core::inbox::InboxItem>| {
+        inbox.into_iter().any(|item| {
+            matches!(&item.kind, aether_core::inbox::InboxKind::Wake { reason } if reason.starts_with("Wait cycle:"))
+        })
+    };
+    assert!(
+        !woken(inner.inbox(parent.id, 0).expect("inbox")),
+        "nothing guessed"
+    );
+
+    store.heal_reads();
+    h.wait_for("the next pass woke the parent", || {
+        woken(inner.inbox(parent.id, 0).expect("inbox"))
+    })
+    .await;
+    h.wait_for("the step's problem cleared", || {
+        !runtime
+            .problems()
+            .expect("problems")
+            .iter()
+            .any(step_failed)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_failed_task_read_during_cycle_detection_is_reported_and_retried() {
+    a_failed_read_during_cycle_detection(Hook::TaskRead, "simulated task read failure").await;
+}
+
+#[tokio::test]
+async fn a_failed_inbox_read_during_cycle_detection_is_reported_and_retried() {
+    a_failed_read_during_cycle_detection(Hook::InboxRead, "simulated inbox read failure").await;
 }

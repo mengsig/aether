@@ -8,7 +8,7 @@ from pathlib import Path
 import release_bench_stats as stats
 from harness_bench_treatments import native_command
 from release_bench import _band, _release, _releases, carried
-from release_bench_arms import build_arm, parse_arms
+from release_bench_arms import HARNESS_BUDGET_KEYS, build_arm, parse_arms
 from release_bench_calibrate import (
     SELECTION_DEFAULTS,
     acceptance,
@@ -95,7 +95,8 @@ class RepeatPairingTests(unittest.TestCase):
             if (item["arm"], item["repeat"]) in ((self.OLD, 9), (self.NEW, 0)):
                 item["infra_error"] = "provider: 529"
         verdict = stats.gate(records, self.OLD, self.NEW, expected=plan(20, repeats=10))
-        self.assertEqual(verdict["verdict"], "PASS", verdict["reasons"])
+        self.assertEqual(verdict["verdict"], "INCONCLUSIVE")
+        self.assertEqual(len(verdict["reasons"]), 2)
         self.assertEqual(verdict["comparison"]["pass"], (0, 0, 0))
         self.assertEqual(verdict["comparison"]["pairs"], 160)
         self.assertEqual(verdict["comparison"]["old_only"] + verdict["comparison"]["new_only"], 0)
@@ -422,20 +423,86 @@ class ReleaseTimeTests(unittest.TestCase):
 
 class ArmTests(unittest.TestCase):
     def test_arm_shorthands(self):
-        self.assertEqual(len(parse_arms("all")), 6)
+        self.assertEqual(len(parse_arms("all")), 9)
         self.assertEqual(parse_arms("luna"), ["luna/native", "luna/old", "luna/new"])
-        self.assertEqual(parse_arms("haiku/new", archon=True), ["haiku/new", "haiku/archon"])
+        self.assertEqual(parse_arms("haiku/new", ("new",)), ["haiku/new"])
+        self.assertEqual(parse_arms("haiku", ("old", "new")),
+                         ["haiku/native", "haiku/old", "haiku/new", "haiku/archon-old", "haiku/archon-new"])
+        self.assertEqual(len(parse_arms("all", ("old", "new"))), 15)
+        self.assertEqual(parse_arms("haiku,sol"), [*parse_arms("haiku"), *parse_arms("sol")])
+        self.assertEqual(parse_arms("luna", ("new",))[-1], "luna/archon-new")
         with self.assertRaises(AssertionError):
             parse_arms("opus/native")
 
-    def test_every_arm_is_capped(self):
-        native = build_arm("haiku", "native")["condition"]
-        self.assertEqual(native["max_budget_usd"], 0.5)
-        command = native_command(native, ["claude", "-p", "--model", "claude-haiku-5-5", "task"])
-        self.assertEqual(command[2:4], ["--max-budget-usd", "0.5"])
-        self.assertEqual(build_arm("haiku", "old")["condition"]["budget"], {"cost_budget": 0.5})
-        self.assertIn("token_budget", build_arm("luna", "new")["condition"]["budget"])
+    def test_sol_selects_its_four_arms(self):
+        self.assertEqual(parse_arms("sol", ("new",)), ["sol/native", "sol/old", "sol/new", "sol/archon-new"])
+        self.assertEqual(parse_arms("sol"), ["sol/native", "sol/old", "sol/new"])
+
+    def test_every_sol_arm_runs_gpt_6_2_sol_at_medium(self):
+        expected = {"native": ("native-codex", "gpt-6.2-sol", None), "old": ("aether-single", "codex/gpt-6.2-sol", "old"),
+                    "new": ("aether-single", "codex/gpt-6.2-sol", "new"),
+                    "archon-new": ("archon", "codex/gpt-6.2-sol", "new")}
+        for harness, (kind, model, binary) in expected.items():
+            with self.subTest(harness=harness):
+                arm = build_arm("sol", harness)
+                self.assertEqual((arm["key"], arm["model"], arm["binary_role"]), (f"sol/{harness}", "sol", binary))
+                condition = arm["condition"]
+                self.assertEqual((condition["kind"], condition["model"], condition["effort"]), (kind, model, "medium"))
+        self.assertNotIn("budget", build_arm("sol", "new")["condition"], "Aether gets no token budget")
+        self.assertEqual(build_arm("sol", "new")["allowance_usd"], 30.0)
+        archon = build_arm("sol", "archon-new")
+        self.assertNotIn("budget_usd", archon["condition"], "Archon gets no item budget")
+        self.assertEqual(archon["allowance_usd"], 30.0)
+        native = build_arm("sol", "native")["condition"]
+        self.assertIn("agents.max_concurrent_threads_per_session=1", native["codex_config"])
+        command = native_command(native, ["codex", "exec", "--json", "--model", native["model"], "task"])
+        self.assertEqual(command[command.index("--model") + 1], "gpt-6.2-sol")
+
+    def test_luna_and_haiku_arms_stay_at_low_effort(self):
+        for model, harness in (("luna", "native"), ("luna", "new"), ("luna", "archon-new"), ("haiku", "old")):
+            with self.subTest(arm=f"{model}/{harness}"):
+                self.assertEqual(build_arm(model, harness)["condition"]["effort"], "low")
+        self.assertEqual(build_arm("luna", "new")["condition"]["model"], "codex/gpt-6-luna")
+
+    def test_archon_arms_need_their_side_s_binary(self):
+        self.assertEqual(parse_arms("haiku/archon,haiku/new", ("new",)), ["haiku/archon-new", "haiku/new"])
+        for text, sides in (("haiku/archon-old", ("new",)), ("luna/archon-new", ("old",)), ("haiku/archon", ())):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                parse_arms(text, sides)
+
+    def test_each_archon_arm_runs_its_own_side_s_binaries(self):
+        for side in ("old", "new"):
+            arm = build_arm("haiku", f"archon-{side}")
+            self.assertEqual((arm["binary_role"], arm["archon_role"]), (side, side))
+            self.assertEqual((arm["condition"]["pipeline"], arm["condition"]["review"]), ("adaptive", "standard"))
+        legacy = build_arm("luna", "archon", archon_options={"review": "none"})
+        self.assertEqual((legacy["archon_role"], legacy["condition"]["review"]), ("new", "none"))
+        self.assertEqual(legacy["allowance_usd"], build_arm("luna", "new")["allowance_usd"])
+        with self.assertRaises(AssertionError):
+            build_arm("haiku", "archon-new", archon_options={"review": "lenient"})
+        with self.assertRaises(AssertionError, msg="the Archon-only allowance factor is gone"):
+            build_arm("haiku", "archon-new", archon_options={"budget_factor": 2.0})
+
+    def test_no_arm_hands_its_harness_a_budget(self):
+        arm = build_arm("haiku", "native")
+        command = native_command(arm["condition"], ["claude", "-p", "--model", "claude-haiku-5-5", "task"])
+        self.assertNotIn("--max-budget-usd", command, "a spend flag would show the model its spend")
+        for model in ("haiku", "luna", "sol"):
+            for harness in ("native", "old", "new", "archon-old", "archon-new", "v1.0.0", "new-bare"):
+                with self.subTest(arm=f"{model}/{harness}"):
+                    condition = build_arm(model, harness)["condition"]
+                    self.assertFalse(set(condition) & set(HARNESS_BUDGET_KEYS), condition)
         self.assertEqual(build_arm("luna", "new")["binary_role"], "new")
+
+    def test_every_arm_of_a_tier_runs_under_the_same_runaway_guard(self):
+        expected = {"haiku": 5.0, "luna": 1.5, "sol": 30.0}
+        for model, allowance in expected.items():
+            guards = {build_arm(model, harness)["allowance_usd"]
+                      for harness in ("native", "old", "new", "archon-old", "archon-new")}
+            self.assertEqual(guards, {allowance}, model)
+        self.assertEqual(build_arm("haiku", "archon-new", runaway_factor=2)["allowance_usd"], 1.0)
+        with self.assertRaises(AssertionError):
+            build_arm("haiku", "new", runaway_factor=0.5)
 
     def test_a_release_arm_runs_its_own_binary_under_the_aether_caps(self):
         self.assertEqual(parse_arms("haiku/old,haiku/v1.0.10"), ["haiku/old", "haiku/v1.0.10"])
@@ -539,7 +606,8 @@ class TrialRecordTests(unittest.TestCase):
         self.assertIn("no model output", harness_failure(row, "new"))
         crashed = record(self.SPEC, self.ARM, 0, row, self.GRADE, 0.0, 0)
         self.assertEqual((crashed["passed"], crashed["infra_error"]), (False, None))
-        self.assertIn("cleanup_error", harness_failure(self._row(cleanup_error="socket left"), "old"))
+        self.assertIsNone(harness_failure(self._row(cleanup_error="socket left"), "old"),
+                          "a teardown error is a cleanup flag, not a harness failure")
 
     def test_only_outages_and_native_cli_failures_are_infra(self):
         silent = self._row(workflow_status="failed", usage_report={"usage": {"output_tokens": 0}}, exit_code=1)
@@ -559,10 +627,25 @@ class TrialRecordTests(unittest.TestCase):
         self.assertEqual((native["passed"], native["harness_failure"]), (False, None))
 
     def test_a_spend_stop_is_a_harness_failure_on_every_arm(self):
-        row = self._row(spend_stop="spend $0.51 reached the trial allowance $0.50")
+        row = self._row(spend_stop="spend $5.01 reached the runaway allowance $5.00")
         self.assertIsNone(infra_error(row, "native"))
-        self.assertIn("spend guard", harness_failure(row, "native"))
-        self.assertFalse(record(self.SPEC, self.ARM, 0, row, self.GRADE, 0.52, 9)["passed"])
+        self.assertTrue(harness_failure(row, "native").startswith("runaway spend guard: "))
+        self.assertFalse(record(self.SPEC, self.ARM, 0, row, self.GRADE, 5.02, 9)["passed"])
+
+    def test_a_hang_guard_stop_fails_the_trial_on_every_arm_whatever_its_grade(self):
+        row = self._row(workflow_status="timeout", hang_stop="no result within the 14400s hang guard")
+        for harness in ("native", "new", "archon-new"):
+            with self.subTest(harness=harness):
+                self.assertIsNone(infra_error(row, harness))
+                self.assertTrue(harness_failure(row, harness).startswith("hang guard: "))
+        native = record(self.SPEC, {**self.ARM, "key": "haiku/native", "harness": "native"}, 0, row, self.GRADE,
+                        None, None)
+        self.assertFalse(native["passed"], "a passing grade does not rescue a trial the hang guard stopped")
+        outage = self._row(workflow_status="timeout", hang_stop="no result within the 14400s hang guard",
+                           workflow_error="upstream said: 503 service unavailable")
+        self.assertIsNone(infra_error(outage, "new"), "outage text never hides a hang-guard stop")
+        counted = record(self.SPEC, self.ARM, 0, outage, self.GRADE, None, None)
+        self.assertTrue(counted["harness_failure"].startswith("hang guard: "))
 
 
 if __name__ == "__main__":

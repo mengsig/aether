@@ -128,9 +128,8 @@ impl Tool for Delegate {
         harness_descriptor(
             "delegate",
             "Create a child agent with its own task. You must choose both its model and reasoning effort explicitly. \
-             Workers default to the balanced or fast tier, not your model. Your delegation policy \
-             (inspect_state) bounds models, efforts and parallel children; without one a child may not be \
-             above your tier, and one on your own frontier model needs a `reason`. With wait=true (default) you sleep until \
+             Choose the tier the work needs. Any tier is allowed within your delegation policy (inspect_state). \
+             A child on your own frontier model needs a `reason` unless the policy names it. With wait=true (default) you sleep until \
              the child finishes and its result arrives in your inbox; you consume no tokens while \
              waiting. With wait=false the child runs in the background and you can wait later \
              with wait_for. The child's scope can only narrow yours. Use workspace_mode=isolated \
@@ -155,7 +154,7 @@ impl Tool for Delegate {
                     "leaf": {"type": "boolean", "default": false, "description": "Create a child that cannot delegate and receives fewer coordination tools."},
                     "host_context": {"type": "string", "enum": ["full", "lean"], "description": "lean starts a Claude Code child without its native skills and non-Aether MCP servers, for a smaller context; full restores them. Omit to inherit yours."},
                     "wait": {"type": "boolean", "default": true},
-                    "reason": {"type": "string", "maxLength": 2048, "description": "Required for a child on your own frontier-tier model; recorded on its task."},
+                    "reason": {"type": "string", "maxLength": 2048, "description": "Required for a child on your own frontier-tier model unless the policy names that model for the role. Recorded on the task."},
                     "references": {"type": "array", "items": {"type": "object", "properties": {"path": {"type": "string"}, "kind": {"enum": ["image", "file"]}, "label": {"type": "string"}}, "required": ["path", "kind"]}, "description": "Files in your scope the child must see; a vision child gets images as pictures."},
                     "inherit_references": {"type": "boolean", "description": "Pass on your task's references."},
                     "idempotency_key": {"type": "string", "maxLength": 128, "description": "Printable ASCII, no spaces. A repeat with the same key and arguments returns the first call's agent_id and task_id, not a second child; other arguments under a used key are refused. `wait` is not compared. Kept up to seven days."}
@@ -298,8 +297,8 @@ impl Tool for SendMessage {
             "send_message",
             "Send a message to another agent's inbox. It wakes the recipient if it is waiting for messages. \
              Set `subtree` to broadcast the same message to the recipient and every live agent beneath it. \
-             A message to your own child also interrupts any wait it is holding (except an approval wait); \
-             a message to any other agent, including your parent, waits until that agent's condition is satisfied, \
+             A message to your own child, or to an agent waiting on your task, also interrupts its wait \
+             (except an approval wait); a message to any other agent waits until its condition is satisfied, \
              unless you then wait_for message_from that ancestor: a question it must answer reaches it at once.",
             json!({
                 "type": "object",

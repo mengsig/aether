@@ -153,6 +153,7 @@ fn reply_to(command: &Command, mock: &Mock) -> Result<Reply, ErrorReply> {
                 idle_timeout_secs: None,
                 device: None,
                 submission_horizon: None,
+                managed_by: None,
             }))
         }
         Command::Providers => {

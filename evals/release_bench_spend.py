@@ -1,9 +1,11 @@
-"""Per-trial spend allowance: a live guard that stops a runaway trial, and the budget reservation it implies.
+"""The runaway spend guard: a live stop for a trial that runs away, and the budget reservation it implies.
 
+No harness under test gets a budget: the bench measures accuracy, not accuracy within a budget.
 While a trial runs, its spend is read from what its harness writes anyway
 (Claude Code's stream-json, Codex's session rollouts, Aether's event store) and
-priced on the run's pinned table. When it reaches the arm's allowance, every
-process carrying the trial's marker is stopped. The run's budget reserves the
+priced on the run's pinned table. When it reaches the guard's allowance, the
+tier allowance times one runaway factor and the same for every arm of the tier,
+every process carrying the trial's marker is stopped. The run's budget reserves the
 allowance plus the worst overshoot: calls finished but not yet seen, and the
 call in flight when the trial is stopped, each at its largest possible price.
 """
@@ -20,8 +22,12 @@ from pathlib import Path
 from harness_bench_pricing import estimate_cost, resolve_price
 from harness_bench_usage import UsageError, normalize_usage
 
-ALLOWANCE_USD = {"haiku": 0.50, "luna": 0.15}
-PRICED_MODEL = {"haiku": ("claude-code", "claude-haiku-5-5"), "luna": ("codex", "gpt-6-luna")}
+# A tier's typical trial spend; Sol's is Luna's scaled by their price ratio (USD 2.00 against 0.10 per million
+# input tokens). The guard stops a trial only at RUNAWAY_FACTOR times this, far above what a working trial spends.
+ALLOWANCE_USD = {"haiku": 0.50, "luna": 0.15, "sol": 3.00}
+RUNAWAY_FACTOR = 10.0
+PRICED_MODEL = {"haiku": ("claude-code", "claude-haiku-5-5"), "luna": ("codex", "gpt-6-luna"),
+                "sol": ("codex", "gpt-6.2-sol")}
 MARKER = "RELEASE_BENCH_TRIAL"
 POLL_SECONDS = 1.0
 # One call finished since the last poll plus the one in flight at the stop, per model-calling agent.
@@ -30,6 +36,7 @@ OVERSHOOT_CALLS = 2
 DELEGATION_AGENTS = 4
 UNOBSERVABLE_SECONDS = 30
 STOP_GRACE_SECONDS = 5
+KILL_CONFIRM_SECONDS = 5
 
 
 class ProbeError(RuntimeError):
@@ -64,11 +71,19 @@ def max_call_usd(table, model):
     return (capabilities["context_window"] * input_rate + capabilities["max_output_tokens"] * output_rate) / 1e6
 
 
-def reservation_usd(table, model, agents=1):
-    """What the run's budget holds for one trial: its allowance plus the bounded overshoot."""
+def guard_allowance_usd(model, runaway_factor=RUNAWAY_FACTOR):
+    """The spend at which the guard stops a trial of `model`'s tier: the same for every arm of the tier."""
+    assert model in ALLOWANCE_USD, f"unknown model tier {model!r}"
+    assert runaway_factor >= 1, "the runaway guard never sits below a tier's typical spend"
+    return round(ALLOWANCE_USD[model] * runaway_factor, 6)
+
+
+def reservation_usd(table, model, agents, allowance_usd):
+    """What the run's budget holds for one trial: its guard allowance plus the bounded overshoot."""
     assert agents >= 1, "a trial runs at least one agent"
-    reserve = ALLOWANCE_USD[model] + OVERSHOOT_CALLS * agents * max_call_usd(table, model)
-    assert reserve > ALLOWANCE_USD[model], "a reservation covers more than the allowance"
+    assert allowance_usd >= ALLOWANCE_USD[model], "no arm reserves less than its tier's allowance"
+    reserve = allowance_usd + OVERSHOOT_CALLS * agents * max_call_usd(table, model)
+    assert reserve > allowance_usd, "a reservation covers more than the allowance"
     return reserve
 
 
@@ -293,17 +308,29 @@ def _signal_all(pids, signal_number):
             continue  # It exited between the scan and the signal.
 
 
+def _wait_unmarked(value, seconds):
+    """Wait up to `seconds` until no process carries the marker; True once none does."""
+    deadline = time.monotonic() + seconds
+    while marked_pids(value):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
+    return True
+
+
 def stop_marked(value):
-    """SIGTERM every marked process, then SIGKILL whatever carries the marker after a grace period."""
+    """SIGTERM every marked process, SIGKILL whatever carries the marker after a grace period, then wait
+    up to KILL_CONFIRM_SECONDS for those to exit; returns every pid signalled. Callers that must know
+    nothing runs any more check `marked_pids` afterwards."""
     assert value and "\0" not in value, "a marker value is non-empty text"
     first = marked_pids(value)
     _signal_all(first, signal.SIGTERM)
-    deadline = time.monotonic() + STOP_GRACE_SECONDS
-    while time.monotonic() < deadline and marked_pids(value):
-        time.sleep(0.2)
+    _wait_unmarked(value, STOP_GRACE_SECONDS)
     # A second scan also catches children started after the first one.
     survivors = marked_pids(value)
     _signal_all(survivors, signal.SIGKILL)
+    if survivors:
+        _wait_unmarked(value, KILL_CONFIRM_SECONDS)
     return sorted(set(first) | set(survivors))
 
 
@@ -355,7 +382,7 @@ class SpendGuard:
             unknown_since, why = None, "no usage source has appeared"
             self.peak_usd = max(self.peak_usd, spent)
             if self.peak_usd >= self.allowance_usd:
-                self._trip(f"spend ${self.peak_usd:.3f} reached the trial allowance ${self.allowance_usd:.2f}")
+                self._trip(f"spend ${self.peak_usd:.3f} reached the runaway allowance ${self.allowance_usd:.2f}")
                 return
 
     def _trip(self, reason):

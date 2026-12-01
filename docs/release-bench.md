@@ -2,7 +2,9 @@
 
 `make bench-release` compares the last release of Aether with a release
 candidate, and both with the plain native CLIs, on a frozen set of short coding
-tasks. It runs trials in parallel, stops starting them at `BUDGET` (USD 20
+tasks. Given `ARCHON_OLD` and `ARCHON_NEW`, the same run also compares the last
+Archon release with its candidate, so one run gates both products
+([bench/README.md](../bench/README.md) has the commands). It runs trials in parallel, stops starting them at `BUDGET` (USD 40
 API-equivalent), and prints a Markdown report that ends in a PASS, FAIL or
 INCONCLUSIVE verdict.
 
@@ -23,15 +25,21 @@ The release bench is a release-time regression check, not a calibrated gate.
   the release candidate. Never run it per item, per pull request or in CI;
   batch work into releases instead. CI (`scripts/ci.sh`) runs only the bench's
   unit tests, which call no model.
-- **The set is off target.** On the default set, v2, native Haiku passes about
+- **A hard set, v3, exists beside the default.** On v3 plain Aether (`new`)
+  passed 45 % on Haiku and on Luna in calibration ([set v3](#set-v3)). Each
+  v3 task bundles three hard tasks. The default `SET` stays v2 until v3 is
+  adopted.
+- **The held-out set is opt-in.** Use `SET=held-out` for a diagnostic
+  release-time comparison against the native CLIs ([held-out set](#held-out-set)).
+- **The default set is off target.** On the default set, v2, native Haiku passes about
   95 % of the tasks and native Luna about 30 %. The goal was about 50 % for
   Haiku. Fair tasks of 5–15 tool calls with deterministic checks do not
   stretch Haiku 5.5 at low effort ([set v1](#set-v1), [set v2](#set-v2)), so
   the Haiku tier can show a loss but hardly a gain. A family of deliberately
   hard tasks that brings Haiku near 50 % is future work.
-- **A run takes about two hours.** A full run of v2 needs at least 112
-  minutes at the default `JOBS=6`, before any wait, not the hour first aimed
-  for ([runtime](#aa-check-of-v2)).
+- **A run takes about four hours.** One repeat of v2 needs at least 112
+  minutes at `JOBS=6`, before any wait ([runtime](#aa-check-of-v2)), and the
+  default is two repeats, which [the native rule](#the-native-rule) needs.
 - **The best verdict is INCONCLUSIVE, by design.** The A/A run of v2, Aether
   1.1.0 against itself, passed the gate on both tiers, and its overall verdict
   was INCONCLUSIVE. An off-target set runs only with `ALLOW_OFF_TARGET=1` and
@@ -41,7 +49,7 @@ The release bench is a release-time regression check, not a calibrated gate.
 
 ## What runs
 
-Every task in the set runs once (by default) on six arms:
+Every task in the set runs once (by default) on nine arms, three per model tier:
 
 | Arm | Harness | Model, effort |
 | --- | --- | --- |
@@ -49,11 +57,16 @@ Every task in the set runs once (by default) on six arms:
 | `haiku/old`, `haiku/new` | one Aether agent on the `claude-code` provider, old or candidate binary | Claude Haiku 5.5, low |
 | `luna/native` | Codex (`codex exec`) | GPT-6 Luna, low |
 | `luna/old`, `luna/new` | one Aether agent on the `codex` provider, old or candidate binary | GPT-6 Luna, low |
+| `sol/native` | Codex (`codex exec`) | GPT-6.2 Sol, medium |
+| `sol/old`, `sol/new` | one Aether agent on the `codex` provider, old or candidate binary | GPT-6.2 Sol, medium |
 
 The native arms do not depend on Aether. They are the drift reference: when the
 native pass rate moves between two runs, the provider or CLI changed, not
-Aether. Pass `ARMS=haiku`, `ARMS=luna` or explicit keys such as
-`ARMS=haiku/old,haiku/new` to run fewer arms. A history run puts more releases
+Aether. Pass a tier (`ARMS=haiku`, `ARMS=luna`, `ARMS=sol`), several tiers
+(`ARMS=haiku,sol`, the pairing that replaces Luna with Sol) or explicit keys
+such as `ARMS=haiku/old,haiku/new` to run fewer arms. Sol is the only tier at
+medium effort: its native CLI, its Aether lead and every agent of its Archon
+arms run `gpt-6.2-sol` at medium. A history run puts more releases
 side by side: each `--release v1.0.0=<aether 1.0.0>` (through `EXTRA`) adds a
 binary that arms such as `haiku/v1.0.0` run exactly as they run `old`
 ([history](release-bench/history.md)).
@@ -65,24 +78,69 @@ cache and state, and, for Aether arms, its own daemon, config, data directory
 and socket. Its TMPDIR is a fresh, short directory under `/var/tmp`
 (`RELEASE_BENCH_TMP_ROOT`), removed when the trial ends. A short TMPDIR matters
 because harnesses bind Unix sockets under it, and socket paths must fit in 108
-bytes. Trials therefore run side by side, 6 at once by default (`JOBS`), a
-level this 12-core host takes beside other work.
-A trial starts only while the 1-minute load is at most `LOAD_MAX` (16) and at
-least 2 GB of memory is free. A trial that waited for budget headroom checks
+bytes. Trials therefore run side by side. `JOBS` defaults to the host's cores
+minus two, at most one per 1.2 GB of memory, from 2 to 10 (10 on a 12-core,
+15 GB host). A trial starts only while the 1-minute load is at most
+`LOAD_MAX` (1.25 per core by default, 15 on 12 cores) and at least 2 GB of
+memory is free. Each trial records the load it started under, and the report
+gives it per arm. A trial that waited for budget headroom checks
 the host again before it starts, since the load may have risen meanwhile.
 
 Every (task, repeat) is one block: its arms run back to back, in a shuffled
 order. Within each model tier, `old` runs before `new` in exactly half of the
-blocks, alternating, so neither binary systematically gets the warmer cache or
-the quieter minute.
+blocks, alternating, and `archon-old` before `archon-new` the same way, so
+neither binary systematically gets the warmer cache or the quieter minute.
+
+To run a subset of the blocks, lower `REPEATS` (`--repeats`): every task is
+kept, with fewer repeats each. The schedule is seeded (`--seed`, 0 by
+default), so a run of `REPEATS=5` on v3's 20 tasks always picks the same 100
+blocks, the first 100 of the full `REPEATS=11` run, in the same order and
+with the same interleaving. `--limit N` instead keeps only the first N tasks.
+
+`EXTRA=--dry-run` prints the arms (model, effort, binary, harness budget,
+runaway spend guard and hang guard) and the
+number of blocks and trials the run would schedule, then exits. It pins no
+binary, makes no run directory and runs no trial.
 
 Caps per trial:
 
-- A 600 s timeout.
-- A spend allowance of USD 0.50 on Haiku arms and USD 0.15 on Luna arms. The
-  harness's own cap applies where it has one: `--max-budget-usd` for Claude
-  Code, `cost_budget` for Aether on Claude, Archon's item budget. Codex and
-  Aether on Codex have none, so every arm also runs under a spend guard. The
+- `--trial-memory` defaults to 10 GiB for each solver and grader service.
+  `--run-memory` defaults to host RAM minus 3 GiB and caps the combined usage
+  of those services in a dedicated slice. The runner and desktop session
+  stay outside the slice. Both flags accept page-aligned byte counts or
+  binary suffixes `K`, `M` and `G`, for example
+  `EXTRA='--trial-memory=10G --run-memory=12G'` with either Make target.
+  The config and report record both limits in bytes. A resume requires the
+  same limits. Start a new run ID for older runs without a shared ceiling.
+- Linux cgroup v2 and a user systemd manager with the memory controller are
+  required. The runner verifies the slice before starting trials. Each
+  service verifies its cgroup and runs with swap disabled. A memory kill
+  stops the affected service and is recorded as a memory-limit failure for
+  its arm. Aether's engine scopes are disabled inside trials so engines stay
+  in the service. Services stop after each phase, and the slice stops when
+  the pool finishes or is interrupted. Launches from a seccomp or
+  no-new-privileges sandbox, or across different namespaces, are refused
+  because the user service cannot preserve those restrictions.
+
+- No budget inside the harness under test. The bench measures accuracy, not
+  accuracy within a budget, so no arm hands its harness a spend, token, turn
+  or time limit: Aether gets no `cost_budget` or `token_budget`, Archon no
+  item budget (`--budget-usd`) and no `[limits]` setting, and the native CLIs
+  no `--max-budget-usd` (which would also show the model a spend note absent
+  from Aether). Defaults the harnesses ship with stay as they are. Two guards
+  stop a trial from outside the harness, the same for every arm of a tier,
+  native, Aether and Archon alike; a stop by either fails the trial and is
+  counted per arm in the report's "Guard trips" table.
+- The hang guard: a trial still running after 4 hours (14400 s) is stopped
+  and recorded as a `hang guard` harness failure. A set's own
+  `trial_timeout_seconds` (v3's manifest records 900 s) only raises it.
+  `--timeout` overrides both.
+- The runaway spend guard: the tier's allowance, USD 0.50 on Haiku, USD 0.15
+  on Luna and USD 3.00 on Sol (Luna's scaled by the two models' price
+  ratio), times one runaway factor, `--runaway-factor`, 10 by default: USD
+  5.00, 1.50 and 30.00 per trial. It sits far above what a working trial
+  spends, so it only stops a runaway, recorded as a `runaway spend guard`
+  harness failure. The
   guard reads the trial's usage as it is written (Claude Code's stream,
   Codex's session logs, Aether's event store), prices it on the run's pinned
   table each second, and stops every process of the trial at the allowance.
@@ -90,6 +148,11 @@ Caps per trial:
   the root's session in its first line, so the guard follows those logs too,
   and the trial's final cost adds them to the root's. A native Codex trial
   whose root session log cannot be found stays unpriced.
+  When a trial ends, any of its processes still alive (a daemon whose stop
+  failed, say) is stopped the same way and listed in `leftover_pids`. An
+  Archon trial does this before it reads its store, so no agent spends after
+  the reading. If one still runs after SIGKILL, the trial is left unpriced
+  (`usage_unconfirmed`) and charged its whole reservation.
   A stopped trial counts as a failure of its arm. Unknown spend is not taken
   as zero: when the guard has no usage to read for 30 s (Codex's session log
   cannot be found, say, or the store cannot be read), it stops the trial too.
@@ -101,7 +164,7 @@ Caps per trial:
   | Arm | Agents at once (solo task, delegation task) | Installed as |
   | --- | --- | --- |
   | Aether `old`, `new` | 1, 5 | `[scheduler] max_concurrent_turns` in the trial daemon's `config.toml`, engine turns included |
-  | Archon | 2, 6 (the orchestrator counts) | the same key in the operator config Archon seeds its Aether from |
+  | Archon `archon-old`, `archon-new` | 3, 7 (the orchestrator and the reviewer count; 2, 6 with `ARCHON_REVIEW=none`) | the same key in the operator config Archon seeds its Aether from |
   | Claude Code | 2, 5 | `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` of 1 or 4, beside the root |
   | Codex | 2, 5 | `max_concurrent_threads_per_session` of 1 or 4, under both `agents` and `features.multi_agent_v2` (Codex reads the one its multi-agent version uses) |
 
@@ -112,10 +175,15 @@ Caps per trial:
   `BUDGET`: the allowance plus two calls at the model's largest possible
   price for each agent the limit above lets it run at once (a full context
   window and a full output). Those two calls are one finished between two
-  polls and one in flight at the stop. On Haiku that is USD 1.54 for a solo
-  Aether trial and USD 2.58 for a solo native or Archon trial; on Luna, USD
-  0.35 and USD 0.54. Delegation tasks reserve more, up to USD 6.74 for Archon
-  on Haiku. The run stops starting trials when a reservation no longer fits.
+  polls and one in flight at the stop. On the Aether 1.4.3 price table that is,
+  for a solo task on Haiku, USD 7.64 for Aether, USD 10.28 for native and USD
+  12.92 for a reviewed Archon trial; on Luna, USD 1.70, 1.89 and 2.09. Sol's
+  allowance and calls cost twenty times Luna's, so a Sol arm needs a far
+  larger `BUDGET`. A free worker waits while its reservation does not fit, so
+  `BUDGET` must cover `JOBS` times the largest reservation to run `JOBS`
+  trials at once: a Haiku run on 10 workers needs about `BUDGET=130`. A run
+  whose `BUDGET` cannot hold one reservation refuses to start and names the
+  budget it needs; one short of `JOBS` reservations warns.
 - A trial whose usage cannot be priced is charged its whole reservation. The
   exception is an Aether turn that recorded no tokens, because it failed or
   ended before any model call (a sandbox that did not start, say). Such a turn
@@ -130,10 +198,49 @@ as `<name>.abandoned-N`, and charges that attempt its whole reservation.
 A start torn by a crash, an unterminated last journal line, never reached
 its trial: the resumed run cuts it before journalling new starts.
 
+After an infrastructure outage, back up `results.jsonl` once the run has
+stopped and remove only the lines with a nonempty `infra_error`. Leave
+`attempts.jsonl` intact and resume with the same run ID. The runner reruns
+those cells, moves their previous trial directories aside, and charges the
+previous attempts their reservations. Increase the budget if needed.
+
 After the solver stops, hidden checks (a `unittest` module the solver never
 sees) run against the workspace in a separate, isolated Python process. A trial
 **passes** when every hidden check passes. The fraction of checks passed is
 reported too.
+
+## The native rule
+
+Aether runs the native CLIs and only adds to them, so it must not be less
+accurate than they are. `new` is paired with `native` by task, like the gate.
+Per model tier:
+
+- **PASS** only if the one-sided 95 % lower bound of the pass difference
+  `new - native` is above -10 points, all planned trials are paired, and
+  there are at least 200 pairs.
+- **INCONCLUSIVE** while planned trials are missing or excluded.
+- **FAIL** when a complete comparison misses the bound or the sample floor.
+
+A FAIL fails the Aether release even when the gate against `old` passes, and
+so does a gated tier that ran no `native` arm.
+
+**Why 200 trials.** With two equal arms the difference has standard error
+`sqrt(q / n)`, where `q` is the share of (task, repeat) pairs the arms
+disagree on and `n` the pairs. On set v3, native against shipped Aether
+disagreed on 28 of 79 pairs (`q` = 0.35). At that `q`:
+
+| Paired trials per arm | Chance an equal Aether passes | Largest observed loss that still passes |
+|---:|---:|---:|
+| 40 | about 28 % | none: it needs a gain of 5.5 points (and is under the floor) |
+| 100 | about 50 % | 0.2 points (under the floor) |
+| 200 | about 77 % | 3.1 points |
+| 220 | about 80 % | 3.4 points |
+
+Planning 220 per arm gives more statistical power than the minimum:
+`REPEATS=2` on v2 (110 tasks), `REPEATS=11` on v3 (20 tasks). The
+run prints a warning before it starts when its matrix cannot pass. A tier
+whose disagreement is lower than 0.35 passes more easily; a noisier one needs
+more repeats.
 
 ## Reading the report
 
@@ -150,21 +257,142 @@ reported too.
     task is the unit of resampling. Cost is paired the same way.
   - An exact McNemar test on the discordant pass/fail pairs.
   - The cost ratio new/old, with its bound.
+- **Per model:** pass rate, mean cost and mean wall time of every harness
+  side by side (native, old, new, archon-old, archon-new).
+- **Aether against native**, per tier with both arms: the line
+  `Aether >= native within noise: PASS`, `FAIL` or `INCONCLUSIVE`, with the point difference
+  `new - native`, its one-sided 95 % lower bound and the paired trial count.
+  A FAIL fails the Aether release on its own; see
+  [the native rule](#the-native-rule).
+- **Archon release gate** (with Archon arms): `archon-new` against
+  `archon-old`, the same gate as Aether's, and the **parity** line per tier:
+  `PARITY MET` when `archon-new` passes at least as often as `new` on the
+  (task, repeat) cells both counted, else `PARITY MISSED` with the tasks `new`
+  passed more often. A gate FAIL or a parity miss fails the Archon release.
+  Archon may cost more and take longer than plain Aether.
 - **Drift:** `old` against `native`, for reference only.
-- **Per family:** pass rates by task family.
+- **Guard trips:** per arm, the trials the runaway spend guard and the hang
+  guard stopped, under a line naming the run's guard values.
+- **Failure digest:** per arm, how many trials did not pass and why, by
+  category only: excluded outage, runaway spend guard, hang guard, review rounds
+  exhausted, harness error, failed run, ungradable result, and wrong results
+  by share of checks passed, plus a count of counted trials whose teardown
+  failed after grading. It is also written to `failure-digest.md` without
+  task names or the set's path, so it can go to whoever fixes the harness.
+- **Failure details:** `failure-details.md` lists, per trial that did not
+  pass (infrastructure failures included and marked), the failing hidden
+  check names, the workflow error and the last status message, all read from
+  the trial's redacted evidence bundle, and points at it. Unlike the digest
+  it names tasks and checks, so keep it with the run.
+- **Load and wall time:** the 1-minute load each arm's trials started under,
+  and the run's speed-up: summed trial seconds over wall seconds.
+- **Per family** and **per task:** pass rates by family, then every task's
+  pass rate, cost and time on every arm.
+
+### Evidence bundle
+
+Every trial, on every arm, keeps `trials/<name>/evidence/`, so a failure can
+be diagnosed without rerunning it:
+
+| File | Holds |
+| --- | --- |
+| `transcripts/*.jsonl.gz` | native: `stdout` (the CLI's event stream) and the `stderr` tail; Aether and Archon: one file per agent from the Aether store, so every Archon stage and child agent has its own |
+| `agents.json` | Aether and Archon: each agent's role, model, parent, status, first and last event time, and cumulative tokens and cost |
+| `archon.json` | Archon: every stage run (stage, kind, model, effort, state, times, verdict, summary, findings, error), the review stages, `review_rounds` and the gate records |
+| `checks.json` | every hidden check by name, passed or failed, with each failing check's output (last 4 KB) |
+| `diff.patch` | the final change against the task's first commit, new files included (first 64 KB) |
+| `status.json` | the workflow's status and error, untruncated, with exit code, bench and cleanup errors and the last status message |
+| `manifest.json` | how many lines each transcript dropped, and which files were cut or left out to fit the cap |
+
+The bundle is capped at 2 MiB per trial, enforced while it is written:
+transcripts are gzipped, long lines cut to 8 KB, and a transcript over its
+share keeps its head and tail with a `dropped_lines` marker. A file that
+would pass the cap is cut or left out, and `manifest.json` names it under
+`shortened`. A bundle that cannot be written is recorded as `evidence_error`
+in the trial's `result.json`; it never changes the trial's verdict.
+
+**Evidence is local-only, and redaction covers known values only.** At the
+start of each trial the harness collects the values of its own environment
+variables whose name has a word (split at `_`) such as `TOKEN`, `KEY`,
+`SECRET`, `PASSWORD`, `CREDENTIAL` or `AUTH`, for example `OPENAI_API_KEY`
+or `CLAUDE_CODE_OAUTH_TOKEN`. Every occurrence of each value of 8 characters
+or more, raw or JSON-escaped, becomes `[REDACTED]` in every evidence file and
+in `failure-details.md`; in a native stream, the lines a multi-line value
+touches become one `{"redacted_lines": n}` record, so every line stays JSON. The harness hands engines no credential file of its
+own (each engine CLI keeps its login), so there is no file content to add.
+No pattern guesses at other secrets: a credential the harness does not know,
+such as one an agent read from disk and printed, stays in the transcript.
+Keep report directories on the machine that ran them; do not publish them.
+
+`verdict.json` holds the overall verdict, the Aether and Archon verdicts, the
+per-tier gates, the parity results and the native parity (`native_parity`).
+
+### Native-parity ablation
+
+To find which of Aether's additions costs accuracy against the plain CLI, a
+run can add arms that run the candidate with some of them switched off, by
+the opt-in daemon variable `AETHER_PARITY_ABLATE` (unset, nothing changes):
+
+| Arm | Switched off |
+| --- | --- |
+| `<model>/new-no-sysprompt` | the appended system prompt (`--append-system-prompt`, Codex `developerInstructions`) |
+| `<model>/new-no-envelope` | informational runtime status on the first task turn |
+| `<model>/new-no-mcp` | the Aether MCP server on turns with network and no approval gate |
+| `<model>/new-no-compact` | Aether's auto-compaction threshold; the CLI's own applies |
+| `<model>/new-approval-never` | Codex only: approval `never` on a bypass turn with network, as `codex exec` runs (read by the Codex adapter) |
+| `<model>/new-bare` | all five above |
+| `<model>/new-launch-off` | Claude Code only: cache and compaction tuning (`settings`) and build-cache environment variables (`engine_env`) on regular turns with network and no approval gate |
+| `<model>/new-all-off` | the `new-launch-off`, `new-no-sysprompt`, `new-no-envelope` and `new-no-mcp` switches together |
+
+The native reference is the plain CLI without `--max-budget-usd`. That flag
+adds a spend note to Claude requests that Aether does not receive; the external
+runaway spend guard and hang guard still bound every arm. Older results may name the separate
+`haiku/native-nobudget` ablation; it is now an alias of the native arm. Every arm preserves the
+assignment's per-turn fence, quotes marker text in user input, and keeps
+sandbox settings, the native tool deny list, private temp directories and
+process ownership tags. Existing arms still accept `native_tools` as a no-op.
+
+A run started from inside an agent session removes that session's
+`CLAUDE_CODE_*`, `CLAUDECODE`, `ARCHON_*` and `AETHER_*` variables (and the
+`CARGO_TARGET_DIR`, `TEMP`, `TMP` and `BASH_MAX_TIMEOUT_MS` it set) before any
+arm starts, and logs their names. `CLAUDE_CODE_OAUTH_TOKEN` stays.
+
+`RELEASE_BENCH_CAPTURE_TASK=<task id>` runs that task's first-repeat trials
+through a shim that records each `claude` and `codex` launch (argv, cwd,
+variable names but never values, the first stdin lines, Claude's `init`
+event; bridge tokens redacted). `python3 evals/release_bench_parity.py inputs
+<run dir> <task> <out dir>` turns the records into a side-by-side input diff,
+and `... ablation <out dir> <run dir>...` tabulates every arm against both
+native arms and `new`, paired by task, and splits each arm's failures into
+hang-guard stops, wrong answers and other failures beside the 1-minute load its
+trials started under. `python3 evals/release_bench_wire.py <out dir>
+<run dir>...` reads every Haiku trial's Claude Code session file and reports
+what each arm really sent (tools, spend notes, envelope) and its tool calls
+and tokens.
 
 Trials end in one of three ways:
 
 - **Counted:** graded by the hidden checks.
 - **Harness failure:** counted as a failed trial. On Aether and Archon arms
-  this covers a crash, an exit without model output, a telemetry or cleanup
-  error, or a root left blocked. On every arm it covers a stop by the spend
-  guard. The harness under test answers for all of these, so a candidate that
-  crashes loses those tasks.
+  this covers a crash, an exit without model output, a telemetry error, or a
+  root left blocked. On every arm, the native reference included, it covers a
+  stop by the runaway spend guard (`runaway spend guard: ...`), the hang guard
+  (`hang guard: ...`, whatever the workspace's grade) or the memory limit. The
+  harness under test answers for all of these, so a candidate that crashes
+  loses those tasks.
 - **Infrastructure error:** excluded. That is a failure of the bench's own
   steps, or a provider outage named in the error (overloaded, rate limit, 429,
   5xx, connection reset). On the native drift reference, a CLI that produced
   no output at all is one too.
+
+The workspace is graded after the harness's teardown, whatever that teardown
+did. A daemon stop that fails is retried once with a longer timeout (10 s,
+then 30 s for `aether stop`; 120 s, then 240 s for `archon daemon stop`).
+When teardown still fails (`daemon_cleanup_error`, `cleanup_error` or
+`tmpdir_cleanup_error`), the trial keeps its grade and its record carries the
+error as `harness_cleanup`: the report's "Cleanup flags" column and the
+digest count it, and the run log marks it `+cleanup`. It is an
+infrastructure error only when the workspace could not be graded.
 
 The verdict for a tier is:
 
@@ -174,8 +402,8 @@ The verdict for a tier is:
   - fewer than 20 tasks were paired;
   - more than 10 % of the old arm's or of the candidate arm's trials hit an
     infrastructure error (each arm is checked on its own);
-  - the planned matrix did not finish: a tier that never ran, a stop at the
-    budget, or a repeat that ran only partly;
+  - the planned matrix is missing counted results because trials did not
+    run or were excluded for infrastructure errors;
   - fewer than 95 % of the paired tasks are priced on both arms, so the cost
     gate cannot be judged.
 
@@ -184,9 +412,9 @@ The verdict for a tier is:
 - **PASS** otherwise.
 
 The overall verdict is FAIL when any tier fails. It is PASS when every tier
-passes and every planned arm ran all its trials, the native and Archon arms
-included: an unfinished drift reference blocks the PASS, and the report lists
-what is missing. It is INCONCLUSIVE otherwise, also when no tier ran both an
+passes and every cell on every planned arm has a counted result, including
+the native and Archon arms. The report lists missing trials and exclusions
+to rerun. It is INCONCLUSIVE otherwise, also when no tier ran both an
 old and a candidate arm. Arms left out on purpose (`ARMS=...`) are not
 planned, so they block nothing. The make target exits 0 only on PASS. A point estimate beyond a margin that is not
 significant is listed as a warning.
@@ -208,13 +436,16 @@ mix the two.
 | --- | --- | --- |
 | `OLD` | required | aether binary of the last release |
 | `NEW` | `target/release/aether` | aether binary of the candidate |
-| `SET` | `bench/release-set/v2` | frozen task set |
-| `ARMS` | `all` | `all`, `haiku`, `luna`, or comma-separated arm keys |
-| `JOBS` | 6 | trials at once |
-| `LOAD_MAX` | 16 | start no trial above this 1-minute load |
-| `BUDGET` | 20 | USD API-equivalent; stop starting trials beyond it |
-| `REPEATS` | 1 | runs of every (task, arm) |
-| `ARCHON_BIN` | unset | an `archon` executable; adds an Archon arm per tier (below) |
+| `SET` | `bench/release-set/v2` | bundled set name or frozen set directory |
+| `ARMS` | `all` | `all` (every tier), `haiku`, `luna`, `sol`, or comma-separated tiers and arm keys |
+| `JOBS` | host: cores − 2, ≤ 1 per 1.2 GB, 2–10 | trials at once |
+| `LOAD_MAX` | host: 1.25 × cores | start no trial above this 1-minute load |
+| `BUDGET` | 40 | USD API-equivalent; stop starting trials beyond it. It must cover `JOBS` times a trial's reservation (runaway allowance plus overshoot) to run `JOBS` trials at once, and one reservation to start at all |
+| `REPEATS` | 2 | runs of every (task, arm); fewer runs a subset of the blocks |
+| `ARCHON_OLD` | unset | `archon` of the last Archon release; adds `<model>/archon-old`, run over `OLD` |
+| `ARCHON_NEW` | `ARCHON_BIN` | the Archon candidate; adds `<model>/archon-new`, run over `NEW` |
+| `ARCHON_PIPELINE` | `adaptive` | the pipeline of the Archon arms (`adaptive` or `direct`) |
+| `ARCHON_REVIEW` | `standard` | the Archon arms' review: `standard`, `strict`, or `none` for ablations |
 | `EARLY_STOP` | unset | `1` turns on the interim looks |
 | `ALLOW_OFF_TARGET` | unset | `1` runs a set whose calibration missed its targets; its verdict is then at most INCONCLUSIVE |
 | `EXTRA` | unset | more `release_bench.py run` options, such as `--limit 10` |
@@ -224,15 +455,15 @@ Set `RELEASE_BENCH_WORK_ROOT` to move the workspaces. The default is
 
 ## The task set
 
-`bench/release-set/vN/` is frozen. `tasks.jsonl` holds every byte a trial
-sees, plus its hidden checks and reference solution. `manifest.json` holds a
-SHA-256 per task and one over the set, and a run refuses a set whose bytes
-changed. `calibration.md` records how the set was chosen.
+`bench/release-set/` holds the frozen sets. Each `tasks.jsonl` holds every byte
+a trial sees, plus its hidden checks and reference solution. `manifest.json`
+holds a SHA-256 per task and one over the set, and a run refuses a set whose
+bytes changed. `calibration.md` records how the set was chosen.
 
-Tasks come from parametrized templates in `evals/release_bench_families/`. A
-(template, seed) pair always yields the same task, while names, rules and
-defects vary by seed. Each task is 5–15 tool calls of work for a capable
-model:
+The v1–v3 tasks come from parametrized templates in
+`evals/release_bench_families/`. A (template, seed) pair always yields the same
+task, while names, rules and defects vary by seed. The original templates
+include the following work.
 
 | Family | Template | The work |
 | --- | --- | --- |
@@ -272,6 +503,14 @@ rules.
 
 ### Calibrating a new set
 
+[bench/README.md](../bench/README.md) has the exact command that calibrated v3.
+`--arms` takes `new` and `archon-new` arms besides the native ones, and
+`--select-harness` names the arm whose pass rates choose and accept the set.
+`--release-arms shared` sizes the set for the ten-arm run. `--luna-band`,
+`--haiku-target`, `--haiku-tolerance`, `--min-repeats` and
+`--max-template-share` change the targets. A resumed calibration may change
+these selection flags, but not anything that shapes its trials.
+
 ```sh
 make bench-calibrate FREEZE=bench/release-set/v3   # NEW's price table; CAL_BUDGET=25, CAL_REPEATS=3
 ```
@@ -306,6 +545,8 @@ only an accepted set, unless `ACCEPT_OFF_TARGET=1`. A set frozen that way
 records `accepted: false` in its manifest, and `make bench-release` refuses it
 without `ALLOW_OFF_TARGET=1`. Even then, the overall verdict is at most
 INCONCLUSIVE, so an off-target set can show a FAIL but never pass a release.
+The same holds per product: on such a set, an Aether or Archon gate that
+passes reads INCONCLUSIVE in `report.md` and in `verdict.json`.
 
 Two options save a full recalibration (pass them through `EXTRA`):
 
@@ -529,11 +770,39 @@ it, because this host stalls when heavy jobs overlap. `BUDGET=30` would leave
 room for 10 Haiku trials plus a delegation trial to the end of the run. It does
 not change what a run costs, only the worst case it may reach.
 
-## The Archon arm
+### Set v3
 
-`ARCHON_BIN=/path/to/archon` adds `haiku/archon` and `luna/archon`. Each trial
-runs its task through a private Archon whose Aether is the candidate binary
-(`NEW`):
+Set v3 is the hard set, beside the default v2 until it is adopted. It holds 20
+tasks, and its calibration is **accepted**: in two repeats per task, plain
+Aether (`new`) passed a mean 45 % on Haiku and on Luna, inside the 30–70 %
+target. Twenty tasks keep one repeat of the ten-arm release run on 10
+workers at an estimated 79 minutes, within the 90-minute target. The task contents stay out of this document;
+[bench/README.md](../bench/README.md) gives the command that froze the set,
+and its [calibration.md](../bench/release-set/v3/calibration.md) the rates.
+
+### Held-out set
+
+The held-out pilot exceeded the target on the Claude tier. Use
+`ALLOW_OFF_TARGET=1` for a diagnostic comparison on the same tasks.
+
+```sh
+make bench-release SET=held-out OLD=path/to/last-release NEW=path/to/candidate ALLOW_OFF_TARGET=1
+```
+
+Compare `new` and `native` in the per-arm results on each model tier. See the
+[native pilot summary](../bench/release-set/held-out/calibration.md).
+
+Agents changing runtime code must not read the held-out task set or
+task-level results. Share aggregate results with those agents.
+
+## The Archon arms
+
+`ARCHON_OLD=/path/to/archon` adds `<tier>/archon-old` (such as
+`haiku/archon-old` and `sol/archon-old`), and `ARCHON_NEW` (or its old name
+`ARCHON_BIN`) adds `<tier>/archon-new`, for every tier `ARMS` selects. An arm named `<model>/archon` is `<model>/archon-new`. Each
+trial runs its task through a private Archon of its side whose Aether is that
+side's binary: `archon-old` over `OLD`, `archon-new` over `NEW`. Both
+versions are recorded in the run's configuration and the report.
 
 - **Isolated state.** The trial gets its own `ARCHON_CONFIG_DIR`,
   `ARCHON_DATA_DIR` and `ARCHON_SOCKET`, and an `AETHER_CONFIG_DIR` as the
@@ -543,22 +812,31 @@ runs its task through a private Archon whose Aether is the candidate binary
   trial's data directory and beside the trial's socket.
 - **One item.** `archon setup` and `archon daemon run --detach` start Archon.
   The workspace is registered as a repository that ships locally, and the task
-  text is queued as one item of the `direct` pipeline. The item runs on the
-  arm's model at low effort (the orchestrator too), with the arm's allowance as
-  Archon's item budget. Review, report, proposal and merge are all off.
-- **Result.** `archon queue wait` bounds the item by the trial timeout, and a
-  timed-out item is cancelled. The newest run branch that holds commits
+  text is queued as one item of the `ARCHON_PIPELINE` pipeline (`adaptive` by
+  default, since `direct` hands risky work such as a migration back instead
+  of doing it) with `ARCHON_REVIEW` review (`standard` by default). The model plan
+  pins every stage to the arm's model at the tier's effort (low, or medium on
+  Sol), the orchestrator too, with Archon's `max_effort` at that effort, and
+  the stage starts its reviewer on that model. The item gets no budget and
+  the config no `[limits]`: Archon's shipped defaults apply, and the trial runs
+  under the same runaway spend guard and hang guard as the tier's native and
+  Aether arms, its orchestrator and reviewer included. On a solo task
+  the work-alone instruction excepts that one reviewer. Report, proposal and
+  merge are off. `ARCHON_REVIEW=none` runs without review, for ablations only.
+- **Result.** `archon queue wait` bounds the item by the hang guard, and a
+  timed-out item is cancelled and recorded as a hang-guard stop. The newest run branch that holds commits
   becomes the graded workspace. Without one, the starting commit is graded.
   `archon daemon stop` then stops both daemons.
 - **Usage.** Usage comes from every agent in the trial's Aether store,
-  orchestrator included, priced on the run's table. The same store feeds the
+  orchestrator and reviewer included, priced on the run's table. The same store feeds the
   spend guard while the item runs.
 
 The commands and their exit codes are kept in the trial directory as
 `archon-commands.json`, and the item with its runs as `archon-item.json`. A
 failed item, or a failing `archon` command, is graded on whatever the
 workspace holds. It is a harness failure when no model output came first, and
-so is a failure to stop.
+so is a failure to stop. The record keeps the first 300 characters of the
+item's error, which the failure digest reads to count review rounds exhausted.
 
 A smoke run on 2026-10-18 used Archon 1.2.5 with Aether 1.1.0 as the
 candidate. It ran one `batching` task of set v1 on `haiku/new` and `haiku/archon`
@@ -591,10 +869,19 @@ These tests cover:
   and pricing of turns that never reached a model;
 - calibration: the band, selection, the template share of the final set, the
   release-time estimate and acceptance;
-- frozen-set integrity, arm caps and trial records;
+- frozen-set integrity, arm caps and trial records: no arm hands its harness
+  a budget, every arm of a tier runs under the same runaway spend guard, and
+  a hang-guard or runaway-guard stop fails the trial on every arm and is
+  counted per arm;
 - the agent limit each arm installs (Aether's config, Archon's seed, the
   native CLIs' settings) and that the reservation counts the same limit;
-- the Archon launcher, against a fake `archon`;
+- the Archon launcher, against a fake `archon`, and each Archon side running
+  its own Archon over its own Aether;
+- arm parsing with Archon sides and the `--archon-bin` alias, the Archon
+  parity rule, the failure digest's categories, the Archon and combined
+  verdicts, concurrent trials under `--jobs`, and the host defaults;
+- calibration on the `new` and `archon-new` arms and the ten-arm release-time
+  estimate;
 - one generated task per template, and the harness templates' checks against
   partial and quirk-dropping solutions.
 

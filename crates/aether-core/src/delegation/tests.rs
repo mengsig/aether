@@ -42,12 +42,9 @@ fn a_listed_tier_or_model_within_its_effort_is_admitted() {
     let sonnet = model("claude-code/sonnet");
     let terra = model("codex/gpt-6.1-terra");
     let balanced = candidate(&sonnet, Some(ModelTier::Balanced), Effort::Medium);
-    assert_eq!(
-        policy.admits(&balanced, Some(ModelTier::Frontier), 0),
-        Ok(())
-    );
+    assert_eq!(policy.admits(&balanced, 0), Ok(()));
     let named = candidate(&terra, Some(ModelTier::Strong), Effort::High);
-    assert_eq!(policy.admits(&named, Some(ModelTier::Frontier), 1), Ok(()));
+    assert_eq!(policy.admits(&named, 1), Ok(()));
 }
 
 #[test]
@@ -55,9 +52,7 @@ fn a_child_outside_the_policy_is_refused_with_the_allowed_choices() {
     let policy = adaptive();
     let fable = model("claude-code/claude-fable-5-2");
     let clone = candidate(&fable, Some(ModelTier::Frontier), Effort::Medium);
-    let err = policy
-        .admits(&clone, Some(ModelTier::Frontier), 0)
-        .unwrap_err();
+    let err = policy.admits(&clone, 0).unwrap_err();
     assert!(err.contains("model is outside"), "{err}");
     assert!(
         err.contains("any balanced-tier model at effort medium or lower"),
@@ -69,12 +64,10 @@ fn a_child_outside_the_policy_is_refused_with_the_allowed_choices() {
     );
     let sonnet = model("claude-code/sonnet");
     let too_hard = candidate(&sonnet, Some(ModelTier::Balanced), Effort::High);
-    let err = policy
-        .admits(&too_hard, Some(ModelTier::Frontier), 0)
-        .unwrap_err();
+    let err = policy.admits(&too_hard, 0).unwrap_err();
     assert!(err.contains("effort high is above"), "{err}");
     let above_max = candidate(&sonnet, Some(ModelTier::Balanced), Effort::Max);
-    assert!(policy.admits(&above_max, None, 0).is_err());
+    assert!(policy.admits(&above_max, 0).is_err());
 }
 
 #[test]
@@ -82,13 +75,13 @@ fn max_parallel_counts_unfinished_children() {
     let policy = adaptive();
     let sonnet = model("claude-code/sonnet");
     let child = candidate(&sonnet, Some(ModelTier::Balanced), Effort::Low);
-    let err = policy.admits(&child, None, 2).unwrap_err();
+    let err = policy.admits(&child, 2).unwrap_err();
     assert!(err.contains("at most 2 unfinished"), "{err}");
-    assert_eq!(policy.admits(&child, None, 1), Ok(()));
+    assert_eq!(policy.admits(&child, 1), Ok(()));
 }
 
 #[test]
-fn an_empty_worker_list_bounds_by_default_tier_then_by_the_parent() {
+fn an_empty_worker_list_enforces_an_explicit_default_tier() {
     let sonnet = model("claude-code/sonnet");
     let opus = model("claude-code/opus");
     let tiered = DelegationPolicy {
@@ -96,40 +89,28 @@ fn an_empty_worker_list_bounds_by_default_tier_then_by_the_parent() {
         ..DelegationPolicy::default()
     };
     let strong = candidate(&opus, Some(ModelTier::Strong), Effort::Low);
-    assert!(
-        tiered
-            .admits(&strong, Some(ModelTier::Frontier), 0)
-            .is_err()
-    );
+    assert!(tiered.admits(&strong, 0).is_err());
     let unranked = candidate(&opus, None, Effort::Low);
-    assert!(
-        tiered
-            .admits(&unranked, Some(ModelTier::Frontier), 0)
-            .is_err()
-    );
+    assert!(tiered.admits(&unranked, 0).is_err());
     let balanced = candidate(&sonnet, Some(ModelTier::Balanced), Effort::Low);
-    assert_eq!(tiered.admits(&balanced, None, 0), Ok(()));
-    let empty = DelegationPolicy::default();
-    assert!(empty.admits(&strong, Some(ModelTier::Balanced), 0).is_err());
-    assert_eq!(empty.admits(&strong, Some(ModelTier::Strong), 0), Ok(()));
+    assert_eq!(tiered.admits(&balanced, 0), Ok(()));
 }
 
 #[test]
-fn without_a_policy_a_child_may_not_outrank_its_parent() {
+fn a_policy_without_a_tier_ceiling_still_bounds_effort() {
+    let policy = DelegationPolicy {
+        max_effort: Some(Effort::Medium),
+        ..DelegationPolicy::default()
+    };
     let opus = model("claude-code/opus");
-    let child = candidate(&opus, Some(ModelTier::Frontier), Effort::Low);
-    let err = admits_without_policy(&child, Some(ModelTier::Balanced)).unwrap_err();
-    assert!(err.contains("above your own balanced tier"), "{err}");
-    assert_eq!(
-        admits_without_policy(&child, Some(ModelTier::Frontier)),
-        Ok(())
-    );
-    assert_eq!(admits_without_policy(&child, None), Ok(()));
-    let unranked = candidate(&opus, None, Effort::Low);
-    assert_eq!(
-        admits_without_policy(&unranked, Some(ModelTier::Fast)),
-        Ok(())
-    );
+    for tier in [Some(ModelTier::Strong), Some(ModelTier::Frontier), None] {
+        let child = candidate(&opus, tier, Effort::Medium);
+        assert_eq!(policy.admits(&child, 0), Ok(()));
+    }
+    let expensive = candidate(&opus, Some(ModelTier::Frontier), Effort::High);
+    let err = policy.admits(&expensive, 0).unwrap_err();
+    assert!(err.contains("effort high is above"), "{err}");
+    assert_eq!(policy.describe(), "any model, max effort medium");
 }
 
 #[test]
@@ -192,30 +173,23 @@ fn the_wire_shape_round_trips_and_refuses_unknown_fields() {
 }
 
 #[test]
-fn an_exempt_role_skips_the_list_but_not_the_parents_tier() {
+fn an_exempt_role_uses_its_own_model_list() {
     let mut policy = adaptive();
     policy.exempt_roles = vec!["reviewer".into()];
     policy.exempt_models = vec![model("codex/gpt-6.2-astra")];
-    let opus = model("claude-code/opus");
-    let mut reviewer = candidate(&opus, Some(ModelTier::Strong), Effort::XHigh);
+    let sonnet = model("claude-code/sonnet");
+    let mut reviewer = candidate(&sonnet, Some(ModelTier::Balanced), Effort::XHigh);
     reviewer.role = "reviewer";
-    assert_eq!(policy.admits(&reviewer, Some(ModelTier::Strong), 5), Ok(()));
-    let err = policy
-        .admits(&reviewer, Some(ModelTier::Balanced), 0)
-        .unwrap_err();
-    assert!(err.contains("above your own balanced tier"), "{err}");
+    let err = policy.admits(&reviewer, 0).unwrap_err();
+    assert!(err.contains("the model for your role is outside"), "{err}");
     let astra = model("codex/gpt-6.2-astra");
     let mut planned = candidate(&astra, Some(ModelTier::Frontier), Effort::XHigh);
     planned.role = "reviewer";
-    assert_eq!(policy.admits(&planned, Some(ModelTier::Fast), 0), Ok(()));
+    assert_eq!(policy.admits(&planned, 0), Ok(()));
     assert!(policy.names_model("reviewer", &astra));
     assert!(!policy.names_model("worker", &astra));
-    let worker = candidate(&opus, Some(ModelTier::Strong), Effort::Low);
-    assert!(
-        policy
-            .admits(&worker, Some(ModelTier::Frontier), 0)
-            .is_err()
-    );
+    let worker = candidate(&astra, Some(ModelTier::Frontier), Effort::Low);
+    assert!(policy.admits(&worker, 0).is_err());
 }
 
 #[test]
@@ -247,57 +221,49 @@ fn an_exempt_model_must_be_well_formed() {
 }
 
 #[test]
-fn the_description_names_exempt_models_and_their_tier_exception() {
+fn the_description_names_exempt_roles_and_their_allowed_models() {
     let mut policy = adaptive();
     policy.exempt_roles = vec!["reviewer".into()];
     let plain = policy.describe();
     assert!(
-        plain.contains("roles reviewer exempt from worker limits, at your tier or below"),
+        plain.contains("roles reviewer exempt from worker limits, with any model"),
         "{plain}"
     );
     policy.exempt_models = vec![model("codex/gpt-6.2-astra")];
     let named = policy.describe();
     assert!(
-        named.contains("any of codex/gpt-6.2-astra at any tier"),
-        "{named}"
-    );
-    assert!(
-        named.contains("other models at your tier or below"),
+        named.contains("with models limited to codex/gpt-6.2-astra"),
         "{named}"
     );
     let sonnet = model("claude-code/sonnet");
     let refused = policy
-        .admits(
-            &candidate(&sonnet, Some(ModelTier::Fast), Effort::Low),
-            None,
-            2,
-        )
+        .admits(&candidate(&sonnet, Some(ModelTier::Fast), Effort::Low), 2)
         .unwrap_err();
     assert!(refused.contains("at most 2 unfinished"), "{refused}");
     let outside = model("claude-code/opus");
     let refused = policy
         .admits(
             &candidate(&outside, Some(ModelTier::Strong), Effort::Low),
-            None,
             0,
         )
         .unwrap_err();
     assert!(
-        refused.contains("any of codex/gpt-6.2-astra at any tier"),
+        refused.contains("with models limited to codex/gpt-6.2-astra"),
         "{refused}"
     );
 }
 
 #[test]
-fn an_exempt_role_is_not_bound_by_max_effort_or_the_parallel_limit() {
+fn an_exempt_role_with_no_model_list_ignores_worker_limits() {
     let mut policy = adaptive();
     policy.exempt_roles = vec!["reviewer".into()];
     let opus = model("claude-code/opus");
-    let mut reviewer = candidate(&opus, Some(ModelTier::Strong), Effort::Max);
+    let mut reviewer = candidate(&opus, Some(ModelTier::Frontier), Effort::Max);
     reviewer.role = "reviewer";
-    assert_eq!(policy.admits(&reviewer, Some(ModelTier::Strong), 9), Ok(()));
-    let err = policy
-        .admits(&reviewer, Some(ModelTier::Fast), 0)
-        .unwrap_err();
-    assert!(err.contains("above your own fast tier"), "{err}");
+    assert_eq!(policy.admits(&reviewer, 9), Ok(()));
+    let worker = Candidate {
+        role: "worker",
+        ..reviewer
+    };
+    assert!(policy.admits(&worker, 0).is_err());
 }

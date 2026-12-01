@@ -231,6 +231,9 @@ pub mod features {
     /// Memory 2.0: `MemoryRecord.standing` on memory replies, and the
     /// explain, consolidate, export, import and migration-status commands.
     pub const MEMORY_V2: &str = "memory_v2";
+    /// The daemon records how its stop went in `<socket>.stop.<pid>.json`
+    /// before it releases its locks, so a missing record is itself a failure.
+    pub const STOP_RECORD: &str = "stop_record";
     /// The daemon serves `workspace_diff`, `workspace_integrate` and
     /// `workspace_discard`.
     pub const WORKSPACE_REVIEW: &str = "workspace_review";

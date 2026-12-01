@@ -30,25 +30,34 @@ mod agents;
 mod daemon_log;
 mod delivery;
 mod host_pressure;
+mod local_peer;
 mod outbox;
 mod resolution;
 pub use delivery::key_command;
+pub use local_peer::LocalPeer;
 pub use outbox::{Unreadable, Unresolved};
 pub use resolution::{Settlement, Undecided};
+mod manager;
 mod memory_feedback;
 mod memory_v2;
 mod negotiation;
+pub use manager::manager_restart_hint;
 mod notifications;
 mod operations;
 mod records;
 mod ssh;
+mod start_log;
 mod subscription;
 mod workspace_review;
 pub use subscription::{Subscription, SubscriptionFrame};
 
 pub use endpoint::{Endpoint, SshRemote};
 pub use sink::{CommandSink, DaemonSink, DaemonUnavailable, ReconnectingSink};
-pub use start::{DAEMON_LOCK_BUSY_EXIT, StartingDaemon, ensure_daemon, watch_startup};
+pub use start::{
+    DAEMON_LOCK_BUSY_EXIT, StartingDaemon, ensure_daemon, ensure_daemon_with_progress,
+    watch_startup, watch_startup_with_progress,
+};
+pub use start_log::StartupProgress;
 pub use transport::{MemoryPeer, Transport};
 
 #[derive(Debug, thiserror::Error)]
@@ -211,6 +220,7 @@ pub struct Client {
     /// host's load are worth naming when it does not answer.
     same_host: bool,
     outbox: Option<Arc<outbox::Outbox>>,
+    socket: Option<std::path::PathBuf>,
     recovered: Vec<(Command, std::result::Result<Reply, ErrorReply>)>,
 }
 
@@ -232,12 +242,16 @@ impl std::fmt::Debug for Client {
 impl Client {
     /// Connect to the daemon socket at the newest protocol both sides speak.
     pub async fn connect(path: impl AsRef<Path>) -> Result<Client> {
-        let path = path.as_ref();
-        negotiation::newest_common(|version| async move {
+        Self::connect_unix(path.as_ref(), Some(DEFAULT_REQUEST_TIMEOUT)).await
+    }
+
+    async fn connect_unix(path: &Path, request_timeout: Option<Duration>) -> Result<Client> {
+        let connected = negotiation::newest_common(|version| async move {
             let stream = UnixStream::connect(path).await?;
-            Self::open_at(Transport::Unix(stream), None, version).await
+            Self::open_at(Transport::Unix(stream), None, version, request_timeout).await
         })
-        .await
+        .await;
+        manager::name_socket(path, connected).map(|client| client.with_socket(path))
     }
 
     /// Connect to a daemon's TCP listener, which authorizes on the token
@@ -250,7 +264,9 @@ impl Client {
             async move {
                 let stream = tokio::net::TcpStream::connect(addr).await?;
                 let _ = stream.set_nodelay(true);
-                Self::open_at(Transport::Tcp(stream), Some(token), version).await
+                let transport = Transport::Tcp(stream);
+                let request_timeout = Some(DEFAULT_REQUEST_TIMEOUT);
+                Self::open_at(transport, Some(token), version, request_timeout).await
             }
         })
         .await
@@ -259,11 +275,24 @@ impl Client {
     /// Wrap a transport and perform the handshake at this build's protocol.
     /// A transport is one connection, so there is no older version to retry.
     pub async fn open(transport: Transport) -> Result<Client> {
-        Self::open_at(transport, None, aether_protocol::PROTOCOL_VERSION).await
+        let version = aether_protocol::PROTOCOL_VERSION;
+        Self::open_at(transport, None, version, Some(DEFAULT_REQUEST_TIMEOUT)).await
     }
 
-    async fn open_at(transport: Transport, token: Option<String>, version: u32) -> Result<Client> {
+    /// [`Self::open`] with no request timeout, on the handshake or after it,
+    /// for a caller that holds one deadline over everything it does.
+    pub async fn open_unbounded(transport: Transport) -> Result<Client> {
+        Self::open_at(transport, None, aether_protocol::PROTOCOL_VERSION, None).await
+    }
+
+    async fn open_at(
+        transport: Transport,
+        token: Option<String>,
+        version: u32,
+        request_timeout: Option<Duration>,
+    ) -> Result<Client> {
         let mut client = Self::from_transport(transport);
+        client.request_timeout = request_timeout;
         let welcome = client.handshake_version(token, version).await?;
         client.keep_alive(welcome.idle_timeout_secs);
         client.welcome = Some(welcome);
@@ -336,6 +365,7 @@ impl Client {
             carrier: None,
             same_host,
             outbox: None,
+            socket: None,
             recovered: Vec::new(),
         }
     }
@@ -408,9 +438,9 @@ impl Client {
                 w.protocol_version
             ))),
             Ok(other) => Err(unexpected("welcome", &other)),
-            Err(ClientError::Protocol(e)) if e.code == ErrorCode::Incompatible => {
-                Err(ClientError::Incompatible(version_skew(&e.message)))
-            }
+            Err(ClientError::Protocol(e)) if e.code == ErrorCode::Incompatible => Err(
+                ClientError::Incompatible(version_skew(&e.message, e.managed_by.as_deref())),
+            ),
             Err(ClientError::Protocol(e)) if e.code == ErrorCode::Unauthorized => {
                 Err(ClientError::Unauthorized(e.message))
             }
@@ -578,13 +608,17 @@ fn unexpected(expected: &'static str, got: &Reply) -> ClientError {
 /// of the message can never be improved from here; this half is added by the
 /// client that was refused. What to do about it belongs to whoever is driving
 /// this client - `aether`, an orchestration application - not to the library.
-fn version_skew(daemon_said: &str) -> String {
-    format!(
+fn version_skew(daemon_said: &str, managed_by: Option<&str>) -> String {
+    let skew = format!(
         "{daemon_said}. This build speaks protocol {} to {}, so the daemon answering that \
          socket is from a different build",
         aether_protocol::compat::MIN_PROTOCOL_VERSION,
         aether_protocol::PROTOCOL_VERSION
-    )
+    );
+    match managed_by {
+        Some(manager) => format!("{skew}. {}", manager::managed_sentence(manager)),
+        None => skew,
+    }
 }
 
 /// Routes incoming frames to waiting requests and subscriptions until the

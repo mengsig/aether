@@ -17,6 +17,7 @@ class LowerTierTreatmentTests(unittest.TestCase):
         for label, model, builder, provider in (
             ("sonnet", "sonnet", hb.native_claude_command, "claude-code"),
             ("luna", "gpt-6-luna", hb.native_codex_command, "codex"),
+            ("sol", "gpt-6.2-sol", hb.native_codex_command, "codex"),
             ("haiku", "claude-haiku-5-5", hb.native_claude_command, "claude-code"),
         ):
             for effort in ("low", "medium"):

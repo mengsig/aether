@@ -348,6 +348,9 @@ impl Runtime {
             // ARCHITECTURE on Codex exec mode).
             config.approval = ApprovalPolicy::none();
         }
+        if parent.is_some() {
+            self.check_engine_workspace(&model, &fallbacks, &scope, &config.approval)?;
+        }
         // NaN and infinity pass every comparison the enforcement makes, so a
         // budget that can never fire would be stored as if it were a limit.
         if config.token_budget == Some(0)

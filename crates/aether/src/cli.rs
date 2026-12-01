@@ -67,7 +67,7 @@ use lifecycle::record_startup_failure;
 #[cfg(test)]
 use lifecycle::report_startup_result;
 #[cfg(test)]
-use lifecycle::stop_unaskable_daemon;
+use lifecycle::{StopBudget, stop_unaskable_daemon};
 pub use lifecycle::{daemon, serve, stop_endpoint};
 
 mod providers;
@@ -122,12 +122,15 @@ pub use settings::set;
 use settings::{parse_approval, ungated_writes};
 
 mod update;
+pub(crate) use update::list_daemons;
 pub use update::{UpdateOptions, Version as ReleaseVersion, update};
 
 use std::io;
 use std::path::{Path, PathBuf};
 
-use aether_client::{Client, ClientError, StartingDaemon, SubscriptionFrame, ensure_daemon};
+use aether_client::{
+    Client, ClientError, StartingDaemon, SubscriptionFrame, ensure_daemon_with_progress,
+};
 use aether_core::agent::ArchiveTarget;
 use aether_core::agent::{
     AgentConfig, ApprovalDefault, ApprovalPolicy, DeadlineUpdate, ExecutionBackend, NetworkPolicy,
@@ -160,14 +163,34 @@ use tokio_util::sync::CancellationToken;
 /// `workspace` must already be absolute: the child may not share our view of
 /// a relative path, and must not fall back to its own directory.
 fn daemon_command(
-    socket: &PathBuf,
+    socket: &Path,
     workspace: Option<&Path>,
     yolo: bool,
     max_concurrent: Option<usize>,
     allow_remote: bool,
 ) -> std::io::Result<std::process::Command> {
     let exe = std::env::current_exe()?;
-    let mut command = std::process::Command::new(exe);
+    Ok(daemon_command_at(
+        &exe,
+        socket,
+        workspace,
+        yolo,
+        max_concurrent,
+        allow_remote,
+    ))
+}
+
+fn daemon_command_at(
+    binary: &Path,
+    socket: &Path,
+    workspace: Option<&Path>,
+    yolo: bool,
+    max_concurrent: Option<usize>,
+    allow_remote: bool,
+) -> std::process::Command {
+    debug_assert!(binary.is_absolute());
+    debug_assert!(!socket.as_os_str().is_empty());
+    let mut command = std::process::Command::new(binary);
     command
         .arg("--socket")
         .arg(socket)
@@ -193,7 +216,7 @@ fn daemon_command(
     if allow_remote {
         command.arg("--allow-remote");
     }
-    Ok(command)
+    command
 }
 
 async fn connect_or_start(endpoint: impl Into<aether_client::Endpoint>) -> anyhow::Result<Client> {
@@ -206,16 +229,18 @@ async fn connect_or_start(endpoint: impl Into<aether_client::Endpoint>) -> anyho
         .ok_or_else(|| anyhow!("missing local socket"))?
         .to_path_buf();
     let command = daemon_command(&socket, None, false, None, false)?;
-    ensure_daemon(&socket, command).await.map_err(|e| {
-        failed_connection(
-            &socket,
-            e,
-            format!(
-                "could not reach or start the daemon at {}",
-                socket.display()
-            ),
-        )
-    })
+    ensure_daemon_with_progress(&socket, command, lifecycle::show_startup_progress)
+        .await
+        .map_err(|e| {
+            failed_connection(
+                &socket,
+                e,
+                format!(
+                    "could not reach or start the daemon at {}",
+                    socket.display()
+                ),
+            )
+        })
 }
 
 async fn connect(endpoint: impl Into<aether_client::Endpoint>) -> anyhow::Result<Client> {
@@ -228,24 +253,39 @@ async fn connect(endpoint: impl Into<aether_client::Endpoint>) -> anyhow::Result
 /// Connect without naming the operations still waiting on a decision, for the
 /// commands that are about to show or settle them.
 async fn connect_unannounced(endpoint: &aether_client::Endpoint) -> anyhow::Result<Client> {
-    let client =
-        Client::connect_endpoint(endpoint)
-            .await
-            .map_err(|error| match endpoint.local_path() {
-                Some(path) => failed_connection(
-                    path,
-                    error,
-                    format!(
-                        "no daemon at {} (start one with `{} daemon`)",
-                        path.display(),
-                        endpoint.command_hint(false)
-                    ),
-                ),
-                None => anyhow::Error::new(error).context(format!(
-                    "could not reach {}; check SSH access and the daemon on that host",
-                    endpoint.display()
-                )),
-            })?;
+    connected(endpoint, Client::connect_endpoint(endpoint).await)
+}
+
+/// [`connect`] for `stop`, whose one deadline is the only timeout on the
+/// handshake and on every request.
+async fn connect_unbounded(endpoint: impl Into<aether_client::Endpoint>) -> anyhow::Result<Client> {
+    let endpoint = endpoint.into();
+    let opened = Client::connect_endpoint_unbounded(&endpoint).await;
+    let client = connected(&endpoint, opened)?;
+    outbox::announce_unconfirmed(&client, &endpoint).await?;
+    Ok(client)
+}
+
+/// Say what a connection attempt came to, and how its queued commands fared.
+fn connected(
+    endpoint: &aether_client::Endpoint,
+    opened: Result<Client, ClientError>,
+) -> anyhow::Result<Client> {
+    let client = opened.map_err(|error| match endpoint.local_path() {
+        Some(path) => failed_connection(
+            path,
+            error,
+            format!(
+                "no daemon at {} (start one with `{} daemon`)",
+                path.display(),
+                endpoint.command_hint(false)
+            ),
+        ),
+        None => anyhow::Error::new(error).context(format!(
+            "could not reach {}; check SSH access and the daemon on that host",
+            endpoint.display()
+        )),
+    })?;
     for (command, result) in client.recovered_commands() {
         match result {
             Ok(_) => eprintln!("confirmed queued remote {}", command.name()),
@@ -268,11 +308,19 @@ async fn connect_unannounced(endpoint: &aether_client::Endpoint) -> anyhow::Resu
 /// stays the cause either way, so `stop` still recognises a refusal by type.
 fn failed_connection(socket: &Path, error: ClientError, otherwise: String) -> anyhow::Error {
     let next = match &error {
-        ClientError::Incompatible(_) => format!(
-            "the daemon on {} is from another build; run `{} stop`, then retry",
-            socket.display(),
-            command_hint(socket, false)
-        ),
+        ClientError::Incompatible(_) => match error.managed_by() {
+            Some(manager) => format!(
+                "the daemon on {} is from another build; {}, then retry",
+                socket.display(),
+                aether_client::manager_restart_hint(manager)
+            ),
+            None => format!(
+                "the daemon on {} is from another build; if a launcher manages it, restart \
+                 it there, otherwise run `{} stop`, then retry",
+                socket.display(),
+                command_hint(socket, true)
+            ),
+        },
         _ if socket_path_too_long(socket) => long_socket_message(socket),
         _ => otherwise,
     };

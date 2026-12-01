@@ -140,6 +140,15 @@ pub fn write_private_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     write_private_file_tracked(path, bytes, &mut None)
 }
 
+pub(super) fn open_startup_log(path: &Path) -> anyhow::Result<File> {
+    let dir = parent_dir(path);
+    check_shared_parent(dir)?;
+    let path = in_resolved_dir(path, dir)?;
+    check_shared_parent(parent_dir(&path))?;
+    open_private_file(&path, PrivateOpen::Append)?
+        .with_context(|| format!("opening startup log {}", path.display()))
+}
+
 /// Reject unsafe existing PID entries before startup invokes external processes.
 /// Publication must still validate its own descriptor after this preflight.
 pub(super) fn check_private_file_replacement(path: &Path) -> anyhow::Result<()> {
@@ -231,6 +240,7 @@ fn resolved_target(target: &Path, dir: &Path, last: LastComponent) -> anyhow::Re
 enum PrivateOpen {
     Existing,
     Create,
+    Append,
     Replace,
     CheckReplacement,
 }
@@ -240,7 +250,11 @@ fn open_private_file(path: &Path, mode: PrivateOpen) -> anyhow::Result<Option<Fi
     options
         .read(true)
         .write(true)
-        .create(matches!(mode, PrivateOpen::Create | PrivateOpen::Replace))
+        .append(matches!(mode, PrivateOpen::Append))
+        .create(matches!(
+            mode,
+            PrivateOpen::Create | PrivateOpen::Append | PrivateOpen::Replace
+        ))
         .truncate(false);
     #[cfg(unix)]
     {
@@ -281,7 +295,10 @@ fn open_private_file(path: &Path, mode: PrivateOpen) -> anyhow::Result<Option<Fi
             "daemon file {} must be owned by the current user",
             path.display()
         );
-        if matches!(mode, PrivateOpen::Replace | PrivateOpen::CheckReplacement) {
+        if matches!(
+            mode,
+            PrivateOpen::Append | PrivateOpen::Replace | PrivateOpen::CheckReplacement
+        ) {
             anyhow::ensure!(
                 metadata.nlink() == 1,
                 "daemon file {} has multiple hard links",
