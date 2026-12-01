@@ -41,14 +41,14 @@ sh install.sh
 
 | Variable | Meaning | Default |
 | --- | --- | --- |
-| `AETHER_VERSION` | Release tag to install, such as `v1.5.0` | the latest release |
+| `AETHER_VERSION` | Release tag to install, such as `v1.5.1` | the latest release |
 | `AETHER_INSTALL_DIR` | Directory the binary goes into (an absolute path) | `$HOME/.local/bin` |
 | `AETHER_INSTALL_BASE_URL` | Download base, for a mirror | `https://github.com/mengsig/aether/releases` |
 
 A variable goes on the `sh` side of the pipe:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mengsig/aether/main/install.sh | AETHER_VERSION=v1.5.0 sh
+curl -fsSL https://raw.githubusercontent.com/mengsig/aether/main/install.sh | AETHER_VERSION=v1.5.1 sh
 curl -fsSL https://raw.githubusercontent.com/mengsig/aether/main/install.sh | AETHER_INSTALL_DIR="$HOME/bin" sh
 ```
 
