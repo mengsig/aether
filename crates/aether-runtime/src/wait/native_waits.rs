@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use aether_core::agent::WaitCondition;
-use aether_core::id::AgentId;
+use aether_core::id::{AgentId, RunId};
 
 /// How a wait ends early, besides its own condition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,13 +23,24 @@ pub(crate) struct NativeEntry {
     pub wakes: Wakes,
 }
 
+/// A recorded cycle notice whose event has not committed yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Unpublished {
+    pub agent: AgentId,
+    pub serial: u64,
+    pub run: RunId,
+    pub notice: String,
+}
+
 /// The native waits by agent, each under the serial it was registered with,
-/// and the cycle notices recorded for exactly those registrations.
+/// the cycle notices recorded for exactly those registrations, and the
+/// notices whose events are still to commit, kept after their wait ends.
 #[derive(Debug, Default)]
 pub(crate) struct NativeWaits {
     serial: u64,
     waits: HashMap<AgentId, (u64, NativeEntry)>,
     notices: HashMap<AgentId, (u64, String)>,
+    outbox: Vec<Unpublished>,
 }
 
 impl NativeWaits {
@@ -77,20 +88,43 @@ impl NativeWaits {
     }
 
     /// Record `notice` for the wait registered as `serial`, if that wait is
-    /// still the agent's and has none yet. True when recorded.
-    pub(crate) fn note(&mut self, agent: AgentId, serial: u64, notice: &str) -> bool {
+    /// still the agent's and has none yet, and queue its event. True when recorded.
+    pub(crate) fn note(&mut self, agent: AgentId, serial: u64, run: RunId, notice: &str) -> bool {
         let current = self.waits.get(&agent).is_some_and(|(s, _)| *s == serial);
         if !current || self.notices.get(&agent).is_some_and(|(s, _)| *s == serial) {
             return false;
         }
         self.notices.insert(agent, (serial, notice.to_owned()));
+        self.outbox.push(Unpublished {
+            agent,
+            serial,
+            run,
+            notice: notice.to_owned(),
+        });
         debug_assert_eq!(self.notice(agent, serial).as_deref(), Some(notice));
         true
     }
 
-    /// Take back a notice recorded for `serial`, so a later pass records and
-    /// publishes it again.
-    pub(crate) fn withdraw(&mut self, agent: AgentId, serial: u64) {
+    /// Take every queued event out to commit; [`Self::requeue`] puts back
+    /// those whose commit failed, so each commits exactly once.
+    pub(crate) fn take_outbox(&mut self) -> Vec<Unpublished> {
+        let taken = std::mem::take(&mut self.outbox);
+        debug_assert!(self.outbox.is_empty());
+        taken
+    }
+
+    pub(crate) fn requeue(&mut self, failed: Vec<Unpublished>) {
+        debug_assert!(
+            failed.iter().all(|f| !self.outbox.contains(f)),
+            "queued once"
+        );
+        let mut failed = failed;
+        failed.append(&mut self.outbox);
+        self.outbox = failed;
+    }
+
+    /// Forget the notice recorded for `serial`; its queued event stays.
+    fn withdraw(&mut self, agent: AgentId, serial: u64) {
         if self.notices.get(&agent).is_some_and(|(s, _)| *s == serial) {
             self.notices.remove(&agent);
         }

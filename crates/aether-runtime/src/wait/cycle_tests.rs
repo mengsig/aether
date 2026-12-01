@@ -337,7 +337,12 @@ async fn a_native_wait_in_a_cycle_gets_its_notice_once_per_registration() {
     runtime.native_waits.lock().remove(parent.id, first);
     let second = runtime.native_waits.lock().register(parent.id, entry);
     assert_ne!(first, second);
-    assert!(!runtime.native_waits.lock().note(parent.id, first, "stale"));
+    assert!(
+        !runtime
+            .native_waits
+            .lock()
+            .note(parent.id, first, parent.run, "stale")
+    );
     assert_eq!(runtime.native_waits.lock().notice(parent.id, second), None);
     detect(&runtime, &live(&runtime)).expect("detect the new wait");
     assert!(
@@ -350,6 +355,21 @@ async fn a_native_wait_in_a_cycle_gets_its_notice_once_per_registration() {
     assert_eq!(cycle_events(&runtime, parent.id), 2);
 }
 
+fn cycle_event_serials(commit: &Commit) -> Vec<u64> {
+    commit
+        .events
+        .iter()
+        .filter_map(|draft| match &draft.kind {
+            EventKind::Custom { name, payload } if name == "scheduler.wait_cycle" => {
+                payload["serial"].as_u64()
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The engine may read the notice and end its wait while the event's commit
+/// is failing; the event still commits on a later pass, exactly once.
 #[test]
 fn a_notice_whose_event_fails_to_commit_is_published_again() {
     let waits = parking_lot::Mutex::new(NativeWaits::default());
@@ -361,27 +381,35 @@ fn a_notice_whose_event_fails_to_commit_is_published_again() {
     };
     let serial = waits.lock().register(agent, entry.clone());
 
-    let failed = super::cycles::publish_native_for_test(&waits, agent, serial, |_| {
+    let failed = super::cycles::publish_native_for_test(&waits, agent, serial, |commit| {
+        assert_eq!(cycle_event_serials(&commit), [serial]);
+        // The engine loop looks meanwhile: it finds the notice and ends its wait.
+        let seen = waits.lock().notice(agent, serial);
+        assert!(
+            seen.is_some(),
+            "the notice is visible before its event commits"
+        );
+        waits.lock().remove(agent, serial);
         Err(crate::RuntimeError::Internal("store is down".into()))
     });
     assert!(failed.is_err(), "the commit failure is returned");
-    assert_eq!(waits.lock().notice(agent, serial), None, "withdrawn");
 
-    let mut committed = 0;
+    let replaced = waits.lock().register(agent, entry);
+    let mut retried = Vec::new();
     super::cycles::publish_native_for_test(&waits, agent, serial, |commit| {
-        committed += 1;
-        assert!(!commit.is_empty());
+        retried = cycle_event_serials(&commit);
         Ok(())
     })
     .expect("retry");
-    assert_eq!(committed, 1);
-    assert!(waits.lock().notice(agent, serial).is_some());
-
-    waits.lock().remove(agent, serial);
-    let replaced = waits.lock().register(agent, entry);
-    super::cycles::publish_native_for_test(&waits, agent, serial, |_| {
-        panic!("a stale serial publishes nothing")
-    })
-    .expect("stale");
+    assert_eq!(
+        retried,
+        [serial],
+        "the ended wait's event, and no stale notice"
+    );
     assert_eq!(waits.lock().notice(agent, replaced), None);
+
+    super::cycles::publish_native_for_test(&waits, agent, serial, |_| {
+        panic!("a committed event is never published again")
+    })
+    .expect("nothing left");
 }

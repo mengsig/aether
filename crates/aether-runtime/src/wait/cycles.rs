@@ -79,10 +79,29 @@ impl Link {
 pub(crate) fn detect(runtime: &Runtime, live: &[Agent]) -> Result<HashMap<AgentId, String>> {
     let mut waiters: Vec<Waiter> = live.iter().filter_map(parked_waiter).collect();
     waiters.extend(native_waiters(runtime, live));
-    if waiters.len() < 2 {
-        return Ok(HashMap::new());
-    }
-    let edges = links(runtime, &waiters)?;
+    let mut ended = if waiters.len() < 2 {
+        HashMap::new()
+    } else {
+        cycle_notices(runtime, &waiters)?
+    };
+    let fresh: Vec<Fresh> = waiters
+        .iter()
+        .filter_map(|waiter| {
+            let serial = waiter.serial?;
+            let notice = ended.remove(&waiter.agent.id)?;
+            Some((waiter.agent.id, waiter.agent.run, serial, notice))
+        })
+        .collect();
+    publish_native(&runtime.native_waits, fresh, |commit| {
+        runtime.apply(commit).map(|_| ())
+    })?;
+    debug_assert!(ended.keys().all(|id| live.iter().any(|a| a.id == *id)));
+    Ok(ended)
+}
+
+/// The notice for every waiter a cycle among `waiters` wakes.
+fn cycle_notices(runtime: &Runtime, waiters: &[Waiter]) -> Result<HashMap<AgentId, String>> {
+    let edges = links(runtime, waiters)?;
     let mut ended: HashMap<AgentId, String> = HashMap::new();
     let mut in_cycle = BTreeSet::new();
     for start in edges.keys() {
@@ -98,16 +117,6 @@ pub(crate) fn detect(runtime: &Runtime, live: &[Agent]) -> Result<HashMap<AgentI
             ended.insert(waiter, cycle_notice(&cycle, waiter));
         }
     }
-    let native: Vec<&Waiter> = waiters.iter().filter(|w| w.serial.is_some()).collect();
-    let mut fresh = Vec::new();
-    for waiter in native {
-        if let Some(notice) = ended.remove(&waiter.agent.id) {
-            fresh.push((waiter.agent.id, waiter.agent.run, waiter.serial, notice));
-        }
-    }
-    publish_native(&runtime.native_waits, fresh, |commit| {
-        runtime.apply(commit).map(|_| ())
-    })?;
     Ok(ended)
 }
 
@@ -377,48 +386,44 @@ fn cycle_notice(cycle: &[Link], me: AgentId) -> String {
 }
 
 /// A native wait's notice to publish: agent, run, serial, text.
-type Fresh = (AgentId, RunId, Option<u64>, String);
+type Fresh = (AgentId, RunId, u64, String);
 
-/// Record each notice for its exact registration, then commit one event per
-/// recorded notice. Recorded first, so the engine loop the event wakes finds
-/// it; withdrawn when the commit fails, so the next pass publishes it again.
+/// Record each notice for its exact registration, so the engine loop finds it
+/// at its next look, then commit the events of every notice not yet committed.
+/// A failed commit requeues them for the next pass, even if their wait ended.
 fn publish_native(
     waits: &parking_lot::Mutex<NativeWaits>,
     fresh: Vec<Fresh>,
     commit_events: impl FnOnce(aether_store::Commit) -> Result<()>,
 ) -> Result<()> {
-    let mut commit = aether_store::Commit::new();
-    let mut recorded = Vec::new();
-    {
+    let pending = {
         let mut waits = waits.lock();
         for (agent, run, serial, notice) in fresh {
-            let Some(serial) = serial else { continue };
-            if !waits.note(agent, serial, &notice) {
-                continue;
-            }
-            recorded.push((agent, serial));
-            commit.push_event(
-                EventDraft::new(
-                    Actor::Scheduler,
-                    EventKind::Custom {
-                        name: "scheduler.wait_cycle".into(),
-                        payload: serde_json::json!({ "notice": notice }),
-                    },
-                )
-                .agent(agent)
-                .run(run),
-            );
+            // False for a wait noticed already or replaced since the snapshot.
+            let _recorded = waits.note(agent, serial, run, &notice);
         }
-    }
-    if recorded.is_empty() {
+        waits.take_outbox()
+    };
+    if pending.is_empty() {
         return Ok(());
     }
+    let mut commit = aether_store::Commit::new();
+    for item in &pending {
+        let payload = serde_json::json!({ "notice": item.notice, "serial": item.serial });
+        let kind = EventKind::Custom {
+            name: "scheduler.wait_cycle".into(),
+            payload,
+        };
+        let event = EventDraft::new(Actor::Scheduler, kind)
+            .agent(item.agent)
+            .run(item.run);
+        commit.push_event(event);
+    }
+    debug_assert!(!commit.is_empty());
+    // No lock is held here: the engine may read or end its wait meanwhile.
     let result = commit_events(commit);
     if result.is_err() {
-        let mut waits = waits.lock();
-        for (agent, serial) in recorded {
-            waits.withdraw(agent, serial);
-        }
+        waits.lock().requeue(pending);
     }
     result
 }
@@ -430,6 +435,6 @@ pub(super) fn publish_native_for_test(
     serial: u64,
     commit_events: impl FnOnce(aether_store::Commit) -> Result<()>,
 ) -> Result<()> {
-    let fresh = vec![(agent, RunId::new(), Some(serial), "notice".to_owned())];
+    let fresh = vec![(agent, RunId::new(), serial, "notice".to_owned())];
     publish_native(waits, fresh, commit_events)
 }
