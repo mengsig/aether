@@ -186,11 +186,22 @@ away the way to ask.
 
 A delegated agent asks its parent with `send_message` to the parent, then
 `wait_for(message_from=<parent>)`. A message from a descendant that is waiting
-on a reply from the recipient reaches the recipient at once, even while it
-waits on that descendant's task, and the interrupted wait is restored after
-its turn. Any other message from a child waits until the parent's condition is
-met. This holds for a parked wait and for one an engine holds inside its turn
-for live background jobs; a held wait that ends before the answer says so. No
+on a reply from the recipient reaches the recipient at once, and so does any
+message from the agent owning a task the recipient waits on; the interrupted
+wait is restored after its turn. Any other message from a child waits until the
+parent's condition is met. This holds for a parked wait and for one an engine
+holds inside its turn for live background jobs; a held wait that ends before
+the answer says so.
+
+`wait_for` refuses at once a wait on the caller's own task or on an ancestor's
+task, which cannot finish while the caller waits, and a wait that would close a
+cycle with waits others hold now: the parent waits on the child's task while
+the child waits for a message from the parent without having sent it
+anything, say. Two waits
+that each pass this check at the same moment can still form a cycle; the
+scheduler finds it on its next pass and ends every wait in it, parked or held
+by an engine, with a notice naming who waits on whom. Such a wait is ended,
+not interrupted, so it is not restored after the turn. No
 count caps questions; only an exhausted budget or a cancel stops an agent from
 asking. Each `ask_user` is its own question under its own sequence, never
 refused for being a second: one asked while an engine holds a native wait for

@@ -207,6 +207,57 @@ async fn wait_for_refuses_the_callers_own_task_but_not_a_childs() {
     );
 }
 
+/// An ancestor's task waits on the caller's own work: waiting on it is refused
+/// at once, naming whose task it is.
+#[tokio::test]
+async fn wait_for_refuses_an_ancestors_task() {
+    let (mut harness, _dir) = ComposeHarness::new().await;
+    let me = harness.ctx.agent.id;
+    let (parent, parent_task) = harness
+        .runtime
+        .create_agent(
+            CreateAgentSpec {
+                role: "lead".into(),
+                objective: Some("lead the work".into()),
+                start: false,
+                ..Default::default()
+            },
+            Actor::user(),
+        )
+        .expect("parent");
+    let parent_task = parent_task.expect("parent task").id;
+    let mut stored = harness.runtime.store.agent(me).expect("read").expect("me");
+    stored.parent = Some(parent.id);
+    harness
+        .runtime
+        .store
+        .commit(aether_store::Commit::new().mutate(aether_store::Mutation::UpsertAgent(stored)))
+        .expect("link to parent");
+    harness.ctx.agent.parent = Some(parent.id);
+
+    let refusal = validate_wait(
+        &harness.runtime,
+        &harness.ctx,
+        &WaitCondition::Task { id: parent_task },
+        false,
+    )
+    .expect("validate")
+    .expect("an ancestor's task must be refused");
+    assert!(refusal.is_error);
+    assert!(
+        refusal
+            .content
+            .contains(&format!("the task of your parent `{}`", parent.id)),
+        "{}",
+        refusal.content
+    );
+    assert!(
+        refusal
+            .content
+            .contains("cannot finish while you wait on it")
+    );
+}
+
 /// Stored parent links are data, not a guarantee: a chain deeper than the
 /// bound, a cycle or a dangling link must all end the walk.
 #[test]

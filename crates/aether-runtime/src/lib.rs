@@ -343,10 +343,9 @@ pub struct Runtime {
     /// Ended agents whose reap has not run yet, which still hold what is
     /// handed to them. Changed only under the commit hold.
     pub(crate) awaiting_reap: parking_lot::Mutex<std::collections::HashSet<AgentId>>,
-    /// Senders each agent waits on inside a live engine turn (a native wait
-    /// held for background jobs), which its stored status does not show.
-    pub(crate) native_message_waits:
-        parking_lot::Mutex<HashMap<AgentId, std::collections::BTreeSet<AgentId>>>,
+    /// The waits engines hold inside a live turn (for background jobs), which
+    /// stored statuses do not show, and the wait-cycle notices ending them.
+    pub(crate) native_waits: parking_lot::Mutex<wait::NativeWaits>,
     /// Each completed agent whose processes were handed up, to the agent it
     /// handed them to, until a stop takes them. Changed only under the commit hold.
     pub(crate) handed_to: parking_lot::Mutex<std::collections::HashMap<AgentId, AgentId>>,
@@ -523,7 +522,7 @@ impl Runtime {
             workspace_gc_active: Default::default(),
             engine_spawns: Default::default(),
             awaiting_reap: Default::default(),
-            native_message_waits: Default::default(),
+            native_waits: Default::default(),
             handed_to: Default::default(),
             storage_gc_lock: parking_lot::Mutex::new(()),
             storage_last_run: parking_lot::Mutex::new(None),

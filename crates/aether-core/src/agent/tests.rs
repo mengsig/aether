@@ -712,3 +712,25 @@ fn non_finite_dollars_are_reported_without_panicking() {
         assert!(text.contains("aether doctor"));
     }
 }
+
+#[test]
+fn could_end_without_ignores_deadlines_and_named_leaves() {
+    let (a, b) = (TaskId::new(), TaskId::new());
+    let sender = AgentId::new();
+    let without_a = |leaf: &WaitCondition| *leaf == WaitCondition::Task { id: a };
+    assert!(!WaitCondition::all_tasks([a, b]).could_end_without(&without_a));
+    assert!(WaitCondition::any_task([a, b]).could_end_without(&without_a));
+    let bounded = WaitCondition::Task { id: a }.with_deadline(now());
+    assert!(
+        !bounded.could_end_without(&without_a),
+        "a deadline is no way out of a cycle"
+    );
+    let asked = WaitCondition::MessageFrom { agent: sender };
+    assert!(asked.could_end_without(&without_a));
+    assert!(!asked.could_end_without(&|leaf| *leaf == asked));
+    let one_of_two = WaitCondition::AtLeast {
+        n: 1,
+        of: vec![WaitCondition::Task { id: a }, WaitCondition::Inbox],
+    };
+    assert!(one_of_two.could_end_without(&without_a));
+}
