@@ -1,4 +1,4 @@
-"""The arms of the release bench: which harness drives which model, under what caps.
+"""The arms of the release bench: which harness drives which model, and the guards around it.
 
 An arm is one harness on one model tier. Every model tier has a native arm
 (the plain CLI, the drift reference) and two Aether arms that differ only in
@@ -7,17 +7,18 @@ adds Aether arms named by a release tag, such as `haiku/v1.0.0`, each on that
 release's binary. The optional Archon arms queue the task on a private Archon:
 `archon-old` runs the last Archon release over the old Aether binary,
 `archon-new` the Archon candidate over the candidate Aether binary.
-Every arm runs under its tier's spend allowance (release_bench_spend), which
-a live guard enforces from outside the harness. The native reference gets no
-harness-side cap: Claude Code's --max-budget-usd would show the model its spend,
-a note neither a user's own CLI nor Aether's engine sends. Every arm also installs a limit on the model-calling
-agents a trial runs at once, the figure its budget reservation assumes.
+No arm passes a spend, token, turn or time budget into the harness it measures:
+the bench measures accuracy, not accuracy within a budget. Every arm of a tier
+runs under the same runaway spend guard (release_bench_spend) and the same hang
+guard (the trial timeout), both enforced from outside the harness. Every arm also
+installs a limit on the model-calling agents a trial runs at once, the figure its
+budget reservation assumes.
 """
 import re
 
 from harness_bench_config import COMMON_SUFFIX, SOLO_SUFFIX
 from harness_bench_treatments import lower_tier_conditions
-from release_bench_spend import ALLOWANCE_USD, DELEGATION_AGENTS
+from release_bench_spend import DELEGATION_AGENTS, RUNAWAY_FACTOR, guard_allowance_usd
 
 MODELS = ("haiku", "luna", "sol")
 # Every agent of a tier's arms runs at its effort: the native CLI, the Aether lead and Archon's agents.
@@ -29,8 +30,8 @@ NATIVE_NO_BUDGET = "native-nobudget"
 ARCHON_HARNESSES = ("archon-old", "archon-new")
 # Runs recorded before Archon had two sides name the candidate side `archon`.
 LEGACY_ARCHON = "archon"
-# Codex reports no dollar cost to Aether, so Aether's own cap on Codex arms is in tokens; the guard prices them.
-CODEX_TOKEN_CAP = 4_000_000
+# Condition keys that would hand the harness under test a budget or limit of its own; no arm may carry one.
+HARNESS_BUDGET_KEYS = ("budget", "budget_usd", "max_budget_usd", "max_turns", "deadline", "timeout")
 CONDITION_KEYS = {model: (f"native-{model}-{effort}", f"aether-single-{model}-{effort}")
                   for model, effort in TIER_EFFORT.items()}
 RELEASE_LABEL = re.compile(r"v\d+\.\d+\.\d+")
@@ -43,12 +44,9 @@ ABLATIONS = {"new-no-sysprompt": ("system_prompt",), "new-no-envelope": ("envelo
              "new-launch-off": ("native_tools", "settings", "engine_env"),
              "new-all-off": ("native_tools", "settings", "engine_env", "system_prompt", "envelope", "mcp")}
 ARCHON_REVIEWS = ("none", "standard", "strict")
-# Archon runs its own reviewers on the arm's model; budget_factor scales the arm's spend allowance to pay for them.
+# Archon runs its own reviewers on the arm's model, under the same guards as every other arm of the tier.
 # `adaptive` by default: `direct` escalates risky work (migrations, concurrency) rather than doing it.
-ARCHON_DEFAULTS = {"pipeline": "adaptive", "review": "standard", "budget_factor": 2.0}
-# Archon caps an item in dollars only on a provider that reports dollar cost (Claude Code), and refuses a
-# reviewed, budgeted item on Codex. The bench's spend guard caps every arm whether or not Archon does.
-ARCHON_DOLLAR_BUDGET_MODELS = ("haiku",)
+ARCHON_DEFAULTS = {"pipeline": "adaptive", "review": "standard"}
 # A reviewed Archon stage must delegate its reviewer, so the work-alone rule names that one exception.
 REVIEWED_SOLO_SUFFIX = COMMON_SUFFIX + (
     " Do the work yourself, without sub-agents; the only agent you may start is the reviewer your stage requires.")
@@ -117,26 +115,25 @@ def _condition(model, harness, allow_delegation):
             condition["codex_config"] = ["-c", f"agents.max_concurrent_threads_per_session={cap - 1}",
                                          "-c", f"features.multi_agent_v2.max_concurrent_threads_per_session={cap - 1}"]
         return condition
-    condition["budget"] = {"cost_budget": ALLOWANCE_USD[model]} if model == "haiku" else {"token_budget": CODEX_TOKEN_CAP}
     condition["max_concurrent_turns"] = cap
     return condition
 
 
-def _archon_arm(key, model, harness, allow_delegation, archon_options):
+def _archon_arm(key, model, harness, allow_delegation, archon_options, allowance):
     """An Archon arm: its side's Archon over its side's Aether, the arm's model at its tier's effort for every agent."""
     options = {**ARCHON_DEFAULTS, **(archon_options or {})}
+    unknown = sorted(set(options) - set(ARCHON_DEFAULTS))
+    assert not unknown, f"unknown Archon options {unknown}"
     assert options["review"] in ARCHON_REVIEWS, f"unknown Archon review family {options['review']!r}"
-    assert options["pipeline"] and options["budget_factor"] >= 1, "an Archon arm has a pipeline and full budget"
+    assert options["pipeline"], "an Archon arm has a pipeline"
     _, aether_key = CONDITION_KEYS[model]
     model_ref = lower_tier_conditions(SOLO_SUFFIX)[aether_key]["model"]
     reviewed = options["review"] != "none"
     cap = agent_cap(harness, allow_delegation, reviewed)
-    allowance = round(ALLOWANCE_USD[model] * options["budget_factor"], 6)
     side = archon_side(harness)
     return {"key": key, "model": model, "harness": harness, "binary_role": side, "archon_role": side,
             "max_agents": cap, "allowance_usd": allowance,
             "condition": {"kind": "archon", "model": model_ref, "effort": TIER_EFFORT[model],
-                          "budget_usd": allowance if model in ARCHON_DOLLAR_BUDGET_MODELS else None,
                           "max_concurrent_turns": cap, "pipeline": options["pipeline"],
                           "review": options["review"], "suffix": _archon_suffix(allow_delegation, reviewed)}}
 
@@ -148,14 +145,23 @@ def _archon_suffix(allow_delegation, reviewed):
     return REVIEWED_SOLO_SUFFIX if reviewed else SOLO_SUFFIX
 
 
-def build_arm(model, harness, allow_delegation=False, archon_options=None):
+def build_arm(model, harness, allow_delegation=False, archon_options=None, runaway_factor=RUNAWAY_FACTOR):
     """One arm's treatment; `allow_delegation` drops the work-alone instruction for the delegation slice.
 
-    `archon_options` ({"pipeline", "review", "budget_factor"}) shape the Archon arms only."""
+    `archon_options` ({"pipeline", "review"}) shape the Archon arms only. Every arm of a tier gets the
+    same runaway spend guard, `runaway_factor` times the tier allowance, and no budget of its own."""
     key = arm_key(model, harness)
     assert harness != NATIVE_NO_BUDGET or model == "haiku", "only Claude Code takes the budget flag"
-    if is_archon(harness):
-        return _archon_arm(key, model, harness, allow_delegation, archon_options)
+    allowance = guard_allowance_usd(model, runaway_factor)
+    arm = (_archon_arm(key, model, harness, allow_delegation, archon_options, allowance) if is_archon(harness)
+           else _harness_arm(key, model, harness, allow_delegation, allowance))
+    assert not set(arm["condition"]) & set(HARNESS_BUDGET_KEYS), f"{key} hands its harness a budget"
+    assert arm["allowance_usd"] == allowance, "every arm of a tier runs under the same runaway guard"
+    return arm
+
+
+def _harness_arm(key, model, harness, allow_delegation, allowance):
+    """A native or Aether arm: the plain CLI, or one Aether binary driving the tier's model."""
     condition = _condition(model, harness, allow_delegation)
     assert condition["effort"] == TIER_EFFORT[model], "every arm of a tier runs at the tier's effort"
     binary_role = None if is_native(harness) else harness
@@ -164,7 +170,7 @@ def build_arm(model, harness, allow_delegation=False, archon_options=None):
         binary_role = "new"
     assert (binary_role is None) == condition["kind"].startswith("native-"), "only Aether arms name a binary"
     return {"key": key, "model": model, "harness": harness, "binary_role": binary_role,
-            "max_agents": agent_cap(harness, allow_delegation), "allowance_usd": ALLOWANCE_USD[model],
+            "max_agents": agent_cap(harness, allow_delegation), "allowance_usd": allowance,
             "condition": condition}
 
 

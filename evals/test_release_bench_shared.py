@@ -20,6 +20,8 @@ from release_bench_outcomes import (
     digest_document,
     failure_category,
     failure_digest,
+    guard_lines,
+    guard_trips,
     parity,
     parity_line,
 )
@@ -80,8 +82,8 @@ class DigestTests(unittest.TestCase):
     def test_every_way_a_trial_ends_has_one_category(self):
         cases = {
             DIGEST_CATEGORIES[0]: {"infra_error": "provider: 529"},
-            DIGEST_CATEGORIES[1]: {"harness_failure": "spend guard: allowance reached"},
-            DIGEST_CATEGORIES[2]: {"workflow": "timeout"},
+            DIGEST_CATEGORIES[1]: {"harness_failure": "runaway spend guard: allowance reached"},
+            DIGEST_CATEGORIES[2]: {"harness_failure": "hang guard: no result within 14400s", "workflow": "timeout"},
             DIGEST_CATEGORIES[3]: {"workflow": "failed", "workflow_error": "review round cap reached; stopping"},
             DIGEST_CATEGORIES[4]: {"workflow": "failed", "workflow_error": "stage build: ESCALATE: too risky here"},
             DIGEST_CATEGORIES[5]: {"harness_failure": "no model output: exit 1", "workflow": "failed"},
@@ -97,18 +99,36 @@ class DigestTests(unittest.TestCase):
             with self.subTest(category=category):
                 self.assertEqual(failure_category(rec("x", "haiku/new", False, **extra)), category)
         self.assertIsNone(failure_category(rec("x", "haiku/new", True)))
+        legacy = {"harness_failure": "spend guard: allowance reached"}
+        self.assertEqual(failure_category(rec("x", "haiku/new", False, **legacy)), DIGEST_CATEGORIES[1],
+                         "an older record's spend-guard stop keeps its category")
+
+    def test_guard_trips_are_counted_per_arm(self):
+        records = [rec("a", "haiku/new", False, harness_failure="runaway spend guard: $5.01"),
+                   rec("b", "haiku/new", False, harness_failure="hang guard: no result within 14400s"),
+                   rec("c", "haiku/native", False, harness_failure="hang guard: no result within 14400s"),
+                   rec("d", "haiku/native", False, harness_failure="spend guard: an older record"),
+                   rec("e", "haiku/native", False, harness_failure="no model output: exit 1"),
+                   rec("f", "haiku/native", True)]
+        trips = guard_trips(records, ["haiku/native", "haiku/new", "luna/new"])
+        self.assertEqual(trips, {"haiku/native": {"spend": 1, "hang": 1}, "haiku/new": {"spend": 1, "hang": 1},
+                                 "luna/new": {"spend": 0, "hang": 0}})
+        lines = guard_lines(trips, "Guards: x")
+        self.assertEqual(lines[0], "Guards: x")
+        self.assertIn("| haiku/native | 1 | 1 |", lines)
 
     def test_the_digest_counts_per_arm_and_names_no_task(self):
         records = [rec("secret-task-1", "haiku/new", True), rec("secret-task-2", "haiku/new", False),
-                   rec("secret-task-3", "haiku/archon-new", False, workflow="timeout")]
+                   rec("secret-task-3", "haiku/archon-new", False, workflow="timeout",
+                       harness_failure="hang guard: no result within the 14400s hang guard")]
         digest = failure_digest(records, ["haiku/new", "haiku/archon-new", "luna/new"])
         self.assertEqual(digest["haiku/new"]["passed"], 1)
-        self.assertEqual(digest["haiku/archon-new"]["categories"], Counter({"timeout": 1}))
+        self.assertEqual(digest["haiku/archon-new"]["categories"], Counter({"hang guard": 1}))
         self.assertEqual(digest["luna/new"]["trials"], 0)
         document = digest_document(digest, ["- Arms: haiku/new"])
         self.assertNotIn("secret", document)
         self.assertNotIn("family", document.lower().replace("by category", ""))
-        self.assertIn("timeout 1", document)
+        self.assertIn("hang guard 1", document)
 
 
 ALL_HAIKU = ("haiku/native", "haiku/old", "haiku/new", "haiku/archon-old", "haiku/archon-new")
@@ -290,6 +310,30 @@ class ArchonSideTests(unittest.TestCase):
                 release_bench_trial._solve_in(arm, "task", directory, directory, context, {}, "m", {})
         self.assertEqual(seen, [("/archon-old", "/aether-old"), ("/archon-new", "/aether-new")])
 
+    def test_a_trial_past_its_time_limit_records_a_hang_guard_stop_on_every_arm(self):
+        context = {"timeout": 5, "binaries": {"new": "/aether-new"}, "archon_bins": {"new": "/archon-new"},
+                   "price_manifest": {"price_table": {}}}
+
+        def timed_out(result_at):
+            return lambda *args, **_: args[result_at].update(workflow_status="timeout")
+        # Where each launcher takes the trial's result row.
+        positions = {"run_native_trial": 5, "run_aether_trial": 7, "run_archon_trial": 7}
+        patches = [unittest.mock.patch.object(release_bench_trial, name, timed_out(at))
+                   for name, at in positions.items()]
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack, \
+                unittest.mock.patch.object(release_bench_trial, "_guard") as guard, \
+                unittest.mock.patch.object(release_bench_trial, "price_of", return_value=None):
+            for patch in patches:
+                stack.enter_context(patch)
+            guard.return_value.__enter__.return_value = unittest.mock.Mock(allowance_usd=1, peak_usd=0, tripped=None)
+            for harness in ("native", "new", "archon-new"):
+                with self.subTest(harness=harness):
+                    result = {}
+                    release_bench_trial._guarded_solve(release_bench.build_arm("haiku", harness), "task", directory,
+                                                       directory, context, result, "m", {})
+                    self.assertEqual(result["hang_stop"], "no result within the 5s hang guard")
+                    self.assertTrue(release_bench_trial.harness_failure(result, harness).startswith("hang guard"))
+
     def test_archon_bin_is_an_alias_of_archon_new(self):
         base = ["run", "--old", "a", "--new", "b"]
         args = release_bench.parse_args(base + ["--archon-bin", "x"])
@@ -332,8 +376,11 @@ class CandidateCalibrationTests(unittest.TestCase):
             with self.subTest(arms=arms), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 release_bench.parse_args([*base, "--arms", arms])
 
-    def test_a_frozen_set_s_trial_timeout_applies_unless_one_is_asked_for(self):
-        self.assertEqual(release_bench.trial_timeout(None, {"trial_timeout_seconds": 1200}), 1200)
+    def test_the_hang_guard_is_four_hours_unless_one_is_asked_for_or_the_set_s_is_longer(self):
+        self.assertEqual(release_bench.TRIAL_TIMEOUT_SECONDS, 14400)
+        self.assertEqual(release_bench.trial_timeout(None, {"trial_timeout_seconds": 900}), 14400,
+                         "a set's shorter recorded timeout no longer caps a trial")
+        self.assertEqual(release_bench.trial_timeout(None, {"trial_timeout_seconds": 20000}), 20000)
         self.assertEqual(release_bench.trial_timeout(700, {"trial_timeout_seconds": 1200}), 700)
         self.assertEqual(release_bench.trial_timeout(None, {}), release_bench.TRIAL_TIMEOUT_SECONDS)
         with self.assertRaises(SystemExit):

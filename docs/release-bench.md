@@ -97,7 +97,8 @@ default), so a run of `REPEATS=5` on v3's 20 tasks always picks the same 100
 blocks, the first 100 of the full `REPEATS=11` run, in the same order and
 with the same interleaving. `--limit N` instead keeps only the first N tasks.
 
-`EXTRA=--dry-run` prints the arms (model, effort, binary, allowance) and the
+`EXTRA=--dry-run` prints the arms (model, effort, binary, harness budget,
+runaway spend guard and hang guard) and the
 number of blocks and trials the run would schedule, then exits. It pins no
 binary, makes no run directory and runs no trial.
 
@@ -121,17 +122,25 @@ Caps per trial:
   no-new-privileges sandbox, or across different namespaces, are refused
   because the user service cannot preserve those restrictions.
 
-- A 600 s timeout, or the set's own: v3's manifest sets 900 s
-  (`trial_timeout_seconds`), since its tasks are three times v2's size.
+- No budget inside the harness under test. The bench measures accuracy, not
+  accuracy within a budget, so no arm hands its harness a spend, token, turn
+  or time limit: Aether gets no `cost_budget` or `token_budget`, Archon no
+  item budget (`--budget-usd`) and no `[limits]` setting, and the native CLIs
+  no `--max-budget-usd` (which would also show the model a spend note absent
+  from Aether). Defaults the harnesses ship with stay as they are. Two guards
+  stop a trial from outside the harness, the same for every arm of a tier,
+  native, Aether and Archon alike; a stop by either fails the trial and is
+  counted per arm in the report's "Guard trips" table.
+- The hang guard: a trial still running after 4 hours (14400 s) is stopped
+  and recorded as a `hang guard` harness failure. A set's own
+  `trial_timeout_seconds` (v3's manifest records 900 s) only raises it.
   `--timeout` overrides both.
-- A spend allowance of USD 0.50 on Haiku arms, USD 0.15 on Luna arms and
-  USD 3.00 on Sol arms (Luna's scaled by the two models' price ratio),
-  twice that on Archon arms (`--archon-budget-factor`), whose orchestrator and
-  reviewer spend too. The
-  harness's own cap applies where it has one: `cost_budget` for Aether on
-  Claude, a 4 million token budget for Aether on Codex (Luna and Sol), and
-  Archon's item budget. The native CLI gets no budget flag, so it
-  receives no spend note absent from Aether. Every arm runs under a spend guard. The
+- The runaway spend guard: the tier's allowance, USD 0.50 on Haiku, USD 0.15
+  on Luna and USD 3.00 on Sol (Luna's scaled by the two models' price
+  ratio), times one runaway factor, `--runaway-factor`, 10 by default: USD
+  5.00, 1.50 and 30.00 per trial. It sits far above what a working trial
+  spends, so it only stops a runaway, recorded as a `runaway spend guard`
+  harness failure. The
   guard reads the trial's usage as it is written (Claude Code's stream,
   Codex's session logs, Aether's event store), prices it on the run's pinned
   table each second, and stops every process of the trial at the allowance.
@@ -167,11 +176,14 @@ Caps per trial:
   price for each agent the limit above lets it run at once (a full context
   window and a full output). Those two calls are one finished between two
   polls and one in flight at the stop. On the Aether 1.4.3 price table that is,
-  for a solo task on Haiku, USD 3.14 for Aether, USD 5.78 for native and USD
-  8.92 for a reviewed Archon trial; on Luna, USD 0.35, 0.54 and 0.89. Sol's
-  calls cost twenty times Luna's, so a Sol arm needs a far larger `BUDGET`. A
-  free worker waits while its reservation does not fit, so `BUDGET` bounds
-  parallelism too: a ten-arm run on 10 workers needs `BUDGET=100`.
+  for a solo task on Haiku, USD 7.64 for Aether, USD 10.28 for native and USD
+  12.92 for a reviewed Archon trial; on Luna, USD 1.70, 1.89 and 2.09. Sol's
+  allowance and calls cost twenty times Luna's, so a Sol arm needs a far
+  larger `BUDGET`. A free worker waits while its reservation does not fit, so
+  `BUDGET` must cover `JOBS` times the largest reservation to run `JOBS`
+  trials at once: a Haiku run on 10 workers needs about `BUDGET=130`. A run
+  whose `BUDGET` cannot hold one reservation refuses to start and names the
+  budget it needs; one short of `JOBS` reservations warns.
 - A trial whose usage cannot be priced is charged its whole reservation. The
   exception is an Aether turn that recorded no tokens, because it failed or
   ended before any model call (a sandbox that did not start, say). Such a turn
@@ -259,8 +271,10 @@ more repeats.
   passed more often. A gate FAIL or a parity miss fails the Archon release.
   Archon may cost more and take longer than plain Aether.
 - **Drift:** `old` against `native`, for reference only.
+- **Guard trips:** per arm, the trials the runaway spend guard and the hang
+  guard stopped, under a line naming the run's guard values.
 - **Failure digest:** per arm, how many trials did not pass and why, by
-  category only: excluded outage, spend allowance, timeout, review rounds
+  category only: excluded outage, runaway spend guard, hang guard, review rounds
   exhausted, harness error, failed run, ungradable result, and wrong results
   by share of checks passed, plus a count of counted trials whose teardown
   failed after grading. It is also written to `failure-digest.md` without
@@ -332,7 +346,7 @@ the opt-in daemon variable `AETHER_PARITY_ABLATE` (unset, nothing changes):
 
 The native reference is the plain CLI without `--max-budget-usd`. That flag
 adds a spend note to Claude requests that Aether does not receive; the external
-spend guard still caps every arm. Older results may name the separate
+runaway spend guard and hang guard still bound every arm. Older results may name the separate
 `haiku/native-nobudget` ablation; it is now an alias of the native arm. Every arm preserves the
 assignment's per-turn fence, quotes marker text in user input, and keeps
 sandbox settings, the native tool deny list, private temp directories and
@@ -350,7 +364,7 @@ event; bridge tokens redacted). `python3 evals/release_bench_parity.py inputs
 <run dir> <task> <out dir>` turns the records into a side-by-side input diff,
 and `... ablation <out dir> <run dir>...` tabulates every arm against both
 native arms and `new`, paired by task, and splits each arm's failures into
-timeouts, wrong answers and other failures beside the 1-minute load its
+hang-guard stops, wrong answers and other failures beside the 1-minute load its
 trials started under. `python3 evals/release_bench_wire.py <out dir>
 <run dir>...` reads every Haiku trial's Claude Code session file and reports
 what each arm really sent (tools, spend notes, envelope) and its tool calls
@@ -361,8 +375,9 @@ Trials end in one of three ways:
 - **Counted:** graded by the hidden checks.
 - **Harness failure:** counted as a failed trial. On Aether and Archon arms
   this covers a crash, an exit without model output, a telemetry error, or a
-  root left blocked. On every arm it covers a stop by the spend guard or the
-  memory limit. The
+  root left blocked. On every arm, the native reference included, it covers a
+  stop by the runaway spend guard (`runaway spend guard: ...`), the hang guard
+  (`hang guard: ...`, whatever the workspace's grade) or the memory limit. The
   harness under test answers for all of these, so a candidate that crashes
   loses those tasks.
 - **Infrastructure error:** excluded. That is a failure of the bench's own
@@ -425,7 +440,7 @@ mix the two.
 | `ARMS` | `all` | `all` (every tier), `haiku`, `luna`, `sol`, or comma-separated tiers and arm keys |
 | `JOBS` | host: cores − 2, ≤ 1 per 1.2 GB, 2–10 | trials at once |
 | `LOAD_MAX` | host: 1.25 × cores | start no trial above this 1-minute load |
-| `BUDGET` | 40 | USD API-equivalent; stop starting trials beyond it |
+| `BUDGET` | 40 | USD API-equivalent; stop starting trials beyond it. It must cover `JOBS` times a trial's reservation (runaway allowance plus overshoot) to run `JOBS` trials at once, and one reservation to start at all |
 | `REPEATS` | 2 | runs of every (task, arm); fewer runs a subset of the blocks |
 | `ARCHON_OLD` | unset | `archon` of the last Archon release; adds `<model>/archon-old`, run over `OLD` |
 | `ARCHON_NEW` | `ARCHON_BIN` | the Archon candidate; adds `<model>/archon-new`, run over `NEW` |
@@ -802,14 +817,14 @@ versions are recorded in the run's configuration and the report.
   of doing it) with `ARCHON_REVIEW` review (`standard` by default). The model plan
   pins every stage to the arm's model at the tier's effort (low, or medium on
   Sol), the orchestrator too, with Archon's `max_effort` at that effort, and
-  the stage starts its reviewer on that model. On Haiku the arm's allowance
-  (twice the tier's) is Archon's item budget, so it covers the reviewer. Luna
-  and Sol items get no item budget: Codex reports no dollar cost, and Archon refuses
-  review under a dollar budget there. The spend guard caps both. On a solo task
+  the stage starts its reviewer on that model. The item gets no budget and
+  the config no `[limits]`: Archon's shipped defaults apply, and the trial runs
+  under the same runaway spend guard and hang guard as the tier's native and
+  Aether arms, its orchestrator and reviewer included. On a solo task
   the work-alone instruction excepts that one reviewer. Report, proposal and
   merge are off. `ARCHON_REVIEW=none` runs without review, for ablations only.
-- **Result.** `archon queue wait` bounds the item by the trial timeout, and a
-  timed-out item is cancelled. The newest run branch that holds commits
+- **Result.** `archon queue wait` bounds the item by the hang guard, and a
+  timed-out item is cancelled and recorded as a hang-guard stop. The newest run branch that holds commits
   becomes the graded workspace. Without one, the starting commit is graded.
   `archon daemon stop` then stops both daemons.
 - **Usage.** Usage comes from every agent in the trial's Aether store,
@@ -854,7 +869,10 @@ These tests cover:
   and pricing of turns that never reached a model;
 - calibration: the band, selection, the template share of the final set, the
   release-time estimate and acceptance;
-- frozen-set integrity, arm caps and trial records;
+- frozen-set integrity, arm caps and trial records: no arm hands its harness
+  a budget, every arm of a tier runs under the same runaway spend guard, and
+  a hang-guard or runaway-guard stop fails the trial on every arm and is
+  counted per arm;
 - the agent limit each arm installs (Aether's config, Archon's seed, the
   native CLIs' settings) and that the reservation counts the same limit;
 - the Archon launcher, against a fake `archon`, and each Archon side running

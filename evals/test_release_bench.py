@@ -8,7 +8,7 @@ from pathlib import Path
 import release_bench_stats as stats
 from harness_bench_treatments import native_command
 from release_bench import _band, _release, _releases, carried
-from release_bench_arms import build_arm, parse_arms
+from release_bench_arms import HARNESS_BUDGET_KEYS, build_arm, parse_arms
 from release_bench_calibrate import (
     SELECTION_DEFAULTS,
     acceptance,
@@ -448,11 +448,11 @@ class ArmTests(unittest.TestCase):
                 self.assertEqual((arm["key"], arm["model"], arm["binary_role"]), (f"sol/{harness}", "sol", binary))
                 condition = arm["condition"]
                 self.assertEqual((condition["kind"], condition["model"], condition["effort"]), (kind, model, "medium"))
-        self.assertEqual(build_arm("sol", "new")["condition"]["budget"], {"token_budget": 4_000_000})
-        self.assertEqual(build_arm("sol", "new")["allowance_usd"], 3.0)
+        self.assertNotIn("budget", build_arm("sol", "new")["condition"], "Aether gets no token budget")
+        self.assertEqual(build_arm("sol", "new")["allowance_usd"], 30.0)
         archon = build_arm("sol", "archon-new")
-        self.assertIsNone(archon["condition"]["budget_usd"], "Codex is not dollar-priced, so Archon sets no item budget")
-        self.assertEqual(archon["allowance_usd"], 6.0)
+        self.assertNotIn("budget_usd", archon["condition"], "Archon gets no item budget")
+        self.assertEqual(archon["allowance_usd"], 30.0)
         native = build_arm("sol", "native")["condition"]
         self.assertIn("agents.max_concurrent_threads_per_session=1", native["codex_config"])
         command = native_command(native, ["codex", "exec", "--json", "--model", native["model"], "task"])
@@ -475,21 +475,34 @@ class ArmTests(unittest.TestCase):
             arm = build_arm("haiku", f"archon-{side}")
             self.assertEqual((arm["binary_role"], arm["archon_role"]), (side, side))
             self.assertEqual((arm["condition"]["pipeline"], arm["condition"]["review"]), ("adaptive", "standard"))
-        legacy = build_arm("luna", "archon", archon_options={"review": "none", "budget_factor": 1.0})
+        legacy = build_arm("luna", "archon", archon_options={"review": "none"})
         self.assertEqual((legacy["archon_role"], legacy["condition"]["review"]), ("new", "none"))
         self.assertEqual(legacy["allowance_usd"], build_arm("luna", "new")["allowance_usd"])
         with self.assertRaises(AssertionError):
             build_arm("haiku", "archon-new", archon_options={"review": "lenient"})
+        with self.assertRaises(AssertionError, msg="the Archon-only allowance factor is gone"):
+            build_arm("haiku", "archon-new", archon_options={"budget_factor": 2.0})
 
-    def test_every_arm_is_capped(self):
+    def test_no_arm_hands_its_harness_a_budget(self):
         arm = build_arm("haiku", "native")
-        self.assertNotIn("max_budget_usd", arm["condition"], "a spend flag would show the model its spend")
         command = native_command(arm["condition"], ["claude", "-p", "--model", "claude-haiku-5-5", "task"])
-        self.assertNotIn("--max-budget-usd", command)
-        self.assertEqual(arm["allowance_usd"], 0.5, "the external spend guard still caps the native arm")
-        self.assertEqual(build_arm("haiku", "old")["condition"]["budget"], {"cost_budget": 0.5})
-        self.assertIn("token_budget", build_arm("luna", "new")["condition"]["budget"])
+        self.assertNotIn("--max-budget-usd", command, "a spend flag would show the model its spend")
+        for model in ("haiku", "luna", "sol"):
+            for harness in ("native", "old", "new", "archon-old", "archon-new", "v1.0.0", "new-bare"):
+                with self.subTest(arm=f"{model}/{harness}"):
+                    condition = build_arm(model, harness)["condition"]
+                    self.assertFalse(set(condition) & set(HARNESS_BUDGET_KEYS), condition)
         self.assertEqual(build_arm("luna", "new")["binary_role"], "new")
+
+    def test_every_arm_of_a_tier_runs_under_the_same_runaway_guard(self):
+        expected = {"haiku": 5.0, "luna": 1.5, "sol": 30.0}
+        for model, allowance in expected.items():
+            guards = {build_arm(model, harness)["allowance_usd"]
+                      for harness in ("native", "old", "new", "archon-old", "archon-new")}
+            self.assertEqual(guards, {allowance}, model)
+        self.assertEqual(build_arm("haiku", "archon-new", runaway_factor=2)["allowance_usd"], 1.0)
+        with self.assertRaises(AssertionError):
+            build_arm("haiku", "new", runaway_factor=0.5)
 
     def test_a_release_arm_runs_its_own_binary_under_the_aether_caps(self):
         self.assertEqual(parse_arms("haiku/old,haiku/v1.0.10"), ["haiku/old", "haiku/v1.0.10"])
@@ -614,10 +627,20 @@ class TrialRecordTests(unittest.TestCase):
         self.assertEqual((native["passed"], native["harness_failure"]), (False, None))
 
     def test_a_spend_stop_is_a_harness_failure_on_every_arm(self):
-        row = self._row(spend_stop="spend $0.51 reached the trial allowance $0.50")
+        row = self._row(spend_stop="spend $5.01 reached the runaway allowance $5.00")
         self.assertIsNone(infra_error(row, "native"))
-        self.assertIn("spend guard", harness_failure(row, "native"))
-        self.assertFalse(record(self.SPEC, self.ARM, 0, row, self.GRADE, 0.52, 9)["passed"])
+        self.assertTrue(harness_failure(row, "native").startswith("runaway spend guard: "))
+        self.assertFalse(record(self.SPEC, self.ARM, 0, row, self.GRADE, 5.02, 9)["passed"])
+
+    def test_a_hang_guard_stop_fails_the_trial_on_every_arm_whatever_its_grade(self):
+        row = self._row(workflow_status="timeout", hang_stop="no result within the 14400s hang guard")
+        for harness in ("native", "new", "archon-new"):
+            with self.subTest(harness=harness):
+                self.assertIsNone(infra_error(row, harness))
+                self.assertTrue(harness_failure(row, harness).startswith("hang guard: "))
+        native = record(self.SPEC, {**self.ARM, "key": "haiku/native", "harness": "native"}, 0, row, self.GRADE,
+                        None, None)
+        self.assertFalse(native["passed"], "a passing grade does not rescue a trial the hang guard stopped")
 
 
 if __name__ == "__main__":

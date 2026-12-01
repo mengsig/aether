@@ -300,7 +300,7 @@ def _shrink(value, limit, keep="head"):
 def status_record(row, last_message):
     """The workflow's final status and error, untruncated, with the trial's own failure flags."""
     keys = ("workflow_status", "workflow_error", "exit_code", "timed_out", "bench_error", "bench_traceback",
-            "spend_stop", "telemetry_error", "usage_error", "price_error", "price_note", "blocked",
+            "spend_stop", "hang_stop", "telemetry_error", "usage_error", "price_error", "price_note", "blocked",
             "daemon_cleanup_error", "cleanup_error", "tmpdir_cleanup_error", "leftover_pids", "solve_seconds")
     record = {key: row[key] for key in keys if row.get(key) not in (None, "", [])}
     record["last_message"] = last_message

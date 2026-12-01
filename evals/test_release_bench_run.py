@@ -24,7 +24,7 @@ import release_bench_trial
 from harness_bench_config import scheduler_config_toml
 from release_bench_archon import archon_layout, config_toml, run_archon_trial
 from harness_bench_pricing import PROVIDERS
-from release_bench_arms import ARCHON_DEFAULTS, agent_cap, build_arm
+from release_bench_arms import agent_cap, build_arm
 from release_bench_pool import Gates, read_attempts, read_results, run_pool, schedule
 from release_bench_spend import (
     ALLOWANCE_USD,
@@ -33,6 +33,7 @@ from release_bench_spend import (
     CodexRolloutProbe,
     ProbeError,
     SpendGuard,
+    guard_allowance_usd,
     marked_pids,
     max_call_usd,
     price_of,
@@ -213,14 +214,14 @@ class PoolTests(unittest.TestCase):
 
     def test_runaway_trials_cannot_spend_past_the_budget(self):
         # Every trial spends its whole worst case: the allowance plus the overshoot its reservation bounds.
-        worst = reservation_usd(PRICE_TABLE, "haiku")
+        worst = reservation_usd(PRICE_TABLE, "haiku", 1, guard_allowance_usd("haiku"))
         order = schedule([f"t{index}" for index in range(40)], ["haiku/old"], 1, seed=0)
         run_one = lambda triple: rec(triple[0], triple[2], triple[1], worst)  # noqa: E731
         with tempfile.TemporaryDirectory() as directory:
-            records, stopped, gates = self._pool(directory, order, run_one, budget=5.0, reserve=worst, jobs=4)
+            records, stopped, gates = self._pool(directory, order, run_one, budget=50.0, reserve=worst, jobs=4)
         self.assertIn("budget", stopped)
-        self.assertLessEqual(sum(item["cost_usd"] for item in records), 5.0)
-        self.assertEqual(len(records), int(5.0 // worst))
+        self.assertLessEqual(sum(item["cost_usd"] for item in records), 50.0)
+        self.assertEqual(len(records), int(50.0 // worst))
         self.assertAlmostEqual(gates.reserved_usd, 0.0)
 
     def test_an_unpriced_trial_is_charged_its_whole_reservation(self):
@@ -317,9 +318,15 @@ class HostRecheckTests(unittest.TestCase):
 class SpendTests(unittest.TestCase):
     def test_the_reservation_covers_the_allowance_and_the_overshoot(self):
         self.assertAlmostEqual(max_call_usd(PRICE_TABLE, "haiku"), (200_000 * 1.25 + 64_000 * 5.0) / 1e6)
-        one = reservation_usd(PRICE_TABLE, "haiku")
-        self.assertAlmostEqual(one, ALLOWANCE_USD["haiku"] + 2 * 0.57)
-        self.assertAlmostEqual(reservation_usd(PRICE_TABLE, "haiku", agents=3) - one, 4 * 0.57)
+        allowance = guard_allowance_usd("haiku")
+        self.assertEqual((allowance, guard_allowance_usd("luna"), guard_allowance_usd("sol")), (5.0, 1.5, 30.0))
+        one = reservation_usd(PRICE_TABLE, "haiku", 1, allowance)
+        self.assertAlmostEqual(one, allowance + 2 * 0.57)
+        self.assertAlmostEqual(reservation_usd(PRICE_TABLE, "haiku", 3, allowance) - one, 4 * 0.57)
+        with self.assertRaises(AssertionError):
+            reservation_usd(PRICE_TABLE, "haiku", 1, ALLOWANCE_USD["haiku"] / 2)
+        with self.assertRaises(AssertionError):
+            guard_allowance_usd("haiku", 0.5)
         with self.assertRaises(ValueError):
             price_of({"models": []}, "luna")
 
@@ -330,7 +337,8 @@ class SpendTests(unittest.TestCase):
             {"model": {"provider": PROVIDERS["codex"], "model": "gpt-6.2-sol"},
              "capabilities": {"cost": {"input_per_mtok": 2.0, "output_per_mtok": 10.0}}}]}
         self.assertAlmostEqual(max_call_usd(table, "sol"), (272_000 * 2.0 + 128_000 * 10.0) / 1e6)
-        self.assertAlmostEqual(reservation_usd(table, "sol"), ALLOWANCE_USD["sol"] + 2 * max_call_usd(table, "sol"))
+        self.assertAlmostEqual(reservation_usd(table, "sol", 1, guard_allowance_usd("sol")),
+                               30.0 + 2 * max_call_usd(table, "sol"))
         self.assertEqual(ALLOWANCE_USD["sol"], 3.0)
         with self.assertRaises(ValueError):
             price_of(PRICE_TABLE, "sol")
@@ -598,7 +606,8 @@ class AgentCapTests(unittest.TestCase):
             seen["reserve"] = {triple: reservation_of(triple) for triple in order}
             seen["arms"] = {triple: run_one(triple) for triple in order}
             return [], None
-        args = unittest.mock.Mock(repeats=1, seed=0, load_max=16, mem_min_gb=0, budget=100, jobs=1)
+        args = unittest.mock.Mock(repeats=1, seed=0, load_max=16, mem_min_gb=0, budget=100, jobs=1,
+                                  runaway_factor=10)
         keys = ["haiku/native", "haiku/old", "haiku/archon"]
         context = {"price_manifest": {"price_table": PRICE_TABLE}}
         with tempfile.TemporaryDirectory() as directory, \
@@ -613,6 +622,24 @@ class AgentCapTests(unittest.TestCase):
         caps = {(task, key): arm["max_agents"] for (task, _, key), arm in seen["arms"].items()}
         self.assertEqual(caps[("team-0", "haiku/old")], 5)
         self.assertEqual(caps[("solo-0", "haiku/archon")], 3, "orchestrator, stage agent and its reviewer")
+
+    def test_a_budget_below_one_reservation_refuses_the_run(self):
+        sol = reservation_usd(PRICE_TABLE, "haiku", 3, guard_allowance_usd("sol"))
+        with self.assertRaises(SystemExit) as refused:
+            release_bench.check_budget(20.0, 4, [1.0, sol])
+        self.assertIn(f"--budget {4 * sol:.2f}", str(refused.exception))
+        logged = []
+        with unittest.mock.patch.object(release_bench, "log", logged.append):
+            release_bench.check_budget(2 * sol, 4, [1.0, sol])
+            release_bench.check_budget(4 * sol, 4, [1.0, sol])
+        self.assertEqual(len(logged), 1, "only a budget short of --jobs reservations warns")
+        self.assertIn("wait for budget headroom", logged[0])
+
+    def test_the_report_names_the_guards_of_the_run(self):
+        line = release_bench.guards_line({"runaway_factor": 10.0, "timeout": 14400})
+        self.assertIn("haiku USD 5.00, luna USD 1.50, sol USD 30.00", line)
+        self.assertIn("hang guard 14400s", line)
+        self.assertIn("predates", release_bench.guards_line({"timeout": 900}))
 
     def test_an_aether_trial_s_daemon_starts_under_the_cap(self):
         condition = build_arm("haiku", "new", allow_delegation=True)["condition"]
@@ -667,7 +694,7 @@ state.setdefault("aether_env", sorted(key for key in os.environ if key.startswit
 code, out = 0, {}
 if args[0] == "setup":
     config = open(os.path.join(os.environ["ARCHON_CONFIG_DIR"], "config.toml")).read()
-    assert 'mode = "dedicated"' in config and "budgets_enabled = true" in config
+    assert 'mode = "dedicated"' in config and "budget" not in config
     state["operator_config"] = open(os.path.join(os.environ["AETHER_CONFIG_DIR"], "config.toml")).read()
 elif args[:2] == ["daemon", "run"]:
     state["aether"] = os.path.realpath(shutil.which("aether"))
@@ -675,7 +702,7 @@ elif args[:2] == ["daemon", "run"]:
 elif args[:2] == ["repo", "add"]:
     state["repo"] = args[2]
 elif args[:2] == ["queue", "add"]:
-    state["budget"] = args[args.index("--budget-usd") + 1] if "--budget-usd" in args else None
+    state["budget"] = [arg for arg in args if "budget" in arg]
     out = {"item": {"id": "qi_fake"}}
 elif args[:2] == ["queue", "wait"]:
     code = int(os.environ.get("FAKE_WAIT_CODE", "0"))
@@ -737,11 +764,14 @@ class ArchonLauncherTests(unittest.TestCase):
         state = json.loads(Path(archon_layout(str(trial_dir))["data"], "fake-state.json").read_text())
         return result, state, workspace, candidate
 
-    def test_a_codex_item_has_no_dollar_budget_as_codex_reports_no_dollar_cost(self):
-        with tempfile.TemporaryDirectory() as directory:
-            result, state, _, _ = self._run(directory, model="luna")
-            self.assertEqual(result["workflow_status"], "completed")
-            self.assertIsNone(state["budget"], "Archon refuses a reviewed, budgeted item on Codex")
+    def test_no_archon_item_is_queued_with_a_budget(self):
+        for model in ("haiku", "luna"):
+            with self.subTest(model=model), tempfile.TemporaryDirectory() as directory:
+                result, state, _, _ = self._run(directory, model=model)
+                self.assertEqual(result["workflow_status"], "completed")
+                self.assertEqual(state["budget"], [], "the bench hands Archon no item budget")
+                add = next(call for call in state["calls"] if call[:2] == ["queue", "add"])
+                self.assertEqual(add[add.index("--review") + 1], "standard")
             add = next(call for call in state["calls"] if call[:2] == ["queue", "add"])
             self.assertEqual(add[add.index("--review") + 1], "standard")
 
@@ -754,8 +784,7 @@ class ArchonLauncherTests(unittest.TestCase):
             self.assertEqual(state["engine_scope"], "0")
             self.assertEqual(state["operator_config"], "[scheduler]\nmax_concurrent_turns = 3\n",
                              "Archon seeds its Aether with the orchestrator, the stage agent and its reviewer")
-            factor = ARCHON_DEFAULTS["budget_factor"]
-            self.assertEqual(state["budget"], f"{ALLOWANCE_USD['haiku'] * factor:.2f}")
+            self.assertEqual(state["budget"], [])
             add = next(call for call in state["calls"] if call[:2] == ["queue", "add"])
             self.assertEqual(add[add.index("--review") + 1], "standard")
             self.assertEqual(add[add.index("--pipeline") + 1], "adaptive")
@@ -856,7 +885,8 @@ class ArchonLauncherTests(unittest.TestCase):
             context = {"price_manifest": {"price_table": PRICE_TABLE}}
             guard = _guard(build_arm("haiku", "archon"), directory, context, "m")
             self.assertEqual(guard.probe.database.parent.resolve(), archon_layout(directory)["aether_data"])
-            self.assertEqual(guard.allowance_usd, ALLOWANCE_USD["haiku"] * ARCHON_DEFAULTS["budget_factor"])
+            self.assertEqual(guard.allowance_usd, build_arm("haiku", "native")["allowance_usd"],
+                             "an Archon trial runs under the same guard as the native one")
 
 if __name__ == "__main__":
     unittest.main()

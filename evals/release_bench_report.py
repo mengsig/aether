@@ -5,6 +5,8 @@ from collections import defaultdict
 from release_bench_outcomes import (
     digest_lines,
     failure_digest,
+    guard_lines,
+    guard_trips,
     PARITY_CONFIDENCE,
     PARITY_MARGIN,
     PARITY_MIN_TRIALS,
@@ -26,7 +28,9 @@ from release_bench_stats import (
 
 
 NATIVE_REFERENCE_NOTE = ("The native reference is the CLI without --max-budget-usd, so the model "
-                         "sees no spend note. Every arm, it included, runs under the bench's external spend guard.")
+                         "sees no spend note. Every arm, it included, runs under the bench's external guards.")
+GUARDS_NOTE = ("No harness gets a budget of its own. Every arm of a tier runs under the same runaway spend guard "
+               "and hang guard, and a stop by either fails the trial.")
 
 
 def _pct(value):
@@ -257,10 +261,10 @@ def _archon_sections(records, models, settings, expected, seed, gaps, on_target=
 
 
 def render(records, header, models, settings, expected, seed=0, load_control=None, on_target=True,
-           native_reference="plain-cli-no-budget-flag"):
+           native_reference="plain-cli-no-budget-flag", guards=GUARDS_NOTE):
     """The full report as {"text", "overall", "products", "verdicts", "archon_verdicts", "parity", "gaps",
-    "digest"}; `header` is a list of "- key: value" provenance lines, `expected` the planned matrix.
-    On an off-target set (`on_target` False) no product and so no run can PASS."""
+    "digest", "guard_trips"}; `header` is a list of "- key: value" provenance lines, `expected` the planned
+    matrix, `guards` a line naming the guards' values. On an off-target set no product and so no run can PASS."""
     assert records, "a report needs at least one trial"
     reference_note = (NATIVE_REFERENCE_NOTE if native_reference == "plain-cli-no-budget-flag" else
                       "Historical native reference: Claude Code used --max-budget-usd and received a spend note; "
@@ -277,11 +281,12 @@ def render(records, header, models, settings, expected, seed=0, load_control=Non
     products = {name: on_target_verdict(verdict, on_target) for name, verdict in gated.items()}
     overall, aether = combined_verdict(products), products["aether"]
     title_note = OFF_TARGET_NOTE if products != gated and overall == "INCONCLUSIVE" else ""
-    digest = failure_digest(records, arms)
+    digest, trips = failure_digest(records, arms), guard_trips(records, arms)
     lines = [f"# Release bench: {overall}{title_note}", "",
              *[f"- {name.capitalize()} release: **{verdict}**" for name, verdict in products.items() if verdict],
              *header, "", "## Arms", "",
              *_arm_table([arm_summary(records, arm, seed) for arm in arms], planned), "",
+             "## Guard trips", "", *guard_lines(trips, guards), "",
              "## Per model", "", *_per_model_table(records, models, arms, seed), ""]
     if gaps:
         lines += ["The planned matrix lacks counted results, so the run cannot pass:", "",
@@ -314,7 +319,7 @@ def render(records, header, models, settings, expected, seed=0, load_control=Non
                       "", *_per_task_table(records, model, arms), ""]
     return {"text": "\n".join(lines), "overall": overall, "products": products, "verdicts": verdicts,
             "archon_verdicts": archon_gates, "parity": parities, "native_parity": native_parities, "gaps": gaps,
-            "digest": digest}
+            "digest": digest, "guard_trips": trips}
 
 
 def _drift_lines(records, models, arms, seed, reference_note):
