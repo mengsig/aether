@@ -12,6 +12,7 @@ See docs/release-bench.md. Usually driven by `make bench-release` / `make bench-
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -30,11 +31,12 @@ from release_bench_arms import ARCHON_DEFAULTS, ARCHON_REVIEWS, build_arm, is_re
 from release_bench_archon import PIPELINE_STAGES
 from release_bench_calibrate import CALIBRATION_HARNESSES, SELECTION_DEFAULTS, acceptance, select, task_rates
 from release_bench_calibrate import render as render_calibration
+from release_bench_containment import GIB, TRIAL_MEMORY_BYTES, run_memory_slice
 from release_bench_evidence import failure_details
 from release_bench_generate import verify
-from release_bench_pool import Gates, read_results, run_pool, schedule
-from release_bench_host import default_jobs, default_load_max, read_invocations, record_invocation
+from release_bench_host import default_jobs, default_load_max, read_invocations, record_invocation, total_memory_bytes
 from release_bench_outcomes import digest_document, parity_shortfall
+from release_bench_pool import Gates, read_results, run_pool, schedule
 from release_bench_report import render
 from release_bench_spend import reservation_usd
 from release_bench_stats import (
@@ -45,7 +47,6 @@ from release_bench_stats import (
 )
 from release_bench_tasks import load_set, write_set
 from release_bench_trial import TRIAL_TIMEOUT_SECONDS, run_release_trial
-from release_bench_containment import MEMORY_MAX_BYTES
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRATCH = REPO_ROOT / "target" / "release-bench"
@@ -73,6 +74,10 @@ def _pool_options(parser, budget):
     parser.add_argument("--load-max", type=float, default=load_max,
                         help=f"start no trial above this 1-minute load (default {load_max:g} on this host)")
     parser.add_argument("--mem-min-gb", type=float, default=2.0, help="start no trial below this free memory")
+    parser.add_argument("--trial-memory", type=_memory_bytes, default=TRIAL_MEMORY_BYTES,
+                        metavar="SIZE", help="hard ceiling for each trial (default 10G)")
+    parser.add_argument("--run-memory", type=_memory_bytes, metavar="SIZE",
+                        help="shared hard ceiling for all trials (default host RAM minus 3 GiB)")
     parser.add_argument("--budget", type=float, default=budget, help="stop admitting trials at this spend (USD)")
     parser.add_argument("--timeout", type=int, help=f"seconds per trial (default: the set's own trial timeout, "
                         f"else {TRIAL_TIMEOUT_SECONDS})")
@@ -82,6 +87,18 @@ def _pool_options(parser, budget):
     parser.add_argument("--work-root", type=Path, default=Path(os.environ.get("RELEASE_BENCH_WORK_ROOT")
                                                                 or tempfile.gettempdir()) / "aether-release-bench",
                         help="where task workspaces live; never inside this repository")
+
+
+def _memory_bytes(value):
+    match = re.fullmatch(r"([0-9]{1,19})([KMG]?)", value, re.IGNORECASE | re.ASCII)
+    if not match:
+        raise argparse.ArgumentTypeError("use bytes or a binary K, M or G suffix (for example 10G)")
+    amount, suffix = match.groups()
+    size = int(amount) * {"": 1, "K": 1024, "M": 1024 ** 2, "G": GIB}[suffix.upper()]
+    page_size = os.sysconf("SC_PAGE_SIZE")
+    if not 0 < size < 2 ** 63 - page_size or size % page_size:
+        raise argparse.ArgumentTypeError("memory size must be positive, below 8 EiB and a whole number of pages")
+    return size
 
 
 def parse_args(argv):
@@ -115,6 +132,11 @@ def parse_args(argv):
     args = parser.parse_args(argv)
     if getattr(args, "jobs", 1) < 1 or getattr(args, "repeats", 1) < 1:
         parser.error("--jobs and --repeats must be at least 1")
+    if args.command != "report" and args.run_memory is None:
+        total = total_memory_bytes()
+        if total is None or total <= 3 * GIB:
+            parser.error("cannot reserve 3 GiB from host RAM; specify --run-memory")
+        args.run_memory = total - 3 * GIB
     if args.command == "run":
         _merge_archon_alias(parser, args)
     if args.command == "calibrate":
@@ -269,6 +291,12 @@ def _config_check(run_dir, config, reselect=()):
     if path.exists():
         previous = json.loads(path.read_text())
         current = json.loads(json.dumps(config, default=str))
+        for key, flag in (("trial_memory_bytes", "--trial-memory"), ("run_memory_bytes", "--run-memory")):
+            if previous.get(key) != current.get(key):
+                old = previous.get(key, "unrecorded")
+                new = current.get(key, "unrecorded")
+                raise SystemExit(f"{run_dir} has different memory settings: {flag} was {old}, "
+                                 f"requested {new} (bytes); use a new --run-id")
         if {key: value for key, value in previous.items() if key not in reselect} != \
                 {key: value for key, value in current.items() if key not in reselect}:
             raise SystemExit(f"{run_dir} was started with a different configuration; use a new --run-id")
@@ -326,9 +354,18 @@ def execute(specs, arm_keys, args, run_dir, context, should_stop=None):
 
     order = schedule(sorted(by_id), arm_keys, args.repeats, args.seed)
     gates = Gates(args.load_max, args.mem_min_gb, args.budget)
-    return run_pool(order, run_one, reservation_of, jobs=args.jobs, gates=gates,
-                    results_path=str(run_dir / "results.jsonl"), attempts_path=str(run_dir / "attempts.jsonl"),
-                    log=log, should_stop=should_stop)
+    with run_memory_slice(args.run_memory) as slice_unit:
+        context = {**context, "trial_memory": args.trial_memory, "memory_slice": slice_unit}
+        return run_pool(order, run_one, reservation_of, jobs=args.jobs, gates=gates,
+                        results_path=str(run_dir / "results.jsonl"), attempts_path=str(run_dir / "attempts.jsonl"),
+                        log=log, should_stop=should_stop)
+
+
+def _memory_header(config):
+    if "trial_memory_bytes" not in config:
+        return []
+    run_limit = config.get("run_memory_bytes", "unrecorded")
+    return [f"- Memory ceilings (bytes): trial {config['trial_memory_bytes']}, run {run_limit}"]
 
 
 def _header(config, records, stop_reason, started, invocations=()):
@@ -346,6 +383,7 @@ def _header(config, records, stop_reason, started, invocations=()):
              f"codex {config['native']['codex'].get('version')}",
              f"- Arms: {', '.join(config['arms'])}; repeats {config['repeats']}; jobs {config['jobs']}; "
              f"timeout {config['timeout']}s",
+             *_memory_header(config),
              f"- Trials: {len(records)}; priced spend ${spent:.2f} API-equivalent"]
     if config.get("versions"):
         lines.append("- Versions: " + ", ".join(f"{role} `{text}`" for role, text in config["versions"].items()))
@@ -446,7 +484,7 @@ def _versions(binaries, archons):
     return versions
 
 
-def command_run(args):
+def command_run(args, run_dir):
     manifest, specs = load_set(args.set)
     accepted = _accepted(manifest, args)
     args.timeout = trial_timeout(args.timeout, manifest)
@@ -455,7 +493,6 @@ def command_run(args):
         arm_keys = parse_arms(args.arms, archon_sides(args))
     except ValueError as error:
         raise SystemExit(str(error)) from error
-    run_dir = _run_dir("runs", args.run_id)
     old, old_sha = _pin(args.old, run_dir, "old")
     new, new_sha = _pin(args.new, run_dir, "new")
     releases = _releases(args, arm_keys, run_dir)
@@ -467,7 +504,8 @@ def command_run(args):
               "binaries": {"old": {"sha256": old_sha}, "new": {"sha256": new_sha}},
               "native": {name: {"version": info["version"]} for name, info in native.items()},
               "arms": arm_keys, "repeats": args.repeats, "jobs": args.jobs, "timeout": args.timeout,
-              "native_reference": "plain-cli-no-budget-flag", "trial_memory_bytes": MEMORY_MAX_BYTES,
+              "native_reference": "plain-cli-no-budget-flag",
+              "trial_memory_bytes": args.trial_memory, "run_memory_bytes": args.run_memory,
               "load_max": args.load_max, "seed": args.seed, "gate": _gate_settings(args),
               "archon": {side: {"sha256": sha} for side, (_, sha) in archons.items()},
               "archon_options": archon_options(args) if archons else None,
@@ -604,7 +642,7 @@ def carried(path, recalibrated):
     return kept, rates
 
 
-def command_calibrate(args):
+def command_calibrate(args, run_dir):
     args.timeout = trial_timeout(args.timeout)
     specs = _verified_candidates(args)
     log(f"{len(specs)} candidates verified")
@@ -612,13 +650,13 @@ def command_calibrate(args):
     carry_specs, carry_rates = carried(args.carry, templates) if args.carry else ([], {})
     if {spec["id"] for spec in specs} & set(carry_rates):
         raise SystemExit("a carried task is also a candidate; recalibrate its template with --templates")
-    run_dir = _run_dir("calibration", args.run_id)
     binary, sha = _pin(args.price_binary, run_dir, "pricing")
     archons = {"new": _pin_archon(args.archon_new, run_dir, "new")} if args.archon_new else {}
     settings = selection_settings(args)
     config = {"candidates": {"count": args.count, "first_seed": args.first_seed, "templates": args.templates},
               "arms": args.arm_keys, "repeats": args.repeats, "jobs": args.jobs, "timeout": args.timeout,
-              "native_reference": "plain-cli-no-budget-flag", "trial_memory_bytes": MEMORY_MAX_BYTES,
+              "native_reference": "plain-cli-no-budget-flag",
+              "trial_memory_bytes": args.trial_memory, "run_memory_bytes": args.run_memory,
               "seed": args.seed, "price_binary_sha256": sha, "haiku_band": list(args.haiku_band),
               "carry": str(args.carry) if args.carry else None,
               "selection": {key: list(value) if isinstance(value, tuple) else value for key, value in settings.items()},
@@ -651,7 +689,7 @@ def _write_calibration(run_dir, config, records, settings, freeze, accept_off_ta
     chosen = select(rates, settings)
     spent = sum(item["cost_usd"] or 0 for item in records)
     header = [f"- Candidates: {len(measured)}; trials: {len(records)}; arms: {', '.join(config['arms'])}; "
-              f"repeats: {config['repeats']}", f"- Priced spend: ${spent:.2f} API-equivalent"]
+              f"repeats: {config['repeats']}", f"- Priced spend: ${spent:.2f} API-equivalent", *_memory_header(config)]
     if carry_rates:
         header.append(f"- Carried from `{config['carry']}` with the rates its calibration recorded: "
                       f"{len(carry_rates)} tasks")
@@ -689,8 +727,27 @@ def main(argv=None):
     scrubbed = scrub_session_env(os.environ)
     if scrubbed:
         log(f"removed the launching session's variables: {', '.join(scrubbed)}")
-    handlers = {"run": command_run, "calibrate": command_calibrate, "report": command_report}
-    return handlers[args.command](args)
+    if args.command == "report":
+        return command_report(args)
+    kind, handler = {"run": ("runs", command_run), "calibrate": ("calibration", command_calibrate)}[args.command]
+    return _run_exclusively(args, _run_dir(kind, args.run_id), handler)
+
+
+def _run_exclusively(args, run_dir, handler):
+    """Hold the run directory lock through config validation, execution and reporting."""
+    import fcntl
+
+    assert run_dir.is_dir(), "the run directory exists before taking its lock"
+    directory = os.open(run_dir, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise SystemExit(f"{run_dir} is already running; wait before resuming") from error
+        assert not os.get_inheritable(directory), "trial processes cannot inherit the run lock"
+        return handler(args, run_dir)
+    finally:
+        os.close(directory)
 
 
 if __name__ == "__main__":

@@ -28,7 +28,7 @@ from release_bench_arms import (
     known_harness,
 )
 from release_bench_capture import capture_env, wants_capture
-from release_bench_containment import run_contained
+from release_bench_containment import TRIAL_MEMORY_BYTES, run_contained
 from release_bench_evidence import secret_values, write_bundle
 from release_bench_grade import GRADE_TIMEOUT_SECONDS
 from release_bench_spend import (
@@ -93,11 +93,16 @@ def _guard(arm, trial_dir, context, marker):
 
 def _solve(arm, task_text, workspace, trial_dir, context, result, marker):
     env = trial_env(trial_dir, marker)
+    if not is_native(arm["harness"]):
+        # A separate engine scope would move the trial's processes out of its service.
+        env["AETHER_ENGINE_SCOPE"] = "0"
     try:
         payload = {"operation": "solve", "arm": arm, "task_text": task_text, "workspace": str(workspace),
                    "trial_dir": str(trial_dir), "context": context, "marker": marker, "env": env,
                    "environment": dict(os.environ)}
-        result.update(run_contained(payload, trial_dir, context["timeout"]))
+        result.update(run_contained(payload, trial_dir, context["timeout"],
+                                    context.get("trial_memory", TRIAL_MEMORY_BYTES),
+                                    slice_unit=context.get("memory_slice")))
     finally:
         try:
             leftover = stop_marked(marker)
@@ -336,7 +341,7 @@ def run_release_trial(spec, arm, repeat, context):
     except Exception as error:
         row["bench_error"] = f"{type(error).__name__}: {error}"
         row["bench_traceback"] = traceback.format_exc()
-    grade_result = _grade_workspace(spec, workspace, trial_dir, row, grade_result)
+    grade_result = _grade_workspace(spec, workspace, trial_dir, row, grade_result, context)
     try:
         cost, tokens = _price(row, arm, context)
     except Exception as error:
@@ -356,7 +361,7 @@ def _keep_evidence(trial_dir, arm, row, grade_result, workspace, known_secrets):
         row["evidence_error"] = f"{type(error).__name__}: {error}"
 
 
-def _grade_workspace(spec, workspace, trial_dir, row, ungraded):
+def _grade_workspace(spec, workspace, trial_dir, row, ungraded, context):
     """The workspace's grade, whatever its teardown did; `ungraded` when there is no workspace or grading crashed."""
     assert ungraded["error"] and ungraded["passed"] == 0, "the fallback grade is a failed one"
     if not workspace.is_dir():
@@ -365,7 +370,9 @@ def _grade_workspace(spec, workspace, trial_dir, row, ungraded):
         payload = {"operation": "grade", "workspace": str(workspace), "hidden_source": spec["hidden"],
                    "expected_checks": spec["checks"], "scratch_dir": str(trial_dir / "grade"),
                    "environment": dict(os.environ)}
-        result = run_contained(payload, trial_dir, GRADE_TIMEOUT_SECONDS)
+        result = run_contained(payload, trial_dir, GRADE_TIMEOUT_SECONDS,
+                               context.get("trial_memory", TRIAL_MEMORY_BYTES),
+                               slice_unit=context.get("memory_slice"))
         if result.get("memory_stop"):
             row["memory_stop"] = result["memory_stop"]
             return ungraded

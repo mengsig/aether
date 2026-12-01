@@ -13,13 +13,13 @@ GB_PER_TRIAL = 1.2
 LOAD_PER_CORE = 1.25
 
 
-def _total_memory_gb():
+def total_memory_bytes():
     """MemTotal from /proc/meminfo, or None where the host has none."""
     try:
         with open("/proc/meminfo") as stream:
             for line in stream:
                 if line.startswith("MemTotal:"):
-                    return int(line.split()[1]) / 1024 / 1024
+                    return int(line.split()[1]) * 1024
     except OSError:
         return None
     return None
@@ -28,7 +28,9 @@ def _total_memory_gb():
 def default_jobs(cpus=None, memory_gb=None):
     """Trials at once: all cores but two, at most one per GB_PER_TRIAL of memory, from 2 to MAX_DEFAULT_JOBS."""
     cpus = cpus or os.cpu_count() or 8
-    memory_gb = memory_gb if memory_gb is not None else _total_memory_gb()
+    if memory_gb is None:
+        total = total_memory_bytes()
+        memory_gb = total / 1024 ** 3 if total is not None else None
     assert cpus >= 1, "a host has a core"
     jobs = cpus - 2
     if memory_gb is not None:
