@@ -107,6 +107,9 @@ def _solve(arm, task_text, workspace, trial_dir, context, result, marker):
         result.update(run_contained(payload, trial_dir, context["timeout"],
                                     context.get("trial_memory", TRIAL_MEMORY_BYTES),
                                     slice_unit=context.get("memory_slice")))
+        if result.get("service_timeout"):
+            # The launcher itself hung past the hang guard, so systemd stopped the whole trial.
+            result.update(workflow_status="timeout", hang_stop=result["service_timeout"])
     finally:
         try:
             leftover = stop_marked(marker)
@@ -245,6 +248,9 @@ def infra_error(row, harness):
     if row.get("spend_stop"):
         # The native reference cannot be blamed for a spend source the bench could not read.
         return f"bench: {row['spend_stop']}" if is_native(harness) and row.get("spend_unobserved") else None
+    if row.get("hang_stop"):
+        # A trial the hang guard stopped is counted on every arm, whatever outage text its logs hold.
+        return None
     outage = _outage(row)
     if outage:
         return outage
@@ -386,6 +392,8 @@ def _grade_workspace(spec, workspace, trial_dir, row, ungraded, context):
         if result.get("memory_stop"):
             row["memory_stop"] = result["memory_stop"]
             return ungraded
+        if result.get("service_timeout"):
+            raise RuntimeError(f"grading hung: {result['service_timeout']}")
         return result
     except Exception as error:
         row["bench_error"] = row.get("bench_error") or f"grading: {type(error).__name__}: {error}"

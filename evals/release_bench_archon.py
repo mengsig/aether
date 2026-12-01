@@ -145,14 +145,25 @@ def enqueue(archon_bin, env, log, condition, task_text, workspace, layout):
     return item
 
 
-def wait(archon_bin, env, log, item, timeout):
-    """Wait for the item to settle; a timed-out item is cancelled. Returns the workflow status."""
+def wait(archon_bin, env, log, item, timeout, result):
+    """Wait for the item to settle; returns the workflow status.
+
+    A wait that hits the hang guard, or whose own command hangs past it, is a timeout. The item is then
+    cancelled; a failed cancel is recorded in `result["cancel_error"]` and the timeout stands."""
     assert timeout > 0, "a trial has a positive timeout"
-    code, _ = archon(archon_bin, env, ["queue", "wait", item, "--timeout", f"{timeout}s", "--json"], log,
-                     timeout=timeout + WAIT_SLACK_SECONDS, ok=tuple(WAIT_STATUS))
+    try:
+        code, _ = archon(archon_bin, env, ["queue", "wait", item, "--timeout", f"{timeout}s", "--json"], log,
+                         timeout=timeout + WAIT_SLACK_SECONDS, ok=tuple(WAIT_STATUS))
+    except subprocess.TimeoutExpired:
+        code = next(code for code, status in WAIT_STATUS.items() if status == "timeout")
     status = WAIT_STATUS[code]
     if status == "timeout":
-        archon(archon_bin, env, ["queue", "cancel", item, "--json"], log)
+        try:
+            archon(archon_bin, env, ["queue", "cancel", item, "--json"], log)
+        except (ArchonError, subprocess.TimeoutExpired, OSError) as error:
+            result["cancel_error"] = f"{type(error).__name__}: {error}"
+    assert status != "timeout" or "cancel_error" in result or log[-1]["args"][:2] == ["queue", "cancel"], \
+        "a timed-out item was cancelled or its cancel failure recorded"
     return status
 
 
@@ -206,7 +217,7 @@ def _session(archon_bin, env, log, condition, task_text, workspace, timeout, tri
     archon(archon_bin, env, ["daemon", "run", "--detach", "--json"], log)
     item = enqueue(archon_bin, env, log, condition, task_text, workspace, layout)
     result["archon_item"] = item
-    status = wait(archon_bin, env, log, item, timeout)
+    status = wait(archon_bin, env, log, item, timeout, result)
     result["workflow_status"] = status
     detail = item_detail(archon_bin, env, log, item, trial_dir)
     state = (detail.get("item") or {}).get("state") or {}
@@ -231,7 +242,8 @@ def run_archon_trial(archon_bin, aether_binary, condition, task_text, workspace,
     try:
         _session(archon_bin, env, log, condition, task_text, workspace, timeout, trial_dir, result, layout)
     except (ArchonError, subprocess.TimeoutExpired, OSError) as error:
-        result["workflow_status"] = "failed"
+        # An item already past the hang guard stays a timeout whatever failed after it.
+        result["workflow_status"] = "timeout" if result.get("workflow_status") == "timeout" else "failed"
         result["workflow_error"] = f"{type(error).__name__}: {error}"
     finally:
         result["solve_seconds"] = round(time.monotonic() - started, 3)

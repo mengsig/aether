@@ -641,6 +641,11 @@ class TrialRecordTests(unittest.TestCase):
         native = record(self.SPEC, {**self.ARM, "key": "haiku/native", "harness": "native"}, 0, row, self.GRADE,
                         None, None)
         self.assertFalse(native["passed"], "a passing grade does not rescue a trial the hang guard stopped")
+        outage = self._row(workflow_status="timeout", hang_stop="no result within the 14400s hang guard",
+                           workflow_error="upstream said: 503 service unavailable")
+        self.assertIsNone(infra_error(outage, "new"), "outage text never hides a hang-guard stop")
+        counted = record(self.SPEC, self.ARM, 0, outage, self.GRADE, None, None)
+        self.assertTrue(counted["harness_failure"].startswith("hang guard: "))
 
 
 if __name__ == "__main__":

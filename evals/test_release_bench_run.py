@@ -732,6 +732,8 @@ elif args[:2] == ["daemon", "stop"] and os.environ.get("FAKE_STOP_FAILS"):
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         state["survivor_started"] = True
     code = 1
+elif args[:2] == ["queue", "cancel"] and os.environ.get("FAKE_CANCEL_FAILS"):
+    code = 1
 elif args[:2] == ["queue", "show"]:
     out = {"item": {"id": "qi_fake", "state": {"state": "succeeded"}},
            "runs": [{"branch": "archon/fake", "started_at": "2026-10-18T00:00:00Z", "cost_usd": 0.0045}]}
@@ -802,6 +804,27 @@ class ArchonLauncherTests(unittest.TestCase):
             self.assertEqual(result["workflow_status"], "timeout")
             self.assertIn(["queue", "cancel", "qi_fake", "--json"], state["calls"])
             self.assertEqual(state["calls"][-1], ["daemon", "stop", "--json"])
+
+    def test_a_timed_out_item_stays_a_timeout_when_its_cancel_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result, state, _, _ = self._run(directory, wait_code="4", extra_env={"FAKE_CANCEL_FAILS": "1"})
+            self.assertEqual(result["workflow_status"], "timeout")
+            self.assertIn("ArchonError", result["cancel_error"])
+            self.assertIn(["queue", "cancel", "qi_fake", "--json"], state["calls"])
+            self.assertEqual(state["calls"][-1], ["daemon", "stop", "--json"])
+
+    def test_a_wait_command_that_hangs_is_a_timeout(self):
+        real = release_bench_archon.archon
+
+        def hanging(archon_bin, env, args, log, **options):
+            if args[:2] == ["queue", "wait"]:
+                raise subprocess.TimeoutExpired(args, options.get("timeout"))
+            return real(archon_bin, env, args, log, **options)
+        with tempfile.TemporaryDirectory() as directory, \
+                unittest.mock.patch.object(release_bench_archon, "archon", hanging):
+            result, state, _, _ = self._run(directory)
+        self.assertEqual(result["workflow_status"], "timeout")
+        self.assertIn(["queue", "cancel", "qi_fake", "--json"], state["calls"])
 
     def test_a_failing_archon_is_a_failed_workflow_not_a_crash(self):
         with tempfile.TemporaryDirectory() as directory:

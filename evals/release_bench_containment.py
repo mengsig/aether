@@ -101,6 +101,8 @@ def run_contained(payload, trial_dir, timeout, memory_max=TRIAL_MEMORY_BYTES, *,
             raise RuntimeError(f"cannot read trial cgroup status: {status.stderr.strip()}")
         if status.stdout.strip() == "oom-kill":
             return {"memory_stop": "trial service was killed at a memory limit"}
+        if status.stdout.strip() == "timeout":
+            return {"service_timeout": f"trial service ran past {timeout + SERVICE_SLACK_SECONDS}s and was stopped"}
         if completed.returncode != 0 or not result_path.is_file():
             raise RuntimeError(f"memory containment failed (exit {completed.returncode}): {completed.stderr.strip()}")
         result = json.loads(result_path.read_text())
