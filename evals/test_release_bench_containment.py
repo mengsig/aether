@@ -94,6 +94,19 @@ class ContainmentTests(unittest.TestCase):
             self.assertIsNone(infra_error(row, harness))
             self.assertIn("memory limit", harness_failure(row, harness))
 
+    def test_a_hung_grader_service_leaves_the_trial_ungraded_with_a_bench_error(self):
+        from release_bench_trial import _grade_workspace
+
+        ungraded = {"passed": 0, "total": 1, "failed": ["*"], "error": "not graded"}
+        hung = {"service_timeout": "trial service ran past 1830s and was stopped"}
+        with tempfile.TemporaryDirectory() as root, patch("release_bench_trial.run_contained", return_value=hung):
+            row = {}
+            grade = _grade_workspace({"hidden": "", "checks": 1}, Path(root), Path(root, "trial"), row, ungraded, {})
+        self.assertIs(grade, ungraded, "a hung grader yields the fallback grade, never the timeout object")
+        self.assertIn("grading hung", row["bench_error"])
+        self.assertNotIn("hang_stop", row, "a grader hang is the bench's, not the harness's")
+        self.assertTrue(infra_error(row, "new").startswith("bench: "))
+
     def test_solver_and_grader_use_the_same_limits_and_parent(self):
         from release_bench_trial import _grade_workspace
 
