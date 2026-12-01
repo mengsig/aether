@@ -187,12 +187,12 @@ class ContainmentTests(unittest.TestCase):
             second.mkdir()
             pid_file = first / "child.pid"
             ready, release = second / "ready", second / "release"
-            normal = ("import time, unittest\nfrom pathlib import Path\nclass T(unittest.TestCase):\n"
-                      f" def test_ok(self):\n  Path({str(ready)!r}).touch()\n"
-                      "  deadline = time.monotonic() + 8\n"
-                      f"  release = Path({str(release)!r})\n"
-                      "  while not release.exists() and time.monotonic() < deadline: time.sleep(0.02)\n"
-                      "  self.assertTrue(release.exists())\n")
+            os.mkfifo(release)
+            normal = ("import unittest\nfrom pathlib import Path\nclass T(unittest.TestCase):\n"
+                      " def test_ok(self):\n"
+                      f"  with open({str(release)!r}, 'rb', buffering=0) as pipe:\n"
+                      f"   Path({str(ready)!r}).touch()\n"
+                      "   self.assertEqual(pipe.read(1), b'x')\n")
             hidden = ("import os, subprocess, sys, unittest\nclass T(unittest.TestCase):\n def test_oom(self):\n"
                       f"  p=subprocess.Popen([sys.executable, '-c', 'import os; x=os.urandom(200*1024*1024)'], start_new_session=True)\n"
                       f"  open({str(pid_file)!r}, 'w').write(str(p.pid))\n  p.wait()\n")
@@ -201,6 +201,8 @@ class ContainmentTests(unittest.TestCase):
                     concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
                 limit = 256 * 1024 ** 2
                 healthy = pool.submit(run_contained, grade_payload(second, normal), second, 10, limit, slice_unit=unit)
+                # Keep cleanup nonblocking even if the healthy grader exits before reading.
+                release_fd = os.open(release, os.O_RDWR | os.O_NONBLOCK)
                 try:
                     deadline = time.monotonic() + 5
                     while not ready.exists() and time.monotonic() < deadline:
@@ -208,10 +210,13 @@ class ContainmentTests(unittest.TestCase):
                     self.assertTrue(ready.exists(), "sibling grader did not start")
                     result = run_contained(grade_payload(first, hidden), first, 5, limit, slice_unit=unit)
                 finally:
-                    release.touch()
+                    try:
+                        os.write(release_fd, b"x")
+                    finally:
+                        os.close(release_fd)
                 other = healthy.result(timeout=10)
             self.assertIn("memory_stop", result)
-            self.assertEqual(other["passed"], 1)
+            self.assertEqual(other.get("passed"), 1, other)
             pid = int(pid_file.read_text())
             for _ in range(50):
                 stat = Path(f"/proc/{pid}/stat")
