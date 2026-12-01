@@ -88,8 +88,10 @@ def archon_env(layout, extra_env):
     env.update(ARCHON_CONFIG_DIR=str(layout["config"]), ARCHON_DATA_DIR=str(layout["data"]),
                ARCHON_SOCKET=str(layout["socket"]), AETHER_CONFIG_DIR=str(layout["operator"]),
                PATH=f"{layout['bin']}{os.pathsep}{env.get('PATH', '')}")
-    assert not any(key.startswith("AETHER_") and key != "AETHER_CONFIG_DIR" for key in env), \
+    allowed = {"AETHER_CONFIG_DIR", "AETHER_ENGINE_SCOPE"}
+    assert all(key in allowed for key in env if key.startswith("AETHER_")), \
         "the trial's Archon finds its Aether only through its own directories"
+    assert env.get("AETHER_ENGINE_SCOPE", "0") == "0", "a trial's engine scope override only disables relocation"
     return env, stripped
 
 

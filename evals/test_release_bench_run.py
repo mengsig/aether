@@ -470,8 +470,8 @@ class TrialIsolationTests(unittest.TestCase):
     def test_the_tmpdir_is_removed_when_the_harness_crashes(self):
         seen = {}
 
-        def crash(*args):
-            seen["tmp"] = Path(args[0]["env"]["TMPDIR"])
+        def crash(payload, *_args, **_kwargs):
+            seen["tmp"] = Path(payload["env"]["TMPDIR"])
             (seen["tmp"] / "exec.sock").write_text("x")
             raise RuntimeError("harness crashed")
         with tempfile.TemporaryDirectory() as root, unittest.mock.patch("release_bench_trial.run_contained", crash):
@@ -606,6 +606,7 @@ if args[0] == "setup":
     state["operator_config"] = open(os.path.join(os.environ["AETHER_CONFIG_DIR"], "config.toml")).read()
 elif args[:2] == ["daemon", "run"]:
     state["aether"] = os.path.realpath(shutil.which("aether"))
+    state["engine_scope"] = os.environ.get("AETHER_ENGINE_SCOPE")
 elif args[:2] == ["repo", "add"]:
     state["repo"] = args[2]
 elif args[:2] == ["queue", "add"]:
@@ -681,10 +682,11 @@ class ArchonLauncherTests(unittest.TestCase):
 
     def test_a_task_runs_on_a_private_archon_bound_to_the_candidate(self):
         with tempfile.TemporaryDirectory() as directory:
-            result, state, workspace, candidate = self._run(directory)
+            result, state, workspace, candidate = self._run(directory, extra_env={"AETHER_ENGINE_SCOPE": "0"})
             self.assertEqual(result["workflow_status"], "completed")
             self.assertEqual(state["aether"], str(candidate.resolve()))
-            self.assertEqual(state["aether_env"], ["AETHER_CONFIG_DIR"])
+            self.assertEqual(state["aether_env"], ["AETHER_CONFIG_DIR", "AETHER_ENGINE_SCOPE"])
+            self.assertEqual(state["engine_scope"], "0")
             self.assertEqual(state["operator_config"], "[scheduler]\nmax_concurrent_turns = 3\n",
                              "Archon seeds its Aether with the orchestrator, the stage agent and its reviewer")
             factor = ARCHON_DEFAULTS["budget_factor"]
