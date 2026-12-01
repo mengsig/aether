@@ -127,6 +127,20 @@ impl CommitsMidPass {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// From now on every task read returns an error.
+    pub fn fail_task_reads(&self) {
+        assert_eq!(self.hook, Hook::TaskRead);
+        self.fail_next_read
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// End the read failures `fail_inbox_reads` or `fail_task_reads` began.
+    pub fn heal_reads(&self) {
+        assert!(matches!(self.hook, Hook::InboxRead | Hook::TaskRead));
+        self.fail_next_read
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Whether an armed read failure actually fired.
     pub fn read_failed(&self) -> bool {
         self.read_failed.load(std::sync::atomic::Ordering::SeqCst)
@@ -445,6 +459,17 @@ impl Store for CommitsMidPass {
         Ok(agent)
     }
     fn task(&self, id: TaskId) -> Result<Option<Task>> {
+        if self.hook == Hook::TaskRead
+            && self
+                .fail_next_read
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            self.read_failed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            return Err(aether_store::StoreError::Corrupt(
+                "simulated task read failure".into(),
+            ));
+        }
         let task = self.inner.task(id)?;
         self.fire(Hook::TaskRead)?;
         Ok(task)

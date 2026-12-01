@@ -98,7 +98,7 @@ async fn manual_compaction(
         // The request alone woke this wait; anything else reaches it as the scheduler decides.
         Some(wait) => {
             !wait.involves_approval()
-                && crate::scheduler::urgent_inbox(runtime, &ctx.agent)?.is_some()
+                && crate::scheduler::urgent_inbox(runtime, &ctx.agent, Some(wait))?.is_some()
         }
         None if requests < inbox.len() => true,
         None => crate::scheduler::has_transcript_work(runtime, &ctx.agent)?,

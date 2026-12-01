@@ -71,6 +71,15 @@ report signs of throttling or high memory pressure when a limit is configured.
 
 ### Fixed
 
+- **Parents and children no longer wait on each other forever.** A parent
+  waiting on a child's task now wakes when that child messages it, and its wait
+  resumes after the turn. `wait_for` refuses a wait on an ancestor's task, as it
+  already did for the caller's own. A child may still wait for a message from a
+  parent that waits on its task: the scheduler's next pass finds the cycle and
+  ends the parent's wait with a notice naming who waits on whom, while the
+  child keeps waiting for the answer. A parent's wait that would close such a
+  cycle again is refused. Cycles of message waits alone end every wait in them.
+
 - **Bare `aether` no longer keeps a client for a daemon it stopped.** When the
   older daemon was stopped for a restart and its replacement fails to start,
   startup and `aether update` now fail with what happened, why, and the `aether --socket <path>
