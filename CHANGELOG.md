@@ -15,8 +15,9 @@ off by default. The workspace and Python and TypeScript clients are 1.5.1.
 
 **Measured.** On the hard set v3 against the native CLIs, 220 paired trials on
 Haiku passed: native 90, Aether 1.5.0 105, Aether 1.5.1 candidate 98. A
-partial Luna run of 122 trials passed: native 45, Aether 1.5.0 50, Aether
-1.5.1 candidate 53.
+Luna run, stopped after 129 of 220 trials, passed: native 47, Aether 1.5.0
+55, Aether 1.5.1 candidate 56, Archon 56. The candidate is not worse than
+native; its comparison with 1.5.0 is inconclusive.
 
 **Agent memory throttling is off by default (#500).** The first engine scope resets
 the shared slice's old 8 GiB runtime default to `MemoryHigh=infinity` when
