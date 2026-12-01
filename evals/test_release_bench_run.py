@@ -1,5 +1,6 @@
 """Release bench execution without a model: scheduling, the pool, resume, spend caps and the Archon launcher."""
 import contextlib
+import io
 import json
 import os
 import sqlite3
@@ -61,6 +62,61 @@ def rec(task, arm, repeat, cost):
     return {"task": task, "arm": arm, "model": model, "harness": harness, "repeat": repeat, "passed": True,
             "fraction": 1.0, "cost_usd": cost, "infra_error": None, "harness_failure": None, "template": "t",
             "family": "f", "checks_passed": 1, "checks_total": 1, "seconds": 1}
+
+
+class MemorySettingsTests(unittest.TestCase):
+    RUN = ["run", "--old", "old", "--new", "new", "--arms", "haiku/new"]
+    GIB = 1024 ** 3
+
+    def test_defaults_and_overrides(self):
+        with unittest.mock.patch.object(release_bench, "total_memory_bytes", return_value=15 * self.GIB):
+            args = release_bench.parse_args(self.RUN)
+        self.assertEqual((args.trial_memory, args.run_memory), (10 * self.GIB, 12 * self.GIB))
+        args = release_bench.parse_args(["calibrate", "--price-binary", "binary",
+                                        "--trial-memory", "512M", "--run-memory", "1073741824"])
+        self.assertEqual((args.trial_memory, args.run_memory), (self.GIB // 2, self.GIB))
+
+    def test_rejects_invalid_sizes_and_missing_default(self):
+        for value in ("0", "3.5G", "1", "8T"):
+            with self.subTest(value=value), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                release_bench.parse_args(self.RUN + ["--trial-memory", value])
+        with unittest.mock.patch.object(release_bench, "total_memory_bytes", return_value=3 * self.GIB), \
+                contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            release_bench.parse_args(self.RUN)
+
+    def test_run_records_provenance_and_refuses_either_changed_limit(self):
+        mock = unittest.mock.Mock
+        with tempfile.TemporaryDirectory() as directory, unittest.mock.patch.multiple(
+                release_bench,
+                load_set=mock(return_value=({"acceptance": {"accepted": True}, "set_sha256": "set"},
+                                            [{"id": "synthetic"}])),
+                _pin=mock(return_value=("binary", "hash")), native_cli_provenance=mock(return_value={"version": "fake"}),
+                _versions=mock(return_value={}), _price_manifest=mock(return_value={}), execute=mock(return_value=([], None)),
+                _write_report=mock()):
+            run_dir = Path(directory)
+            flags = self.RUN + ["--work-root", directory, "--trial-memory", "9G", "--run-memory", "11G"]
+            release_bench.command_run(release_bench.parse_args(flags), run_dir)
+            config = json.loads((run_dir / "config.json").read_text())
+            self.assertEqual(config["trial_memory_bytes"], 9 * self.GIB)
+            self.assertEqual(config["run_memory_bytes"], 11 * self.GIB)
+            self.assertIn(f"- Memory ceilings (bytes): trial {9 * self.GIB}, run {11 * self.GIB}",
+                          release_bench._header(config, [], None, None))
+            for flag in ("--trial-memory", "--run-memory"):
+                with self.subTest(flag=flag), self.assertRaisesRegex(SystemExit, f"{flag} was .*new --run-id"):
+                    release_bench.command_run(release_bench.parse_args(flags + [flag, "8G"]), run_dir)
+            release_bench.execute.assert_called_once()
+            self.assertEqual(json.loads((run_dir / "config.json").read_text()), config)
+
+    def test_run_lock_rejects_a_second_invocation_and_releases_afterward(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run_dir = Path(directory)
+            handler = unittest.mock.Mock()
+            with self.assertRaisesRegex(SystemExit, "already running"):
+                release_bench._run_exclusively(None, run_dir,
+                                               lambda args, path: release_bench._run_exclusively(args, path, handler))
+            handler.assert_not_called()
+            release_bench._run_exclusively(None, run_dir, handler)
+            handler.assert_called_once_with(None, run_dir)
 
 
 class ScheduleTests(unittest.TestCase):
@@ -481,6 +537,7 @@ class AgentCapTests(unittest.TestCase):
         keys = ["haiku/native", "haiku/old", "haiku/archon"]
         context = {"price_manifest": {"price_table": PRICE_TABLE}}
         with tempfile.TemporaryDirectory() as directory, \
+                unittest.mock.patch.object(release_bench, "run_memory_slice"), \
                 unittest.mock.patch.object(release_bench, "run_pool", pool), \
                 unittest.mock.patch.object(release_bench, "run_release_trial", lambda spec, arm, *_: arm):
             release_bench.execute([self.SOLO, self.DELEGATION], keys, args, Path(directory), context)

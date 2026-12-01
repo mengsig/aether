@@ -88,14 +88,23 @@ neither binary systematically gets the warmer cache or the quieter minute.
 
 Caps per trial:
 
-- A 3 GiB memory maximum and no swap for each solver and grader process tree,
-  enforced by transient user systemd services on Linux with cgroup v2. An OOM
-  kills the whole affected service and counts as a distinct memory-limit
-  failure. A user systemd manager with the memory controller is required;
-  failure to apply the limit is recorded as an infrastructure error, not
-  silently ignored. The service is stopped after each phase. Launches from a
-  seccomp or no-new-privileges sandbox, or across different namespaces, are
-  refused because the user service cannot preserve those restrictions.
+- `--trial-memory` defaults to 10 GiB for each solver and grader service.
+  `--run-memory` defaults to host RAM minus 3 GiB and caps the combined usage
+  of those services in a dedicated slice. The runner and desktop session
+  stay outside the slice. Both flags accept page-aligned byte counts or
+  binary suffixes `K`, `M` and `G`, for example
+  `EXTRA='--trial-memory=10G --run-memory=12G'` with either Make target.
+  The config and report record both limits in bytes. A resume requires the
+  same limits. Start a new run ID for older runs without a shared ceiling.
+- Linux cgroup v2 and a user systemd manager with the memory controller are
+  required. The runner verifies the slice before starting trials. Each
+  service verifies its cgroup and runs with swap disabled. A memory kill
+  stops the affected service and is recorded as a memory-limit failure for
+  its arm. Aether's engine scopes are disabled inside trials so engines stay
+  in the service. Services stop after each phase, and the slice stops when
+  the pool finishes or is interrupted. Launches from a seccomp or
+  no-new-privileges sandbox, or across different namespaces, are refused
+  because the user service cannot preserve those restrictions.
 
 - A 600 s timeout, or the set's own: v3's manifest sets 900 s
   (`trial_timeout_seconds`), since its tasks are three times v2's size.
