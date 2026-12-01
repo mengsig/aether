@@ -423,15 +423,46 @@ class ReleaseTimeTests(unittest.TestCase):
 
 class ArmTests(unittest.TestCase):
     def test_arm_shorthands(self):
-        self.assertEqual(len(parse_arms("all")), 6)
+        self.assertEqual(len(parse_arms("all")), 9)
         self.assertEqual(parse_arms("luna"), ["luna/native", "luna/old", "luna/new"])
         self.assertEqual(parse_arms("haiku/new", ("new",)), ["haiku/new"])
         self.assertEqual(parse_arms("haiku", ("old", "new")),
                          ["haiku/native", "haiku/old", "haiku/new", "haiku/archon-old", "haiku/archon-new"])
-        self.assertEqual(len(parse_arms("all", ("old", "new"))), 10)
+        self.assertEqual(len(parse_arms("all", ("old", "new"))), 15)
+        self.assertEqual(parse_arms("haiku,sol"), [*parse_arms("haiku"), *parse_arms("sol")])
         self.assertEqual(parse_arms("luna", ("new",))[-1], "luna/archon-new")
         with self.assertRaises(AssertionError):
             parse_arms("opus/native")
+
+    def test_sol_selects_its_four_arms(self):
+        self.assertEqual(parse_arms("sol", ("new",)), ["sol/native", "sol/old", "sol/new", "sol/archon-new"])
+        self.assertEqual(parse_arms("sol"), ["sol/native", "sol/old", "sol/new"])
+
+    def test_every_sol_arm_runs_gpt_6_2_sol_at_medium(self):
+        expected = {"native": ("native-codex", "gpt-6.2-sol", None), "old": ("aether-single", "codex/gpt-6.2-sol", "old"),
+                    "new": ("aether-single", "codex/gpt-6.2-sol", "new"),
+                    "archon-new": ("archon", "codex/gpt-6.2-sol", "new")}
+        for harness, (kind, model, binary) in expected.items():
+            with self.subTest(harness=harness):
+                arm = build_arm("sol", harness)
+                self.assertEqual((arm["key"], arm["model"], arm["binary_role"]), (f"sol/{harness}", "sol", binary))
+                condition = arm["condition"]
+                self.assertEqual((condition["kind"], condition["model"], condition["effort"]), (kind, model, "medium"))
+        self.assertEqual(build_arm("sol", "new")["condition"]["budget"], {"token_budget": 4_000_000})
+        self.assertEqual(build_arm("sol", "new")["allowance_usd"], 3.0)
+        archon = build_arm("sol", "archon-new")
+        self.assertIsNone(archon["condition"]["budget_usd"], "Codex is not dollar-priced, so Archon sets no item budget")
+        self.assertEqual(archon["allowance_usd"], 6.0)
+        native = build_arm("sol", "native")["condition"]
+        self.assertIn("agents.max_concurrent_threads_per_session=1", native["codex_config"])
+        command = native_command(native, ["codex", "exec", "--json", "--model", native["model"], "task"])
+        self.assertEqual(command[command.index("--model") + 1], "gpt-6.2-sol")
+
+    def test_luna_and_haiku_arms_stay_at_low_effort(self):
+        for model, harness in (("luna", "native"), ("luna", "new"), ("luna", "archon-new"), ("haiku", "old")):
+            with self.subTest(arm=f"{model}/{harness}"):
+                self.assertEqual(build_arm(model, harness)["condition"]["effort"], "low")
+        self.assertEqual(build_arm("luna", "new")["condition"]["model"], "codex/gpt-6-luna")
 
     def test_archon_arms_need_their_side_s_binary(self):
         self.assertEqual(parse_arms("haiku/archon,haiku/new", ("new",)), ["haiku/archon-new", "haiku/new"])

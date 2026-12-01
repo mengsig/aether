@@ -49,7 +49,7 @@ The release bench is a release-time regression check, not a calibrated gate.
 
 ## What runs
 
-Every task in the set runs once (by default) on six arms:
+Every task in the set runs once (by default) on nine arms, three per model tier:
 
 | Arm | Harness | Model, effort |
 | --- | --- | --- |
@@ -57,11 +57,16 @@ Every task in the set runs once (by default) on six arms:
 | `haiku/old`, `haiku/new` | one Aether agent on the `claude-code` provider, old or candidate binary | Claude Haiku 5.5, low |
 | `luna/native` | Codex (`codex exec`) | GPT-6 Luna, low |
 | `luna/old`, `luna/new` | one Aether agent on the `codex` provider, old or candidate binary | GPT-6 Luna, low |
+| `sol/native` | Codex (`codex exec`) | GPT-6.2 Sol, medium |
+| `sol/old`, `sol/new` | one Aether agent on the `codex` provider, old or candidate binary | GPT-6.2 Sol, medium |
 
 The native arms do not depend on Aether. They are the drift reference: when the
 native pass rate moves between two runs, the provider or CLI changed, not
-Aether. Pass `ARMS=haiku`, `ARMS=luna` or explicit keys such as
-`ARMS=haiku/old,haiku/new` to run fewer arms. A history run puts more releases
+Aether. Pass a tier (`ARMS=haiku`, `ARMS=luna`, `ARMS=sol`), several tiers
+(`ARMS=haiku,sol`, the pairing that replaces Luna with Sol) or explicit keys
+such as `ARMS=haiku/old,haiku/new` to run fewer arms. Sol is the only tier at
+medium effort: its native CLI, its Aether lead and every agent of its Archon
+arms run `gpt-6.2-sol` at medium. A history run puts more releases
 side by side: each `--release v1.0.0=<aether 1.0.0>` (through `EXTRA`) adds a
 binary that arms such as `haiku/v1.0.0` run exactly as they run `old`
 ([history](release-bench/history.md)).
@@ -86,6 +91,16 @@ order. Within each model tier, `old` runs before `new` in exactly half of the
 blocks, alternating, and `archon-old` before `archon-new` the same way, so
 neither binary systematically gets the warmer cache or the quieter minute.
 
+To run a subset of the blocks, lower `REPEATS` (`--repeats`): every task is
+kept, with fewer repeats each. The schedule is seeded (`--seed`, 0 by
+default), so a run of `REPEATS=5` on v3's 20 tasks always picks the same 100
+blocks, the first 100 of the full `REPEATS=11` run, in the same order and
+with the same interleaving. `--limit N` instead keeps only the first N tasks.
+
+`EXTRA=--dry-run` prints the arms (model, effort, binary, allowance) and the
+number of blocks and trials the run would schedule, then exits. It pins no
+binary, makes no run directory and runs no trial.
+
 Caps per trial:
 
 - `--trial-memory` defaults to 10 GiB for each solver and grader service.
@@ -109,11 +124,13 @@ Caps per trial:
 - A 600 s timeout, or the set's own: v3's manifest sets 900 s
   (`trial_timeout_seconds`), since its tasks are three times v2's size.
   `--timeout` overrides both.
-- A spend allowance of USD 0.50 on Haiku arms and USD 0.15 on Luna arms,
+- A spend allowance of USD 0.50 on Haiku arms, USD 0.15 on Luna arms and
+  USD 3.00 on Sol arms (Luna's scaled by the two models' price ratio),
   twice that on Archon arms (`--archon-budget-factor`), whose orchestrator and
   reviewer spend too. The
   harness's own cap applies where it has one: `cost_budget` for Aether on
-  Claude and Archon's item budget. The native CLI gets no budget flag, so it
+  Claude, a 4 million token budget for Aether on Codex (Luna and Sol), and
+  Archon's item budget. The native CLI gets no budget flag, so it
   receives no spend note absent from Aether. Every arm runs under a spend guard. The
   guard reads the trial's usage as it is written (Claude Code's stream,
   Codex's session logs, Aether's event store), prices it on the run's pinned
@@ -151,7 +168,8 @@ Caps per trial:
   window and a full output). Those two calls are one finished between two
   polls and one in flight at the stop. On the Aether 1.4.3 price table that is,
   for a solo task on Haiku, USD 3.14 for Aether, USD 5.78 for native and USD
-  8.92 for a reviewed Archon trial; on Luna, USD 0.35, 0.54 and 0.89. A
+  8.92 for a reviewed Archon trial; on Luna, USD 0.35, 0.54 and 0.89. Sol's
+  calls cost twenty times Luna's, so a Sol arm needs a far larger `BUDGET`. A
   free worker waits while its reservation does not fit, so `BUDGET` bounds
   parallelism too: a ten-arm run on 10 workers needs `BUDGET=100`.
 - A trial whose usage cannot be priced is charged its whole reservation. The
@@ -404,11 +422,11 @@ mix the two.
 | `OLD` | required | aether binary of the last release |
 | `NEW` | `target/release/aether` | aether binary of the candidate |
 | `SET` | `bench/release-set/v2` | bundled set name or frozen set directory |
-| `ARMS` | `all` | `all`, `haiku`, `luna`, or comma-separated arm keys |
+| `ARMS` | `all` | `all` (every tier), `haiku`, `luna`, `sol`, or comma-separated tiers and arm keys |
 | `JOBS` | host: cores − 2, ≤ 1 per 1.2 GB, 2–10 | trials at once |
 | `LOAD_MAX` | host: 1.25 × cores | start no trial above this 1-minute load |
 | `BUDGET` | 40 | USD API-equivalent; stop starting trials beyond it |
-| `REPEATS` | 2 | runs of every (task, arm) |
+| `REPEATS` | 2 | runs of every (task, arm); fewer runs a subset of the blocks |
 | `ARCHON_OLD` | unset | `archon` of the last Archon release; adds `<model>/archon-old`, run over `OLD` |
 | `ARCHON_NEW` | `ARCHON_BIN` | the Archon candidate; adds `<model>/archon-new`, run over `NEW` |
 | `ARCHON_PIPELINE` | `adaptive` | the pipeline of the Archon arms (`adaptive` or `direct`) |
@@ -764,9 +782,9 @@ task-level results. Share aggregate results with those agents.
 
 ## The Archon arms
 
-`ARCHON_OLD=/path/to/archon` adds `haiku/archon-old` and `luna/archon-old`, and
-`ARCHON_NEW` (or its old name `ARCHON_BIN`) adds `haiku/archon-new` and
-`luna/archon-new`. An arm named `<model>/archon` is `<model>/archon-new`. Each
+`ARCHON_OLD=/path/to/archon` adds `<tier>/archon-old` (such as
+`haiku/archon-old` and `sol/archon-old`), and `ARCHON_NEW` (or its old name
+`ARCHON_BIN`) adds `<tier>/archon-new`, for every tier `ARMS` selects. An arm named `<model>/archon` is `<model>/archon-new`. Each
 trial runs its task through a private Archon of its side whose Aether is that
 side's binary: `archon-old` over `OLD`, `archon-new` over `NEW`. Both
 versions are recorded in the run's configuration and the report.
@@ -782,10 +800,11 @@ versions are recorded in the run's configuration and the report.
   text is queued as one item of the `ARCHON_PIPELINE` pipeline (`adaptive` by
   default, since `direct` hands risky work such as a migration back instead
   of doing it) with `ARCHON_REVIEW` review (`standard` by default). The model plan
-  pins every stage to the arm's model at low effort, the orchestrator too, and
+  pins every stage to the arm's model at the tier's effort (low, or medium on
+  Sol), the orchestrator too, with Archon's `max_effort` at that effort, and
   the stage starts its reviewer on that model. On Haiku the arm's allowance
   (twice the tier's) is Archon's item budget, so it covers the reviewer. Luna
-  items get no item budget: Codex reports no dollar cost, and Archon refuses
+  and Sol items get no item budget: Codex reports no dollar cost, and Archon refuses
   review under a dollar budget there. The spend guard caps both. On a solo task
   the work-alone instruction excepts that one reviewer. Report, proposal and
   merge are off. `ARCHON_REVIEW=none` runs without review, for ablations only.

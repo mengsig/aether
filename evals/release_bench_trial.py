@@ -34,6 +34,7 @@ from release_bench_grade import GRADE_TIMEOUT_SECONDS
 from release_bench_spend import (
     ALLOWANCE_USD,
     MARKER,
+    PRICED_MODEL,
     AetherStoreProbe,
     ClaudeStreamProbe,
     CodexRolloutProbe,
@@ -157,7 +158,7 @@ def _price(row, arm, context):
         return usage.get("api_equivalent_usd"), usage.get("total_tokens")
     rebuild_trial_usage(row, context["price_manifest"])
     summary = trial_summary(row)
-    if summary["cost_priced"] and is_native(arm["harness"]) and arm["model"] == "luna":
+    if summary["cost_priced"] and is_native(arm["harness"]) and PRICED_MODEL[arm["model"]][0] == "codex":
         return _with_codex_descendants(row, arm, context, summary)
     if summary["cost_priced"]:
         return summary["api_equivalent_usd"], summary["tokens"]

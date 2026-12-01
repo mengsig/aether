@@ -19,7 +19,9 @@ from harness_bench_config import COMMON_SUFFIX, SOLO_SUFFIX
 from harness_bench_treatments import lower_tier_conditions
 from release_bench_spend import ALLOWANCE_USD, DELEGATION_AGENTS
 
-MODELS = ("haiku", "luna")
+MODELS = ("haiku", "luna", "sol")
+# Every agent of a tier's arms runs at its effort: the native CLI, the Aether lead and Archon's agents.
+TIER_EFFORT = {"haiku": "low", "luna": "low", "sol": "medium"}
 HARNESSES = ("native", "old", "new")
 # Records of earlier runs name a second native arm this way: it ran without --max-budget-usd, which makes
 # Claude Code tell the model its spend. The native arm now omits the flag too, so this is an alias.
@@ -27,10 +29,10 @@ NATIVE_NO_BUDGET = "native-nobudget"
 ARCHON_HARNESSES = ("archon-old", "archon-new")
 # Runs recorded before Archon had two sides name the candidate side `archon`.
 LEGACY_ARCHON = "archon"
-# Codex reports no dollar cost to Aether, so Aether's own cap on Luna arms is in tokens; the guard prices them.
-LUNA_TOKEN_CAP = 4_000_000
-CONDITION_KEYS = {"haiku": ("native-haiku-low", "aether-single-haiku-low"),
-                  "luna": ("native-luna-low", "aether-single-luna-low")}
+# Codex reports no dollar cost to Aether, so Aether's own cap on Codex arms is in tokens; the guard prices them.
+CODEX_TOKEN_CAP = 4_000_000
+CONDITION_KEYS = {model: (f"native-{model}-{effort}", f"aether-single-{model}-{effort}")
+                  for model, effort in TIER_EFFORT.items()}
 RELEASE_LABEL = re.compile(r"v\d+\.\d+\.\d+")
 # The candidate with Aether's own additions switched off (AETHER_PARITY_ABLATE), for the native-parity ablation.
 ABLATION_ENV = "AETHER_PARITY_ABLATE"
@@ -115,13 +117,13 @@ def _condition(model, harness, allow_delegation):
             condition["codex_config"] = ["-c", f"agents.max_concurrent_threads_per_session={cap - 1}",
                                          "-c", f"features.multi_agent_v2.max_concurrent_threads_per_session={cap - 1}"]
         return condition
-    condition["budget"] = {"cost_budget": ALLOWANCE_USD[model]} if model == "haiku" else {"token_budget": LUNA_TOKEN_CAP}
+    condition["budget"] = {"cost_budget": ALLOWANCE_USD[model]} if model == "haiku" else {"token_budget": CODEX_TOKEN_CAP}
     condition["max_concurrent_turns"] = cap
     return condition
 
 
 def _archon_arm(key, model, harness, allow_delegation, archon_options):
-    """An Archon arm: its side's Archon over its side's Aether, the arm's model at low effort for every agent."""
+    """An Archon arm: its side's Archon over its side's Aether, the arm's model at its tier's effort for every agent."""
     options = {**ARCHON_DEFAULTS, **(archon_options or {})}
     assert options["review"] in ARCHON_REVIEWS, f"unknown Archon review family {options['review']!r}"
     assert options["pipeline"] and options["budget_factor"] >= 1, "an Archon arm has a pipeline and full budget"
@@ -133,7 +135,7 @@ def _archon_arm(key, model, harness, allow_delegation, archon_options):
     side = archon_side(harness)
     return {"key": key, "model": model, "harness": harness, "binary_role": side, "archon_role": side,
             "max_agents": cap, "allowance_usd": allowance,
-            "condition": {"kind": "archon", "model": model_ref, "effort": "low",
+            "condition": {"kind": "archon", "model": model_ref, "effort": TIER_EFFORT[model],
                           "budget_usd": allowance if model in ARCHON_DOLLAR_BUDGET_MODELS else None,
                           "max_concurrent_turns": cap, "pipeline": options["pipeline"],
                           "review": options["review"], "suffix": _archon_suffix(allow_delegation, reviewed)}}
@@ -155,7 +157,7 @@ def build_arm(model, harness, allow_delegation=False, archon_options=None):
     if is_archon(harness):
         return _archon_arm(key, model, harness, allow_delegation, archon_options)
     condition = _condition(model, harness, allow_delegation)
-    assert condition["effort"] == "low", "every arm of the release bench runs at low effort"
+    assert condition["effort"] == TIER_EFFORT[model], "every arm of a tier runs at the tier's effort"
     binary_role = None if is_native(harness) else harness
     if is_ablation(harness):
         condition["ablate"] = list(ABLATIONS[harness])
@@ -167,7 +169,7 @@ def build_arm(model, harness, allow_delegation=False, archon_options=None):
 
 
 def parse_arms(text, archon_sides=()):
-    """Arm keys from "haiku/native,luna/new" or the shorthands "all" and a bare model tier.
+    """Arm keys from "haiku/native,sol/new" or the shorthands "all" and a bare model tier.
 
     `archon_sides` ("old", "new") are the sides whose Archon binary the run was given: the
     shorthands add their arms, and an explicit Archon arm of a side not given is refused.

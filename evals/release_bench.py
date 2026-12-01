@@ -27,7 +27,7 @@ from harness_bench import fetch_price_table, save_json
 from harness_bench_assets import native_cli_provenance, pin_binary, sha256_file
 from harness_bench_config import scrub_session_env
 from harness_bench_metadata import native_configured_defaults
-from release_bench_arms import ARCHON_DEFAULTS, ARCHON_REVIEWS, build_arm, is_release_label, parse_arms
+from release_bench_arms import ARCHON_DEFAULTS, ARCHON_REVIEWS, MODELS, build_arm, is_release_label, parse_arms
 from release_bench_archon import PIPELINE_STAGES
 from release_bench_calibrate import CALIBRATION_HARNESSES, SELECTION_DEFAULTS, acceptance, select, task_rates
 from release_bench_calibrate import render as render_calibration
@@ -52,7 +52,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRATCH = REPO_ROOT / "target" / "release-bench"
 SET_ROOT = REPO_ROOT / "bench" / "release-set"
 DEFAULT_SET = SET_ROOT / "v2"
-MODELS = ("haiku", "luna")
+# The tiers a calibration records pass rates for (release_bench_calibrate.task_rates).
+CALIBRATION_TIERS = ("haiku", "luna")
 
 
 def log(message):
@@ -109,7 +110,8 @@ def parse_args(argv):
                      help="bundled set name or frozen set directory (default: v2)")
     run.add_argument("--old", type=Path, required=True, help="aether binary of the last release")
     run.add_argument("--new", type=Path, required=True, help="aether binary of the release candidate")
-    run.add_argument("--arms", default="all", help='"all", a model tier, or keys such as haiku/native,luna/new')
+    run.add_argument("--arms", default="all", help='"all" (every tier), a model tier (haiku, luna, sol), several tiers such as haiku,sol, '
+                     'or keys such as haiku/native,sol/new')
     run.add_argument("--release", type=_release, action="append", default=[], metavar="TAG=PATH",
                      help="an extra release binary, such as v1.0.0=<aether 1.0.0>, run by arms like haiku/v1.0.0")
     run.add_argument("--archon-old", type=Path, help="archon of the last Archon release; adds <model>/archon-old "
@@ -121,6 +123,8 @@ def parse_args(argv):
     run.add_argument("--allow-off-target", action="store_true",
                      help="run a set whose calibration missed its acceptance targets (never a release verdict)")
     run.add_argument("--limit", type=int, help="only the first N tasks of the set (smoke runs)")
+    run.add_argument("--dry-run", action="store_true",
+                     help="list the arms and blocks the run would schedule, then exit without running a trial")
     run.add_argument("--early-stop", action="store_true", help="stop at an interim look on a decisive FAIL")
     run.add_argument("--accuracy-margin", type=float, default=GATE_DEFAULTS["accuracy_margin"])
     run.add_argument("--cost-margin", type=float, default=GATE_DEFAULTS["cost_margin"])
@@ -198,6 +202,9 @@ def _check_calibration_arms(parser, args):
     harnesses = {key.split("/")[1] for key in args.arm_keys}
     if not harnesses <= set(CALIBRATION_HARNESSES):
         parser.error(f"calibration arms run {', '.join(CALIBRATION_HARNESSES)} only, not {sorted(harnesses)}")
+    tiers = {key.split("/")[0] for key in args.arm_keys}
+    if not tiers <= set(CALIBRATION_TIERS):
+        parser.error(f"calibration rates the {' and '.join(CALIBRATION_TIERS)} tiers only, not {sorted(tiers)}")
     if args.select_harness not in harnesses:
         parser.error(f"--select-harness {args.select_harness} has no arm in --arms")
 
@@ -528,6 +535,34 @@ def command_run(args, run_dir):
     return _write_report(run_dir, config, records, stop_reason, started)
 
 
+def command_plan(args):
+    """Print the arms and blocks a run would schedule; pins no binary, makes no run directory, runs no trial."""
+    _, specs = load_set(args.set)
+    specs = sorted(specs, key=lambda spec: spec["id"])[:args.limit] if args.limit else specs
+    try:
+        arm_keys = parse_arms(args.arms, archon_sides(args))
+    except ValueError as error:
+        raise SystemExit(str(error)) from error
+    if not specs:
+        raise SystemExit(f"the set {args.set} has no tasks")
+    arms = arms_by_task(specs, arm_keys, archon_options(args))
+    order = schedule(sorted(spec["id"] for spec in specs), arm_keys, args.repeats, args.seed)
+    blocks = len(specs) * args.repeats
+    assert len(order) == blocks * len(arm_keys), "every block runs every arm once"
+    print(f"set {args.set}: {len(specs)} tasks x {args.repeats} repeats = {blocks} blocks, "
+          f"{len(order)} trials, seed {args.seed}")
+    first = specs[0]["id"]
+    for key in arm_keys:
+        arm = arms[(first, key)]
+        condition = arm["condition"]
+        runs = f"aether {arm['binary_role']}" if arm["binary_role"] else "native CLI"
+        if arm.get("archon_role"):
+            runs = f"archon {arm['archon_role']} over {runs}"
+        print(f"{key}: {condition['kind']} {condition['model']} effort {condition['effort']}, runs {runs}, "
+              f"allowance USD {arm['allowance_usd']:.2f}")
+    return 0
+
+
 def _early_stop(args, planned_tasks):
     """A should_stop callback that evaluates each interim look once, as the error split assumes."""
     settings, seen = _gate_settings(args), {model: 0 for model in MODELS}
@@ -729,6 +764,8 @@ def main(argv=None):
         log(f"removed the launching session's variables: {', '.join(scrubbed)}")
     if args.command == "report":
         return command_report(args)
+    if args.command == "run" and args.dry_run:
+        return command_plan(args)
     kind, handler = {"run": ("runs", command_run), "calibrate": ("calibration", command_calibrate)}[args.command]
     return _run_exclusively(args, _run_dir(kind, args.run_id), handler)
 
