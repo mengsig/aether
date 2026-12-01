@@ -41,7 +41,7 @@ class AblationArmTests(unittest.TestCase):
     def test_the_native_arm_is_budget_free_and_the_old_second_native_arm_is_an_alias(self):
         native = build_arm("haiku", "native")
         self.assertNotIn("max_budget_usd", native["condition"])
-        self.assertEqual(native["allowance_usd"], 0.5)
+        self.assertEqual(native["allowance_usd"], build_arm("haiku", "new")["allowance_usd"])
         self.assertIsNone(native["binary_role"])
         bare = build_arm("haiku", "native-nobudget")
         self.assertEqual(bare["condition"], native["condition"])
@@ -99,12 +99,14 @@ class NativeParityTests(unittest.TestCase):
         self.assertEqual(report["products"]["aether"], "FAIL")
         self.assertIn("haiku: Aether >= native within noise: FAIL", report["text"])
 
-    def test_the_report_names_the_native_reference_and_its_spend_guard(self):
+    def test_the_report_names_the_native_reference_and_its_guards(self):
         outcomes = {"haiku/native": lambda i: i < 180, "haiku/old": lambda i: i < 180, "haiku/new": lambda i: i < 180}
         text = render(matrix(outcomes, tasks=200), ["- header"], MODELS, {}, plan(NATIVE_AND_NEW, tasks=200))["text"]
         self.assertEqual(text.count(NATIVE_REFERENCE_NOTE), 2, "the parity section and the drift section both name it")
         self.assertIn("without --max-budget-usd", NATIVE_REFERENCE_NOTE)
-        self.assertIn("external spend guard", NATIVE_REFERENCE_NOTE)
+        self.assertIn("external guards", NATIVE_REFERENCE_NOTE)
+        self.assertIn("## Guard trips", text)
+        self.assertIn("| haiku/new | 0 | 0 |", text)
 
     def test_excluded_candidate_failures_cannot_pass_the_release(self):
         outcomes = {"haiku/native": lambda i: True, "haiku/old": lambda i: i < 190, "haiku/new": lambda i: i < 190}

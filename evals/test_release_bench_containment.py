@@ -37,6 +37,25 @@ class ContainmentTests(unittest.TestCase):
         self.assertEqual(command[-2:], ["536870912", "releasebenchfake.slice"])
         self.assertIn("memory_stop", row)
 
+    def test_a_hung_solver_service_is_a_hang_guard_stop_not_a_bench_error(self):
+        with tempfile.TemporaryDirectory() as root, patch("release_bench_containment.subprocess.run") as run:
+            run.side_effect = [subprocess.CompletedProcess([], 1, "", ""),
+                               subprocess.CompletedProcess([], 0, "timeout\n", ""),
+                               subprocess.CompletedProcess([], 0, "", ""),
+                               subprocess.CompletedProcess([], 0, "", "")]
+            contained = run_contained({}, root, 5, 512 * 1024 ** 2)
+        self.assertIn("service_timeout", contained)
+        arm = build_arm("haiku", "new")
+        context = {"timeout": 5, "price_manifest": {"price_table": PRICE_TABLE}}
+        with tempfile.TemporaryDirectory() as root, \
+                patch("release_bench_trial.run_contained", return_value=dict(contained)), \
+                patch("release_bench_trial.stop_marked", return_value=[]):
+            row = {}
+            _solve(arm, "task", root, root, context, row, "test-hung-service")
+        self.assertEqual(row["workflow_status"], "timeout")
+        self.assertIsNone(infra_error(row, "new"))
+        self.assertTrue(harness_failure(row, "native").startswith("hang guard: "))
+
     def test_run_slice_verification_failure_prevents_workers_and_stops_slice(self):
         with patch("release_bench_containment._systemd") as systemd, \
                 patch("release_bench_containment._verify_memory", side_effect=RuntimeError("wrong limit")) as verify:
@@ -74,6 +93,19 @@ class ContainmentTests(unittest.TestCase):
         for harness in ("native", "new", "archon-new"):
             self.assertIsNone(infra_error(row, harness))
             self.assertIn("memory limit", harness_failure(row, harness))
+
+    def test_a_hung_grader_service_leaves_the_trial_ungraded_with_a_bench_error(self):
+        from release_bench_trial import _grade_workspace
+
+        ungraded = {"passed": 0, "total": 1, "failed": ["*"], "error": "not graded"}
+        hung = {"service_timeout": "trial service ran past 1830s and was stopped"}
+        with tempfile.TemporaryDirectory() as root, patch("release_bench_trial.run_contained", return_value=hung):
+            row = {}
+            grade = _grade_workspace({"hidden": "", "checks": 1}, Path(root), Path(root, "trial"), row, ungraded, {})
+        self.assertIs(grade, ungraded, "a hung grader yields the fallback grade, never the timeout object")
+        self.assertIn("grading hung", row["bench_error"])
+        self.assertNotIn("hang_stop", row, "a grader hang is the bench's, not the harness's")
+        self.assertTrue(infra_error(row, "new").startswith("bench: "))
 
     def test_solver_and_grader_use_the_same_limits_and_parent(self):
         from release_bench_trial import _grade_workspace

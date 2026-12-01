@@ -31,6 +31,7 @@ from release_bench_capture import capture_env, wants_capture
 from release_bench_containment import TRIAL_MEMORY_BYTES, run_contained
 from release_bench_evidence import secret_values, write_bundle
 from release_bench_grade import GRADE_TIMEOUT_SECONDS
+from release_bench_outcomes import HANG_GUARD, SPEND_GUARD
 from release_bench_spend import (
     ALLOWANCE_USD,
     MARKER,
@@ -44,7 +45,9 @@ from release_bench_spend import (
 )
 from release_bench_tasks import materialize
 
-TRIAL_TIMEOUT_SECONDS = 600
+# The hang guard: a trial still running after this long is stopped. It is no time budget, so it sits far above
+# what any working trial takes; a stop is recorded as a hang-guard failure.
+TRIAL_TIMEOUT_SECONDS = 4 * 60 * 60
 # Harnesses bind Unix sockets under TMPDIR (108-byte limit), so a trial's TMPDIR must stay short.
 SHORT_TMP_ROOT = os.environ.get("RELEASE_BENCH_TMP_ROOT", "/var/tmp")
 SHORT_TMP_MAX = 40
@@ -87,7 +90,7 @@ def _guard(arm, trial_dir, context, marker):
         probe = AetherStoreProbe(Path(trial_dir, "archon", "data", "aether"), price)
     else:
         probe = AetherStoreProbe(Path(trial_dir, "data"), price)
-    allowance = arm.get("allowance_usd", ALLOWANCE_USD[model])
+    allowance = arm["allowance_usd"]
     assert allowance >= ALLOWANCE_USD[model], "no arm runs under less than its tier's allowance"
     return SpendGuard(probe, allowance, marker)
 
@@ -104,6 +107,9 @@ def _solve(arm, task_text, workspace, trial_dir, context, result, marker):
         result.update(run_contained(payload, trial_dir, context["timeout"],
                                     context.get("trial_memory", TRIAL_MEMORY_BYTES),
                                     slice_unit=context.get("memory_slice")))
+        if result.get("service_timeout"):
+            # The launcher itself hung past the hang guard, so systemd stopped the whole trial.
+            result.update(workflow_status="timeout", hang_stop=result["service_timeout"])
     finally:
         try:
             leftover = stop_marked(marker)
@@ -149,6 +155,8 @@ def _guarded_solve(arm, task_text, workspace, trial_dir, context, result, marker
     if guard.tripped:
         result["spend_stop"] = guard.tripped
         result["spend_unobserved"] = guard.unobserved
+    if result.get("workflow_status") == "timeout":
+        result["hang_stop"] = f"no result within the {timeout}s hang guard"
 
 
 def _price(row, arm, context):
@@ -240,6 +248,9 @@ def infra_error(row, harness):
     if row.get("spend_stop"):
         # The native reference cannot be blamed for a spend source the bench could not read.
         return f"bench: {row['spend_stop']}" if is_native(harness) and row.get("spend_unobserved") else None
+    if row.get("hang_stop"):
+        # A trial the hang guard stopped is counted on every arm, whatever outage text its logs hold.
+        return None
     outage = _outage(row)
     if outage:
         return outage
@@ -251,11 +262,15 @@ def infra_error(row, harness):
 
 
 def harness_failure(row, harness):
-    """Why the harness itself failed a trial (a counted failure whatever the grade), or None."""
+    """Why the harness itself failed a trial (a counted failure whatever the grade), or None.
+
+    A stop by the runaway spend guard or the hang guard fails a trial of any arm, the native reference included."""
     if row.get("memory_stop"):
         return f"memory limit: {row['memory_stop']}"
     if row.get("spend_stop"):
-        return f"spend guard: {row['spend_stop']}"
+        return f"{SPEND_GUARD}: {row['spend_stop']}"
+    if row.get("hang_stop"):
+        return f"{HANG_GUARD}: {row['hang_stop']}"
     if is_native(harness):
         return None
     for key in HARNESS_FAILURE_KEYS:
@@ -377,6 +392,8 @@ def _grade_workspace(spec, workspace, trial_dir, row, ungraded, context):
         if result.get("memory_stop"):
             row["memory_stop"] = result["memory_stop"]
             return ungraded
+        if result.get("service_timeout"):
+            raise RuntimeError(f"grading hung: {result['service_timeout']}")
         return result
     except Exception as error:
         row["bench_error"] = row.get("bench_error") or f"grading: {type(error).__name__}: {error}"

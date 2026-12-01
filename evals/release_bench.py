@@ -38,7 +38,7 @@ from release_bench_host import default_jobs, default_load_max, read_invocations,
 from release_bench_outcomes import digest_document, parity_shortfall
 from release_bench_pool import Gates, read_results, run_pool, schedule
 from release_bench_report import render
-from release_bench_spend import reservation_usd
+from release_bench_spend import ALLOWANCE_USD, RUNAWAY_FACTOR, guard_allowance_usd, reservation_usd
 from release_bench_stats import (
     GATE_DEFAULTS,
     interim_fail,
@@ -79,9 +79,17 @@ def _pool_options(parser, budget):
                         metavar="SIZE", help="hard ceiling for each trial (default 10G)")
     parser.add_argument("--run-memory", type=_memory_bytes, metavar="SIZE",
                         help="shared hard ceiling for all trials (default host RAM minus 3 GiB)")
-    parser.add_argument("--budget", type=float, default=budget, help="stop admitting trials at this spend (USD)")
-    parser.add_argument("--timeout", type=int, help=f"seconds per trial (default: the set's own trial timeout, "
-                        f"else {TRIAL_TIMEOUT_SECONDS})")
+    parser.add_argument("--budget", type=float, default=budget,
+                        help="stop admitting trials at this spend (USD). Each running trial reserves its runaway "
+                        "allowance plus a worst-case overshoot, so it must cover --jobs x that reservation to run "
+                        "--jobs trials at once; below one reservation the run refuses to start")
+    parser.add_argument("--runaway-factor", type=float, default=RUNAWAY_FACTOR,
+                        help="the runaway spend guard stops a trial at this multiple of its tier's allowance, the "
+                        "same for every arm: "
+                        + ", ".join(f"{model} USD {usd:g}" for model, usd in ALLOWANCE_USD.items())
+                        + " (default %(default)g)")
+    parser.add_argument("--timeout", type=int, help="the hang guard: seconds after which a trial is stopped and "
+                        f"failed (default {TRIAL_TIMEOUT_SECONDS}, or the set's own if longer)")
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--run-id", help="resume or name a run (default: a new id)")
@@ -136,6 +144,8 @@ def parse_args(argv):
     args = parser.parse_args(argv)
     if getattr(args, "jobs", 1) < 1 or getattr(args, "repeats", 1) < 1:
         parser.error("--jobs and --repeats must be at least 1")
+    if getattr(args, "runaway_factor", RUNAWAY_FACTOR) < 1:
+        parser.error("--runaway-factor must be at least 1")
     if args.command != "report" and args.run_memory is None:
         total = total_memory_bytes()
         if total is None or total <= 3 * GIB:
@@ -152,8 +162,6 @@ def _archon_flags(parser):
     parser.add_argument("--archon-pipeline", choices=sorted(PIPELINE_STAGES), default=ARCHON_DEFAULTS["pipeline"])
     parser.add_argument("--archon-review", choices=ARCHON_REVIEWS, default=ARCHON_DEFAULTS["review"],
                         help="Archon's review family for the Archon arms (default %(default)s; none is an ablation)")
-    parser.add_argument("--archon-budget-factor", type=float, default=ARCHON_DEFAULTS["budget_factor"],
-                        help="an Archon trial's allowance as a multiple of its tier's (default %(default)s)")
 
 
 def _calibrate_parser(commands):
@@ -215,8 +223,6 @@ def _merge_archon_alias(parser, args):
         if args.archon_new is not None and args.archon_new != args.archon_bin:
             parser.error("--archon-bin is an alias of --archon-new; give one of them")
         args.archon_new = args.archon_bin
-    if args.archon_budget_factor < 1:
-        parser.error("--archon-budget-factor must be at least 1")
     assert args.archon_bin is None or args.archon_new == args.archon_bin, "the alias names the candidate"
 
 
@@ -238,8 +244,7 @@ def selection_settings(args):
 
 
 def archon_options(args):
-    return {"pipeline": args.archon_pipeline, "review": args.archon_review,
-            "budget_factor": args.archon_budget_factor}
+    return {"pipeline": args.archon_pipeline, "review": args.archon_review}
 
 
 def _band(text):
@@ -330,7 +335,7 @@ def _pin(binary, run_dir, role):
     return pin_binary(str(binary), str(run_dir / role))
 
 
-def arms_by_task(specs, arm_keys, options=None):
+def arms_by_task(specs, arm_keys, options=None, runaway_factor=RUNAWAY_FACTOR):
     """{(task, arm key): arm}; each arm installs the agent cap its budget reservation counts."""
     arms = {}
     for spec in specs:
@@ -338,7 +343,7 @@ def arms_by_task(specs, arm_keys, options=None):
         for key in arm_keys:
             model, harness = key.split("/")
             arms[(spec["id"], key)] = build_arm(model, harness, allow_delegation=delegation,
-                                                archon_options=options)
+                                                archon_options=options, runaway_factor=runaway_factor)
     assert len(arms) == len(specs) * len(arm_keys), "every (task, arm) has one arm"
     return arms
 
@@ -348,7 +353,7 @@ def execute(specs, arm_keys, args, run_dir, context, should_stop=None):
     by_id = {spec["id"]: spec for spec in specs}
     assert len(by_id) == len(specs), "task ids are unique"
     table = context["price_manifest"]["price_table"]
-    arms = arms_by_task(specs, arm_keys, context.get("archon_options"))
+    arms = arms_by_task(specs, arm_keys, context.get("archon_options"), args.runaway_factor)
 
     def run_one(triple):
         task, repeat, key = triple
@@ -359,6 +364,7 @@ def execute(specs, arm_keys, args, run_dir, context, should_stop=None):
         arm = arms[(task, key)]
         return reservation_usd(table, arm["model"], arm["max_agents"], arm["allowance_usd"])
 
+    check_budget(args.budget, args.jobs, [reservation_of((task, 0, key)) for task, key in arms])
     order = schedule(sorted(by_id), arm_keys, args.repeats, args.seed)
     gates = Gates(args.load_max, args.mem_min_gb, args.budget)
     with run_memory_slice(args.run_memory) as slice_unit:
@@ -366,6 +372,32 @@ def execute(specs, arm_keys, args, run_dir, context, should_stop=None):
         return run_pool(order, run_one, reservation_of, jobs=args.jobs, gates=gates,
                         results_path=str(run_dir / "results.jsonl"), attempts_path=str(run_dir / "attempts.jsonl"),
                         log=log, should_stop=should_stop)
+
+
+def check_budget(budget, jobs, reservations):
+    """Refuse a run whose --budget cannot hold one trial's reservation; warn when it cannot hold --jobs of them."""
+    assert reservations and all(amount > 0 for amount in reservations), "every trial reserves a positive amount"
+    assert budget > 0 and jobs >= 1, "a run has a positive budget and at least one job"
+    largest = max(reservations)
+    if budget < largest:
+        raise SystemExit(f"--budget USD {budget:.2f} cannot hold one trial's reservation (USD {largest:.2f}: its "
+                         f"runaway allowance plus the worst overshoot); pass at least --budget {jobs * largest:.2f} "
+                         f"for --jobs {jobs}")
+    if budget < jobs * largest:
+        log(f"--budget USD {budget:.2f} holds fewer than --jobs {jobs} of the largest reservation "
+            f"(USD {largest:.2f}); trials will wait for budget headroom")
+
+
+def guards_line(config):
+    """The run's guards, for the report: the runaway spend allowance per tier and the hang guard."""
+    factor = config.get("runaway_factor")
+    if factor is None:
+        return "Guards: as each trial recorded them (this run predates the uniform runaway guard)."
+    assert factor >= 1 and config["timeout"] > 0, "a run's guards are positive"
+    tiers = ", ".join(f"{model} USD {guard_allowance_usd(model, factor):.2f}" for model in MODELS)
+    return (f"Every arm of a tier, native, Aether and Archon alike, runs under the same guards and no budget of its "
+            f"own: runaway spend guard at {factor:g}x the tier allowance per trial ({tiers}); hang guard "
+            f"{config['timeout']}s. A stop by either fails the trial.")
 
 
 def _memory_header(config):
@@ -408,8 +440,7 @@ def _archon_header(config):
         return []
     options = config.get("archon_options") or {}
     sides = ", ".join(f"{side} `{info['sha256'][:16]}`" for side, info in archon.items())
-    return [f"- Archon: {sides}; pipeline `{options.get('pipeline')}`, review `{options.get('review')}`, "
-            f"allowance x{options.get('budget_factor')} of its tier's"]
+    return [f"- Archon: {sides}; pipeline `{options.get('pipeline')}`, review `{options.get('review')}`"]
 
 
 def _speed_lines(records, invocations):
@@ -511,6 +542,7 @@ def command_run(args, run_dir):
               "binaries": {"old": {"sha256": old_sha}, "new": {"sha256": new_sha}},
               "native": {name: {"version": info["version"]} for name, info in native.items()},
               "arms": arm_keys, "repeats": args.repeats, "jobs": args.jobs, "timeout": args.timeout,
+              "runaway_factor": args.runaway_factor,
               "native_reference": "plain-cli-no-budget-flag",
               "trial_memory_bytes": args.trial_memory, "run_memory_bytes": args.run_memory,
               "load_max": args.load_max, "seed": args.seed, "gate": _gate_settings(args),
@@ -537,7 +569,8 @@ def command_run(args, run_dir):
 
 def command_plan(args):
     """Print the arms and blocks a run would schedule; pins no binary, makes no run directory, runs no trial."""
-    _, specs = load_set(args.set)
+    manifest, specs = load_set(args.set)
+    timeout = trial_timeout(args.timeout, manifest)
     specs = sorted(specs, key=lambda spec: spec["id"])[:args.limit] if args.limit else specs
     try:
         arm_keys = parse_arms(args.arms, archon_sides(args))
@@ -545,7 +578,7 @@ def command_plan(args):
         raise SystemExit(str(error)) from error
     if not specs:
         raise SystemExit(f"the set {args.set} has no tasks")
-    arms = arms_by_task(specs, arm_keys, archon_options(args))
+    arms = arms_by_task(specs, arm_keys, archon_options(args), args.runaway_factor)
     order = schedule(sorted(spec["id"] for spec in specs), arm_keys, args.repeats, args.seed)
     blocks = len(specs) * args.repeats
     assert len(order) == blocks * len(arm_keys), "every block runs every arm once"
@@ -559,7 +592,7 @@ def command_plan(args):
         if arm.get("archon_role"):
             runs = f"archon {arm['archon_role']} over {runs}"
         print(f"{key}: {condition['kind']} {condition['model']} effort {condition['effort']}, runs {runs}, "
-              f"allowance USD {arm['allowance_usd']:.2f}")
+              f"harness budget none, runaway spend guard USD {arm['allowance_usd']:.2f}, hang guard {timeout}s")
     return 0
 
 
@@ -588,7 +621,7 @@ def _write_report(run_dir, config, records, stop_reason, started=None):
     header = _header(config, records, stop_reason, started, read_invocations(str(run_dir)))
     report = render(records, header, MODELS, config["gate"], expected, load_control=load_control(config),
                     on_target=bool(config["set"]["accepted"]),
-                    native_reference=config.get("native_reference", "legacy"))
+                    native_reference=config.get("native_reference", "legacy"), guards=guards_line(config))
     text, overall = report["text"], report["overall"]
     (run_dir / "report.md").write_text(text)
     (run_dir / "failure-digest.md").write_text(digest_document(report["digest"], _digest_provenance(config)))
@@ -646,8 +679,10 @@ def recorded_selection(config):
 
 
 def trial_timeout(requested, manifest=None):
-    """Seconds per trial: the one asked for, else the frozen set's own, else the bench default."""
-    timeout = requested or (manifest or {}).get("trial_timeout_seconds") or TRIAL_TIMEOUT_SECONDS
+    """The hang guard's seconds per trial: the one asked for, else the bench default or the set's own if longer.
+
+    A set's recorded timeout once bounded its trials; it is now only a floor, so the hang guard never shortens."""
+    timeout = requested or max((manifest or {}).get("trial_timeout_seconds") or 0, TRIAL_TIMEOUT_SECONDS)
     assert type(timeout) is int, "a trial timeout is whole seconds"
     if timeout < 60:
         raise SystemExit(f"a trial timeout of {timeout}s is too short for any harness to start")
@@ -690,6 +725,7 @@ def command_calibrate(args, run_dir):
     settings = selection_settings(args)
     config = {"candidates": {"count": args.count, "first_seed": args.first_seed, "templates": args.templates},
               "arms": args.arm_keys, "repeats": args.repeats, "jobs": args.jobs, "timeout": args.timeout,
+              "runaway_factor": args.runaway_factor,
               "native_reference": "plain-cli-no-budget-flag",
               "trial_memory_bytes": args.trial_memory, "run_memory_bytes": args.run_memory,
               "seed": args.seed, "price_binary_sha256": sha, "haiku_band": list(args.haiku_band),

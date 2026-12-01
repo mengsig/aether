@@ -1,9 +1,11 @@
-"""Per-trial spend allowance: a live guard that stops a runaway trial, and the budget reservation it implies.
+"""The runaway spend guard: a live stop for a trial that runs away, and the budget reservation it implies.
 
+No harness under test gets a budget: the bench measures accuracy, not accuracy within a budget.
 While a trial runs, its spend is read from what its harness writes anyway
 (Claude Code's stream-json, Codex's session rollouts, Aether's event store) and
-priced on the run's pinned table. When it reaches the arm's allowance, every
-process carrying the trial's marker is stopped. The run's budget reserves the
+priced on the run's pinned table. When it reaches the guard's allowance, the
+tier allowance times one runaway factor and the same for every arm of the tier,
+every process carrying the trial's marker is stopped. The run's budget reserves the
 allowance plus the worst overshoot: calls finished but not yet seen, and the
 call in flight when the trial is stopped, each at its largest possible price.
 """
@@ -20,8 +22,10 @@ from pathlib import Path
 from harness_bench_pricing import estimate_cost, resolve_price
 from harness_bench_usage import UsageError, normalize_usage
 
-# Sol's allowance is Luna's scaled by their price ratio (USD 2.00 against 0.10 per million input tokens).
+# A tier's typical trial spend; Sol's is Luna's scaled by their price ratio (USD 2.00 against 0.10 per million
+# input tokens). The guard stops a trial only at RUNAWAY_FACTOR times this, far above what a working trial spends.
 ALLOWANCE_USD = {"haiku": 0.50, "luna": 0.15, "sol": 3.00}
+RUNAWAY_FACTOR = 10.0
 PRICED_MODEL = {"haiku": ("claude-code", "claude-haiku-5-5"), "luna": ("codex", "gpt-6-luna"),
                 "sol": ("codex", "gpt-6.2-sol")}
 MARKER = "RELEASE_BENCH_TRIAL"
@@ -67,15 +71,19 @@ def max_call_usd(table, model):
     return (capabilities["context_window"] * input_rate + capabilities["max_output_tokens"] * output_rate) / 1e6
 
 
-def reservation_usd(table, model, agents=1, allowance_usd=None):
-    """What the run's budget holds for one trial: its allowance plus the bounded overshoot.
+def guard_allowance_usd(model, runaway_factor=RUNAWAY_FACTOR):
+    """The spend at which the guard stops a trial of `model`'s tier: the same for every arm of the tier."""
+    assert model in ALLOWANCE_USD, f"unknown model tier {model!r}"
+    assert runaway_factor >= 1, "the runaway guard never sits below a tier's typical spend"
+    return round(ALLOWANCE_USD[model] * runaway_factor, 6)
 
-    `allowance_usd` is the arm's own allowance where it exceeds its tier's (Archon with reviewers)."""
+
+def reservation_usd(table, model, agents, allowance_usd):
+    """What the run's budget holds for one trial: its guard allowance plus the bounded overshoot."""
     assert agents >= 1, "a trial runs at least one agent"
-    allowance = ALLOWANCE_USD[model] if allowance_usd is None else allowance_usd
-    assert allowance >= ALLOWANCE_USD[model], "no arm reserves less than its tier's allowance"
-    reserve = allowance + OVERSHOOT_CALLS * agents * max_call_usd(table, model)
-    assert reserve > allowance, "a reservation covers more than the allowance"
+    assert allowance_usd >= ALLOWANCE_USD[model], "no arm reserves less than its tier's allowance"
+    reserve = allowance_usd + OVERSHOOT_CALLS * agents * max_call_usd(table, model)
+    assert reserve > allowance_usd, "a reservation covers more than the allowance"
     return reserve
 
 
@@ -374,7 +382,7 @@ class SpendGuard:
             unknown_since, why = None, "no usage source has appeared"
             self.peak_usd = max(self.peak_usd, spent)
             if self.peak_usd >= self.allowance_usd:
-                self._trip(f"spend ${self.peak_usd:.3f} reached the trial allowance ${self.allowance_usd:.2f}")
+                self._trip(f"spend ${self.peak_usd:.3f} reached the runaway allowance ${self.allowance_usd:.2f}")
                 return
 
     def _trip(self, reason):

@@ -10,8 +10,8 @@ operator config that holds only the trial's cap on model turns at once:
 nothing from the machine's Archon or Aether is read or reached. The task goes
 in as one item of the arm's pipeline and review family (`adaptive` with
 `standard` review by default), on the arm's model at its tier's effort for every
-agent, reviewers included, with Archon's own budget cap where the provider
-reports dollar cost. Archon ships it locally, and the
+agent, reviewers included, with no item budget: the bench's runaway spend guard and
+hang guard bound it like every other arm. Archon ships it locally, and the
 newest run branch holding commits becomes the graded workspace. Usage is read
 from every agent in the private Aether store and priced on the run's table.
 """
@@ -56,7 +56,9 @@ def archon_layout(trial_dir):
 
 
 def config_toml(model_ref, effort="low"):
-    """Archon's config: dedicated Aether, the arm's model only, at the arm's effort, budgets enforced, nothing extra."""
+    """Archon's config: dedicated Aether, the arm's model only, at the arm's effort, nothing extra.
+
+    It sets no budget or limit: Archon's own shipped defaults apply, and the bench's guards stop a runaway."""
     assert "/" in model_ref, "an Archon model names its engine and variant"
     assert effort in ARCHON_EFFORTS, f"unknown Archon effort {effort!r}"
     model = json.dumps(model_ref)
@@ -64,7 +66,6 @@ def config_toml(model_ref, effort="low"):
         "[aether]", 'mode = "dedicated"', "",
         "[orchestrator]", f"model = {model}", f"effort = {json.dumps(effort)}", "wake_on_success = false", "",
         "[models]", f"allow = [{model}]", f"max_effort = {json.dumps(effort)}", "",
-        "[limits]", "budgets_enabled = true", "",
         "[lavish]", 'enabled = "off"', "",
         "[worktrees]", "keep_on_success = true", ""])
 
@@ -121,8 +122,8 @@ def _json(text, what):
     return value
 
 
-def enqueue(archon_bin, env, log, condition, task_text, workspace, budget_usd, layout):
-    """Register the workspace and queue the task on it; returns the item id."""
+def enqueue(archon_bin, env, log, condition, task_text, workspace, layout):
+    """Register the workspace and queue the task on it, with no item budget; returns the item id."""
     base = _git(workspace, "symbolic-ref", "--short", "HEAD")
     archon(archon_bin, env, ["repo", "add", str(workspace), "--name", "task", "--ship", "local", "--base", base,
                              "--json"], log)
@@ -133,10 +134,9 @@ def enqueue(archon_bin, env, log, condition, task_text, workspace, budget_usd, l
     brief.write_text(task_text, encoding="utf-8")
     choice = [{"model": condition["model"], "effort": condition["effort"]}]
     plan.write_text(json.dumps({stage: choice for stage in PIPELINE_STAGES[pipeline]}), encoding="utf-8")
-    budget = ["--budget-usd", f"{budget_usd:.2f}"] if budget_usd is not None else []
     _, out = archon(archon_bin, env, [
         "queue", "add", "--json", "--title", "release-bench task", "--repo", "task", "--pipeline", pipeline,
-        "--brief-file", str(brief), "--model-plan-file", str(plan), *budget,
+        "--brief-file", str(brief), "--model-plan-file", str(plan),
         "--review", review, "--report", "off", "--proposal", "off", "--merge", "manual"], log)
     added = _json(out, "archon queue add")
     item = added.get("id") or (added.get("item") or {}).get("id")
@@ -145,14 +145,25 @@ def enqueue(archon_bin, env, log, condition, task_text, workspace, budget_usd, l
     return item
 
 
-def wait(archon_bin, env, log, item, timeout):
-    """Wait for the item to settle; a timed-out item is cancelled. Returns the workflow status."""
+def wait(archon_bin, env, log, item, timeout, result):
+    """Wait for the item to settle; returns the workflow status.
+
+    A wait that hits the hang guard, or whose own command hangs past it, is a timeout. The item is then
+    cancelled; a failed cancel is recorded in `result["cancel_error"]` and the timeout stands."""
     assert timeout > 0, "a trial has a positive timeout"
-    code, _ = archon(archon_bin, env, ["queue", "wait", item, "--timeout", f"{timeout}s", "--json"], log,
-                     timeout=timeout + WAIT_SLACK_SECONDS, ok=tuple(WAIT_STATUS))
+    try:
+        code, _ = archon(archon_bin, env, ["queue", "wait", item, "--timeout", f"{timeout}s", "--json"], log,
+                         timeout=timeout + WAIT_SLACK_SECONDS, ok=tuple(WAIT_STATUS))
+    except subprocess.TimeoutExpired:
+        code = next(code for code, status in WAIT_STATUS.items() if status == "timeout")
     status = WAIT_STATUS[code]
     if status == "timeout":
-        archon(archon_bin, env, ["queue", "cancel", item, "--json"], log)
+        try:
+            archon(archon_bin, env, ["queue", "cancel", item, "--json"], log)
+        except (ArchonError, subprocess.TimeoutExpired, OSError) as error:
+            result["cancel_error"] = f"{type(error).__name__}: {error}"
+    assert status != "timeout" or "cancel_error" in result or log[-1]["args"][:2] == ["queue", "cancel"], \
+        "a timed-out item was cancelled or its cancel failure recorded"
     return status
 
 
@@ -204,9 +215,9 @@ def _git(workspace, *args):
 def _session(archon_bin, env, log, condition, task_text, workspace, timeout, trial_dir, result, layout):
     archon(archon_bin, env, ["setup", "--json"], log)
     archon(archon_bin, env, ["daemon", "run", "--detach", "--json"], log)
-    item = enqueue(archon_bin, env, log, condition, task_text, workspace, condition["budget_usd"], layout)
+    item = enqueue(archon_bin, env, log, condition, task_text, workspace, layout)
     result["archon_item"] = item
-    status = wait(archon_bin, env, log, item, timeout)
+    status = wait(archon_bin, env, log, item, timeout, result)
     result["workflow_status"] = status
     detail = item_detail(archon_bin, env, log, item, trial_dir)
     state = (detail.get("item") or {}).get("state") or {}
@@ -221,7 +232,7 @@ def run_archon_trial(archon_bin, aether_binary, condition, task_text, workspace,
                      extra_env, price):
     """Run one task through a private Archon on its side's Aether; fills `result` like the other arms."""
     assert condition["kind"] == "archon", "an Archon arm runs through Archon"
-    assert condition["budget_usd"] is None or condition["budget_usd"] > 0, "an Archon item budget is positive"
+    assert "budget_usd" not in condition, "an Archon trial queues its item without a budget"
     layout = archon_layout(trial_dir)
     prepare(layout, aether_binary, condition["model"], condition["max_concurrent_turns"], condition["effort"])
     env, stripped = archon_env(layout, extra_env)
@@ -231,7 +242,8 @@ def run_archon_trial(archon_bin, aether_binary, condition, task_text, workspace,
     try:
         _session(archon_bin, env, log, condition, task_text, workspace, timeout, trial_dir, result, layout)
     except (ArchonError, subprocess.TimeoutExpired, OSError) as error:
-        result["workflow_status"] = "failed"
+        # An item already past the hang guard stays a timeout whatever failed after it.
+        result["workflow_status"] = "timeout" if result.get("workflow_status") == "timeout" else "failed"
         result["workflow_error"] = f"{type(error).__name__}: {error}"
     finally:
         result["solve_seconds"] = round(time.monotonic() - started, 3)

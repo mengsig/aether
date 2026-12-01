@@ -293,10 +293,10 @@ def ablation_lines(records, model):
 
 
 def failure_lines(records, arms):
-    """Per arm: timeouts apart from wrong answers, and the load the arm's trials started under."""
+    """Per arm: hang-guard stops apart from wrong answers, and the load the arm's trials started under."""
     timeout = DIGEST_CATEGORIES[2]
-    assert timeout == "timeout", "the digest's timeout category moved"
-    lines = ["| Arm | Failed | Timeouts | Wrong answers | Other failures | Load at start: median [max] |",
+    assert timeout == "hang guard", "the digest's hang-guard category moved"
+    lines = ["| Arm | Failed | Hang guard stops | Wrong answers | Other failures | Load at start: median [max] |",
              "|---|---:|---:|---:|---:|---|"]
     for arm in arms:
         trials = [item for item in records if item["arm"] == arm]

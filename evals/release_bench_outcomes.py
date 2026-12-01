@@ -18,10 +18,14 @@ from release_bench_stats import compare, paired_cells
 REVIEW_CAP = re.compile(r"review round cap", re.IGNORECASE)
 # An Archon stage that hands the work back (ESCALATE:) or names a missing prerequisite (BLOCKED:).
 HANDED_BACK = re.compile(r"\b(ESCALATE|BLOCKED):")
+# The harness_failure prefixes of a trial a guard stopped; "spend guard" names the spend guard in older records.
+SPEND_GUARD = "runaway spend guard"
+HANG_GUARD = "hang guard"
+LEGACY_SPEND_GUARD = "spend guard"
 DIGEST_CATEGORIES = (
     "excluded: infrastructure or provider outage",
-    "spend allowance reached",
-    "timeout",
+    "runaway spend guard",
+    "hang guard",
     "review rounds exhausted",
     "escalated or blocked",
     "harness error (crash, no model output, telemetry)",
@@ -131,11 +135,11 @@ def failure_category(item):
     if item["passed"]:
         return None
     failure = item.get("harness_failure") or ""
-    if failure.startswith("spend guard"):
+    if failure.startswith((SPEND_GUARD, LEGACY_SPEND_GUARD)):
         return DIGEST_CATEGORIES[1]
     if failure.startswith("memory limit"):
         return DIGEST_CATEGORIES[11]
-    if item.get("workflow") == "timeout":
+    if failure.startswith(HANG_GUARD) or item.get("workflow") == "timeout":
         return DIGEST_CATEGORIES[2]
     error = item.get("workflow_error") or ""
     if REVIEW_CAP.search(error):
@@ -175,6 +179,28 @@ def failure_digest(records, arms):
     assert all(row["passed"] + sum(row["categories"].values()) == row["trials"] for row in digest.values()), \
         "every trial is a pass or in exactly one category"
     return digest
+
+
+def guard_trips(records, arms):
+    """{arm: {"spend": trips, "hang": trips}}: trials the runaway spend guard or the hang guard stopped."""
+    trips = {arm: {"spend": 0, "hang": 0} for arm in arms}
+    for item in records:
+        failure = item.get("harness_failure") or ""
+        if failure.startswith((SPEND_GUARD, LEGACY_SPEND_GUARD)):
+            trips[item["arm"]]["spend"] += 1
+        elif failure.startswith(HANG_GUARD):
+            trips[item["arm"]]["hang"] += 1
+    assert all(row["spend"] + row["hang"] <= sum(item["arm"] == arm for item in records)
+               for arm, row in trips.items()), "a trial trips at most one guard"
+    return trips
+
+
+def guard_lines(trips, guards):
+    """The guard trips as Markdown, one row per arm, under the guards' values (`guards`, one line of text)."""
+    assert all("/" in arm for arm in trips), "guard rows are arm keys"
+    lines = [guards, "", "| Arm | Runaway spend guard stops | Hang guard stops |", "|---|---:|---:|"]
+    lines += [f"| {arm} | {row['spend']} | {row['hang']} |" for arm, row in sorted(trips.items())]
+    return lines
 
 
 def digest_lines(digest):
