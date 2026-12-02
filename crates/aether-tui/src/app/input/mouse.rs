@@ -32,6 +32,14 @@ impl App {
         if self.mouse == MouseMode::Off || mouse.modifiers.contains(KeyModifiers::SHIFT) {
             return Vec::new();
         }
+        // A click is hit-tested against the frame as painted, so only the wheel
+        // counts as input: dropping the divider would shift the rows under it.
+        if matches!(
+            mouse.kind,
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+        ) {
+            self.note_mouse_input();
+        }
         if self.viewer.open && cache.viewer_area.contains((mouse.column, mouse.row).into()) {
             self.viewer_mouse(mouse);
             cache.pending_file_hit = None;

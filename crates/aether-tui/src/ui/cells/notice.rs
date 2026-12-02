@@ -6,10 +6,15 @@ use std::borrow::Cow;
 use aether_core::note::NoteLevel;
 use ratatui::text::Line;
 
-use super::text::{Layout, cap_layout, clean, plain, span, truncate, under, wrap_text_layout};
+use unicode_width::UnicodeWidthStr;
+
+use super::text::{
+    Layout, cap_layout, clean, plain, span, truncate, under, width_of, wrap_text_layout,
+};
 use super::{Tone, bullet};
 use crate::app::transcript::{CellModel, CompactionState, NoticeKind, NoticeText};
 use crate::format;
+use crate::ui::markdown;
 use crate::ui::theme::tokens::Theme;
 
 /// Rows an error's cause takes in the compact view.
@@ -36,13 +41,9 @@ pub fn layout(cell: &CellModel, width: u16, detail: bool, theme: &Theme) -> Layo
             text,
         } => error(text, None, None, width, theme, detail),
         CellModel::Notice {
-            kind: NoticeKind::Trigger { .. },
+            kind: kind @ (NoticeKind::Trigger { .. } | NoticeKind::Note(_) | NoticeKind::Echo),
             text,
-        } if !detail => one_row(&authored(text, theme), width, theme),
-        CellModel::Notice {
-            kind: NoticeKind::Note(level),
-            text,
-        } => note(*level, &authored(text, theme), width, theme),
+        } => post(kind, text, width, theme, detail),
         CellModel::Notice { text, .. } => {
             let mut rows = sentence(Tone::Neutral, &authored(text, theme), width, theme);
             if detail && let Some(payload) = text.detail_payload() {
@@ -141,37 +142,212 @@ fn arrow(theme: &Theme) -> &'static str {
     if theme.ascii() { "->" } else { "→" }
 }
 
-/// `• ` and the sentence on one dim row, cut at the width; details wrap it whole.
-fn one_row(text: &str, width: usize, theme: &Theme) -> Layout {
-    let flat = clean(text).split_whitespace().collect::<Vec<_>>().join(" ");
-    let row = vec![
-        bullet(theme, Tone::Neutral),
-        span(" ", theme.text()),
-        span(flat, theme.secondary()),
-    ];
-    Layout::unmapped(vec![Line::from(truncate(row, width, theme))])
+/// A posted notice: a dashed header naming its kind and subject, then the
+/// body behind a gutter. Triggers keep to one body row until details open.
+fn post(
+    kind: &NoticeKind,
+    notice: &NoticeText,
+    width: usize,
+    theme: &Theme,
+    detail: bool,
+) -> Layout {
+    let text = authored(notice, theme);
+    let Post {
+        kind: label,
+        id,
+        body,
+    } = Post::of(kind, &text, notice.first_separator());
+    let hue = match kind {
+        NoticeKind::Note(NoteLevel::Info) => theme.accent(),
+        NoticeKind::Note(NoteLevel::Applied) => theme.success(),
+        NoticeKind::Note(NoteLevel::Refused) => theme.failure(),
+        _ => theme.secondary(),
+    };
+    let gutter = vec![span(format!("{} ", theme.glyphs().pipe), theme.rule())];
+    let mut rows = headed(&label, id.as_deref(), hue, width, detail, theme);
+    let body = clean(&body);
+    if body.trim().is_empty() && !(detail && notice.detail_payload().is_some()) {
+        return rows;
+    }
+    let style = match kind {
+        NoticeKind::Note(_) => theme.text(),
+        _ => theme.secondary(),
+    };
+    if matches!(kind, NoticeKind::Trigger { .. }) && !detail {
+        let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut row = gutter.clone();
+        row.push(span(flat, style));
+        rows.push(Line::from(truncate(row, width, theme)), Default::default());
+        return rows;
+    }
+    rows.append(wrap_text_layout(
+        &body,
+        style,
+        width,
+        gutter.clone(),
+        gutter.clone(),
+    ));
+    if detail && let Some(payload) = notice.detail_payload() {
+        rows.append(wrap_text_layout(
+            payload,
+            theme.secondary(),
+            width,
+            gutter.clone(),
+            gutter,
+        ));
+    }
+    rows
 }
 
-/// A label (`note`, `applied` or `refused`), then the client's text at full
-/// brightness: apart from the dim status notices and from anything the agent said.
-fn note(level: NoteLevel, text: &str, width: usize, theme: &Theme) -> Layout {
-    let (label, hue) = match level {
-        NoteLevel::Info => ("note", theme.accent()),
-        NoteLevel::Applied => ("applied", theme.success()),
-        NoteLevel::Refused => ("refused", theme.failure()),
+/// What a posted notice says it is, who it is about, and what it says.
+struct Post {
+    kind: String,
+    id: Option<String>,
+    body: String,
+}
+
+impl Post {
+    /// `separator` is where the TUI joined the trigger's source to its
+    /// payload; a source may hold the same glyph itself.
+    fn of(kind: &NoticeKind, text: &str, separator: Option<usize>) -> Self {
+        let (source, rest) = match kind {
+            NoticeKind::Trigger { .. } => {
+                let (head, rest) = match separator.filter(|at| text.is_char_boundary(*at)) {
+                    // Past the glyph, whichever set drew it, and the space after it.
+                    Some(at) => (
+                        text[..at].trim_end(),
+                        text[at..].split_once(' ').map_or("", |(_, rest)| rest),
+                    ),
+                    None => (text, ""),
+                };
+                match head.strip_prefix("Trigger from ") {
+                    Some(source) => (Some(source), rest),
+                    None => (None, text),
+                }
+            }
+            _ => (None, text),
+        };
+        if let Some((kind, id, body)) = titled(rest) {
+            return Self {
+                kind: kind.to_owned(),
+                id: Some(id.to_owned()),
+                body: body.to_owned(),
+            };
+        }
+        let label = match kind {
+            NoticeKind::Trigger { .. } => "Trigger",
+            NoticeKind::Echo => "Command",
+            NoticeKind::Note(NoteLevel::Info) => "Note",
+            NoticeKind::Note(NoteLevel::Applied) => "Applied",
+            NoticeKind::Note(NoteLevel::Refused) => "Refused",
+            _ => "Notice",
+        };
+        Self {
+            kind: label.to_owned(),
+            id: source.filter(|s| !s.is_empty()).map(str::to_owned),
+            body: rest.to_owned(),
+        }
+    }
+}
+
+/// `Outcome (qi_01…): Done: …` as `("Outcome", "qi_01…", "Done: …")`.
+fn titled(text: &str) -> Option<(&str, &str, &str)> {
+    let (kind, rest) = text.split_once(" (")?;
+    let (id, body) = rest.split_once(')')?;
+    let word = |c: char| c.is_alphabetic() || c == ' ';
+    let kind_ok = kind.chars().next().is_some_and(char::is_uppercase)
+        && kind.chars().all(word)
+        && kind.len() <= 24;
+    let id_ok = !id.is_empty() && id.len() <= 64 && !id.contains(char::is_whitespace);
+    if !(kind_ok && id_ok) {
+        return None;
+    }
+    let body = match body.strip_prefix(':') {
+        Some(body) => body,
+        None if body.is_empty() => body,
+        None => return None,
     };
-    let first = vec![
-        span(label, hue.patch(theme.title())),
-        span(" ", theme.text()),
+    Some((kind, id, body.trim_start()))
+}
+
+/// An important host note: the dashed header, then its markdown behind the gutter.
+pub fn host_post(text: &str, width: u16, detail: bool, theme: &Theme) -> Layout {
+    let width = usize::from(width);
+    let (kind, id, body) = titled(text).map_or(("Note", None, text), |(kind, id, body)| {
+        (kind, Some(id), body)
+    });
+    let mut rows = headed(kind, id, theme.accent(), width, detail, theme);
+    let gutter = span(format!("{} ", theme.glyphs().pipe), theme.rule());
+    let prefix = gutter.content.width();
+    let mut body = markdown::render_layout(body, width.saturating_sub(prefix), theme.text(), theme);
+    for (row, source) in body.rows_mut() {
+        source.prefix += prefix;
+        row.spans.insert(0, gutter.clone());
+    }
+    rows.append(body);
+    rows
+}
+
+/// The dashed header; when it cuts the subject, details give it whole on
+/// the gutter rows below.
+fn headed(
+    kind: &str,
+    id: Option<&str>,
+    hue: ratatui::style::Style,
+    width: usize,
+    detail: bool,
+    theme: &Theme,
+) -> Layout {
+    let (header, cut) = dashed_header(kind, id, hue, width, theme);
+    let mut rows = Layout::unmapped(vec![header]);
+    if let Some(id) = id.filter(|_| detail && cut) {
+        let gutter = vec![span(format!("{} ", theme.glyphs().pipe), theme.rule())];
+        rows.append(wrap_text_layout(
+            &clean(id),
+            theme.secondary(),
+            width,
+            gutter.clone(),
+            gutter,
+        ));
+    }
+    rows
+}
+
+/// `╌╌ Outcome · qi_01M8… ╌╌╌╌╌╌╌╌`: the kind, the subject cut with an
+/// ellipsis rather than wrapped, and dashes out to the full width. True when
+/// the subject did not fit whole.
+fn dashed_header(
+    kind: &str,
+    id: Option<&str>,
+    hue: ratatui::style::Style,
+    width: usize,
+    theme: &Theme,
+) -> (Line<'static>, bool) {
+    let g = theme.glyphs();
+    let lead = format!("{0}{0} ", g.dash);
+    // Room for the id: the lead, the kind, ` · `, a space and two dashes stay.
+    let fixed = lead.width() + kind.width() + 3 + 1 + 2;
+    let room = width.saturating_sub(fixed);
+    let cut = id.is_some_and(|id| clean(id).width() > room || room < 2);
+    let id = id
+        .filter(|_| room >= 2)
+        .map(|id| truncate(vec![span(clean(id), theme.secondary())], room, theme));
+    let mut row = vec![
+        span(lead, theme.rule()),
+        span(kind.to_owned(), hue.patch(theme.title())),
     ];
-    let indent = " ".repeat(label.len() + 1);
-    wrap_text_layout(
-        &clean(text),
-        theme.text(),
-        width,
-        first,
-        vec![span(indent, theme.text())],
-    )
+    if let Some(id) = id {
+        row.push(span(format!(" {} ", g.dot), theme.rule()));
+        row.extend(id);
+    }
+    row.push(span(" ", theme.rule()));
+    let used = width_of(&row);
+    row.push(span(
+        g.dash
+            .repeat(width.saturating_sub(used) / g.dash.width().max(1)),
+        theme.rule(),
+    ));
+    (Line::from(truncate(row, width, theme)), cut)
 }
 
 /// `• ` and one dim sentence, wrapped under a 2-column indent.
