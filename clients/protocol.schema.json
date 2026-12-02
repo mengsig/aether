@@ -17052,7 +17052,7 @@
           "type": "array"
         },
         "implicit": {
-          "description": "The agent never called `complete_task`: its final prose answer, given\nagain after a reminder, was taken as the result.",
+          "description": "The agent's final prose answer was recorded as the result without a\nsuccessful `complete_task` call.",
           "type": "boolean"
         },
         "structured": true,

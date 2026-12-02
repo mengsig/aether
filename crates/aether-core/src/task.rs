@@ -72,8 +72,8 @@ pub struct TaskResult {
     pub artifacts: Vec<ArtifactId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structured: Option<Value>,
-    /// The agent never called `complete_task`: its final prose answer, given
-    /// again after a reminder, was taken as the result.
+    /// The agent's final prose answer was recorded as the result without a
+    /// successful `complete_task` call.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub implicit: bool,
 }

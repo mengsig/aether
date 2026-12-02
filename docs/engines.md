@@ -19,19 +19,20 @@ Native Claude and Codex agents retain their own guidance even when profiles
 are enabled globally; task instructions and Aether orchestration tools remain
 available.
 
-For a one-shot agent with an active task, a native turn that ends in nonblank
-prose without calling `complete_task` or `fail_task` does not complete the
-task at once. The agent is woken once, warm, with a reminder naming the task:
-it has not completed it, so it should finish the work and call `complete_task`,
-or `fail_task` if blocked. Only a second such ending completes the task with
-that final answer as the result, marked `"implicit": true` in the task record
-(and in the result its creator receives), so the creator can resume the agent
-rather than retry the task cold. The decision is structural: Aether checks only
-whether a task-settling tool was called, never what the prose says. API agents
-get the same single reminder and marker. An outstanding wait still takes
-precedence, and long-lived agents return to waiting for input without
-implicitly closing their task. Blank or unanswered turns retain bounded
-recovery rather than being reported as successful completion.
+The first time a one-shot agent ends a turn in nonblank prose with its task
+still active, Aether schedules a turn in the same conversation with a
+reminder to call `complete_task` or `fail_task`. A queued reminder must reach
+the agent before its prose can complete the task. A first prose answer on
+the last allowed turn is used immediately because there is no turn left for
+a reminder. In either case, Aether records the final answer as the result
+with `"implicit": true` and labels the completion as implicit in the
+creator's inbox prompt. The worker then reaches its terminal `Completed`
+state. Delegate a new task to continue the work.
+
+Both native and API agents follow this rule. Aether uses the task's state
+without interpreting the prose. An outstanding wait takes precedence, and
+long-lived agents return to waiting for input with their task open. Blank
+or unanswered turns retain bounded recovery.
 
 A final answer given while native background jobs still ran (a `make ci`
 started in the background, then "I'll report when it finishes") does not

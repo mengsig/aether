@@ -54,6 +54,7 @@ async fn a_native_prose_end_is_nudged_once_then_completes_implicitly() {
                     config: Some(AgentConfig {
                         long_lived: false,
                         approval: ApprovalPolicy::none(),
+                        max_turns: Some(2),
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -85,4 +86,68 @@ async fn a_native_prose_end_is_nudged_once_then_completes_implicitly() {
         assert_eq!(result.summary, "done");
         h.runtime.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn native_completion_preserves_a_prose_answer_on_the_last_allowed_turn() {
+    let h = harness(Reply::OneTurn).await;
+    let (agent, task) = h
+        .runtime
+        .create_agent(
+            CreateAgentSpec {
+                objective: Some("Finish the task".into()),
+                start: true,
+                config: Some(AgentConfig {
+                    approval: ApprovalPolicy::none(),
+                    max_turns: Some(1),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            Actor::user(),
+        )
+        .expect("create");
+    let done = wait_for(h.store.as_ref(), agent.id, |a| a.status.is_terminal()).await;
+    assert_eq!(
+        done.status,
+        AgentStatus::Completed {
+            summary: Some("done".into())
+        }
+    );
+    assert_eq!(done.stats.turns, 1);
+    let result = h.store.task(task.expect("task").id).unwrap().unwrap();
+    let result = result.result().expect("completed");
+    assert!(result.implicit);
+    assert_eq!(result.summary, "done");
+    assert!(h.store.inbox(agent.id, 0).unwrap().is_empty());
+    h.runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn native_completion_nudges_the_same_session_then_leaves_the_worker_terminal() {
+    let mut first = vec![EngineEvent::Session {
+        id: "original-session".into(),
+        model: None,
+        tools: vec![],
+    }];
+    first.extend(answered("Still working."));
+    let engine = QueuedEngine::new(vec![first, answered("Stopped early.")]);
+    let h = harness_with_engine(engine.clone(), Arc::default(), Arc::default()).await;
+    let (id, task) = engine_worker(&h, "Finish the task");
+    let done = wait_for(h.store.as_ref(), id, |a| a.status.is_terminal()).await;
+    assert_eq!(done.status.kind(), AgentStatusKind::Completed);
+    assert_eq!(done.engine_session.as_deref(), Some("original-session"));
+    assert_eq!(
+        *engine.sessions.lock().unwrap(),
+        [None, Some("original-session".into())],
+    );
+    let original = h.store.task(task).unwrap().unwrap();
+    assert!(original.result().expect("completed").implicit);
+    let error = h
+        .runtime
+        .wake_agent(id, Actor::user())
+        .expect_err("implicit completion ends the worker");
+    assert!(error.to_string().contains("is completed"), "{error}");
+    assert_eq!(h.store.task(task).unwrap().unwrap(), original);
+    h.runtime.shutdown().await;
 }
