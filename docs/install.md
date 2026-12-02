@@ -155,7 +155,8 @@ its outcome. A `failed` restart includes `shutdown` and `stopped`:
 - `exited` and `true` mean the daemon's exit was confirmed.
 
 An unconfirmed shutdown or a selected daemon that exited without a verified
-replacement makes the update fail. The `hint` gives the reason and recovery
+replacement makes the update fail. The same JSON object includes an `error`
+for the command failure. The daemon's `hint` gives the reason and recovery
 guidance. `discovery_warning` describes any incomplete scan.
 An upgrade adds `release_notes`: `published`, then either `url`, the release
 page, or `summary`, `before_updating` (`version` and `text` per release, oldest

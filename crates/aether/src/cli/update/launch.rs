@@ -13,7 +13,10 @@ use serde::{Deserialize, Serialize};
 use super::inventory::Selection;
 use super::processes::MANAGED_BY;
 use super::release::ReleaseSource;
-use super::{Installation, UPDATE_COMMAND, UpdateOptions, Version, fetch, latest_version, restart};
+use super::{
+    Installation, UPDATE_COMMAND, UpdateOptions, UpdateOutcome, Version, fetch, latest_version,
+    restart,
+};
 
 /// The state file's name, kept in the data directory.
 pub const STATE_FILE: &str = "update-check.json";
@@ -277,7 +280,7 @@ async fn update_and_restart(
     selection: Selection<'_>,
     explicit_socket: bool,
     latest: Version,
-    reconnect: bool,
+    had_client: bool,
 ) -> anyhow::Result<()> {
     let binary = Installation::of_running_binary()?.binary().to_path_buf();
     let options = UpdateOptions {
@@ -287,7 +290,7 @@ async fn update_and_restart(
         yes: false,
     };
     let updated = super::update_selected(selection, explicit_socket, options).await;
-    if updated_cleanly(updated)? {
+    if let Some(reconnect) = reconnect_after_install(updated, had_client)? {
         restart_as(&binary, reconnect)?;
     }
     Ok(())
@@ -295,9 +298,20 @@ async fn update_and_restart(
 
 /// Keep this client on ordinary update failures. Propagate unsafe restart
 /// outcomes, which can leave a stale connection or a shutdown in flight.
-fn updated_cleanly(updated: anyhow::Result<i32>) -> anyhow::Result<bool> {
-    let Err(error) = updated else {
-        return Ok(true);
+pub(super) fn reconnect_after_install(
+    updated: anyhow::Result<UpdateOutcome>,
+    had_client: bool,
+) -> anyhow::Result<Option<bool>> {
+    let error = match updated {
+        Ok(UpdateOutcome::Finished { selected_restarted }) => {
+            return Ok(Some(had_client || selected_restarted));
+        }
+        Ok(outcome) => {
+            return Err(anyhow!(
+                "unexpected interactive update outcome: {outcome:?}"
+            ));
+        }
+        Err(error) => error,
     };
     if error
         .downcast_ref::<restart::DaemonNotRelaunched>()
@@ -309,7 +323,7 @@ fn updated_cleanly(updated: anyhow::Result<i32>) -> anyhow::Result<bool> {
         "Update could not finish: {}",
         super::super::sane(&format!("{error:#}"))
     );
-    Ok(false)
+    Ok(None)
 }
 
 /// Replace this process with `binary` run with the arguments this one got.
@@ -344,15 +358,16 @@ mod tests {
             "daemons": [{"pid": 7, "action": "failed", "hint": "exit status: 42", "shutdown": "exited"}],
         });
         let stopped = restart::ensure_restart_safe(&report).expect_err("stopped");
-        let error = updated_cleanly(Err(stopped.into())).expect_err("startup must fail");
+        let error =
+            reconnect_after_install(Err(stopped.into()), true).expect_err("startup must fail");
         let message = error.to_string();
         assert!(message.contains("exit status: 42"), "{message}");
         let wrapped = restart::ensure_restart_safe(&report).expect_err("stopped");
         let wrapped = anyhow::Error::from(wrapped).context("finishing the update");
-        updated_cleanly(Err(wrapped)).expect_err("context does not hide the stopped daemon");
-        let other = updated_cleanly(Err(anyhow!("download failed")));
-        assert!(!other.expect("another failure keeps this client"));
-        assert!(updated_cleanly(Ok(0)).expect("a finished update restarts the client"));
+        reconnect_after_install(Err(wrapped), true)
+            .expect_err("context does not hide the stopped daemon");
+        let other = reconnect_after_install(Err(anyhow!("download failed")), true);
+        assert_eq!(other.expect("another failure keeps this client"), None);
     }
 
     fn state_path() -> (tempfile::TempDir, PathBuf) {

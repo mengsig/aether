@@ -91,11 +91,7 @@ impl Stopping {
     }
 
     fn answered(welcome: &aether_protocol::Welcome) -> Self {
-        let records = welcome
-            .features
-            .iter()
-            .any(|feature| feature == aether_protocol::features::STOP_RECORD);
-        Self::pin(welcome.pid, records)
+        Self::pin(welcome.pid, records_stop(welcome))
     }
 
     /// A daemon that no longer answers, known by the pid file it wrote.
@@ -135,6 +131,13 @@ impl Stopping {
     }
 }
 
+fn records_stop(welcome: &aether_protocol::Welcome) -> bool {
+    welcome
+        .features
+        .iter()
+        .any(|feature| feature == aether_protocol::features::STOP_RECORD)
+}
+
 /// Stop the daemon at `endpoint` and, for a local one, wait for it to exit.
 /// One deadline covers every step; running past it is reported here alone.
 pub async fn stop_endpoint(
@@ -160,7 +163,9 @@ pub async fn stop_endpoint(
 /// A daemon the updater verified as safe to stop; nothing was sent to it yet.
 pub(in crate::cli) struct UpdateStop {
     client: aether_client::LocalPeer,
-    stopping: Stopping,
+    exit: Exit,
+    pid: u32,
+    records: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,8 +195,17 @@ pub(in crate::cli) fn verify_stop_for_update(
         welcome.pid != std::process::id(),
         "refusing to stop this process"
     );
-    let stopping = Stopping::answered(welcome);
-    Ok(UpdateStop { client, stopping })
+    let exit = Exit::pin(welcome.pid)
+        .context("could not watch the verified daemon process")?
+        .context("the verified daemon process already exited")?;
+    let pid = welcome.pid;
+    let records = records_stop(welcome);
+    Ok(UpdateStop {
+        client,
+        exit,
+        pid,
+        records,
+    })
 }
 
 impl UpdateStop {
@@ -204,7 +218,12 @@ impl UpdateStop {
     ) -> Result<(), UpdateStopFailure> {
         debug_assert!(socket.is_absolute());
         debug_assert!(!limit.is_zero());
-        let Self { client, stopping } = self;
+        let Self {
+            client,
+            exit,
+            pid,
+            records,
+        } = self;
         let mut state = UpdateStopState::NotSent;
         let result = tokio::time::timeout(limit, async {
             client
@@ -212,9 +231,9 @@ impl UpdateStop {
                 .await
                 .context("requesting a clean shutdown")?;
             drop(client);
-            exited(socket, stopping.exit.as_ref()).await?;
+            exit.exited().await?;
             state = UpdateStopState::Exited;
-            stop_was_clean(socket, &stopping)?;
+            stop_was_clean(socket, Some(pid), records)?;
             Ok::<(), anyhow::Error>(())
         })
         .await
@@ -334,7 +353,7 @@ async fn await_exit(
     }
     exited(socket, stopping.exit.as_ref()).await?;
     value["stopped"] = serde_json::json!(true);
-    value["clean"] = serde_json::json!(stop_was_clean(socket, stopping)?);
+    value["clean"] = serde_json::json!(stop_was_clean(socket, stopping.pid, stopping.records)?);
     value["waited_ms"] = serde_json::json!(budget.waited_ms());
     acted(json, "aetherd stopped", value)?;
     Ok(0)
@@ -363,15 +382,17 @@ async fn exited(socket: &Path, exit: Option<&Exit>) -> anyhow::Result<()> {
 /// Whether the daemon recorded a clean stop: `None` when it is not known,
 /// an error when it recorded something left over, or promised a record and
 /// left none, as a daemon that crashed or was killed does.
-fn stop_was_clean(socket: &Path, stopping: &Stopping) -> anyhow::Result<Option<bool>> {
-    let Some(pid) = stopping.pid else {
+fn stop_was_clean(socket: &Path, pid: Option<u32>, records: bool) -> anyhow::Result<Option<bool>> {
+    debug_assert!(!records || pid.is_some());
+    debug_assert!(!socket.as_os_str().is_empty());
+    let Some(pid) = pid else {
         return Ok(None);
     };
     let record = aether_daemon::stop_record::read(socket, pid)
         .context("aetherd exited, but how it stopped cannot be read")?;
     let Some(record) = record else {
         anyhow::ensure!(
-            !stopping.records,
+            !records,
             "aetherd (pid {pid}) exited without recording how its stop went; it may have crashed or been killed: run `aether doctor`"
         );
         return Ok(None);

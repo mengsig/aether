@@ -265,17 +265,7 @@ mod lifecycle {
         assert_eq!(result["restart"], json!([]));
         assert_clean_shutdown(&mut old, &fixture).await;
 
-        tokio::time::timeout(Duration::from_secs(2), async {
-            let client = aether_client::Client::connect(&fixture.socket)
-                .await
-                .expect("relaunch");
-            let welcome = client.welcome().expect("new greeting");
-            assert_ne!(welcome.pid, old_pid);
-            assert_eq!(welcome.daemon_version, "1.5.0");
-            client.shutdown().await.expect("stop owned replacement");
-        })
-        .await
-        .expect("relaunch verification is bounded");
+        assert_replacement_running(&fixture.socket, old_pid).await;
     }
 
     #[tokio::test]
@@ -345,6 +335,77 @@ mod lifecycle {
             "{message}"
         );
         assert!(message.contains("exit status: 42"), "{message}");
+        assert_clean_shutdown(&mut old, &fixture).await;
+    }
+
+    #[tokio::test]
+    async fn restarting_a_legacy_daemon_requires_reconnect_even_without_a_ui_client() {
+        use crate::cli::update::{finish_report, launch::reconnect_after_install};
+
+        let fixture = Fixture::compile().await;
+        let mut old = fixture.start_old_with("legacy_protocol").await;
+        let old_pid = old.id().expect("old PID");
+        let alias = fixture.cwd.join("alias.sock");
+        std::os::unix::fs::symlink(&fixture.socket, &alias).expect("alias");
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            aether_client::Client::connect(&alias),
+        )
+        .await
+        .expect("bounded UI handshake")
+        .expect_err("this UI cannot speak the daemon's protocol");
+        assert!(
+            matches!(error, aether_client::ClientError::Incompatible(_)),
+            "{error}"
+        );
+        let inventory = fixture.discover(&old, &alias).await;
+        assert_eq!(inventory.selected_pid, old.id());
+        assert!(
+            inventory.daemons[0].restart.is_some(),
+            "lifecycle negotiated protocol 13"
+        );
+        std::fs::remove_file(&alias).expect("alias removed before consent");
+        let selection = Selection::new(&alias, None);
+        let result = fixture
+            .reconcile(inventory, selection, "new-aether", None)
+            .await;
+        assert_eq!(result["daemons"][0]["action"], "restarted", "{result}");
+        let outcome = finish_report(&alias, result, json!({}), false);
+        assert_eq!(
+            reconnect_after_install(outcome, false).expect("accepted install"),
+            Some(true),
+            "the installed UI must use connect-only startup"
+        );
+        assert!(!alias.exists());
+        assert_clean_shutdown(&mut old, &fixture).await;
+        assert_replacement_running(&fixture.socket, old_pid).await;
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_acknowledgement_and_missing_lock_do_not_confirm_exit() {
+        let fixture = Fixture::compile().await;
+        let mut old = fixture.start_old_with("wait_after_ack").await;
+        let mut inventory = fixture.discover(&old, &fixture.socket).await;
+        let inspection = inventory.daemons[0]
+            .restart
+            .take()
+            .expect("verified daemon");
+        let stop = lifecycle::verify_stop_for_update(inspection).expect("pin the daemon");
+        let failure = stop
+            .run(&fixture.socket, Duration::from_secs(2))
+            .await
+            .expect_err("a daemon still draining has not exited");
+        assert_eq!(failure.state, UpdateStopState::Unconfirmed);
+        assert!(
+            !fixture.socket.exists(),
+            "the socket vanished after Shutdown"
+        );
+        assert!(
+            fixture.socket.with_extension("shutdown").exists(),
+            "Shutdown reached the daemon"
+        );
+        assert!(old.try_wait().expect("status").is_none(), "still draining");
+        std::fs::write(fixture.socket.with_extension("finish-stop"), b"").expect("finish stop");
         assert_clean_shutdown(&mut old, &fixture).await;
     }
 
@@ -444,6 +505,20 @@ mod lifecycle {
                 .expect("shutdown record"),
             "1.2.11"
         );
+    }
+
+    async fn assert_replacement_running(socket: &Path, old_pid: u32) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let client = aether_client::Client::connect(socket)
+                .await
+                .expect("relaunch");
+            let welcome = client.welcome().expect("new greeting");
+            assert_ne!(welcome.pid, old_pid);
+            assert_eq!(welcome.daemon_version, "1.5.0");
+            client.shutdown().await.expect("stop owned replacement");
+        })
+        .await
+        .expect("relaunch verification is bounded");
     }
 }
 

@@ -93,14 +93,26 @@ pub async fn update(
     explicit_socket: bool,
     options: UpdateOptions,
 ) -> anyhow::Result<i32> {
-    update_selected(Selection::new(&socket, None), explicit_socket, options).await
+    let outcome = update_selected(Selection::new(&socket, None), explicit_socket, options).await?;
+    Ok(match outcome {
+        UpdateOutcome::Checked(code) => code,
+        UpdateOutcome::Finished { .. } => 0,
+        UpdateOutcome::RestartFailed => 1,
+    })
+}
+
+#[derive(Debug)]
+enum UpdateOutcome {
+    Checked(i32),
+    Finished { selected_restarted: bool },
+    RestartFailed,
 }
 
 async fn update_selected(
     selection: Selection<'_>,
     explicit_socket: bool,
     options: UpdateOptions,
-) -> anyhow::Result<i32> {
+) -> anyhow::Result<UpdateOutcome> {
     let running = Version::parse(env!("CARGO_PKG_VERSION"))
         .context("this build's own version is not a release version")?;
     let pinned = options.version;
@@ -112,7 +124,7 @@ async fn update_selected(
     let client = fetch::client(&source)?;
     if options.check {
         let latest = latest_version(&client, &source).await?;
-        return report_check(running, latest, options.json);
+        return report_check(running, latest, options.json).map(UpdateOutcome::Checked);
     }
     // Refused before any request: a binary that is not ours to replace needs no download.
     let installation = Installation::of_running_binary()?;
@@ -126,8 +138,7 @@ async fn update_selected(
             println!("{}", announcement(plan, running, wanted));
         }
         let outcome = outcome(plan, running, wanted);
-        finish_update(selection, installation.binary(), running, &options, outcome).await?;
-        return Ok(0);
+        return finish_update(selection, installation.binary(), running, &options, outcome).await;
     }
     let aether = command_hint(selection.socket, explicit_socket);
     let target = release::target_for(std::env::consts::OS, std::env::consts::ARCH)?;
@@ -144,8 +155,7 @@ async fn update_selected(
         println!("Installed aether {wanted} at {}.", binary.display());
     }
     outcome["binary"] = serde_json::json!(binary.to_string_lossy());
-    finish_update(selection, binary, wanted, &options, outcome).await?;
-    Ok(0)
+    finish_update(selection, binary, wanted, &options, outcome).await
 }
 
 async fn finish_update(
@@ -153,22 +163,50 @@ async fn finish_update(
     binary: &Path,
     release: Version,
     options: &UpdateOptions,
+    outcome: serde_json::Value,
+) -> anyhow::Result<UpdateOutcome> {
+    let report = restart::reconcile(selection, binary, release, options.yes, options.json).await;
+    finish_report(selection.socket, report, outcome, options.json)
+}
+
+fn finish_report(
+    socket: &Path,
+    mut report: serde_json::Value,
     mut outcome: serde_json::Value,
-) -> anyhow::Result<()> {
-    let mut report =
-        restart::reconcile(selection, binary, release, options.yes, options.json).await;
+    json: bool,
+) -> anyhow::Result<UpdateOutcome> {
+    debug_assert!(!socket.as_os_str().is_empty());
     let safe = restart::ensure_restart_safe(&report);
-    if options.json {
-        let report = report
-            .as_object_mut()
-            .context("daemon report must be an object")?;
-        let outcome = outcome
-            .as_object_mut()
-            .context("update outcome must be an object")?;
-        outcome.append(report);
-        println!("{}", serde_json::to_string_pretty(outcome)?);
+    let finished = UpdateOutcome::Finished {
+        selected_restarted: restart::selected_was_restarted(&report),
+    };
+    if !json {
+        safe?;
+        return Ok(finished);
     }
-    Ok(safe?)
+    let report = report
+        .as_object_mut()
+        .context("daemon report must be an object")?;
+    let outcome = outcome
+        .as_object_mut()
+        .context("update outcome must be an object")?;
+    outcome.append(report);
+    let status = match safe {
+        Ok(()) => finished,
+        Err(error) => {
+            let error = anyhow::Error::from(error);
+            let mut diagnostic = super::error_json(&error, socket);
+            let diagnostic = diagnostic
+                .as_object_mut()
+                .context("JSON error must be an object")?;
+            debug_assert!(diagnostic.contains_key("error"));
+            outcome.append(diagnostic);
+            eprintln!("Error: {}", super::error_message(&error));
+            UpdateOutcome::RestartFailed
+        }
+    };
+    println!("{}", serde_json::to_string_pretty(outcome)?);
+    Ok(status)
 }
 
 /// Say what is about to happen and, before an upgrade, what its release

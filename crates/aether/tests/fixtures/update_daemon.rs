@@ -21,7 +21,11 @@ fn main() -> io::Result<()> {
     assert!(socket.is_absolute());
     assert!(args.iter().any(|arg| arg == "--foreground"));
     let version = if binary == "old-aether" {
-        "1.2.11"
+        if env::var_os("AETHER_FIXTURE_ZERO_VERSION").is_some() {
+            "0.0.0"
+        } else {
+            "1.2.11"
+        }
     } else {
         check_relaunch(&args);
         "1.5.0"
@@ -126,6 +130,16 @@ fn connection(stream: UnixStream, socket: &Path, version: &str) -> io::Result<bo
         if line.contains("\"cmd\":\"hello\"") {
             let protocol = number(&line, "\"protocol_version\":");
             assert!(protocol > 0);
+            if version == "1.2.11"
+                && stop_behavior.as_deref() == Some("legacy_protocol")
+                && protocol != 13
+            {
+                writeln!(
+                    reader.get_mut(),
+                    r#"{{"frame":"reply","id":{id},"result":{{"Err":{{"code":"incompatible","message":"client protocol is not served: this daemon speaks 12 to 13"}}}}}}"#
+                )?;
+                return Ok(false);
+            }
             writeln!(
                 reader.get_mut(),
                 r#"{{"frame":"reply","id":{id},"result":{{"Ok":{{"reply":"welcome","data":{{"protocol_version":{protocol},"daemon_version":"{version}","instance_id":"fixture","schema_version":1,"pid":{}}}}}}}}}"#,
@@ -148,6 +162,9 @@ fn connection(stream: UnixStream, socket: &Path, version: &str) -> io::Result<bo
                 reader.get_mut(),
                 r#"{{"frame":"reply","id":{id},"result":{{"Ok":{{"reply":"ok"}}}}}}"#
             )?;
+            if stop_behavior.as_deref() == Some("wait_after_ack") {
+                wait_for_stop_release(socket)?;
+            }
             return Ok(true);
         } else {
             panic!("unexpected fixture request");
@@ -157,12 +174,32 @@ fn connection(stream: UnixStream, socket: &Path, version: &str) -> io::Result<bo
     Ok(false)
 }
 
+fn wait_for_stop_release(socket: &Path) -> io::Result<()> {
+    let release = socket.with_extension("finish-stop");
+    assert!(!release.exists());
+    assert!(!socket.exists());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if release.exists() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "shutdown was not released",
+    ))
+}
+
 /// The record a daemon leaves when its shutdown did not finish cleanly.
 fn write_unclean_stop(socket: &Path) -> io::Result<()> {
     let pid = std::process::id();
     let name = socket.file_name().unwrap().to_str().unwrap();
     let record = format!(r#"{{"pid":{pid},"clean":false,"problems":["fixture agent survived"]}}"#);
-    fs::write(socket.with_file_name(format!("{name}.stop.{pid}.json")), record)
+    fs::write(
+        socket.with_file_name(format!("{name}.stop.{pid}.json")),
+        record,
+    )
 }
 
 fn number(line: &str, key: &str) -> u32 {
