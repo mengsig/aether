@@ -433,7 +433,8 @@ mod lifecycle {
             .restart
             .take()
             .expect("verified daemon");
-        let stop = lifecycle::verify_stop_for_update(inspection).expect("pin the daemon");
+        let stop =
+            crate::cli::lifecycle::verify_stop_for_update(inspection).expect("pin the daemon");
         let failure = stop
             .run(&fixture.socket, Duration::from_secs(2))
             .await
