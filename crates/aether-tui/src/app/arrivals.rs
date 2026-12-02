@@ -68,12 +68,12 @@ impl View<'_> {
         self.named && self.policy.shows(&cell.model)
     }
 
-    /// The cells shown, committed then pending, in display order.
+    /// The cells shown, committed, then the live one, then pending, in
+    /// display order.
     fn cells<'t>(&self, transcript: &'t AgentTranscript) -> impl Iterator<Item = &'t Cell> {
         let named = self.named;
         let committed = transcript
-            .cells
-            .iter()
+            .all_cells()
             .filter(move |cell| named || !transcript.named_only.contains(&cell.id));
         let pending = transcript.pending_messages.values().filter(move |_| named);
         let policy = self.policy;

@@ -165,6 +165,50 @@ fn an_approval_record_inserted_above_seen_cells_is_new() {
     assert!(below.contains("git push"), "{below}");
 }
 
+fn read_call(id: AgentId, path: &str) -> EventKind {
+    EventKind::ToolRequested {
+        call: ToolCall {
+            id: ToolCallId::new(),
+            provider_call_id: "toolu_read".into(),
+            name: "read_file".into(),
+            input: serde_json::json!({ "path": path }),
+            agent_id: id,
+            task_id: None,
+            invocation_id: None,
+            resources: vec![],
+            idempotency_key: None,
+            requested_at: now(),
+        },
+        side_effect: SideEffectClass::ReadOnly,
+    }
+}
+
+#[test]
+fn a_live_exploration_is_new_and_counts_once_when_it_commits() {
+    let (mut app, id) = app_with_agent();
+    deliver(&mut app, 1, id, answer("working"));
+    app.track_arrivals(true);
+    // An exploration opens as the live cell, uncommitted.
+    deliver(&mut app, 2, id, read_call(id, "src/lib.rs"));
+    let live = app.transcripts[&id]
+        .active
+        .as_ref()
+        .expect("an open explore group");
+    assert!(matches!(live.model, CellModel::Explored { .. }));
+    let explored = live.id;
+    let unseen = app.arrivals.unseen(id).expect("the live exploration");
+    assert_eq!(unseen.count, 1);
+    assert_eq!(unseen.first, Some(explored));
+    let below = below_divider(&app).expect("a divider above the live cell");
+    assert!(below.contains("Exploring"), "{below}");
+    // A reply commits the group under the same id: counted once, still first.
+    deliver(&mut app, 3, id, answer("found it"));
+    assert!(app.transcripts[&id].active.is_none());
+    let unseen = app.arrivals.unseen(id).expect("both arrivals");
+    assert_eq!(unseen.count, 2);
+    assert_eq!(unseen.first, Some(explored));
+}
+
 #[test]
 fn a_promoted_message_counts_beside_newer_arrivals() {
     let (mut app, id) = app_with_agent();
