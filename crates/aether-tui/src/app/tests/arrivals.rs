@@ -96,6 +96,8 @@ fn an_older_history_page_is_not_new_and_live_arrivals_still_count() {
     // The arrival lies below the window, so no divider lands on an old cell.
     assert_eq!(unseen.first, None);
     assert_eq!(below_divider(&app), None);
+    let visible = screen(&app);
+    assert!(visible.contains("1 new ↓"), "{visible}");
 }
 
 #[test]
@@ -357,4 +359,41 @@ fn the_wheel_over_an_unhandled_area_clears_what_was_new_and_redraws() {
     app.dispatch_mouse_at(wheel(5, 5), &mut cache, std::time::Instant::now());
     assert_eq!(app.arrivals.unseen(id), None);
     assert!(app.dirty, "clearing the divider must repaint the frame");
+}
+
+#[test]
+fn only_typed_keys_clear_arrivals_after_a_terminal_reply() {
+    let (mut app, id) = with_arrival();
+    let reply = std::iter::once(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::ALT))
+        .chain(
+            "10;rgb:d0d0/d0d0/d0d0"
+                .chars()
+                .map(|c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)),
+        )
+        .chain(std::iter::once(KeyEvent::new(
+            KeyCode::Char('\\'),
+            KeyModifiers::ALT,
+        )));
+    for key in reply {
+        assert!(app.reduce(AppEvent::Key(key)).is_empty());
+        assert_eq!(count(&app, id), 1, "{key:?}");
+    }
+    assert!(app.input.text.is_empty());
+    app.reduce(key(KeyCode::Char('x')));
+    assert_eq!(count(&app, id), 0);
+    assert_eq!(app.input.text, "x");
+}
+
+#[test]
+fn a_held_key_clears_arrivals_when_it_is_dispatched_on_a_tick() {
+    let (mut app, id) = with_arrival();
+    app.now -= chrono::Duration::seconds(1);
+    let opener = KeyEvent::new(KeyCode::Char(']'), KeyModifiers::ALT);
+    app.reduce(AppEvent::Key(opener));
+    assert_eq!(count(&app, id), 1);
+    assert!(app.terminal_replies.deadline().is_some());
+
+    app.reduce(AppEvent::Tick { frames: 1 });
+    assert!(app.terminal_replies.deadline().is_none());
+    assert_eq!(count(&app, id), 0);
 }

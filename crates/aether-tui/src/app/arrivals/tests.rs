@@ -225,6 +225,65 @@ fn the_divider_counts_what_arrived_and_the_next_key_clears_it() {
 }
 
 #[test]
+fn the_divider_stays_above_a_reply_when_reasoning_is_hidden() {
+    let (mut app, agent) = app_in(ThemeMode::Dark, 100);
+    app.track_arrivals(true);
+    push(
+        &mut app,
+        agent,
+        1,
+        CellModel::Reasoning {
+            title: None,
+            text: "thinking".into(),
+            duration_ms: None,
+        },
+    );
+    app.track_arrivals(false);
+    let mut cache = ViewCache::default();
+    assert_eq!(app.arrivals.unseen(agent), None);
+    assert!(!screen(&app, &mut cache, 100).contains(" new "));
+
+    push(&mut app, agent, 2, reply("the visible reply"));
+    app.track_arrivals(false);
+    let compact = screen(&app, &mut cache, 100);
+    assert_eq!(app.arrivals.unseen(agent).unwrap().count, 1);
+    assert!(compact.contains("1 new ──"), "{compact}");
+    assert!(compact.contains("• the visible reply"), "{compact}");
+
+    app.details = true;
+    app.track_arrivals(false);
+    let details = screen(&app, &mut cache, 100);
+    assert!(details.contains("2 new ──"), "{details}");
+    assert!(details.contains("• Thought"), "{details}");
+}
+
+#[test]
+fn clearing_and_moving_a_divider_keeps_the_warm_viewport_bottom_aligned() {
+    use crossterm::event::{KeyCode, KeyModifiers};
+
+    let (mut app, agent) = app_in(ThemeMode::Dark, 100);
+    for seq in 0..40 {
+        push(&mut app, agent, seq, reply(&format!("earlier reply {seq}")));
+    }
+    app.track_arrivals(true);
+    push(&mut app, agent, 40, reply("first arrival"));
+    app.track_arrivals(false);
+    let mut cache = ViewCache::default();
+    assert!(screen(&app, &mut cache, 100).contains("1 new ──"));
+
+    press(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+    let cleared = screen(&app, &mut cache, 100);
+    assert!(!cleared.contains(" new "), "{cleared}");
+    assert_eq!(cleared, screen(&app, &mut ViewCache::default(), 100));
+
+    push(&mut app, agent, 41, reply("next arrival"));
+    app.track_arrivals(false);
+    let moved = screen(&app, &mut cache, 100);
+    assert!(moved.contains("1 new ──"), "{moved}");
+    assert_eq!(moved, screen(&app, &mut ViewCache::default(), 100));
+}
+
+#[test]
 fn sending_a_message_clears_the_divider() {
     use crossterm::event::{KeyCode, KeyModifiers};
     let (mut app, agent) = arrived(ThemeMode::Dark, 100);

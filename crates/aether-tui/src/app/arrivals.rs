@@ -59,13 +59,18 @@ struct View<'a> {
     policy: Policy<'a>,
     /// Named-only cells and pending messages show.
     named: bool,
+    details: bool,
 }
 
 impl View<'_> {
     fn of(app: &App, agent: AgentId) -> View<'_> {
         let policy = app.policy(Some(agent));
         let named = policy.definition.is_some() || app.details && app.view_mode != "standard";
-        View { policy, named }
+        View {
+            policy,
+            named,
+            details: app.details,
+        }
     }
 
     fn shows_pending(&self, cell: &Cell) -> bool {
@@ -78,6 +83,18 @@ impl View<'_> {
                 && !transcript.pending_messages.contains_key(&cell.id))
             && self.policy.shows(&cell.model)
     }
+
+    fn counts(&self, model: &CellModel) -> bool {
+        match model {
+            CellModel::User {
+                from: UserFrom::Operator,
+                ..
+            }
+            | CellModel::Separator { .. } => false,
+            CellModel::Reasoning { .. } => self.details,
+            _ => true,
+        }
+    }
 }
 
 impl Arrivals {
@@ -86,17 +103,6 @@ impl Arrivals {
         self.current
             .filter(|(selected, _)| *selected == agent)
             .map(|(_, unseen)| unseen)
-    }
-
-    /// What the operator's own message or a turn boundary adds is no news.
-    fn counts(model: &CellModel) -> bool {
-        !matches!(
-            model,
-            CellModel::User {
-                from: UserFrom::Operator,
-                ..
-            } | CellModel::Separator { .. }
-        )
     }
 
     /// Everything the live transcript holds is seen.
@@ -159,7 +165,7 @@ impl Arrivals {
             let failed = view.policy.failed_tool_line(&cell.model);
             let folded = failed && prev_failed;
             prev_failed = failed;
-            if !folded && mark.is_new(cell.id) && Self::counts(&cell.model) {
+            if !folded && mark.is_new(cell.id) && view.counts(&cell.model) {
                 first.get_or_insert(cell.id);
                 count += 1;
             }

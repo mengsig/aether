@@ -353,7 +353,7 @@ fn usage_side(
         let unseen = app
             .selected
             .and_then(|agent| app.arrivals.unseen(agent))
-            .filter(|_| reading);
+            .filter(|unseen| reading || unseen.first.is_none());
         if let Some(unseen) = unseen {
             items.push((
                 format!("{} new {}", unseen.count, theme.glyphs().down),

@@ -227,10 +227,16 @@ impl Post {
             }
             _ => (None, text),
         };
-        if let Some((kind, id, body)) = titled(rest) {
+        if let Some((title, id, body)) = titled(rest) {
+            let subject = match (source, kind) {
+                (Some(source), NoticeKind::Trigger { schedule: Some(_) }) => {
+                    format!("{source} / {id}")
+                }
+                _ => id.to_owned(),
+            };
             return Self {
-                kind: kind.to_owned(),
-                id: Some(id.to_owned()),
+                kind: title.to_owned(),
+                id: Some(subject),
                 body: body.to_owned(),
             };
         }

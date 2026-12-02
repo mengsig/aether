@@ -88,6 +88,52 @@ fn a_live_wait_can_move_below_a_reply_and_commits_under_the_same_id() {
     assert_eq!(app.arrivals.unseen(agent), Some(before_commit));
 }
 
+#[test]
+fn a_live_wait_pulses_on_its_own_row_beneath_the_divider() {
+    let mut app = app_with_transcript(&[]);
+    let agent = app.selected.unwrap();
+    let phase_offset = app.now.timestamp_millis().rem_euclid(1_600);
+    app.now -= chrono::Duration::milliseconds(phase_offset);
+    deliver(
+        &mut app,
+        agent,
+        EventKind::AgentWaiting {
+            condition: WaitCondition::MessageFrom {
+                agent: AgentId::new(),
+            },
+        },
+    );
+    assert_eq!(app.arrivals.unseen(agent).unwrap().count, 1);
+    let (divider_before, wait_before) = wait_colors(&app);
+    app.now += chrono::Duration::milliseconds(800);
+    let (divider_after, wait_after) = wait_colors(&app);
+    assert_eq!(divider_before, divider_after);
+    assert_ne!(wait_before, wait_after);
+}
+
+fn wait_colors(app: &App) -> (ratatui::style::Color, ratatui::style::Color) {
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 22)).unwrap();
+    let mut cache = crate::ui::transcript::ViewCache::default();
+    terminal
+        .draw(|frame| crate::ui::render(frame, app, &mut cache))
+        .unwrap();
+    let color = |prefix| {
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(100)
+            .find_map(|row| {
+                let text = row.iter().map(|cell| cell.symbol()).collect::<String>();
+                text.starts_with(prefix).then(|| row[0].fg)
+            })
+            .unwrap_or_else(|| panic!("missing row starting with {prefix:?}"))
+    };
+    (color("── 1 new"), color("• Waiting for"))
+}
+
 fn request_tool(app: &mut App, agent: AgentId) -> ToolCallId {
     let id = ToolCallId::new();
     deliver(

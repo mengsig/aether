@@ -107,7 +107,7 @@ impl FindHitCache {
             {
                 self.maps += 1;
             }
-            self.rows = selected_hit(lines, query, occurrence);
+            self.rows = selected_hit(lines, query, occurrence, usize::from(key.unseen > 0));
             self.key = Some((key, query.to_owned(), occurrence));
         }
         self.rows.clone()
@@ -156,6 +156,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, cache: &mut ViewCache, t
         let gap = rows.gap(pos.item, layout);
         let lines = rows.lines(pos.item, layout);
         let cell = rows.cell(pos.item);
+        let divider_rows = cell.map_or(0, |cell| rows.divider_rows(cell.id));
         let references = cell
             .map(|c| cache.file_references.get(agent, transcript.epoch, c))
             .unwrap_or_default();
@@ -174,23 +175,30 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, cache: &mut ViewCache, t
             // Only drawn rows are copied: a long reply costs its visible rows.
             if let Some(line) = row.checked_sub(gap).and_then(|i| lines.get(i)) {
                 let mut line = line.clone();
-                if let Some(cell) = cell {
-                    let at = (row - gap, lines.len());
+                let at = Rect::new(area.x, area.y + y as u16, area.width, 1);
+                let layout_row = row - gap;
+                if let Some(cell) = cell
+                    && let Some(body_row) = layout_row.checked_sub(divider_rows)
+                {
                     if !rows.policy.compact(&cell.model) {
-                        cells::decorate_live(&mut line, at, &cell.model, theme, phase, app.now);
+                        cells::decorate_live(
+                            &mut line,
+                            (body_row, lines.len() - divider_rows),
+                            &cell.model,
+                            theme,
+                            phase,
+                            app.now,
+                        );
                     }
                     if let Some(find) = &app.bottom.find {
-                        highlight_matches(&mut line, (&lines, row - gap), &find.query, theme);
+                        highlight_matches(&mut line, (&lines, layout_row), &find.query, theme);
                         for &(_, start, end) in
-                            current_hit.iter().filter(|(at, _, _)| *at == row - gap)
+                            current_hit.iter().filter(|(at, _, _)| *at == layout_row)
                         {
                             highlight_line(&mut line, &[(start, end)], theme.find_hit(true));
                         }
                     }
-                }
-                let at = Rect::new(area.x, area.y + y as u16, area.width, 1);
-                if let Some(cell) = cell {
-                    let matches = file_row_matches(&lines, row - gap, &references, &line, theme);
+                    let matches = file_row_matches(&lines, layout_row, &references, &line, theme);
                     crate::viewer::mark_references(
                         &mut line,
                         at,
@@ -444,7 +452,8 @@ fn apply_scroll(app: &App, area: Rect, cache: &mut ViewCache, theme: &Theme) {
                         .and_then(|bar| Some((bar.query.as_str(), bar.occurrence_in(cell)?)));
                     let hit = Pos {
                         item,
-                        row: rows.gap(item, layout) + hit_row(&lines, find, view),
+                        row: rows.gap(item, layout)
+                            + hit_row(&lines, find, view, rows.divider_rows(cell)),
                     };
                     rows.up(hit, usize::from(PINNED_ROWS), layout)
                 }
@@ -489,11 +498,16 @@ fn apply_scroll(app: &App, area: Rect, cache: &mut ViewCache, theme: &Theme) {
 const PINNED_ROWS: u16 = 2;
 
 /// Reveal the selected occurrence, allowing space for the pinned prompt.
-fn hit_row(lines: &ItemLines<'_>, find: Option<(&str, usize)>, view: usize) -> usize {
+fn hit_row(
+    lines: &ItemLines<'_>,
+    find: Option<(&str, usize)>,
+    view: usize,
+    first_content_row: usize,
+) -> usize {
     let Some((query, occurrence)) = find else {
         return 0;
     };
-    let hit = selected_hit(lines, query, occurrence);
+    let hit = selected_hit(lines, query, occurrence, first_content_row);
     match hit.first() {
         Some(&(row, _, _)) if row + usize::from(PINNED_ROWS) >= view => row,
         _ => 0,
@@ -505,10 +519,13 @@ fn selected_hit(
     lines: &ItemLines<'_>,
     query: &str,
     occurrence: usize,
+    first_content_row: usize,
 ) -> Vec<(usize, usize, usize)> {
+    debug_assert!(first_content_row <= 1);
+    debug_assert!(first_content_row <= lines.len());
     let mut text = String::new();
     let mut ranges = Vec::with_capacity(lines.len());
-    for row in 0..lines.len() {
+    for row in first_content_row..lines.len() {
         let Some((part, offset)) = row_text(lines, row) else {
             continue;
         };
@@ -597,7 +614,9 @@ fn pinned_prompt(
         .find(|&i| matches!(rows.cell(i).map(|c| &c.model), Some(CellModel::User { .. })))?;
     let cell = rows.cell(item)?;
     // Full user blocks start with padding; compact coordination cells start with text.
-    let text_row = rows.gap(item, layout) + usize::from(!rows.policy.compact(&cell.model));
+    let text_row = rows.gap(item, layout)
+        + rows.divider_rows(cell.id)
+        + usize::from(!rows.policy.compact(&cell.model));
     if item == top.item && top.row <= text_row {
         return None;
     }

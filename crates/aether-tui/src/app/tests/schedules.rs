@@ -197,7 +197,46 @@ fn a_schedule_delivery_names_its_schedule_and_details_keep_the_id() {
     assert!(screen(&app).contains(&unknown));
 }
 
+#[test]
+fn a_titled_schedule_delivery_still_identifies_the_schedule() {
+    let (mut app, target) = app_with_agent();
+    let mut job = crate::testing::schedule(target);
+    job.name = "nightly-build".into();
+    let delivery = schedule_delivery_with_payload(
+        target,
+        job.id,
+        1,
+        serde_json::json!("Outcome (build-42): shipped"),
+    );
+    app.on_reply(Then::Schedules, Ok(Reply::Schedules(vec![job.clone()])));
+    app.reduce(AppEvent::Frame(SubscriptionFrame::Event(Box::new(
+        delivery,
+    ))));
+    let compact = crate::testing::render_to(&app, 120, 30);
+    assert!(
+        compact.contains("Outcome · schedule nightly-build / build-42"),
+        "{compact}"
+    );
+    assert!(compact.contains("│ shipped"), "{compact}");
+    assert!(!compact.contains(&job.id.to_string()), "{compact}");
+
+    app.reduce(ctrl_key(KeyCode::Char('t')));
+    let details = crate::testing::render_to(&app, 120, 30);
+    let source = format!("schedule nightly-build ({}) / build-42", job.id);
+    assert!(details.contains(&source), "{details}");
+    assert!(details.contains("│ shipped"), "{details}");
+}
+
 fn schedule_delivery(target: AgentId, schedule: aether_core::id::ScheduleId, seq: u64) -> Event {
+    schedule_delivery_with_payload(target, schedule, seq, serde_json::Value::Null)
+}
+
+fn schedule_delivery_with_payload(
+    target: AgentId,
+    schedule: aether_core::id::ScheduleId,
+    seq: u64,
+    payload: serde_json::Value,
+) -> Event {
     use aether_core::inbox::{InboxItem, InboxKind};
     event(
         seq,
@@ -209,7 +248,7 @@ fn schedule_delivery(target: AgentId, schedule: aether_core::id::ScheduleId, seq
                 seq,
                 kind: InboxKind::ExternalTrigger {
                     source: format!("schedule:{schedule}"),
-                    payload: serde_json::Value::Null,
+                    payload,
                     operator: false,
                 },
                 delivered_at: now(),

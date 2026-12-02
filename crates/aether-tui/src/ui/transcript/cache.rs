@@ -34,7 +34,7 @@ pub struct LayoutKey {
     pub unseen: usize,
 }
 
-/// A key without its revision: one height per cell and layout, the latest.
+/// One height per cell and layout. Changing the divider count keeps its height.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct HeightKey {
     agent: AgentId,
@@ -46,6 +46,7 @@ struct HeightKey {
     names: u64,
     presentation: u32,
     compact: bool,
+    divider: bool,
 }
 
 impl From<&LayoutKey> for HeightKey {
@@ -60,6 +61,7 @@ impl From<&LayoutKey> for HeightKey {
             names: key.names,
             presentation: key.presentation,
             compact: key.compact,
+            divider: key.unseen > 0,
         }
     }
 }

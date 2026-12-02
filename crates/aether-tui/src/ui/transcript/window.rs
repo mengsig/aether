@@ -161,11 +161,18 @@ impl<'a> Rows<'a> {
             names: self.names,
             presentation: self.presentation,
             compact: self.policy.compact(&cell.model),
-            unseen: self
-                .unseen
-                .filter(|unseen| unseen.first == Some(cell.id))
-                .map_or(0, |unseen| unseen.count),
+            unseen: self.divider_count(cell.id),
         }
+    }
+
+    pub fn divider_rows(&self, id: CellId) -> usize {
+        usize::from(self.divider_count(id) > 0)
+    }
+
+    fn divider_count(&self, id: CellId) -> usize {
+        self.unseen
+            .filter(|unseen| unseen.first == Some(id))
+            .map_or(0, |unseen| unseen.count)
     }
 
     /// A failed tool line under another: a run of failures reads as its first line.

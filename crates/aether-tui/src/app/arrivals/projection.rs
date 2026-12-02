@@ -3,7 +3,7 @@ use std::ops::Bound::{Excluded, Unbounded};
 
 use aether_core::id::AgentId;
 
-use super::{Arrivals, Mark, Unseen, View};
+use super::{Mark, Unseen, View};
 use crate::app::transcript::{
     AgentTranscript, Cell, CellChange, CellId, CellRevision, TranscriptEpoch,
 };
@@ -42,7 +42,7 @@ impl VisibleCell {
         Self {
             id: cell.id,
             failed: view.policy.failed_tool_line(&cell.model),
-            counts: Arrivals::counts(&cell.model),
+            counts: view.counts(&cell.model),
         }
     }
 }
@@ -53,6 +53,7 @@ pub(super) struct Projection {
     source: Option<(AgentId, TranscriptEpoch, CellId)>,
     categories: Option<Vec<Category>>,
     named: bool,
+    details: bool,
     revision: u64,
     active: Option<(CellId, CellRevision)>,
     locations: HashMap<CellId, Order>,
@@ -91,6 +92,7 @@ impl Projection {
         if self.source == Some(source)
             && self.categories.as_deref() == categories
             && self.named == view.named
+            && self.details == view.details
             && let Some(changes) = live.changes_after(self.revision)
             && changes.clone().all(|change| change != CellChange::Reset)
         {
@@ -100,6 +102,7 @@ impl Projection {
             self.source = Some(source);
             self.categories = categories.map(<[Category]>::to_vec);
             self.named = view.named;
+            self.details = view.details;
         }
         self.revision = live.committed_revision();
         self.active = active;
@@ -128,9 +131,7 @@ impl Projection {
         for change in changes {
             match change {
                 CellChange::Cell(id) | CellChange::Splice(id) => self.sync(live, view, mark, id),
-                CellChange::Reset => {
-                    debug_assert!(false, "projection resets require a rebuild");
-                }
+                CellChange::Reset => unreachable!("projection resets require a rebuild"),
             }
         }
     }
