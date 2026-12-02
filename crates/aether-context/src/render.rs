@@ -74,18 +74,12 @@ pub fn role_task(agent: &Agent, task: Option<&Task>, parent: Option<&Agent>) -> 
             policy.describe()
         );
     }
-    if let Some(instructions) = agent
-        .config
-        .instructions
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
+    if let Some(instructions) = agent.config.instructions_with_preamble() {
         // Written by the parent at delegate time, not by the operator: label
         // it so a compromised parent cannot borrow operator authority.
         let _ = writeln!(
             out,
-            "\nInstructions from your parent agent (not the operator):\n{}",
-            instructions.trim()
+            "\nInstructions from your parent agent (not the operator):\n{instructions}"
         );
     }
     let scope = &agent.scope;

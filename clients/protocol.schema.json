@@ -470,6 +470,13 @@
           "$ref": "#/$defs/HostContext",
           "description": "Engine-native host setup the session loads; omitted on the wire when full."
         },
+        "inherited_preamble": {
+          "description": "The `child_preamble` of the agent that delegated this one. Kept apart\nfrom `instructions`, so updating those keeps it; prompts show it first.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "instructions": {
           "description": "Role- or task-specific instructions layered under the harness policy.",
           "type": [

@@ -87,6 +87,30 @@ impl Client {
     }
 }
 
+impl Client {
+    /// Refuse an agent config naming a field whose feature this daemon does
+    /// not announce: it would create the agent and drop the field silently.
+    pub(crate) fn check_config_features(&self, command: &Command) -> Result<()> {
+        let needed = command.config_features();
+        if needed.is_empty() {
+            return Ok(());
+        }
+        let announced = |feature: &str| {
+            self.welcome
+                .as_ref()
+                .is_some_and(|w| w.features.iter().any(|f| f == feature))
+        };
+        let Some((field, feature)) = needed.into_iter().find(|(_, f)| !announced(f)) else {
+            return Ok(());
+        };
+        debug_assert!(!field.is_empty() && !feature.is_empty());
+        Err(ClientError::Incompatible(format!(
+            "daemon cannot set an agent's {field} (needs feature `{feature}`); update Aether. \
+             Nothing was sent"
+        )))
+    }
+}
+
 #[cfg(test)]
 #[path = "negotiation_tests.rs"]
 mod tests;
