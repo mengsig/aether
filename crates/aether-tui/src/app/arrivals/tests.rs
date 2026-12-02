@@ -489,3 +489,32 @@ fn a_hidden_first_arrival_neither_carries_the_divider_nor_counts() {
 fn exec_status() -> crate::app::transcript::CallStatus {
     crate::app::transcript::CallStatus::Succeeded
 }
+
+#[test]
+fn a_narrow_frame_cuts_a_schedule_id_and_details_give_it_whole() {
+    let id = "sch_01M8C6RX156NXJH82V2FSD8KTD";
+    let trigger = CellModel::Notice {
+        kind: NoticeKind::Trigger { schedule: None },
+        text: NoticeText::joined(
+            &[
+                &format!("Trigger from schedule nightly ({id})"),
+                "the nightly run started",
+            ],
+            NoticeSeparator::Dot,
+        ),
+    };
+    let (mut app, agent) = app_in(ThemeMode::Dark, 40);
+    push(&mut app, agent, 0, trigger);
+    let compact = screen(&app, &mut ViewCache::default(), 40);
+    assert!(!compact.contains(id), "{compact}");
+    assert!(compact.contains("╌╌ Trigger · schedule"), "{compact}");
+    app.details = true;
+    let detail = screen(&app, &mut ViewCache::default(), 40);
+    assert!(detail.contains(&format!("({id})")), "{detail}");
+    assert!(
+        detail
+            .lines()
+            .all(|row| unicode_width::UnicodeWidthStr::width(row) <= 40),
+        "{detail}"
+    );
+}
