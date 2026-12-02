@@ -7,6 +7,7 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use aether_client::{Client, ClientError, Endpoint};
 use anyhow::{Context as _, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 
@@ -211,14 +212,14 @@ fn skip(state_path: &Path, version: Version) -> anyhow::Result<()> {
 /// Returns true when the selected daemon was restarted and needs a new connection.
 pub async fn offer(
     check: Option<LaunchCheck>,
-    endpoint: &aether_client::Endpoint,
+    endpoint: &Endpoint,
     explicit_socket: bool,
-    client: Option<&aether_client::Client>,
+    initial: &anyhow::Result<Client>,
 ) -> anyhow::Result<bool> {
     let Some(socket) = endpoint.local_path() else {
         return Ok(false);
     };
-    let selection = Selection::new(socket, client);
+    let selection = Selection::new(socket, initial.as_ref().ok());
     let (latest, state_path) = match check {
         Some(check) => {
             let state_path = check.state_path.clone();
@@ -229,7 +230,7 @@ pub async fn offer(
     let Some(latest) = latest else {
         return reconcile_installed(selection).await;
     };
-    restart::preview(socket, latest).await;
+    let selection = restart::preview(selection, latest).await;
     if let Some(manager) = std::env::var_os(MANAGED_BY).filter(|name| !name.is_empty()) {
         let command = if manager == "archon" {
             "Run `archon update` to install it.".to_owned()
@@ -257,9 +258,22 @@ pub async fn offer(
             }
             Ok(false)
         }
-        Answer::Yes => update_and_restart(selection, explicit_socket, latest, client.is_some())
-            .await
-            .map(|()| false),
+        Answer::Yes => {
+            let had_daemon = selection.verified_pid.is_some() || daemon_answered(initial);
+            update_and_restart(selection, explicit_socket, latest, had_daemon)
+                .await
+                .map(|()| false)
+        }
+    }
+}
+
+fn daemon_answered(initial: &anyhow::Result<Client>) -> bool {
+    match initial {
+        Ok(_) => true,
+        Err(error) => matches!(
+            error.downcast_ref::<ClientError>(),
+            Some(ClientError::Incompatible(_))
+        ),
     }
 }
 
@@ -280,7 +294,7 @@ async fn update_and_restart(
     selection: Selection<'_>,
     explicit_socket: bool,
     latest: Version,
-    had_client: bool,
+    had_daemon: bool,
 ) -> anyhow::Result<()> {
     let binary = Installation::of_running_binary()?.binary().to_path_buf();
     let options = UpdateOptions {
@@ -290,7 +304,7 @@ async fn update_and_restart(
         yes: false,
     };
     let updated = super::update_selected(selection, explicit_socket, options).await;
-    if let Some(reconnect) = reconnect_after_install(updated, had_client)? {
+    if let Some(reconnect) = reconnect_after_install(updated, had_daemon)? {
         restart_as(&binary, reconnect)?;
     }
     Ok(())
@@ -300,11 +314,11 @@ async fn update_and_restart(
 /// outcomes, which can leave a stale connection or a shutdown in flight.
 pub(super) fn reconnect_after_install(
     updated: anyhow::Result<UpdateOutcome>,
-    had_client: bool,
+    had_daemon: bool,
 ) -> anyhow::Result<Option<bool>> {
     let error = match updated {
         Ok(UpdateOutcome::Finished { selected_restarted }) => {
-            return Ok(Some(had_client || selected_restarted));
+            return Ok(Some(had_daemon || selected_restarted));
         }
         Ok(outcome) => {
             return Err(anyhow!(
@@ -511,10 +525,33 @@ mod tests {
     async fn without_a_release_check_daemons_are_still_reconciled_against_this_client() {
         let dir = tempfile::tempdir().expect("tempdir");
         let endpoint = aether_client::Endpoint::from(dir.path().join("aether.sock"));
-        let outcome =
-            tokio::time::timeout(Duration::from_secs(30), offer(None, &endpoint, true, None))
-                .await
-                .expect("bounded reconcile");
+        let initial = Err(anyhow!("no initial connection"));
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(30),
+            offer(None, &endpoint, true, &initial),
+        )
+        .await
+        .expect("bounded reconcile");
         assert!(!outcome.expect("no daemon to restart"));
+    }
+
+    #[test]
+    fn a_refused_hello_disables_autostart_even_if_discovery_cannot_find_the_daemon() {
+        let error = anyhow::Error::from(ClientError::Incompatible("old protocol".into()))
+            .context("the daemon refused the UI handshake");
+        let outcome = || {
+            Ok(UpdateOutcome::Finished {
+                selected_restarted: false,
+            })
+        };
+        assert_eq!(
+            reconnect_after_install(outcome(), daemon_answered(&Err(error))).expect("updated"),
+            Some(true)
+        );
+        let absent = anyhow::Error::from(ClientError::Io(std::io::ErrorKind::NotFound.into()));
+        assert_eq!(
+            reconnect_after_install(outcome(), daemon_answered(&Err(absent))).expect("updated"),
+            Some(false)
+        );
     }
 }

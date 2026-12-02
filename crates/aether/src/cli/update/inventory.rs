@@ -85,20 +85,45 @@ pub(super) struct Inventory {
 #[derive(Clone, Copy)]
 pub(super) struct Selection<'a> {
     pub socket: &'a Path,
-    pub connected_pid: Option<u32>,
+    pub verified_pid: Option<u32>,
 }
 
 impl<'a> Selection<'a> {
     pub fn new(socket: &'a Path, client: Option<&Client>) -> Self {
         debug_assert!(!socket.as_os_str().is_empty());
-        let connected_pid = client
+        let verified_pid = client
             .and_then(Client::verified_local_peer)
             .filter(|(_, path)| *path == socket)
             .map(|(pid, _)| pid);
-        debug_assert!(connected_pid.is_none_or(|pid| pid > 0));
+        debug_assert!(verified_pid.is_none_or(|pid| pid > 0));
         Self {
             socket,
-            connected_pid,
+            verified_pid,
+        }
+    }
+
+    pub fn after_preview(self, inventory: &Inventory) -> Self {
+        let Some(pid) = inventory.selected_pid else {
+            return self;
+        };
+        if self.verified_pid.is_some() {
+            return self;
+        }
+        let verified = inventory
+            .daemons
+            .iter()
+            .find(|daemon| daemon.pid == pid && daemon.version.is_some());
+        let Some(daemon) = verified else {
+            return self;
+        };
+        debug_assert!(pid > 0);
+        debug_assert!(
+            daemon.socket.is_some(),
+            "a verified greeting came over the daemon socket"
+        );
+        Self {
+            verified_pid: Some(pid),
+            ..self
         }
     }
 }

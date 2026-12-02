@@ -320,7 +320,7 @@ mod lifecycle {
         let inventory = fixture.discover(&old, &alias).await;
         assert_eq!(inventory.selected_pid, None);
         let selection = Selection::new(&alias, Some(&connected));
-        assert_eq!(selection.connected_pid, old.id());
+        assert_eq!(selection.verified_pid, old.id());
 
         let result = fixture
             .reconcile(inventory, selection, "broken-aether", None)
@@ -346,26 +346,12 @@ mod lifecycle {
         let mut old = fixture.start_old_with("legacy_protocol").await;
         let old_pid = old.id().expect("old PID");
         let alias = fixture.cwd.join("alias.sock");
-        std::os::unix::fs::symlink(&fixture.socket, &alias).expect("alias");
-        let error = tokio::time::timeout(
-            Duration::from_secs(2),
-            aether_client::Client::connect(&alias),
-        )
-        .await
-        .expect("bounded UI handshake")
-        .expect_err("this UI cannot speak the daemon's protocol");
-        assert!(
-            matches!(error, aether_client::ClientError::Incompatible(_)),
-            "{error}"
-        );
+        let selection = legacy_preview(&fixture, &old, &alias).await;
         let inventory = fixture.discover(&old, &alias).await;
-        assert_eq!(inventory.selected_pid, old.id());
-        assert!(
-            inventory.daemons[0].restart.is_some(),
-            "lifecycle negotiated protocol 13"
+        assert_eq!(
+            inventory.selected_pid, None,
+            "post-install probe cannot reach the alias"
         );
-        std::fs::remove_file(&alias).expect("alias removed before consent");
-        let selection = Selection::new(&alias, None);
         let result = fixture
             .reconcile(inventory, selection, "new-aether", None)
             .await;
@@ -379,6 +365,63 @@ mod lifecycle {
         assert!(!alias.exists());
         assert_clean_shutdown(&mut old, &fixture).await;
         assert_replacement_running(&fixture.socket, old_pid).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_legacy_relaunch_after_preview_is_still_a_selected_failure() {
+        use crate::cli::update::{finish_report, launch::reconnect_after_install};
+
+        let fixture = Fixture::compile().await;
+        let mut old = fixture.start_old_with("legacy_protocol").await;
+        let alias = fixture.cwd.join("alias.sock");
+        let selection = legacy_preview(&fixture, &old, &alias).await;
+        let inventory = fixture.discover(&old, &alias).await;
+        assert_eq!(
+            inventory.selected_pid, None,
+            "post-install probe cannot reach the alias"
+        );
+        let result = fixture
+            .reconcile(inventory, selection, "broken-aether", None)
+            .await;
+        assert_eq!(result["daemons"][0]["shutdown"], "exited", "{result}");
+        let outcome = finish_report(&alias, result, json!({}), false);
+        let failure = reconnect_after_install(outcome, true)
+            .expect_err("a selected relaunch failure cannot re-exec");
+        assert!(failure.to_string().contains("exit status: 42"), "{failure}");
+        assert!(
+            failure.to_string().contains("original launcher"),
+            "{failure}"
+        );
+        assert_clean_shutdown(&mut old, &fixture).await;
+    }
+
+    async fn legacy_preview<'a>(
+        fixture: &Fixture,
+        old: &tokio::process::Child,
+        alias: &'a Path,
+    ) -> Selection<'a> {
+        std::os::unix::fs::symlink(&fixture.socket, alias).expect("alias");
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            aether_client::Client::connect(alias),
+        )
+        .await
+        .expect("bounded UI handshake")
+        .expect_err("this UI cannot speak the daemon's protocol");
+        assert!(
+            matches!(error, aether_client::ClientError::Incompatible(_)),
+            "{error}"
+        );
+        let inventory = fixture.discover(old, alias).await;
+        assert_eq!(inventory.selected_pid, old.id());
+        assert!(
+            inventory.daemons[0].restart.is_some(),
+            "lifecycle negotiated protocol 13"
+        );
+        let selection = Selection::new(alias, None).after_preview(&inventory);
+        assert_eq!(selection.verified_pid, old.id());
+        std::fs::remove_file(alias).expect("alias removed before accepting the install");
+        selection
     }
 
     #[tokio::test]

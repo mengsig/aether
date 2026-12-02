@@ -38,8 +38,9 @@ pub(crate) async fn list(socket: &Path, json: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(super) async fn preview(socket: &Path, release: Version) {
-    let inventory = inventory::discover(socket).await;
+pub(super) async fn preview(selection: Selection<'_>, release: Version) -> Selection<'_> {
+    let inventory = inventory::discover(selection.socket).await;
+    let selection = selection.after_preview(&inventory);
     report_warning(inventory.scan_warning.as_deref());
     for daemon in inventory.daemons {
         if daemon.older_than(release) != Some(false) {
@@ -56,6 +57,7 @@ pub(super) async fn preview(socket: &Path, release: Version) {
             }
         }
     }
+    selection
 }
 
 pub(super) async fn reconcile(
@@ -82,7 +84,7 @@ async fn reconcile_inventory(
     confirm: impl FnOnce(usize) -> anyhow::Result<bool>,
 ) -> Value {
     debug_assert!(!selection.socket.as_os_str().is_empty());
-    let selected_pid = selection.connected_pid.or(inventory.selected_pid);
+    let selected_pid = selection.verified_pid.or(inventory.selected_pid);
     debug_assert!(selected_pid.is_none_or(|pid| pid > 0));
     if !json {
         report_warning(inventory.scan_warning.as_deref());

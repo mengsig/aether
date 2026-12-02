@@ -266,9 +266,7 @@ async fn connect_for_tui(
         return reconnect_after_update(endpoint).await;
     }
     let client = connect_or_start(endpoint).await;
-    if offer_updates
-        && super::update::offer(check, endpoint, explicit_socket, client.as_ref().ok()).await?
-    {
+    if offer_updates && super::update::offer(check, endpoint, explicit_socket, &client).await? {
         return reconnect_after_update(endpoint).await;
     }
     client
