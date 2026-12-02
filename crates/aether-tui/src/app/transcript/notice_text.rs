@@ -39,6 +39,12 @@ impl NoticeText {
         self.detail_payload.as_deref()
     }
 
+    /// Where the first separator the TUI joined in starts. The text before it
+    /// reads the same in either glyph set; a part's own `·` is no separator.
+    pub fn first_separator(&self) -> Option<usize> {
+        self.separators.first().map(|&(at, _)| at)
+    }
+
     pub fn joined(parts: &[&str], separator: NoticeSeparator) -> Self {
         let mut out = Self::from(String::new());
         for (i, part) in parts.iter().enumerate() {

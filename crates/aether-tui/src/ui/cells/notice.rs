@@ -14,6 +14,7 @@ use super::text::{
 use super::{Tone, bullet};
 use crate::app::transcript::{CellModel, CompactionState, NoticeKind, NoticeText};
 use crate::format;
+use crate::ui::markdown;
 use crate::ui::theme::tokens::Theme;
 
 /// Rows an error's cause takes in the compact view.
@@ -155,25 +156,19 @@ fn post(
         kind: label,
         id,
         body,
-    } = Post::of(kind, &text, theme);
+    } = Post::of(kind, &text, notice.first_separator());
     let hue = match kind {
         NoticeKind::Note(NoteLevel::Info) => theme.accent(),
         NoticeKind::Note(NoteLevel::Applied) => theme.success(),
         NoticeKind::Note(NoteLevel::Refused) => theme.failure(),
         _ => theme.secondary(),
     };
-    let mut rows = Layout::unmapped(vec![dashed_header(
-        &label,
-        id.as_deref(),
-        hue,
-        width,
-        theme,
-    )]);
+    let gutter = vec![span(format!("{} ", theme.glyphs().pipe), theme.rule())];
+    let mut rows = headed(&label, id.as_deref(), hue, width, detail, theme);
     let body = clean(&body);
     if body.trim().is_empty() && !(detail && notice.detail_payload().is_some()) {
         return rows;
     }
-    let gutter = vec![span(format!("{} ", theme.glyphs().pipe), theme.rule())];
     let style = match kind {
         NoticeKind::Note(_) => theme.text(),
         _ => theme.secondary(),
@@ -212,12 +207,19 @@ struct Post {
 }
 
 impl Post {
-    fn of(kind: &NoticeKind, text: &str, theme: &Theme) -> Self {
+    /// `separator` is where the TUI joined the trigger's source to its
+    /// payload; a source may hold the same glyph itself.
+    fn of(kind: &NoticeKind, text: &str, separator: Option<usize>) -> Self {
         let (source, rest) = match kind {
             NoticeKind::Trigger { .. } => {
-                let (head, rest) = text
-                    .split_once(&format!(" {} ", theme.glyphs().dot))
-                    .unwrap_or((text, ""));
+                let (head, rest) = match separator.filter(|at| text.is_char_boundary(*at)) {
+                    // Past the glyph, whichever set drew it, and the space after it.
+                    Some(at) => (
+                        text[..at].trim_end(),
+                        text[at..].split_once(' ').map_or("", |(_, rest)| rest),
+                    ),
+                    None => (text, ""),
+                };
                 match head.strip_prefix("Trigger from ") {
                     Some(source) => (Some(source), rest),
                     None => (None, text),
@@ -268,20 +270,65 @@ fn titled(text: &str) -> Option<(&str, &str, &str)> {
     Some((kind, id, body.trim_start()))
 }
 
+/// An important host note: the dashed header, then its markdown behind the gutter.
+pub fn host_post(text: &str, width: u16, detail: bool, theme: &Theme) -> Layout {
+    let width = usize::from(width);
+    let (kind, id, body) = titled(text).map_or(("Note", None, text), |(kind, id, body)| {
+        (kind, Some(id), body)
+    });
+    let mut rows = headed(kind, id, theme.accent(), width, detail, theme);
+    let gutter = span(format!("{} ", theme.glyphs().pipe), theme.rule());
+    let prefix = gutter.content.width();
+    let mut body = markdown::render_layout(body, width.saturating_sub(prefix), theme.text(), theme);
+    for (row, source) in body.rows_mut() {
+        source.prefix += prefix;
+        row.spans.insert(0, gutter.clone());
+    }
+    rows.append(body);
+    rows
+}
+
+/// The dashed header; when it cuts the subject, details give it whole on
+/// the gutter rows below.
+fn headed(
+    kind: &str,
+    id: Option<&str>,
+    hue: ratatui::style::Style,
+    width: usize,
+    detail: bool,
+    theme: &Theme,
+) -> Layout {
+    let (header, cut) = dashed_header(kind, id, hue, width, theme);
+    let mut rows = Layout::unmapped(vec![header]);
+    if let Some(id) = id.filter(|_| detail && cut) {
+        let gutter = vec![span(format!("{} ", theme.glyphs().pipe), theme.rule())];
+        rows.append(wrap_text_layout(
+            &clean(id),
+            theme.secondary(),
+            width,
+            gutter.clone(),
+            gutter,
+        ));
+    }
+    rows
+}
+
 /// `╌╌ Outcome · qi_01M8… ╌╌╌╌╌╌╌╌`: the kind, the subject cut with an
-/// ellipsis rather than wrapped, and dashes out to the full width.
+/// ellipsis rather than wrapped, and dashes out to the full width. True when
+/// the subject did not fit whole.
 fn dashed_header(
     kind: &str,
     id: Option<&str>,
     hue: ratatui::style::Style,
     width: usize,
     theme: &Theme,
-) -> Line<'static> {
+) -> (Line<'static>, bool) {
     let g = theme.glyphs();
     let lead = format!("{0}{0} ", g.dash);
     // Room for the id: the lead, the kind, ` · `, a space and two dashes stay.
     let fixed = lead.width() + kind.width() + 3 + 1 + 2;
     let room = width.saturating_sub(fixed);
+    let cut = id.is_some_and(|id| clean(id).width() > room || room < 2);
     let id = id
         .filter(|_| room >= 2)
         .map(|id| truncate(vec![span(clean(id), theme.secondary())], room, theme));
@@ -300,7 +347,7 @@ fn dashed_header(
             .repeat(width.saturating_sub(used) / g.dash.width().max(1)),
         theme.rule(),
     ));
-    Line::from(truncate(row, width, theme))
+    (Line::from(truncate(row, width, theme)), cut)
 }
 
 /// `• ` and one dim sentence, wrapped under a 2-column indent.
