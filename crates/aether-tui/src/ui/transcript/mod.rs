@@ -379,7 +379,7 @@ fn rows_for<'a>(
             model,
         }
     });
-    let unseen = app.arrivals.shown(agent, transcript, policy);
+    let unseen = app.arrivals.unseen(agent);
     Rows {
         visible: projection.committed,
         pending: projection.pending,

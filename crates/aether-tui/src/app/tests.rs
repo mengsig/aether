@@ -277,6 +277,8 @@ mod schedules;
 
 mod connection;
 
+mod arrivals;
+
 mod questions;
 
 mod steering;

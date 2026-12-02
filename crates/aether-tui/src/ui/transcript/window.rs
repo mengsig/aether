@@ -163,7 +163,7 @@ impl<'a> Rows<'a> {
             compact: self.policy.compact(&cell.model),
             unseen: self
                 .unseen
-                .filter(|unseen| unseen.first == cell.id)
+                .filter(|unseen| unseen.first == Some(cell.id))
                 .map_or(0, |unseen| unseen.count),
         }
     }
