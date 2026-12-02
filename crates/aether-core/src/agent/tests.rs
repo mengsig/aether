@@ -734,3 +734,28 @@ fn could_end_without_ignores_deadlines_and_named_leaves() {
     };
     assert!(one_of_two.could_end_without(&without_a));
 }
+
+#[test]
+fn an_inherited_preamble_is_shown_before_whatever_instructions_are_set() {
+    let mut config = AgentConfig {
+        inherited_preamble: Some("Run context.".into()),
+        ..Default::default()
+    };
+    let block = "--- Preamble set for every delegated agent in this tree ---\n\
+                 Run context.\n--- End of preamble ---";
+    assert_eq!(config.instructions_with_preamble().as_deref(), Some(block));
+    config.instructions = Some("  \n".into());
+    assert_eq!(config.instructions_with_preamble().as_deref(), Some(block));
+    config.instructions = Some(" Fix the lint.\n".into());
+    assert_eq!(
+        config.instructions_with_preamble(),
+        Some(format!("{block}\n\nFix the lint."))
+    );
+    config.inherited_preamble = None;
+    assert_eq!(
+        config.instructions_with_preamble().as_deref(),
+        Some("Fix the lint.")
+    );
+    config.instructions = None;
+    assert_eq!(config.instructions_with_preamble(), None);
+}

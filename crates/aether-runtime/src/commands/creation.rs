@@ -283,10 +283,16 @@ impl Runtime {
         }
         self.check_backend_supported(&model, &fallbacks, &scope)?;
         let mut config = spec.config.unwrap_or_default();
+        // Inherited instructions keep the preamble they were shown with.
         if let Some(p) = &parent
             && config.instructions.is_none()
         {
             config.instructions.clone_from(&p.config.instructions);
+            if config.inherited_preamble.is_none() {
+                config
+                    .inherited_preamble
+                    .clone_from(&p.config.inherited_preamble);
+            }
         }
         // A preamble reaches every descendant unless one sets its own.
         if let Some(p) = &parent
@@ -610,7 +616,7 @@ fn narrower_limit<T: PartialOrd + Copy>(requested: Option<T>, parent: Option<T>)
 mod tests;
 
 /// A recorded reason belongs to the initial task, so it needs an objective;
-/// a policy and a child preamble a client sent must be well formed.
+/// a policy and the preambles a client sent must be well formed.
 fn check_task_delegation(spec: &CreateAgentSpec) -> Result<()> {
     let has_objective = spec
         .objective
@@ -633,7 +639,5 @@ fn check_task_delegation(spec: &CreateAgentSpec) -> Result<()> {
     if let Some(policy) = &config.delegation_policy {
         policy.validate().map_err(RuntimeError::Invalid)?;
     }
-    config
-        .validate_child_preamble()
-        .map_err(RuntimeError::Invalid)
+    config.validate_preambles().map_err(RuntimeError::Invalid)
 }

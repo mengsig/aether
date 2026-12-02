@@ -38,6 +38,7 @@ async fn every_config_knob_persists_at_creation_and_mutable_knobs_update_live() 
         }),
         compaction_tokens: Some(160_000),
         child_preamble: Some("the stage request".into()),
+        inherited_preamble: Some("the parent's stage request".into()),
     };
     let scope = Scope {
         workspace_root: Some(h.workspace_root.clone()),
@@ -113,6 +114,12 @@ async fn every_config_knob_persists_at_creation_and_mutable_knobs_update_live() 
     assert_eq!(c.concurrency, Some(1));
     assert_eq!(c.host_context, HostContext::Lean);
     assert_eq!(c.compaction_tokens, Some(160_000));
+    assert_eq!(c.child_preamble.as_deref(), Some("the stage request"));
+    assert_eq!(
+        c.inherited_preamble.as_deref(),
+        Some("the parent's stage request"),
+        "new instructions keep the preamble shown before them"
+    );
     assert_eq!(
         updated.model,
         ModelRef::new("anthropic", "claude-sonnet-5-5")
