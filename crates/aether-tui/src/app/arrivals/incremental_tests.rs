@@ -90,7 +90,20 @@ fn a_live_wait_can_move_below_a_reply_and_commits_under_the_same_id() {
 
 #[test]
 fn a_live_wait_pulses_on_its_own_row_beneath_the_divider() {
+    use crate::ui::theme::ColorDepth;
+    use crate::ui::theme::tokens::{Rgb, TerminalPalette, Theme, ThemeMode, ThemeSpec};
+
     let mut app = app_with_transcript(&[]);
+    app.theme = Theme::resolve(ThemeSpec {
+        mode: ThemeMode::Dark,
+        depth: ColorDepth::Truecolor,
+        palette: Some(TerminalPalette {
+            fg: Rgb(229, 231, 237),
+            bg: Rgb(16, 20, 26),
+        }),
+        ..ThemeSpec::default()
+    });
+    assert_ne!(app.theme.pulse(0.0).fg, app.theme.pulse(1.0).fg);
     let agent = app.selected.unwrap();
     let phase_offset = app.now.timestamp_millis().rem_euclid(1_600);
     app.now -= chrono::Duration::milliseconds(phase_offset);
