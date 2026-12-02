@@ -17044,6 +17044,10 @@
           },
           "type": "array"
         },
+        "implicit": {
+          "description": "The agent never called `complete_task`: its final prose answer, given\nagain after a reminder, was taken as the result.",
+          "type": "boolean"
+        },
         "structured": true,
         "summary": {
           "type": "string"

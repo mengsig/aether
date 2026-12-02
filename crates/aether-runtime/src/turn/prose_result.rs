@@ -31,6 +31,7 @@ pub(super) fn prose_result(text: String) -> TaskResult {
         // Ids written in prose are never checked against the caller's scope, so none attach.
         artifacts: Vec::new(),
         structured: Some(Value::Object(structured)),
+        implicit: false,
     }
 }
 

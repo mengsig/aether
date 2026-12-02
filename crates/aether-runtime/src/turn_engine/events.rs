@@ -1,6 +1,6 @@
 //! Native engine events.
 use super::{
-    Arc, BTreeMap, Commit, ContentBlock, DeltaKind, DeltaStream, EngineEvent, EngineKind,
+    Arc, BTreeMap, BTreeSet, Commit, ContentBlock, DeltaKind, DeltaStream, EngineEvent, EngineKind,
     EventKind, IdempotencyKey, Instant, Invocation, InvocationId, InvocationSnapshot,
     MAX_ENGINE_ERROR, MessageRole, Mutation, PendingAccounting, ResolvedModel, Result, Runtime,
     StreamEvent, ToolCall, ToolCallId, ToolOutcome, TurnCtx, TurnPricing, Usage, clamp,
@@ -141,6 +141,30 @@ impl StreamState {
             .iter()
             .find(|reply| reply.matches(call))
             .map(|reply| &reply.result)
+    }
+
+    /// The tools of this turn's calls still open beside a `wait_for`: started
+    /// by the engine, with no result yet, not a background job and not served
+    /// by the bridge already. Every `wait_for` itself is left out.
+    pub(super) fn open_beside_wait(&self, background: &BTreeSet<String>) -> Vec<&str> {
+        // One reply serves one call: identical calls each need their own.
+        let mut served = vec![false; self.bridge_replies.len()];
+        let mut open = Vec::new();
+        for (id, call) in &self.calls {
+            if background.contains(id) || super::bridge::bridge_tool_name(&call.tool) == "wait_for"
+            {
+                continue;
+            }
+            let reply =
+                (0..served.len()).find(|&at| !served[at] && self.bridge_replies[at].matches(call));
+            match reply {
+                Some(at) => served[at] = true,
+                None => open.push(call.tool.as_str()),
+            }
+        }
+        debug_assert!(open.len() <= self.calls.len());
+        debug_assert!(served.iter().filter(|s| **s).count() + open.len() <= self.calls.len());
+        open
     }
 
     pub(super) fn is_bridge_reply(&self, id: &str, name: &str, input: &serde_json::Value) -> bool {
@@ -1022,5 +1046,53 @@ mod live_accounting_tests {
             assert_eq!(tool_use_id.as_deref(), Some("toolu_1"));
         }
         runtime.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod open_beside_wait_tests {
+    use super::*;
+
+    fn pending(tool: &str, input: serde_json::Value) -> PendingCall {
+        PendingCall {
+            id: ToolCallId::new(),
+            tool: tool.into(),
+            input,
+            started: Instant::now(),
+        }
+    }
+
+    #[tokio::test]
+    async fn one_bridge_reply_serves_only_one_of_two_identical_calls() {
+        let (runtime, _dir) = crate::test_runtime(|_| {}).await;
+        let configured = runtime
+            .models
+            .registry()
+            .resolve(&aether_core::model::ModelRef::new("claude-code", "haiku"))
+            .unwrap();
+        let mut state = StreamState::new(TurnPricing::default(), configured);
+        let input = json!({"agent": "agt_x", "content": "hi"});
+        for id in ["call-1", "call-2"] {
+            state.calls.insert(
+                id.into(),
+                pending("mcp__aether__send_message", input.clone()),
+            );
+        }
+        state.calls.insert(
+            "wait".into(),
+            pending("mcp__aether__wait_for", json!({"timeout_seconds": 60})),
+        );
+        let none = BTreeSet::new();
+        assert_eq!(state.open_beside_wait(&none).len(), 2);
+        state.remember_bridge_reply("send_message".into(), input.clone(), ("sent".into(), false));
+        assert_eq!(
+            state.open_beside_wait(&none),
+            vec!["mcp__aether__send_message"],
+            "the second identical call is still open"
+        );
+        state.remember_bridge_reply("send_message".into(), input, ("sent".into(), false));
+        assert!(state.open_beside_wait(&none).is_empty());
+        let jobs = BTreeSet::from(["call-1".to_owned(), "call-2".to_owned()]);
+        assert!(state.open_beside_wait(&jobs).is_empty());
     }
 }

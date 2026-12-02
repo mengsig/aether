@@ -1,7 +1,7 @@
 use super::*;
 
 /// A started worker's first turn on its task, delegated by a creator agent.
-async fn worker_turn() -> (Arc<Runtime>, TurnCtx, AgentId, tempfile::TempDir) {
+pub(super) async fn worker_turn() -> (Arc<Runtime>, TurnCtx, AgentId, tempfile::TempDir) {
     let (runtime, dir) = crate::test_runtime(|_| {}).await;
     runtime.shutdown().await;
     let (creator, _) = runtime
@@ -29,19 +29,27 @@ async fn worker_turn() -> (Arc<Runtime>, TurnCtx, AgentId, tempfile::TempDir) {
     (runtime, ctx, creator.id, dir)
 }
 
-fn answer_in_prose(runtime: &Runtime, ctx: &TurnCtx, text: &str) -> TaskResult {
+/// One prose-only native end of `ctx`'s turn, as the engine path reports it.
+pub(super) fn end_in_prose(runtime: &Runtime, ctx: &TurnCtx, text: &str) -> Next {
     let response = ModelResponse {
         content: vec![ContentBlock::text(text)],
         ..Default::default()
     };
-    let next = prose_only_next(
+    prose_only_next(
         runtime,
         ctx,
         &response,
         true,
         CompletionSource::NativeTurn(crate::turn::AnswerJobs::Idle),
     )
-    .expect("prose completion");
+    .expect("prose end")
+}
+
+/// The answer given after the one completion reminder, which completes the task.
+fn answer_in_prose(runtime: &Runtime, ctx: &TurnCtx, text: &str) -> TaskResult {
+    let reminded = end_in_prose(runtime, ctx, "still reviewing");
+    assert!(matches!(reminded, Next::Ready), "{reminded:?}");
+    let next = end_in_prose(runtime, ctx, text);
     finish(runtime, ctx, next).expect("finish turn");
     let task = runtime
         .store
@@ -82,5 +90,11 @@ async fn a_verdict_written_as_the_answer_reaches_the_creator_as_structured() {
 async fn a_plain_prose_answer_still_completes_with_no_structured_result() {
     let (runtime, ctx, _creator, _dir) = worker_turn().await;
     let result = answer_in_prose(&runtime, &ctx, "Reviewed it; no findings.");
-    assert_eq!(result, TaskResult::summary("Reviewed it; no findings."));
+    assert_eq!(
+        result,
+        TaskResult {
+            implicit: true,
+            ..TaskResult::summary("Reviewed it; no findings.")
+        }
+    );
 }
