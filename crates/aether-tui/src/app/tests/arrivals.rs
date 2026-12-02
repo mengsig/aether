@@ -190,6 +190,33 @@ fn a_promoted_message_counts_beside_newer_arrivals() {
 }
 
 #[test]
+fn a_message_promoted_below_a_seen_reply_is_new_and_keeps_later_arrivals() {
+    let (mut app, id) = app_with_agent();
+    deliver(&mut app, 1, id, answer("working"));
+    let item = message(id, 1, "status from a peer");
+    deliver(
+        &mut app,
+        2,
+        id,
+        EventKind::InboxDelivered { item: item.clone() },
+    );
+    deliver(&mut app, 3, id, answer("a seen reply"));
+    // The operator has seen the reply, newer than the hidden pending message.
+    app.track_arrivals(true);
+    // Promotion appends the message under an id older than the seen reply.
+    deliver(&mut app, 4, id, consumed(&item));
+    let promoted = app.transcripts[&id].cells.last().unwrap().id;
+    let unseen = app.arrivals.unseen(id).expect("the promoted message");
+    assert_eq!(unseen.count, 1);
+    assert_eq!(unseen.first, Some(promoted));
+    // A later arrival adds to the count instead of hiding the promoted one.
+    deliver(&mut app, 5, id, answer("a later reply"));
+    let unseen = app.arrivals.unseen(id).expect("both arrivals");
+    assert_eq!(unseen.count, 2);
+    assert_eq!(unseen.first, Some(promoted));
+}
+
+#[test]
 fn a_message_seen_while_pending_is_not_new_once_promoted() {
     let (mut app, id) = app_with_agent();
     app.view_mode = "focus".into();
