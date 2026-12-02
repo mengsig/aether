@@ -480,10 +480,7 @@ fn a_hidden_first_arrival_neither_carries_the_divider_nor_counts() {
     push(&mut app, agent, 3, reply("news one"));
     push(&mut app, agent, 4, reply("news two"));
     app.track_arrivals(false);
-    let shown = app
-        .arrivals
-        .shown(agent, &app.transcripts[&agent], app.policy(Some(agent)))
-        .expect("two shown arrivals");
+    let shown = app.arrivals.unseen(agent).expect("two shown arrivals");
     assert_eq!(shown.count, 2);
     let text = screen(&app, &mut ViewCache::default(), 100);
     assert!(text.contains("── 2 new ──"), "{text}");

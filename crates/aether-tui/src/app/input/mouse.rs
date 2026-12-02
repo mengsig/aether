@@ -32,13 +32,6 @@ impl App {
         if self.mouse == MouseMode::Off || mouse.modifiers.contains(KeyModifiers::SHIFT) {
             return Vec::new();
         }
-        if self.viewer.open && cache.viewer_area.contains((mouse.column, mouse.row).into()) {
-            self.viewer_mouse(mouse);
-            cache.pending_file_hit = None;
-            cache.mouse.clear_selection();
-            return Vec::new();
-        }
-        selection::validate(self, cache);
         // A click is hit-tested against the frame as painted, so only the wheel
         // counts as input: dropping the divider would shift the rows under it.
         if matches!(
@@ -47,6 +40,13 @@ impl App {
         ) {
             self.note_mouse_input();
         }
+        if self.viewer.open && cache.viewer_area.contains((mouse.column, mouse.row).into()) {
+            self.viewer_mouse(mouse);
+            cache.pending_file_hit = None;
+            cache.mouse.clear_selection();
+            return Vec::new();
+        }
+        selection::validate(self, cache);
         match mouse.kind {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                 let pane = cache
