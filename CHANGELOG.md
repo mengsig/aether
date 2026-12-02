@@ -16,11 +16,13 @@ release is also the text of its GitHub release.
 
 ### Changed
 
-- **A prose-only end is no longer an immediate task completion.** A one-shot
-  agent's turn that ends in prose without `complete_task` or `fail_task`,
-  native or API, is reminded once; only the next such end completes the
-  task, and its result carries `"implicit": true` so the creator can resume
-  the agent warm instead of retrying cold.
+- **A prose-only end gets one completion reminder when another turn is
+  available.** A one-shot native or API agent gets the reminder in the
+  same conversation. Once it receives the reminder, a prose-only end
+  completes the task implicitly. A first answer on the last allowed turn
+  completes immediately. The task result carries `"implicit": true` and the
+  creator's inbox prompt labels the completion. The worker ends in the
+  terminal `Completed` state.
 - **`wait_for` no longer parks under open calls.** A native `wait_for` sent
   while other calls of its turn have no result yet is refused with an error
   naming them, rather than ending the turn and dropping them.

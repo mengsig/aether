@@ -609,9 +609,14 @@ pub fn inbox_message(
                 push_message_images(content, attachment_dir, &mut text, &mut blocks);
             }
             InboxKind::TaskCompleted { task, result } => {
+                let status = if result.implicit {
+                    "completed implicitly"
+                } else {
+                    "completed"
+                };
                 let _ = writeln!(
                     text,
-                    "[inbox {}] Task {} completed: {}",
+                    "[inbox {}] Task {} {status}: {}",
                     item.seq,
                     task,
                     result.summary.trim()
