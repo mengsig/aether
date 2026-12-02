@@ -1,0 +1,360 @@
+//! The `N new` count through real events: loads, history pages, reordered
+//! cells, hidden and pending entries, and the wheel.
+use super::*;
+use aether_core::id::{ApprovalId, InboxItemId, MessageId};
+use aether_core::inbox::{InboxItem, InboxKind};
+use aether_core::model::{ContentBlock, MessageRole};
+use crossterm::event::{MouseEvent, MouseEventKind};
+
+use crate::ui::transcript::ViewCache;
+
+fn deliver(app: &mut App, seq: u64, id: AgentId, kind: EventKind) {
+    app.reduce(AppEvent::Frame(SubscriptionFrame::Event(Box::new(event(
+        seq, id, kind,
+    )))));
+}
+
+fn answer(text: &str) -> EventKind {
+    EventKind::AgentMessage {
+        role: MessageRole::Assistant,
+        content: vec![ContentBlock::text(text)],
+        invocation: Some(InvocationId::new()),
+    }
+}
+
+fn count(app: &App, id: AgentId) -> usize {
+    app.arrivals.unseen(id).map_or(0, |unseen| unseen.count)
+}
+
+fn screen(app: &App) -> String {
+    crate::testing::render_with(app, &mut ViewCache::default(), 100, 30)
+}
+
+/// The first rendered row below the `N new` divider.
+fn below_divider(app: &App) -> Option<String> {
+    let screen = screen(app);
+    let mut rows = screen.lines().map(str::trim);
+    rows.find(|row| row.contains(" new ──"))?;
+    rows.find(|row| !row.is_empty()).map(str::to_owned)
+}
+
+fn message(id: AgentId, seq: u64, text: &str) -> InboxItem {
+    InboxItem {
+        id: InboxItemId::new(),
+        agent_id: id,
+        delivered_at: now(),
+        seq,
+        kind: InboxKind::Message {
+            from: Actor::agent(AgentId::new()),
+            content: vec![ContentBlock::text(text)],
+            message_id: MessageId::new(),
+        },
+    }
+}
+
+fn consumed(item: &InboxItem) -> EventKind {
+    EventKind::InboxConsumed {
+        items: vec![item.id],
+        up_to: item.seq,
+    }
+}
+
+#[test]
+fn the_first_entry_after_an_empty_load_is_new() {
+    // `app_with_agent` loads an empty history.
+    let (mut app, id) = app_with_agent();
+    assert!(app.transcripts[&id].loaded && app.transcripts[&id].cells.is_empty());
+    deliver(&mut app, 1, id, answer("first reply"));
+    assert_eq!(count(&app, id), 1);
+    assert_eq!(below_divider(&app).as_deref(), Some("• first reply"));
+}
+
+#[test]
+fn an_older_history_page_is_not_new_and_live_arrivals_still_count() {
+    let (mut app, id) = app_with_agent();
+    for seq in 10..13 {
+        deliver(&mut app, seq, id, answer(&format!("recent {seq}")));
+    }
+    app.track_arrivals(true);
+    app.transcripts.get_mut(&id).unwrap().older_available = true;
+    app.older_history_request(id).unwrap();
+    app.reduce(AppEvent::Reply {
+        then: crate::testing::backfill_then(&app, id),
+        result: Ok(Reply::Events(
+            (1..4)
+                .rev()
+                .map(|seq| event(seq, id, answer(&format!("old {seq}"))))
+                .collect(),
+        )),
+    });
+    assert!(app.reading_history());
+    assert_eq!(count(&app, id), 0, "a re-minted history page is not news");
+
+    deliver(&mut app, 13, id, answer("live while reading"));
+    let unseen = app.arrivals.unseen(id).expect("the live arrival");
+    assert_eq!(unseen.count, 1);
+    // The arrival lies below the window, so no divider lands on an old cell.
+    assert_eq!(unseen.first, None);
+    assert_eq!(below_divider(&app), None);
+}
+
+#[test]
+fn an_approval_record_inserted_above_seen_cells_is_new() {
+    let (mut app, id) = app_with_agent();
+    let call = ToolCall {
+        id: ToolCallId::new(),
+        provider_call_id: "toolu_1".into(),
+        name: "bash".into(),
+        input: serde_json::json!({"cmd": "git push"}),
+        agent_id: id,
+        task_id: None,
+        invocation_id: None,
+        resources: vec![],
+        idempotency_key: None,
+        requested_at: now(),
+    };
+    let call_id = call.id;
+    deliver(
+        &mut app,
+        1,
+        id,
+        EventKind::ToolRequested {
+            call,
+            side_effect: SideEffectClass::External,
+        },
+    );
+    let approval = ApprovalId::new();
+    deliver(
+        &mut app,
+        2,
+        id,
+        EventKind::ApprovalRequested {
+            approval,
+            call: call_id,
+            tool: "bash".into(),
+            description: "Run a command".into(),
+            argument: Some("git push".into()),
+            side_effect: SideEffectClass::External,
+        },
+    );
+    app.track_arrivals(true);
+    // Approved from another client: the record reads above the call it let through.
+    deliver(
+        &mut app,
+        3,
+        id,
+        EventKind::ApprovalResolved {
+            approval,
+            decision: ApprovalDecision::Approved,
+            by: Actor::user(),
+            note: None,
+        },
+    );
+    let t = &app.transcripts[&id];
+    let record = t
+        .cells
+        .iter()
+        .position(|c| matches!(c.model, CellModel::ApprovalRecord { .. }))
+        .expect("an approval record");
+    assert!(
+        record + 1 < t.cells.len(),
+        "the record is not the last cell"
+    );
+    assert_eq!(count(&app, id), 1);
+    let below = below_divider(&app).expect("a divider");
+    assert!(below.contains("git push"), "{below}");
+}
+
+fn read_call(id: AgentId, path: &str) -> EventKind {
+    EventKind::ToolRequested {
+        call: ToolCall {
+            id: ToolCallId::new(),
+            provider_call_id: "toolu_read".into(),
+            name: "read_file".into(),
+            input: serde_json::json!({ "path": path }),
+            agent_id: id,
+            task_id: None,
+            invocation_id: None,
+            resources: vec![],
+            idempotency_key: None,
+            requested_at: now(),
+        },
+        side_effect: SideEffectClass::ReadOnly,
+    }
+}
+
+#[test]
+fn a_live_exploration_is_new_and_counts_once_when_it_commits() {
+    let (mut app, id) = app_with_agent();
+    deliver(&mut app, 1, id, answer("working"));
+    app.track_arrivals(true);
+    // An exploration opens as the live cell, uncommitted.
+    deliver(&mut app, 2, id, read_call(id, "src/lib.rs"));
+    let live = app.transcripts[&id]
+        .active
+        .as_ref()
+        .expect("an open explore group");
+    assert!(matches!(live.model, CellModel::Explored { .. }));
+    let explored = live.id;
+    let unseen = app.arrivals.unseen(id).expect("the live exploration");
+    assert_eq!(unseen.count, 1);
+    assert_eq!(unseen.first, Some(explored));
+    let below = below_divider(&app).expect("a divider above the live cell");
+    assert!(below.contains("Exploring"), "{below}");
+    // A reply commits the group under the same id: counted once, still first.
+    deliver(&mut app, 3, id, answer("found it"));
+    assert!(app.transcripts[&id].active.is_none());
+    let unseen = app.arrivals.unseen(id).expect("both arrivals");
+    assert_eq!(unseen.count, 2);
+    assert_eq!(unseen.first, Some(explored));
+}
+
+#[test]
+fn a_promoted_message_counts_beside_newer_arrivals() {
+    let (mut app, id) = app_with_agent();
+    deliver(&mut app, 1, id, answer("working"));
+    let item = message(id, 1, "status from a peer");
+    deliver(
+        &mut app,
+        2,
+        id,
+        EventKind::InboxDelivered { item: item.clone() },
+    );
+    // The standard view hides the pending message, so the operator has not seen it.
+    app.track_arrivals(true);
+    deliver(&mut app, 3, id, answer("a newer reply"));
+    // Promotion appends the message under its older id.
+    deliver(&mut app, 4, id, consumed(&item));
+    assert!(matches!(
+        &app.transcripts[&id].cells.last().unwrap().model,
+        CellModel::User { text, .. } if text == "status from a peer"
+    ));
+    assert_eq!(count(&app, id), 2);
+    assert_eq!(below_divider(&app).as_deref(), Some("• a newer reply"));
+}
+
+#[test]
+fn a_message_promoted_below_a_seen_reply_is_new_and_keeps_later_arrivals() {
+    let (mut app, id) = app_with_agent();
+    deliver(&mut app, 1, id, answer("working"));
+    let item = message(id, 1, "status from a peer");
+    deliver(
+        &mut app,
+        2,
+        id,
+        EventKind::InboxDelivered { item: item.clone() },
+    );
+    deliver(&mut app, 3, id, answer("a seen reply"));
+    // The operator has seen the reply, newer than the hidden pending message.
+    app.track_arrivals(true);
+    // Promotion appends the message under an id older than the seen reply.
+    deliver(&mut app, 4, id, consumed(&item));
+    let promoted = app.transcripts[&id].cells.last().unwrap().id;
+    let unseen = app.arrivals.unseen(id).expect("the promoted message");
+    assert_eq!(unseen.count, 1);
+    assert_eq!(unseen.first, Some(promoted));
+    // A later arrival adds to the count instead of hiding the promoted one.
+    deliver(&mut app, 5, id, answer("a later reply"));
+    let unseen = app.arrivals.unseen(id).expect("both arrivals");
+    assert_eq!(unseen.count, 2);
+    assert_eq!(unseen.first, Some(promoted));
+}
+
+#[test]
+fn a_message_seen_while_pending_is_not_new_once_promoted() {
+    let (mut app, id) = app_with_agent();
+    app.view_mode = "focus".into();
+    app.details = true;
+    let item = message(id, 1, "status from a peer");
+    deliver(
+        &mut app,
+        1,
+        id,
+        EventKind::InboxDelivered { item: item.clone() },
+    );
+    app.track_arrivals(true);
+    deliver(&mut app, 2, id, consumed(&item));
+    assert_eq!(count(&app, id), 0);
+}
+
+#[test]
+fn named_only_entries_are_not_counted_in_the_standard_view() {
+    let (mut app, id) = app_with_agent();
+    deliver(&mut app, 1, id, answer("working"));
+    app.track_arrivals(true);
+    let t = app.transcripts.get_mut(&id).unwrap();
+    let hidden = t.push(
+        now(),
+        CellModel::Assistant {
+            text: "supplemental".into(),
+        },
+    );
+    t.named_only.insert(hidden);
+    app.track_arrivals(false);
+    assert_eq!(count(&app, id), 0);
+    // The named presentation shows it, so it counts there.
+    app.view_mode = "focus".into();
+    app.details = true;
+    app.track_arrivals(false);
+    assert_eq!(count(&app, id), 1);
+}
+
+#[test]
+fn a_pending_message_the_view_shows_is_counted_and_carries_the_divider() {
+    let (mut app, id) = app_with_agent();
+    app.view_mode = "focus".into();
+    app.details = true;
+    deliver(&mut app, 1, id, answer("working"));
+    app.track_arrivals(true);
+    deliver(
+        &mut app,
+        2,
+        id,
+        EventKind::InboxDelivered {
+            item: message(id, 1, "status from a peer"),
+        },
+    );
+    assert_eq!(app.transcripts[&id].pending_messages.len(), 1);
+    assert_eq!(count(&app, id), 1);
+    let below = below_divider(&app).expect("a divider");
+    assert!(below.contains("status from a peer"), "{below}");
+}
+
+fn wheel(column: u16, row: u16) -> MouseEvent {
+    MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
+fn with_arrival() -> (App, AgentId) {
+    let (mut app, id) = app_with_agent();
+    deliver(&mut app, 1, id, answer("working"));
+    app.track_arrivals(true);
+    deliver(&mut app, 2, id, answer("news"));
+    assert_eq!(count(&app, id), 1);
+    (app, id)
+}
+
+#[test]
+fn the_wheel_over_the_file_viewer_clears_what_was_new() {
+    let (mut app, id) = with_arrival();
+    app.viewer.open = true;
+    let mut cache = ViewCache::default();
+    cache.viewer_area = ratatui::layout::Rect::new(0, 0, 50, 20);
+    app.dispatch_mouse_at(wheel(5, 5), &mut cache, std::time::Instant::now());
+    assert_eq!(app.arrivals.unseen(id), None);
+}
+
+#[test]
+fn the_wheel_over_an_unhandled_area_clears_what_was_new_and_redraws() {
+    let (mut app, id) = with_arrival();
+    // No pane was painted, so nothing handles the wheel.
+    let mut cache = ViewCache::default();
+    app.dirty = false;
+    app.dispatch_mouse_at(wheel(5, 5), &mut cache, std::time::Instant::now());
+    assert_eq!(app.arrivals.unseen(id), None);
+    assert!(app.dirty, "clearing the divider must repaint the frame");
+}

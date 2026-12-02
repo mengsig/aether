@@ -573,6 +573,11 @@ impl AgentTranscript {
         CellId(self.next_id)
     }
 
+    /// The newest id minted so far; 0 before the first.
+    pub fn last_cell_id(&self) -> CellId {
+        CellId(self.next_id)
+    }
+
     /// Rebuild with fresh cells and stream, keeping cell ids monotonic and
     /// retaining the operator's queue and steering previews.
     pub fn continuing(&self) -> Self {
