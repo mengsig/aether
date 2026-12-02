@@ -55,6 +55,14 @@ pub struct Cell {
     pub model: CellModel,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CellChange {
+    Cell(CellId),
+    /// A single insertion or removal shifts committed positions.
+    Splice(CellId),
+    Reset,
+}
+
 /// Spend as shown: unknown is `None` upstream (`—`); `estimated` renders `~$`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Cost {
@@ -519,8 +527,7 @@ pub struct AgentTranscript {
     pub pending_messages: BTreeMap<CellId, Cell>,
     /// Supplemental outcomes keep standard presentation unchanged.
     pub named_only: std::collections::HashSet<CellId>,
-    /// None invalidates positions after insertion or replay replacement.
-    pub(crate) changes: VecDeque<(u64, Option<CellId>)>,
+    changes: VecDeque<CellChange>,
     /// Event boundaries for trimming cells and requesting the preceding window.
     pub(super) history: VecDeque<HistoryPoint>,
     pub(super) older_available: bool,
@@ -554,6 +561,8 @@ pub(super) struct HistoryPoint {
 }
 
 impl AgentTranscript {
+    const CHANGE_CAPACITY: usize = 256;
+
     pub(crate) fn live_state(&self) -> &Self {
         self.live.as_deref().unwrap_or(self)
     }
@@ -630,6 +639,22 @@ impl AgentTranscript {
     /// Changes with every change to `cells`, so caches over them can skip a walk.
     pub fn committed_revision(&self) -> u64 {
         self.committed
+    }
+
+    /// None if the bounded journal no longer covers the requested revision.
+    pub(crate) fn changes_after(
+        &self,
+        revision: u64,
+    ) -> Option<impl Iterator<Item = CellChange> + Clone + '_> {
+        let count = usize::try_from(self.committed.wrapping_sub(revision)).ok()?;
+        let start = self.changes.len().checked_sub(count)?;
+        debug_assert!(self.changes.len() <= Self::CHANGE_CAPACITY);
+        Some(self.changes.range(start..).copied())
+    }
+
+    /// Stable committed ordering across splices. An approval sorts before its call.
+    pub(super) fn committed_order(&self, id: CellId) -> Option<(u64, u64)> {
+        self.private.order.get(&id).copied()
     }
 
     pub fn presentation_cells(&self, named: bool) -> impl Iterator<Item = &Cell> {

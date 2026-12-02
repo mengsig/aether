@@ -8,13 +8,16 @@
 //! an approval record is inserted above older cells and a promoted message
 //! keeps its id, so display order says nothing about age.
 
+mod projection;
+
 use std::collections::{HashMap, HashSet};
 
 use aether_core::id::AgentId;
 
 use super::App;
-use super::transcript::{AgentTranscript, Cell, CellId, CellModel, UserFrom};
+use super::transcript::{AgentTranscript, Cell, CellId, CellModel, TranscriptEpoch, UserFrom};
 use crate::view_modes::Policy;
+use projection::Projection;
 
 /// The unseen cells the selected transcript shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +31,7 @@ pub struct Unseen {
 /// What the operator had seen of one live transcript.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Mark {
+    epoch: TranscriptEpoch,
     /// The live transcript's rebuild boundary: a rebuild re-mints every id.
     floor: CellId,
     /// The newest id the live transcript had minted.
@@ -45,7 +49,7 @@ impl Mark {
 #[derive(Debug, Default)]
 pub struct Arrivals {
     marks: HashMap<AgentId, Mark>,
-    /// The selected transcript's unseen cells, computed once per event.
+    projection: Projection,
     current: Option<(AgentId, Unseen)>,
 }
 
@@ -68,18 +72,11 @@ impl View<'_> {
         self.named && self.policy.shows(&cell.model)
     }
 
-    /// The cells shown, committed, then the live one, then pending, in
-    /// display order.
-    fn cells<'t>(&self, transcript: &'t AgentTranscript) -> impl Iterator<Item = &'t Cell> {
-        let named = self.named;
-        let committed = transcript
-            .all_cells()
-            .filter(move |cell| named || !transcript.named_only.contains(&cell.id));
-        let pending = transcript.pending_messages.values().filter(move |_| named);
-        let policy = self.policy;
-        committed
-            .chain(pending)
-            .filter(move |cell| policy.shows(&cell.model))
+    fn shows(&self, transcript: &AgentTranscript, cell: &Cell) -> bool {
+        (self.named
+            || !transcript.named_only.contains(&cell.id)
+                && !transcript.pending_messages.contains_key(&cell.id))
+            && self.policy.shows(&cell.model)
     }
 }
 
@@ -103,8 +100,7 @@ impl Arrivals {
     }
 
     /// Everything the live transcript holds is seen.
-    fn rebase(&mut self, agent: AgentId, transcript: &AgentTranscript, view: View<'_>) {
-        let live = transcript.live_state();
+    fn rebase(&mut self, agent: AgentId, live: &AgentTranscript, view: View<'_>) {
         let hidden = live
             .pending_messages
             .values()
@@ -112,11 +108,13 @@ impl Arrivals {
             .map(|cell| cell.id)
             .collect();
         let mark = Mark {
+            epoch: live.epoch,
             floor: live.id_floor,
             seen: live.last_cell_id(),
             hidden,
         };
         self.marks.insert(agent, mark);
+        self.projection.clear_unseen();
     }
 
     fn compute(
@@ -124,40 +122,40 @@ impl Arrivals {
         agent: AgentId,
         transcript: &AgentTranscript,
         view: View<'_>,
+        interacted: bool,
     ) -> Option<Unseen> {
         let live = transcript.live_state();
         // A transcript seen for the first time or rebuilt from a replay holds
         // nothing that arrived since the operator last looked.
-        if self
-            .marks
-            .get(&agent)
-            .is_none_or(|mark| mark.floor != live.id_floor)
+        if interacted
+            || self
+                .marks
+                .get(&agent)
+                .is_none_or(|mark| mark.epoch != live.epoch || mark.floor != live.id_floor)
         {
-            self.rebase(agent, transcript, view);
+            self.rebase(agent, live, view);
         }
         let mark = self.marks.get(&agent)?;
-        let revealed = |id: &CellId| {
-            live.position(*id).is_some() || view.named && live.pending_messages.contains_key(id)
-        };
-        if live.last_cell_id() <= mark.seen && !mark.hidden.iter().any(revealed) {
-            return None;
-        }
-        let (first, count) = Self::scan(live, view, mark);
-        if count == 0 {
-            return None;
-        }
+        self.projection.refresh(agent, live, view, mark);
+        let mut unseen = self.projection.unseen()?;
         // An older window shows other cells, under ids of its own.
-        let first = first.filter(|_| transcript.live.is_none());
-        Some(Unseen { first, count })
+        if transcript.live.is_some() {
+            unseen.first = None;
+        }
+        Some(unseen)
     }
 
     /// The first unseen cell `view` shows of `live` and how many it shows;
     /// a failed tool line folded into the one above it is not counted.
+    #[cfg(test)]
     fn scan(live: &AgentTranscript, view: View<'_>, mark: &Mark) -> (Option<CellId>, usize) {
         let mut first = None;
         let mut count = 0;
         let mut prev_failed = false;
-        for cell in view.cells(live) {
+        for cell in live
+            .presentation_cells(view.named)
+            .filter(|cell| view.policy.shows(&cell.model))
+        {
             let failed = view.policy.failed_tool_line(&cell.model);
             let folded = failed && prev_failed;
             prev_failed = failed;
@@ -178,10 +176,7 @@ impl App {
         arrivals.current = self.selected.and_then(|agent| {
             let transcript = self.transcripts.get(&agent).filter(|t| t.loaded)?;
             let view = View::of(self, agent);
-            if interacted {
-                arrivals.rebase(agent, transcript, view);
-            }
-            let unseen = arrivals.compute(agent, transcript, view)?;
+            let unseen = arrivals.compute(agent, transcript, view, interacted)?;
             Some((agent, unseen))
         });
         self.arrivals = arrivals;
@@ -198,5 +193,7 @@ impl App {
     }
 }
 
+#[cfg(test)]
+mod incremental_tests;
 #[cfg(test)]
 mod tests;

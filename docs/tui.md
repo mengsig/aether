@@ -28,15 +28,18 @@ opus-5.5 high · ~/aether · aether                  │
 From the top:
 
 - **Transcript.** What the *viewed* agent said and did: your messages (`›`),
-  its replies and tool calls (`•`), and their children (`└`). Triggers and
-  schedule deliveries show where they arrived (`• Trigger from ci · {…}`, one
-  row; Ctrl+T shows the sanitized preview, capped at 4 KiB with an explicit
-  `[truncated]` marker). A schedule delivery names its schedule
-  (`• Trigger from schedule nightly · …`) once the TUI has listed it; Ctrl+T
-  adds the id, and an unlisted schedule shows its id. Missing names are looked
+  its replies and tool calls (`•`), and their children (`└`). Posted notices
+  and triggers have dashed headers that identify their kind and source.
+  A trigger has one body row. Ctrl+T shows the sanitized preview, capped at
+  4 KiB with a `[truncated]` marker. A schedule delivery names its schedule
+  once the TUI has listed it. Ctrl+T shows the id, and an unlisted schedule
+  shows its id. Missing names are looked
   up once per schedule per session; `/schedules` → `r` retries explicitly.
   A command an engine ran through `zsh -lc '…'` shows as the command; Ctrl+T
   shows it as run. It follows the latest output until you scroll up.
+  The `N new` divider marks the first new entry visible in the current view,
+  including waits and explorations that are still in progress. The footer
+  shows `N new ↓` while you are scrolled back. Input clears the count.
 - **Needs-you strip.** One row per agent that is waiting on you (a question,
   or an approval you deferred or opened), at most two, then `+N more`.
 - **Queued and steering previews.** Messages waiting to reach the agent.
