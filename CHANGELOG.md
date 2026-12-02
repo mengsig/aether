@@ -6,6 +6,14 @@ release is also the text of its GitHub release.
 
 ## Unreleased
 
+### Added
+
+- **A host can give every delegated agent a fixed preamble.**
+  `AgentConfig.child_preamble`, set at `create_agent`, is prepended verbatim
+  and delimited to the instructions of every child the agent delegates, and
+  descendants inherit it. Over 16 KiB, or blank, the create is refused.
+  Feature `child_preamble`.
+
 ### Changed
 
 - **A prose-only end is no longer an immediate task completion.** A one-shot

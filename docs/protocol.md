@@ -323,6 +323,21 @@ effective `compaction.threshold_tokens`. An older daemon ignores the field
 and the agent compacts at its model's threshold, so check the feature first;
 the Rust client refuses such a create itself.
 
+`child_preamble` means `create_agent` accepts `config.child_preamble`: text
+Aether prepends, verbatim, to the instructions of every child that agent
+delegates, between the lines `--- Preamble set for every delegated agent in
+this tree ---` and `--- End of preamble ---`, before the child's own
+instructions. A host uses it to give every delegated agent the same context
+from its first turn, such as the request a stage serves. Children inherit the
+field, whether delegated or created by a host under a parent, so
+grandchildren and deeper descendants get the same preamble; an agent created
+with its own `child_preamble` passes that one on instead. It is set at
+creation only and must not be blank or longer than 16 KiB
+(`MAX_CHILD_PREAMBLE_BYTES`); a longer one refuses the create. `get_agent`
+returns it in `config`. An older daemon ignores the field and children start
+without it, so check the feature first; the Rust client refuses such a create
+itself.
+
 `remote_mounts` means `configure_remote` accepts `settings.mounts` (see
 [remote settings](remote.md#runtime-settings-remotesettings)). An older
 daemon drops the field and saves no mounts; the Rust client refuses such a

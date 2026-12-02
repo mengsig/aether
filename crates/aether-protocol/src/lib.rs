@@ -270,6 +270,9 @@ pub mod features {
     /// The daemon applies `AgentConfig.compaction_tokens`. A daemon without it
     /// ignores the field and the agent compacts at its model's threshold.
     pub const COMPACTION_TOKENS: &str = "compaction_tokens";
+    /// The daemon applies `AgentConfig.child_preamble`. A daemon without it
+    /// ignores the field and children start without the preamble.
+    pub const CHILD_PREAMBLE: &str = "child_preamble";
 }
 
 mod handshake;

@@ -429,6 +429,7 @@ where
                                                     features::REMOTE_MOUNTS.into(),
                                                     features::CONVERSATION.into(),
                                                     features::COMPACTION_TOKENS.into(),
+                                                    features::CHILD_PREAMBLE.into(),
                                                     features::STOP_RECORD.into(),
                                                 ],
                                                 daemon_protocol_version: Some(

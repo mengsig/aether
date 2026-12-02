@@ -288,6 +288,12 @@ impl Runtime {
         {
             config.instructions.clone_from(&p.config.instructions);
         }
+        // A preamble reaches every descendant unless one sets its own.
+        if let Some(p) = &parent
+            && config.child_preamble.is_none()
+        {
+            config.child_preamble.clone_from(&p.config.child_preamble);
+        }
         crate::build_cache::settle(&mut config, parent.as_ref(), by)?;
         // Only a stated `true` passes down: a parent stored before the field
         // existed cannot say a person watches it, so its new children run headless.
@@ -604,7 +610,7 @@ fn narrower_limit<T: PartialOrd + Copy>(requested: Option<T>, parent: Option<T>)
 mod tests;
 
 /// A recorded reason belongs to the initial task, so it needs an objective;
-/// a policy a client sent must be well formed.
+/// a policy and a child preamble a client sent must be well formed.
 fn check_task_delegation(spec: &CreateAgentSpec) -> Result<()> {
     let has_objective = spec
         .objective
@@ -621,12 +627,13 @@ fn check_task_delegation(spec: &CreateAgentSpec) -> Result<()> {
             "references are attached to the initial task: set an objective too".into(),
         ));
     }
-    let policy = spec
-        .config
-        .as_ref()
-        .and_then(|c| c.delegation_policy.as_ref());
-    if let Some(policy) = policy {
+    let Some(config) = &spec.config else {
+        return Ok(());
+    };
+    if let Some(policy) = &config.delegation_policy {
         policy.validate().map_err(RuntimeError::Invalid)?;
     }
-    Ok(())
+    config
+        .validate_child_preamble()
+        .map_err(RuntimeError::Invalid)
 }

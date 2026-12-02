@@ -10,7 +10,8 @@ impl Client {
     /// A daemon that cannot derive a repository from `repository_root` would
     /// create the agent under its workspace's repository instead, and one
     /// without `build_cache` would build elsewhere, and one without
-    /// `compaction_tokens` would compact at the model's threshold, so all are
+    /// `compaction_tokens` would compact at the model's threshold, and one
+    /// without `child_preamble` would start children without it, so all are
     /// refused here.
     pub async fn create_agent(&self, req: CreateAgent) -> Result<Agent> {
         let supports = |wanted: &str| {
@@ -35,6 +36,15 @@ impl Client {
         if names_threshold && !supports(aether_protocol::features::COMPACTION_TOKENS) {
             return Err(ClientError::Incompatible(
                 "daemon cannot set an agent's compaction_tokens; update Aether".into(),
+            ));
+        }
+        let names_preamble = req
+            .config
+            .as_ref()
+            .is_some_and(|c| c.child_preamble.is_some());
+        if names_preamble && !supports(aether_protocol::features::CHILD_PREAMBLE) {
+            return Err(ClientError::Incompatible(
+                "daemon cannot set an agent's child_preamble; update Aether".into(),
             ));
         }
         match self.request(Command::CreateAgent(req)).await? {
