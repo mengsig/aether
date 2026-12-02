@@ -367,7 +367,9 @@ pub(crate) fn child_spec(parent: &Agent, request: ChildRequest) -> CreateAgentSp
     config.compaction_tokens = None;
     // None at create_agent means inherit. Delegation instructions belong to
     // this task: an inherited "spawn a child" would repeat down the tree.
-    config.instructions = Some(request.instructions.unwrap_or_default());
+    // The preamble stays in `config`, so the child's own children get it too.
+    let instructions = request.instructions.unwrap_or_default();
+    config.instructions = Some(parent.config.child_instructions(instructions));
     config.effort = Some(request.effort);
     config.long_lived = false;
     config.leaf = request.leaf;

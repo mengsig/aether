@@ -21,6 +21,20 @@ pub(super) fn adaptive_policy() -> DelegationPolicy {
 
 /// A lead on the frontier model carrying `policy`, as Archon creates one.
 pub(super) async fn lead_harness(policy: DelegationPolicy) -> (ComposeHarness, tempfile::TempDir) {
+    let harness = lead_harness_with(AgentConfig {
+        delegation_policy: Some(policy),
+        ..Default::default()
+    })
+    .await;
+    assert!(
+        harness.0.ctx.agent.config.delegation_policy.is_some(),
+        "the policy is stored"
+    );
+    harness
+}
+
+/// A lead on the frontier model created with `config`.
+pub(super) async fn lead_harness_with(config: AgentConfig) -> (ComposeHarness, tempfile::TempDir) {
     // A scripted client stands in for provider auth, as in a real daemon
     // with credentials; the children's turns are never inspected.
     let dir = tempfile::tempdir().expect("config dir");
@@ -44,20 +58,13 @@ pub(super) async fn lead_harness(policy: DelegationPolicy) -> (ComposeHarness, t
                 role: "lead".into(),
                 objective: Some("lead the change".into()),
                 model: Some(ModelRef::new("anthropic", "claude-fable-5-2")),
-                config: Some(AgentConfig {
-                    delegation_policy: Some(policy),
-                    ..Default::default()
-                }),
+                config: Some(config),
                 start: false,
                 ..Default::default()
             },
             Actor::user(),
         )
         .expect("create lead");
-    assert!(
-        agent.config.delegation_policy.is_some(),
-        "the policy is stored"
-    );
     let ctx = TurnCtx {
         agent,
         task,

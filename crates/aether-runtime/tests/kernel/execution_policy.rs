@@ -37,6 +37,7 @@ async fn every_config_knob_persists_at_creation_and_mutable_knobs_update_live() 
             ..Default::default()
         }),
         compaction_tokens: Some(160_000),
+        child_preamble: Some("the stage request".into()),
     };
     let scope = Scope {
         workspace_root: Some(h.workspace_root.clone()),

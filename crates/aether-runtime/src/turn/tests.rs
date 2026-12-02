@@ -2,6 +2,7 @@ use super::*;
 use aether_core::id::TaskId;
 
 mod auth_answer;
+mod child_preamble;
 mod compaction;
 mod completion_nudge;
 mod delegation_policy;

@@ -334,9 +334,56 @@ pub struct AgentConfig {
     /// threshold and never above the window. Never inherited by a child.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction_tokens: Option<u32>,
+    /// Text prepended, delimited, to the instructions of every child this
+    /// agent delegates. Children inherit it, so it reaches every descendant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_preamble: Option<String>,
 }
 
+/// Longest `child_preamble` an agent may carry: it lands in every
+/// descendant's context.
+pub const MAX_CHILD_PREAMBLE_BYTES: usize = 16 * 1024;
+
+/// Delimits a `child_preamble` within a child's instructions.
+const CHILD_PREAMBLE_OPEN: &str = "--- Preamble set for every delegated agent in this tree ---";
+const CHILD_PREAMBLE_CLOSE: &str = "--- End of preamble ---";
+
 impl AgentConfig {
+    /// Boundary validation for a `child_preamble` a client sent.
+    pub fn validate_child_preamble(&self) -> Result<(), String> {
+        let Some(preamble) = &self.child_preamble else {
+            return Ok(());
+        };
+        if preamble.trim().is_empty() {
+            return Err("child_preamble is empty; omit it instead".into());
+        }
+        if preamble.len() > MAX_CHILD_PREAMBLE_BYTES {
+            return Err(format!(
+                "child_preamble is {} bytes; at most {MAX_CHILD_PREAMBLE_BYTES}",
+                preamble.len()
+            ));
+        }
+        Ok(())
+    }
+
+    /// A child's `instructions`, after this agent's `child_preamble` when set.
+    pub fn child_instructions(&self, instructions: String) -> String {
+        let Some(preamble) = &self.child_preamble else {
+            return instructions;
+        };
+        debug_assert!(
+            self.validate_child_preamble().is_ok(),
+            "a stored preamble was validated"
+        );
+        let block = format!("{CHILD_PREAMBLE_OPEN}\n{preamble}\n{CHILD_PREAMBLE_CLOSE}");
+        if instructions.trim().is_empty() {
+            return block;
+        }
+        let combined = format!("{block}\n\n{instructions}");
+        debug_assert!(combined.ends_with(&instructions));
+        combined
+    }
+
     /// Whether restart recovery may park this agent for a person to inspect:
     /// an interactive tree's, or one stored too early to say it is headless.
     pub fn awaits_inspection(&self) -> bool {
@@ -365,6 +412,7 @@ impl Default for AgentConfig {
             interactive: None,
             delegation_policy: None,
             compaction_tokens: None,
+            child_preamble: None,
         }
     }
 }

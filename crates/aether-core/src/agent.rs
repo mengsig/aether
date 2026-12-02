@@ -16,7 +16,7 @@ mod wait;
 
 pub use config::{
     AgentConfig, ApprovalDefault, ApprovalPolicy, DeadlineUpdate, ExecutionBackend, HostContext,
-    NetworkPolicy, Scope,
+    MAX_CHILD_PREAMBLE_BYTES, NetworkPolicy, Scope,
 };
 pub use status::{AgentStatus, AgentStatusKind, BlockReason, ExhaustionClass, PROVIDER_AUTH};
 pub use wait::{WaitCondition, WaitOracle};

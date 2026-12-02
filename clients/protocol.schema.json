@@ -404,6 +404,13 @@
             "null"
           ]
         },
+        "child_preamble": {
+          "description": "Text prepended, delimited, to the instructions of every child this\nagent delegates. Children inherit it, so it reaches every descendant.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "compaction_tokens": {
           "description": "Context size at which this agent compacts, in place of its model's\nthreshold and never above the window. Never inherited by a child.",
           "format": "uint32",
