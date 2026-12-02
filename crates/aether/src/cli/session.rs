@@ -5,7 +5,7 @@ use super::{
 use aether_tui::prefs::MouseMode;
 use aether_tui::ui::theme::files::{self, ThemeError};
 use aether_tui::ui::theme::{Builtin, ThemeChoice, ThemeSpec, probe};
-use anyhow::anyhow;
+use anyhow::{Context as _, anyhow};
 
 /// Validate a saved model chain (`ui.toml`) against the daemon's live model
 /// list before it reaches `CreateAgent`. A primary that no longer resolves
@@ -106,14 +106,7 @@ pub async fn tui(
         })
         .transpose()?;
     validate_startup_display(&socket, ascii)?;
-    let mut client = connect_or_start(&socket).await;
-    if offer_updates {
-        let restarted = super::update::offer(update_check, socket.clone(), explicit_socket).await?;
-        if restarted {
-            client = connect_or_start(&socket).await;
-        }
-    }
-    let client = client?;
+    let client = connect_for_tui(&socket, explicit_socket, offer_updates, update_check).await?;
     let instance_id = client.welcome().map(|w| w.instance_id.clone());
     let definitions_dir = aether_tui::prefs::dir();
     let prefs_dir = aether_tui::prefs::session_dir(
@@ -261,6 +254,38 @@ pub async fn tui(
     aether_tui::run(client, options).await
 }
 
+async fn connect_for_tui(
+    endpoint: &aether_client::Endpoint,
+    explicit_socket: bool,
+    offer_updates: bool,
+    check: Option<super::update::LaunchCheck>,
+) -> anyhow::Result<Client> {
+    debug_assert!(!offer_updates || !endpoint.is_remote());
+    debug_assert!(check.is_none() || offer_updates);
+    if !endpoint.is_remote() && super::update::launch_requires_existing_daemon() {
+        return reconnect_after_update(endpoint).await;
+    }
+    let client = connect_or_start(endpoint).await;
+    if offer_updates
+        && super::update::offer(check, endpoint, explicit_socket, client.as_ref().ok()).await?
+    {
+        return reconnect_after_update(endpoint).await;
+    }
+    client
+}
+
+async fn reconnect_after_update(endpoint: &aether_client::Endpoint) -> anyhow::Result<Client> {
+    debug_assert!(!endpoint.is_remote());
+    let client = Client::connect_endpoint(endpoint).await.with_context(|| {
+        format!(
+            "could not reconnect after the update at {}. Check the socket path and the daemon's original launcher",
+            super::sane(&endpoint.display())
+        )
+    })?;
+    debug_assert!(client.welcome().is_some());
+    Ok(client)
+}
+
 /// The launch update check, for a person at a terminal on a local daemon:
 /// a remote daemon is not updated by this binary, and a prompt needs a person.
 fn launch_offers_updates(socket: &aether_client::Endpoint, plain: bool) -> bool {
@@ -329,7 +354,7 @@ fn validate_startup_display(endpoint: &aether_client::Endpoint, ascii: bool) -> 
 
 #[cfg(test)]
 mod plain_choice_tests {
-    use super::wants_plain;
+    use super::{reconnect_after_update, wants_plain};
 
     #[test]
     fn a_dumb_terminal_gets_plain_mode() {
@@ -347,5 +372,27 @@ mod plain_choice_tests {
     fn a_pipe_or_the_flag_still_forces_plain_mode() {
         assert!(wants_plain(false, false, Some("xterm")));
         assert!(wants_plain(true, true, Some("xterm")));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn reconnect_after_update_reports_an_absent_socket_without_starting_a_daemon() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("vanished.sock");
+        let endpoint = aether_client::Endpoint::from(socket.clone());
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            reconnect_after_update(&endpoint),
+        )
+        .await
+        .expect("bounded reconnect");
+        let error = result.expect_err("the alias disappeared");
+        assert!(
+            error
+                .to_string()
+                .contains("could not reconnect after the update")
+        );
+        assert!(error.to_string().contains("original launcher"));
+        assert!(!socket.exists());
     }
 }

@@ -49,6 +49,8 @@ fn check_relaunch(args: &[String]) {
         env::var("AETHER_FIXTURE_MARKER").unwrap(),
         "value = preserved "
     );
+    assert_eq!(env::var("AETHER_DATA_DIR").unwrap(), "original-store");
+    assert_eq!(env::var("AETHER_CONFIG_DIR").unwrap(), "original-config");
 }
 
 fn arg_value<'a>(args: &'a [String], flag: &str) -> &'a str {
@@ -114,6 +116,7 @@ fn finished_shutdown(
 }
 
 fn connection(stream: UnixStream, socket: &Path, version: &str) -> io::Result<bool> {
+    let stop_behavior = env::var("AETHER_FIXTURE_STOP_BEHAVIOR").ok();
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
@@ -128,10 +131,17 @@ fn connection(stream: UnixStream, socket: &Path, version: &str) -> io::Result<bo
                 r#"{{"frame":"reply","id":{id},"result":{{"Ok":{{"reply":"welcome","data":{{"protocol_version":{protocol},"daemon_version":"{version}","instance_id":"fixture","schema_version":1,"pid":{}}}}}}}}}"#,
                 std::process::id()
             )?;
+            if stop_behavior.as_deref() == Some("disconnect_after_hello") {
+                return Ok(false);
+            }
         } else if line.contains("\"cmd\":\"shutdown\"") {
+            if stop_behavior.as_deref() == Some("disconnect_on_shutdown") {
+                fs::write(socket.with_extension("shutdown-received"), version)?;
+                return Ok(false);
+            }
             fs::remove_file(socket)?;
             fs::write(socket.with_extension("shutdown"), version)?;
-            if env::var_os("AETHER_FIXTURE_UNCLEAN_STOP").is_some() {
+            if stop_behavior.as_deref() == Some("unclean") {
                 write_unclean_stop(socket)?;
             }
             writeln!(

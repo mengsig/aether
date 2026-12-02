@@ -163,6 +163,19 @@ pub(in crate::cli) struct UpdateStop {
     stopping: Stopping,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::cli) enum UpdateStopState {
+    NotSent,
+    Unconfirmed,
+    Exited,
+}
+
+#[derive(Debug)]
+pub(in crate::cli) struct UpdateStopFailure {
+    pub state: UpdateStopState,
+    pub error: anyhow::Error,
+}
+
 /// Check the connection inspected by the updater before stopping through it.
 /// There is no signal fallback.
 pub(in crate::cli) fn verify_stop_for_update(
@@ -182,22 +195,32 @@ pub(in crate::cli) fn verify_stop_for_update(
 }
 
 impl UpdateStop {
-    /// Ask the daemon to stop and wait for its clean exit. After this is called the
-    /// daemon may be stopping or gone, even when it returns an error.
-    pub(in crate::cli) async fn run(self, socket: &Path, limit: Duration) -> anyhow::Result<()> {
+    /// Ask the daemon to stop and wait for its clean exit, tracking progress
+    /// across any disconnect, failed stop record check, or deadline.
+    pub(in crate::cli) async fn run(
+        self,
+        socket: &Path,
+        limit: Duration,
+    ) -> Result<(), UpdateStopFailure> {
+        debug_assert!(socket.is_absolute());
+        debug_assert!(!limit.is_zero());
         let Self { client, stopping } = self;
-        tokio::time::timeout(limit, async {
+        let mut state = UpdateStopState::NotSent;
+        let result = tokio::time::timeout(limit, async {
             client
-                .shutdown()
+                .shutdown_with_enqueue_notice(|| state = UpdateStopState::Unconfirmed)
                 .await
                 .context("requesting a clean shutdown")?;
             drop(client);
             exited(socket, stopping.exit.as_ref()).await?;
+            state = UpdateStopState::Exited;
             stop_was_clean(socket, &stopping)?;
             Ok::<(), anyhow::Error>(())
         })
         .await
-        .context("timed out waiting for the daemon to shut down")?
+        .context("timed out waiting for the daemon to shut down")
+        .and_then(|result| result);
+        result.map_err(|error| UpdateStopFailure { error, state })
     }
 }
 

@@ -27,6 +27,14 @@ release is also the text of its GitHub release.
   while other calls of its turn have no result yet is refused with an error
   naming them, rather than ending the turn and dropping them.
 
+### Fixed
+
+- **Daemon restart failures keep the connected daemon's identity.** Startup
+  reports a failed restart even if its socket alias has disappeared. Update
+  JSON distinguishes an unsent shutdown, an unconfirmed exit and a confirmed
+  exit. Recovery uses the original launcher and settings so the daemon
+  opens the same database.
+
 ## 1.5.1
 
 Released 2026-12-02. Fixes for parent and child wait deadlocks, daemon

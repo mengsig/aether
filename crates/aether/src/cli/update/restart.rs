@@ -10,8 +10,9 @@ use serde_json::{Value, json};
 
 use super::super::{lifecycle, sane};
 use super::Version;
-use super::inventory::{self, Manager, Running};
+use super::inventory::{self, Manager, Running, Selection};
 use super::processes;
+use lifecycle::UpdateStopState;
 
 const STOP_LIMIT: Duration = Duration::from_secs(60);
 const DAEMON_HELP_LIMIT: Duration = Duration::from_secs(5);
@@ -58,14 +59,14 @@ pub(super) async fn preview(socket: &Path, release: Version) {
 }
 
 pub(super) async fn reconcile(
-    socket: &Path,
+    selection: Selection<'_>,
     binary: &Path,
     release: Version,
     yes: bool,
     json: bool,
 ) -> Value {
-    let inventory = inventory::discover(socket).await;
-    reconcile_inventory(inventory, binary, release, yes, json, |count| {
+    let inventory = inventory::discover(selection.socket).await;
+    reconcile_inventory(inventory, selection, binary, release, yes, json, |count| {
         authorize(yes, count)
     })
     .await
@@ -73,12 +74,16 @@ pub(super) async fn reconcile(
 
 async fn reconcile_inventory(
     inventory: inventory::Inventory,
+    selection: Selection<'_>,
     binary: &Path,
     release: Version,
     yes: bool,
     json: bool,
     confirm: impl FnOnce(usize) -> anyhow::Result<bool>,
 ) -> Value {
+    debug_assert!(!selection.socket.as_os_str().is_empty());
+    let selected_pid = selection.connected_pid.or(inventory.selected_pid);
+    debug_assert!(selected_pid.is_none_or(|pid| pid > 0));
     if !json {
         report_warning(inventory.scan_warning.as_deref());
     }
@@ -106,18 +111,17 @@ async fn reconcile_inventory(
     if !pending.is_empty() {
         daemons.extend(restart_pending(pending, binary, release, json, confirm).await);
     }
-    let restart = selected_restart(&daemons, inventory.selected_pid, release);
+    let restart = selected_restart(&daemons, selected_pid, release);
     json!({
-        "daemon_running": inventory.selected_pid.is_some(),
-        "selected_pid": inventory.selected_pid,
+        "daemon_running": selected_pid.is_some(),
+        "selected_pid": selected_pid,
         "restart": restart,
         "daemons": daemons,
         "discovery_warning": inventory.scan_warning,
     })
 }
 
-/// The selected daemon was stopped for a restart and no replacement came up, so a
-/// client connected before the restart would talk to a daemon that is gone.
+/// A failed restart may have invalidated the selected connection or left a shutdown in flight.
 #[derive(Debug)]
 pub(super) struct DaemonNotRelaunched(String);
 
@@ -129,41 +133,36 @@ impl std::fmt::Display for DaemonNotRelaunched {
 
 impl std::error::Error for DaemonNotRelaunched {}
 
-/// Fail when the selected daemon was asked to stop for a restart that then failed.
-/// The stop request decides, not a liveness probe: a stopping or unreaped daemon is gone too.
-pub(super) fn ensure_selected_running(
-    report: &Value,
-    socket: &Path,
-) -> Result<(), DaemonNotRelaunched> {
+pub(super) fn ensure_restart_safe(report: &Value) -> Result<(), DaemonNotRelaunched> {
+    let selected = report["selected_pid"].as_u64();
+    let Some(daemons) = report["daemons"].as_array() else {
+        return Err(DaemonNotRelaunched(
+            "daemon restart report is missing its results".into(),
+        ));
+    };
+    for daemon in daemons.iter().filter(|row| row["action"] == "failed") {
+        debug_assert!(daemon["pid"].as_u64().is_some());
+        let selected_exited =
+            selected.is_some_and(|pid| daemon["pid"] == pid) && daemon["shutdown"] == "exited";
+        if selected_exited || daemon["shutdown"] == "unconfirmed" {
+            let hint = daemon["hint"].as_str().unwrap_or("no reason was reported");
+            return Err(DaemonNotRelaunched(sane(hint)));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn selected_was_restarted(report: &Value) -> bool {
     let Some(pid) = report["selected_pid"].as_u64() else {
-        return Ok(());
+        return false;
     };
     let daemons = report["daemons"].as_array();
     debug_assert!(daemons.is_some(), "a reconcile report lists its daemons");
-    let stopped = daemons.into_iter().flatten().find(|daemon| {
-        daemon["pid"] == pid && daemon["action"] == "failed" && daemon["stopped"] == true
-    });
-    let Some(daemon) = stopped else {
-        return Ok(());
-    };
-    let reason = daemon["hint"].as_str().unwrap_or("no reason was reported");
-    Err(not_relaunched(socket, reason))
-}
-
-fn not_relaunched(socket: &Path, reason: &str) -> DaemonNotRelaunched {
-    let aether = aether_protocol::command_hint::command_hint(socket, true);
-    debug_assert!(!aether.is_empty());
-    // An unprintable path yields a `#` comment, which cannot take `daemon` after it.
-    let start = match aether.strip_prefix("# ") {
-        Some(why) => format!("`aether --socket <path> daemon` ({why})"),
-        None => format!("`{aether} daemon`"),
-    };
-    DaemonNotRelaunched(format!(
-        "the older daemon on {socket} was stopped for the update, but the new daemon did not start: {reason}. \
-         Start it with {start}, then run `aether` again.",
-        socket = sane(&socket.display().to_string()),
-        reason = sane(reason),
-    ))
+    debug_assert!(pid > 0);
+    daemons
+        .into_iter()
+        .flatten()
+        .any(|daemon| daemon["pid"] == pid && daemon["action"] == "restarted")
 }
 
 fn selected_restart(daemons: &[Value], pid: Option<u32>, release: Version) -> Vec<String> {
@@ -239,16 +238,14 @@ async fn restart_pending(
         match restart_one(&mut daemon, binary, release, json).await {
             Ok(()) => results.push(entry(&daemon, "restarted", None)),
             Err(failure) => {
-                let hint = format!("{:#}", failure.error);
+                let row = failed_entry(&daemon, failure.state, format!("{:#}", failure.error));
                 if !json {
                     eprintln!(
                         "Could not restart {}: {}",
                         sane(&daemon.description()),
-                        sane(&hint)
+                        sane(row["hint"].as_str().unwrap_or("no reason was reported"))
                     );
                 }
-                let mut row = entry(&daemon, "failed", Some(hint));
-                row["stopped"] = json!(failure.stopped);
                 results.push(row);
             }
         }
@@ -293,10 +290,6 @@ fn entry(daemon: &Running, action: &str, hint: Option<String>) -> Value {
     let mut row = daemon.json();
     row["action"] = json!(action);
     row["hint"] = json!(hint);
-    if action == "failed" {
-        // Every failed row says whether a stop was sent; only `restart_one` can send one.
-        row["stopped"] = json!(false);
-    }
     row
 }
 
@@ -306,7 +299,13 @@ fn report_pending(daemons: Vec<Running>, action: &str, hint: &str, json: bool) -
     }
     daemons
         .iter()
-        .map(|daemon| entry(daemon, action, Some(hint.to_owned())))
+        .map(|daemon| {
+            if action == "failed" {
+                failed_entry(daemon, UpdateStopState::NotSent, hint.to_owned())
+            } else {
+                entry(daemon, action, Some(hint.to_owned()))
+            }
+        })
         .collect()
 }
 
@@ -331,10 +330,48 @@ async fn check_daemon_command(binary: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A failed restart, and whether the daemon had already been asked to stop.
+/// A failed restart and the furthest verified step of its shutdown.
+#[derive(Debug)]
 struct RestartFailure {
     error: anyhow::Error,
-    stopped: bool,
+    state: UpdateStopState,
+}
+
+fn failed_entry(daemon: &Running, state: UpdateStopState, reason: String) -> Value {
+    debug_assert!(daemon.pid > 0);
+    debug_assert!(!reason.is_empty());
+    let (shutdown, stopped, hint) = match state {
+        UpdateStopState::NotSent => ("not_sent", Some(false), reason),
+        state @ (UpdateStopState::Unconfirmed | UpdateStopState::Exited) => {
+            let socket = daemon.socket.as_deref();
+            debug_assert!(socket.is_some_and(Path::is_absolute));
+            let socket =
+                socket.map_or_else(|| "unknown socket".into(), |p| p.display().to_string());
+            if state == UpdateStopState::Exited {
+                (
+                    "exited",
+                    Some(true),
+                    format!(
+                        "the older daemon on {socket} was stopped for the update, but no replacement was verified: {reason}. \
+                     After resolving the error, restart it through its original launcher with the original working directory, environment, and daemon flags."
+                    ),
+                )
+            } else {
+                (
+                    "unconfirmed",
+                    None,
+                    format!(
+                        "shutdown may have reached the older daemon on {socket}, but its exit was not confirmed: {reason}. \
+                     Check whether it is still running. Use its original launcher and launch settings if it needs to be started again."
+                    ),
+                )
+            }
+        }
+    };
+    let mut row = entry(daemon, "failed", Some(hint));
+    row["shutdown"] = json!(shutdown);
+    row["stopped"] = json!(stopped);
+    row
 }
 
 async fn restart_one(
@@ -348,7 +385,7 @@ async fn restart_one(
             .await
             .map_err(|error| RestartFailure {
                 error,
-                stopped: false,
+                state: UpdateStopState::NotSent,
             })?;
     if !json {
         eprintln!(
@@ -356,11 +393,17 @@ async fn restart_one(
             sane(&socket.display().to_string())
         );
     }
-    relaunch(stop, command, &socket, release, json)
+    stop.run(&socket, STOP_LIMIT)
+        .await
+        .map_err(|failure| RestartFailure {
+            error: failure.error,
+            state: failure.state,
+        })?;
+    relaunch(command, &socket, release, json)
         .await
         .map_err(|error| RestartFailure {
             error,
-            stopped: true,
+            state: UpdateStopState::Exited,
         })
 }
 
@@ -388,15 +431,13 @@ async fn prepare_restart(
     Ok((socket, command, stop))
 }
 
-/// Stop the daemon and start the installed release on its socket.
+/// Start the installed release on the stopped daemon's socket.
 async fn relaunch(
-    stop: lifecycle::UpdateStop,
     command: std::process::Command,
     socket: &Path,
     release: Version,
     json: bool,
 ) -> anyhow::Result<()> {
-    stop.run(socket, STOP_LIMIT).await?;
     let startup = StartingDaemon::spawn(command, socket).context("starting the new daemon")?;
     let new = aether_client::watch_startup_with_progress(startup, socket, |progress| {
         if !json {
@@ -440,6 +481,10 @@ async fn verified_launch(
     ensure!(
         process.pid == pid && process.environment_read,
         "could not verify daemon ownership"
+    );
+    ensure!(
+        process.socket.as_deref() == Some(socket),
+        "the verified daemon launch socket changed"
     );
     let launch = process
         .launch

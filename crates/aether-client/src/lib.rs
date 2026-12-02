@@ -160,7 +160,8 @@ impl ClientError {
 
 pub type Result<T> = std::result::Result<T, ClientError>;
 
-type PendingReply = oneshot::Sender<std::result::Result<PendingResponse, ErrorReply>>;
+type Response = std::result::Result<PendingResponse, ErrorReply>;
+type PendingReply = oneshot::Sender<Response>;
 
 struct PendingResponse {
     reply: Reply,
@@ -221,6 +222,7 @@ pub struct Client {
     same_host: bool,
     outbox: Option<Arc<outbox::Outbox>>,
     socket: Option<std::path::PathBuf>,
+    local_pid: Option<u32>,
     recovered: Vec<(Command, std::result::Result<Reply, ErrorReply>)>,
 }
 
@@ -346,6 +348,10 @@ impl Client {
     /// themselves before any other command.
     pub fn from_transport(transport: Transport) -> Client {
         let same_host = matches!(transport, Transport::Unix(_));
+        let local_pid = match &transport {
+            Transport::Unix(stream) => LocalPeer::same_user_pid(stream).ok(),
+            _ => None,
+        };
         let (stream, sink) = transport.split();
         let shared = Arc::new(Shared {
             next_id: AtomicU64::new(1),
@@ -366,6 +372,7 @@ impl Client {
             same_host,
             outbox: None,
             socket: None,
+            local_pid,
             recovered: Vec::new(),
         }
     }
@@ -373,6 +380,16 @@ impl Client {
     /// The daemon's handshake reply, when this client performed one.
     pub fn welcome(&self) -> Option<&Welcome> {
         self.welcome.as_ref()
+    }
+
+    /// The path used to connect and the same-user Unix PID verified at handshake.
+    pub fn verified_local_peer(&self) -> Option<(u32, &Path)> {
+        let pid = self.local_pid?;
+        let socket = self.socket.as_deref()?;
+        let welcome = self.welcome()?;
+        debug_assert!(pid > 0);
+        debug_assert!(!socket.as_os_str().is_empty());
+        (pid == welcome.pid).then_some((pid, socket))
     }
 
     pub fn recovered_commands(&self) -> &[(Command, std::result::Result<Reply, ErrorReply>)] {
@@ -504,24 +521,51 @@ impl Client {
     }
 
     async fn request_inner(&self, command: Command) -> Result<PendingResponse> {
+        self.request_with_enqueue_notice(command, || {}).await
+    }
+
+    async fn request_with_enqueue_notice(
+        &self,
+        command: Command,
+        queued: impl FnOnce(),
+    ) -> Result<PendingResponse> {
+        let name = command.name();
+        let (id, rx) = self.queue_request(command).await?;
+        queued();
+        self.await_response(id, name, rx).await
+    }
+
+    async fn queue_request(&self, command: Command) -> Result<(u64, oneshot::Receiver<Response>)> {
         if !self.is_connected() {
             return Err(ClientError::Disconnected);
         }
         let id = self.shared.next_id.fetch_add(1, Ordering::SeqCst);
-        let name = command.name();
-        let (tx, mut rx) = oneshot::channel();
+        let (tx, rx) = oneshot::channel();
+        assert_ne!(id, 0, "request ID 0 is reserved for daemon notices");
         {
             let mut pending = self.shared.pending.lock().await;
             if self.shared.closed.load(Ordering::SeqCst) {
                 return Err(ClientError::Disconnected);
             }
-            pending.insert(id, tx);
+            let previous = pending.insert(id, tx);
+            assert!(previous.is_none(), "a request ID has only one waiter");
         }
         tracing::debug!(id, "sending request");
         if self.sink.send(ClientFrame { id, command }).await.is_err() {
             self.shared.pending.lock().await.remove(&id);
             return Err(ClientError::Disconnected);
         }
+        Ok((id, rx))
+    }
+
+    async fn await_response(
+        &self,
+        id: u64,
+        name: String,
+        mut rx: oneshot::Receiver<Response>,
+    ) -> Result<PendingResponse> {
+        debug_assert_ne!(id, 0);
+        debug_assert!(!name.is_empty());
         let outcome = match self.request_timeout {
             Some(timeout) => match tokio::time::timeout(timeout, &mut rx).await {
                 Ok(inner) => inner,

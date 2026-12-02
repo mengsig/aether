@@ -1,3 +1,4 @@
+use std::io;
 use std::path::Path;
 use tokio::net::UnixStream;
 
@@ -18,6 +19,24 @@ pub struct LocalPeer {
 }
 
 impl LocalPeer {
+    /// The kernel's PID for a Unix peer owned by this effective user.
+    pub fn same_user_pid(stream: &UnixStream) -> io::Result<u32> {
+        let creds = stream.peer_cred()?;
+        if creds.uid() != rustix::process::geteuid().as_raw() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "socket belongs to another user",
+            ));
+        }
+        creds
+            .pid()
+            .and_then(|pid| u32::try_from(pid).ok())
+            .filter(|&pid| pid > 0)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::Unsupported, "socket peer has no process ID")
+            })
+    }
+
     /// Check the OS peer on every connection, including a negotiation retry.
     pub async fn connect(
         path: &Path,
@@ -53,9 +72,22 @@ impl LocalPeer {
         self.client.welcome()
     }
 
+    pub fn is_connected(&self) -> bool {
+        self.client.is_connected()
+    }
+
     pub async fn shutdown(&self) -> Result<()> {
+        self.shutdown_with_enqueue_notice(|| {}).await
+    }
+
+    /// Notify the caller once Shutdown is queued for the writer. From that
+    /// point a connection failure or cancellation leaves delivery uncertain.
+    pub async fn shutdown_with_enqueue_notice(&self, queued: impl FnOnce()) -> Result<()> {
         debug_assert!(self.welcome().is_some());
-        let response = self.client.request_inner(Command::Shutdown).await?;
+        let response = self
+            .client
+            .request_with_enqueue_notice(Command::Shutdown, queued)
+            .await?;
         expect_ok(response.reply)
     }
 }

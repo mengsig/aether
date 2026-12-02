@@ -26,6 +26,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail, ensure};
 use install::{Installation, Refusal};
+use inventory::Selection;
+pub(super) use launch::launch_requires_existing_daemon;
 pub use launch::{LaunchCheck, offer};
 use notes::Notes;
 pub use release::Version;
@@ -91,6 +93,14 @@ pub async fn update(
     explicit_socket: bool,
     options: UpdateOptions,
 ) -> anyhow::Result<i32> {
+    update_selected(Selection::new(&socket, None), explicit_socket, options).await
+}
+
+async fn update_selected(
+    selection: Selection<'_>,
+    explicit_socket: bool,
+    options: UpdateOptions,
+) -> anyhow::Result<i32> {
     let running = Version::parse(env!("CARGO_PKG_VERSION"))
         .context("this build's own version is not a release version")?;
     let pinned = options.version;
@@ -116,10 +126,10 @@ pub async fn update(
             println!("{}", announcement(plan, running, wanted));
         }
         let outcome = outcome(plan, running, wanted);
-        finish_update(&socket, installation.binary(), running, &options, outcome).await?;
+        finish_update(selection, installation.binary(), running, &options, outcome).await?;
         return Ok(0);
     }
-    let aether = command_hint(&socket, explicit_socket);
+    let aether = command_hint(selection.socket, explicit_socket);
     let target = release::target_for(std::env::consts::OS, std::env::consts::ARCH)?;
     let archive = source.archive(wanted, target);
     let mut outcome = announce(&client, &source, plan, running, wanted, &options, &aether).await?;
@@ -134,19 +144,20 @@ pub async fn update(
         println!("Installed aether {wanted} at {}.", binary.display());
     }
     outcome["binary"] = serde_json::json!(binary.to_string_lossy());
-    finish_update(&socket, binary, wanted, &options, outcome).await?;
+    finish_update(selection, binary, wanted, &options, outcome).await?;
     Ok(0)
 }
 
 async fn finish_update(
-    socket: &Path,
+    selection: Selection<'_>,
     binary: &Path,
     release: Version,
     options: &UpdateOptions,
     mut outcome: serde_json::Value,
 ) -> anyhow::Result<()> {
-    let mut report = restart::reconcile(socket, binary, release, options.yes, options.json).await;
-    let selected = restart::ensure_selected_running(&report, socket);
+    let mut report =
+        restart::reconcile(selection, binary, release, options.yes, options.json).await;
+    let safe = restart::ensure_restart_safe(&report);
     if options.json {
         let report = report
             .as_object_mut()
@@ -157,7 +168,7 @@ async fn finish_update(
         outcome.append(report);
         println!("{}", serde_json::to_string_pretty(outcome)?);
     }
-    Ok(selected?)
+    Ok(safe?)
 }
 
 /// Say what is about to happen and, before an upgrade, what its release

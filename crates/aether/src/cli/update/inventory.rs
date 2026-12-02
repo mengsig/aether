@@ -5,7 +5,7 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use aether_client::LocalPeer;
+use aether_client::{Client, LocalPeer};
 use anyhow::{Context as _, ensure};
 use futures::{StreamExt as _, stream};
 use tokio::net::UnixStream;
@@ -82,15 +82,45 @@ pub(super) struct Inventory {
     pub scan_warning: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Selection<'a> {
+    pub socket: &'a Path,
+    pub connected_pid: Option<u32>,
+}
+
+impl<'a> Selection<'a> {
+    pub fn new(socket: &'a Path, client: Option<&Client>) -> Self {
+        debug_assert!(!socket.as_os_str().is_empty());
+        let connected_pid = client
+            .and_then(Client::verified_local_peer)
+            .filter(|(_, path)| *path == socket)
+            .map(|(pid, _)| pid);
+        debug_assert!(connected_pid.is_none_or(|pid| pid > 0));
+        Self {
+            socket,
+            connected_pid,
+        }
+    }
+}
+
 pub(super) async fn discover(selected: &Path) -> Inventory {
     let processes = tokio::task::spawn_blocking(processes::scan)
         .await
         .context("the process scan task failed")
         .and_then(|result| result);
-    let (mut processes, mut scan_warning) = match processes {
+    let (processes, scan_warning) = match processes {
         Ok(processes) => (processes, None),
         Err(error) => (Vec::new(), Some(format!("{error:#}"))),
     };
+    discover_processes(selected, processes, scan_warning).await
+}
+
+pub(super) async fn discover_processes(
+    selected: &Path,
+    mut processes: Vec<Process>,
+    mut scan_warning: Option<String>,
+) -> Inventory {
+    debug_assert!(!selected.as_os_str().is_empty());
     let selected_pid = match tokio::time::timeout(PROBE_TIMEOUT, selected_peer(selected)).await {
         Ok(Ok(pid)) => pid,
         Ok(Err(error)) => {
@@ -104,6 +134,7 @@ pub(super) async fn discover(selected: &Path) -> Inventory {
         }
     };
     if let Some(pid) = selected_pid {
+        debug_assert!(pid > 0);
         let absolute = std::path::absolute(selected);
         match absolute {
             Ok(socket) => include_selected(&mut processes, pid, socket),
@@ -166,7 +197,7 @@ fn same_socket_node(first: &Path, second: &Path) -> bool {
 
 async fn selected_peer(socket: &Path) -> io::Result<Option<u32>> {
     match UnixStream::connect(socket).await {
-        Ok(stream) => peer_pid(&stream).map(Some),
+        Ok(stream) => LocalPeer::same_user_pid(&stream).map(Some),
         Err(error)
             if matches!(
                 error.kind(),
@@ -177,26 +208,6 @@ async fn selected_peer(socket: &Path) -> io::Result<Option<u32>> {
         }
         Err(error) => Err(error),
     }
-}
-
-fn peer_pid(stream: &UnixStream) -> io::Result<u32> {
-    let creds = stream.peer_cred()?;
-    if creds.uid() != nix::unistd::geteuid().as_raw() {
-        return Err(io::Error::new(
-            ErrorKind::PermissionDenied,
-            "socket belongs to another user",
-        ));
-    }
-    #[cfg(target_os = "macos")]
-    let pid = Some(nix::sys::socket::getsockopt(
-        stream,
-        nix::sys::socket::sockopt::LocalPeerPid,
-    )?);
-    #[cfg(not(target_os = "macos"))]
-    let pid = creds.pid();
-    pid.and_then(|pid| u32::try_from(pid).ok())
-        .filter(|&pid| pid > 0)
-        .ok_or_else(|| io::Error::new(ErrorKind::Unsupported, "socket peer has no process ID"))
 }
 
 pub(super) async fn inspect(process: Process) -> Running {
@@ -247,7 +258,7 @@ async fn probe(socket: &Path, pid: u32) -> anyhow::Result<LocalPeer> {
     let client = tokio::time::timeout(
         PROBE_TIMEOUT,
         LocalPeer::connect(socket, |stream| {
-            if peer_pid(stream)? != pid {
+            if LocalPeer::same_user_pid(stream)? != pid {
                 return Err(io::Error::new(
                     ErrorKind::InvalidData,
                     "socket belongs to another process",
