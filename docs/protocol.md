@@ -329,8 +329,9 @@ delegates, between the lines `--- Preamble set for every delegated agent in
 this tree ---` and `--- End of preamble ---`, before the child's own
 instructions. A host uses it to give every delegated agent the same context
 from its first turn, such as the request a stage serves. Children inherit the
-field, so grandchildren and deeper descendants get the same preamble; an agent
-created with its own `child_preamble` passes that one on instead. It is set at
+field, whether delegated or created by a host under a parent, so
+grandchildren and deeper descendants get the same preamble; an agent created
+with its own `child_preamble` passes that one on instead. It is set at
 creation only and must not be blank or longer than 16 KiB
 (`MAX_CHILD_PREAMBLE_BYTES`); a longer one refuses the create. `get_agent`
 returns it in `config`. An older daemon ignores the field and children start

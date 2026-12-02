@@ -288,6 +288,12 @@ impl Runtime {
         {
             config.instructions.clone_from(&p.config.instructions);
         }
+        // A preamble reaches every descendant unless one sets its own.
+        if let Some(p) = &parent
+            && config.child_preamble.is_none()
+        {
+            config.child_preamble.clone_from(&p.config.child_preamble);
+        }
         crate::build_cache::settle(&mut config, parent.as_ref(), by)?;
         // Only a stated `true` passes down: a parent stored before the field
         // existed cannot say a person watches it, so its new children run headless.

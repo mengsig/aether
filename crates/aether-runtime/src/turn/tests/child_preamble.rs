@@ -97,6 +97,47 @@ async fn a_grandchild_inherits_the_preamble() {
     h.runtime.shutdown().await;
 }
 
+/// A host creating a child under the lead, with an explicit config.
+fn host_child(h: &ComposeHarness, preamble: Option<&str>) -> Agent {
+    let (child, _) = h
+        .runtime
+        .create_agent(
+            CreateAgentSpec {
+                role: "stage".into(),
+                parent: Some(h.ctx.agent.id),
+                model: Some(ModelRef::new("anthropic", "claude-sonnet-5-5")),
+                config: Some(AgentConfig {
+                    effort: Some(Effort::Low),
+                    child_preamble: preamble.map(str::to_owned),
+                    ..Default::default()
+                }),
+                start: false,
+                ..Default::default()
+            },
+            Actor::user(),
+        )
+        .expect("host creates a child");
+    assert_eq!(child.parent, Some(h.ctx.agent.id));
+    child
+}
+
+#[tokio::test]
+async fn a_host_created_child_inherits_the_preamble_unless_it_sets_its_own() {
+    let (mut h, _dir) = lead_harness_with(with_preamble(PREAMBLE)).await;
+    let inheriting = host_child(&h, None);
+    assert_eq!(inheriting.config.child_preamble.as_deref(), Some(PREAMBLE));
+    let own = host_child(&h, Some("Own context."));
+    assert_eq!(own.config.child_preamble.as_deref(), Some("Own context."));
+    h.ctx.agent = own.clone();
+    let outcome = run(&mut h, delegate_with(Some("Fix the lint."))).await;
+    assert!(!outcome.is_error, "{}", outcome.content);
+    let grandchild = only_child(&h, own.id);
+    let instructions = grandchild.config.instructions.as_deref().expect("set");
+    assert!(instructions.contains("Own context."), "{instructions}");
+    assert!(!instructions.contains(PREAMBLE), "{instructions}");
+    h.runtime.shutdown().await;
+}
+
 #[tokio::test]
 async fn without_a_preamble_the_instructions_are_unchanged() {
     let (mut h, _dir) = lead_harness_with(AgentConfig::default()).await;
