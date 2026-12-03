@@ -202,9 +202,9 @@ impl Runtime {
             if !self.message_revives(&agent, &from)? {
                 return Err(ended_refusal(to, agent.status.kind()));
             }
-            if !settled && self.completion_awaits_reap(&agent) {
+            if !settled && let Some(pending) = self.prepare_reap_on_wake(&hold, &agent) {
                 drop(hold);
-                self.reap_ended_agent(super::PendingReap(Some(agent.process_owner())));
+                self.reap_ended_agent(pending);
                 settled = true;
                 continue;
             }

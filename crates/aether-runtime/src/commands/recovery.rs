@@ -311,10 +311,10 @@ impl Runtime {
         // racing on this row must either see this write or precede it.
         let mut hold = self.hold();
         if let Some(agent) = self.store.agent(id)?
-            && self.completion_awaits_reap(&agent)
+            && let Some(pending) = self.prepare_reap_on_wake(&hold, &agent)
         {
             drop(hold);
-            self.reap_ended_agent(super::PendingReap(Some(agent.process_owner())));
+            self.reap_ended_agent(pending);
             hold = self.hold();
         }
         let (agent, commit) = self.prepare_wake(&hold, id, &by)?;
@@ -403,17 +403,8 @@ impl Runtime {
         Ok(was_archived)
     }
 
-    pub(crate) fn completion_awaits_reap(&self, agent: &Agent) -> bool {
-        matches!(agent.status, AgentStatus::Completed { .. })
-            && self.awaiting_reap.lock().contains(&agent.process_owner())
-    }
-
     fn refuse_unsettled_end(&self, agent: &Agent) -> Result<()> {
-        let run = agent.process_owner();
-        if self.awaiting_reap.lock().contains(&run)
-            && (matches!(agent.status, AgentStatus::Completed { .. })
-                || self.holds_handed_processes(run))
-        {
+        if self.wake_needs_reap(agent) {
             return Err(RuntimeError::Invalid(format!(
                 "agent {}'s process cleanup is still being settled; wake it again in a moment",
                 agent.id

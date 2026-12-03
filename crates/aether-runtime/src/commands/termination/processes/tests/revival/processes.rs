@@ -137,3 +137,42 @@ async fn a_worker_can_be_revived_after_its_handoff_is_recovered() {
         handed_up.assert_stopped().await;
     }
 }
+
+#[tokio::test]
+async fn a_delayed_failure_sweep_spares_the_handed_up_process_after_two_wakes() {
+    let (runtime, _config) = crate::test_runtime(|_| {}).await;
+    runtime.shutdown.cancel();
+    let parent = idle_agent(&runtime, None).await;
+    let child = idle_agent(&runtime, Some(parent)).await;
+    end(&runtime, child, failed());
+    let first_run = first(child);
+    let ends = runtime.current_ends(&[first_run]);
+    let eligible = |run| runtime.still_stopping(run, ends.get(&run));
+    assert!(
+        eligible(first_run),
+        "the failure originally authorized the sweep"
+    );
+
+    runtime.wake_agent(child, Actor::user()).unwrap();
+    assert_eq!(run_of(&runtime, child), first_run);
+    let mut process = NativeProcess::start(first_run);
+    end_and_reap(&runtime, child, completed());
+    Revival::OperatorWake.wake(&runtime, child, parent);
+    assert_eq!(
+        runtime.current_holder(first_run),
+        Holder::Live(first(parent))
+    );
+    assert!(!eligible(first_run));
+    let report = aether_engine::reap::reap_agents(
+        &[first_run],
+        Duration::ZERO,
+        eligible,
+        &runtime.spawn_gates(),
+    )
+    .await;
+    assert!(report.is_empty(), "{report:?}");
+    process.assert_alive();
+
+    end_and_reap(&runtime, parent, failed());
+    process.assert_stopped().await;
+}

@@ -4,7 +4,6 @@
 
 use super::*;
 use aether_core::task::{TaskResult, TaskStatus, TaskStatusKind};
-use aether_store::Store;
 
 /// End `agent` as the runtime does: the terminal commit, then its reap.
 fn end_pending(runtime: &Runtime, agent: AgentId, status: AgentStatus) -> PendingReap {
@@ -54,6 +53,14 @@ fn stored(runtime: &Runtime) -> HashMap<ProcessOwner, ProcessOwner> {
 }
 
 fn create_task_child(runtime: &Runtime, parent: AgentId) -> (AgentId, aether_core::task::Task) {
+    create_task_child_for(runtime, parent, parent)
+}
+
+fn create_task_child_for(
+    runtime: &Runtime,
+    parent: AgentId,
+    creator: AgentId,
+) -> (AgentId, aether_core::task::Task) {
     let (child, task) = runtime
         .create_agent(
             crate::CreateAgentSpec {
@@ -63,7 +70,7 @@ fn create_task_child(runtime: &Runtime, parent: AgentId) -> (AgentId, aether_cor
                 start: false,
                 ..Default::default()
             },
-            Actor::agent(parent),
+            Actor::agent(creator),
         )
         .unwrap();
     (child.id, task.expect("a worker's task"))
@@ -134,7 +141,7 @@ async fn a_woken_run_does_not_own_what_its_completed_run_handed_up() {
     runtime.wake_agent(child, Actor::user()).expect("woken");
     let woken = ProcessOwner::new(child, 1);
     assert_eq!(run_of(&runtime, child), woken);
-    assert!(runtime.holds(woken) && !runtime.holds(first(child)));
+    assert!(runtime.holds(woken).unwrap() && !runtime.holds(first(child)).unwrap());
     assert_eq!(runtime.owned_runs(woken), vec![woken]);
     assert_eq!(
         runtime.owned_runs(first(parent)),
@@ -213,43 +220,70 @@ async fn an_immediate_wake_settles_the_completed_runs_handoff() {
 }
 
 #[tokio::test]
-async fn only_an_entitled_message_revives_an_implicitly_completed_task() {
+async fn parent_and_creator_each_can_revive_an_implicitly_completed_worker() {
     let (runtime, _config) = crate::test_runtime(|_| {}).await;
     runtime.shutdown.cancel();
     let parent = idle_agent(&runtime, None).await;
+    let creator = idle_agent(&runtime, None).await;
     let stranger = idle_agent(&runtime, None).await;
-    let (implicit, task) = create_task_child(&runtime, parent);
-    let (task, pending) = complete_task_child(&runtime, implicit, task, true);
-    let (explicit, explicit_task) = create_task_child(&runtime, parent);
-    let (explicit_task, explicit_reap) =
-        complete_task_child(&runtime, explicit, explicit_task, false);
-    let message = || vec![ContentBlock::text("Check the server again.")];
-    for (worker, sender) in [
-        (implicit, Actor::user()),
-        (implicit, Actor::agent(stranger)),
-        (explicit, Actor::agent(parent)),
-    ] {
-        assert!(runtime.send_message(worker, message(), sender).is_err());
-        assert_eq!(run_of(&runtime, worker), first(worker));
+    for sender in [parent, creator] {
+        let (worker, task) = create_task_child_for(&runtime, parent, creator);
+        assert_eq!(task.creator, Actor::agent(creator));
+        assert_eq!(
+            runtime.store.agent(worker).unwrap().unwrap().parent,
+            Some(parent)
+        );
+        let (task, pending) = complete_task_child(&runtime, worker, task, true);
+        for outsider in [Actor::user(), Actor::agent(stranger)] {
+            assert!(
+                runtime.send_message(worker, follow_up(), outsider).is_err(),
+                "an unrelated sender cannot resume the worker"
+            );
+            assert_eq!(run_of(&runtime, worker), first(worker));
+        }
+        let message = runtime
+            .send_message(worker, follow_up(), Actor::agent(sender))
+            .unwrap();
+        runtime.reap_ended_agent(pending);
+        assert_eq!(run_of(&runtime, worker), ProcessOwner::new(worker, 1));
+        assert_eq!(
+            runtime.store.agent(worker).unwrap().unwrap().current_task,
+            None
+        );
+        let inbox = runtime.store.inbox(worker, 0).unwrap();
+        assert!(matches!(
+            &inbox[inbox.len() - 2].kind,
+            aether_core::inbox::InboxKind::Wake { .. }
+        ));
+        assert!(
+            matches!(&inbox[inbox.len() - 1].kind, aether_core::inbox::InboxKind::Message { message_id, from, .. } if *message_id == message && *from == Actor::agent(sender))
+        );
+        assert!(
+            runtime
+                .store
+                .task(task)
+                .unwrap()
+                .unwrap()
+                .result()
+                .unwrap()
+                .implicit
+        );
     }
 
-    let delivered = runtime
-        .send_message(implicit, message(), Actor::agent(parent))
-        .unwrap();
+    let (worker, task) = create_task_child_for(&runtime, parent, creator);
+    let (task, pending) = complete_task_child(&runtime, worker, task, false);
+    for sender in [parent, creator] {
+        assert!(
+            runtime
+                .send_message(worker, follow_up(), Actor::agent(sender))
+                .is_err()
+        );
+        assert_eq!(run_of(&runtime, worker), first(worker));
+    }
+    Revival::OperatorWake.wake(&runtime, worker, parent);
     runtime.reap_ended_agent(pending);
-    assert_eq!(run_of(&runtime, implicit), ProcessOwner::new(implicit, 1));
-    let worker = runtime.store.agent(implicit).unwrap().unwrap();
-    assert_eq!(worker.current_task, None);
-    let inbox = runtime.store.inbox(implicit, 0).unwrap();
-    assert!(matches!(
-        &inbox[inbox.len() - 2].kind,
-        aether_core::inbox::InboxKind::Wake { .. }
-    ));
     assert!(
-        matches!(&inbox[inbox.len() - 1].kind, aether_core::inbox::InboxKind::Message { message_id, .. } if *message_id == delivered)
-    );
-    assert!(
-        runtime
+        !runtime
             .store
             .task(task)
             .unwrap()
@@ -258,19 +292,10 @@ async fn only_an_entitled_message_revives_an_implicitly_completed_task() {
             .unwrap()
             .implicit
     );
+}
 
-    Revival::OperatorWake.wake(&runtime, explicit, parent);
-    runtime.reap_ended_agent(explicit_reap);
-    assert!(
-        !runtime
-            .store
-            .task(explicit_task)
-            .unwrap()
-            .unwrap()
-            .result()
-            .unwrap()
-            .implicit
-    );
+fn follow_up() -> Vec<ContentBlock> {
+    vec![ContentBlock::text("Check the server again.")]
 }
 
 /// An end prepared from a row read before the agent was woken past a
@@ -310,14 +335,17 @@ async fn a_run_woken_past_stays_over_for_a_sweep() {
     assert!(runtime.still_in_end(completed_run, ends.get(&completed_run)));
     assert!(runtime.run_ended(completed_run) && !runtime.run_ended(woken));
     assert!(runtime.ended_here(completed_run) && !runtime.ended_here(woken));
-    assert_eq!(runtime.job_agents(&[completed_run, woken]), vec![agent]);
+    assert_eq!(
+        runtime.job_agents(&[completed_run, woken]).unwrap(),
+        vec![agent]
+    );
     assert_eq!(
         runtime.unheld_runs(&[completed_run, woken]),
         vec![completed_run],
         "a completed root's run is held by nobody; the woken run is its own"
     );
     assert_eq!(
-        runtime.holder(ProcessOwner::new(agent, 2)),
+        runtime.holder(ProcessOwner::new(agent, 2)).unwrap(),
         Holder::Unknown,
         "a run the store has not seen proves no holder"
     );
@@ -410,3 +438,5 @@ async fn an_unreadable_hand_up_record_is_refused() {
 
 #[cfg(target_os = "linux")]
 mod processes;
+
+mod failures;

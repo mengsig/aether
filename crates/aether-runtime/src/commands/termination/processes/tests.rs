@@ -591,7 +591,10 @@ async fn a_daemon_sweep_spares_a_child_whose_ancestry_is_unreadable() {
 async fn an_agent_gone_from_the_store_has_no_known_holder() {
     let (runtime, _config) = crate::test_runtime(|_| {}).await;
     runtime.shutdown.cancel();
-    assert_eq!(runtime.holder(first(AgentId::new())), Holder::Unknown);
+    assert_eq!(
+        runtime.holder(first(AgentId::new())).unwrap(),
+        Holder::Unknown
+    );
     let hold = runtime.hold();
     assert_eq!(
         runtime.handed_up_to(&hold, first(AgentId::new())),

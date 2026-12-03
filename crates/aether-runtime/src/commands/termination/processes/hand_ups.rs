@@ -4,7 +4,7 @@
 
 use super::{Holder, MAX_ANCESTRY};
 use crate::{CommitHold, Result, Runtime, RuntimeError};
-use aether_core::agent::ProcessOwner;
+use aether_core::agent::{Agent, AgentStatus, ProcessOwner};
 use aether_store::{Commit, Mutation, Store};
 use std::collections::HashMap;
 
@@ -121,9 +121,15 @@ impl Runtime {
     pub(super) fn mark_stopped(
         &self,
         hold: &CommitHold<'_>,
+        ending: &Agent,
         runs: impl IntoIterator<Item = ProcessOwner>,
     ) -> Result<()> {
         let mut commit = Commit::new();
+        if matches!(ending.status, AgentStatus::Completed { .. })
+            && self.disposition(ending.process_owner()).is_none()
+        {
+            commit.push_mutation(Disposition::Stopped.mutation(ending.process_owner()));
+        }
         for run in runs {
             if matches!(self.disposition(run), Some(Disposition::HandedTo(_))) {
                 commit.push_mutation(Disposition::Stopped.mutation(run));
@@ -132,64 +138,64 @@ impl Runtime {
         self.apply_keeping(hold, commit)
     }
 
-    /// The first run from `run` along the recorded hand-ups that holds
-    /// processes, or that handed nothing on. `None` when the trail does not end.
-    fn trail_end(&self, mut run: ProcessOwner) -> Option<ProcessOwner> {
-        for _ in 0..MAX_ANCESTRY {
-            if self.holds(run) {
-                return Some(run);
+    /// Trace durable hand-offs. During a reap the source is pending but is
+    /// looking for its destination, so skip the liveness check on that source.
+    fn trace_holder(
+        &self,
+        mut run: ProcessOwner,
+        include_source: bool,
+    ) -> Result<(ProcessOwner, Holder)> {
+        for depth in 0..MAX_ANCESTRY {
+            if (include_source || depth > 0) && self.holds(run)? {
+                return Ok((run, Holder::Live(run)));
             }
             match self.disposition(run) {
                 Some(Disposition::HandedTo(next)) => {
                     assert_ne!(next, run, "a run hands nothing to itself");
                     run = next;
                 }
-                Some(Disposition::Stopped) | None => return Some(run),
+                Some(Disposition::Stopped) => return Ok((run, Holder::Nobody)),
+                None => return Ok((run, self.holder(run)?)),
             }
         }
-        tracing::error!(%run, "the hand-up trail exceeded {MAX_ANCESTRY} runs");
-        None
+        Err(RuntimeError::Invalid(format!(
+            "hand-up trail from {run} exceeds {MAX_ANCESTRY} runs"
+        )))
     }
 
-    /// Who holds what the ended `run` left: the run its recorded hand-ups
-    /// lead to, and past the last record whoever its ancestry names.
     pub(super) fn current_holder(&self, run: ProcessOwner) -> Holder {
-        let Some(end) = self.trail_end(run) else {
-            return Holder::Unknown;
-        };
-        if self.holds(end) {
-            return Holder::Live(end);
+        match self.trace_holder(run, true) {
+            Ok((_, holder)) => holder,
+            Err(error) => {
+                tracing::warn!(%run, %error, "cannot read the process holder");
+                Holder::Unknown
+            }
         }
-        self.recorded_end_holder(end)
     }
 
-    /// For a starting daemon: who holds what the ended `run` left, recording
-    /// the hand-up a crash lost when its ancestry names a holder.
-    pub(super) fn settle_holder(&self, hold: &CommitHold<'_>, run: ProcessOwner) -> Holder {
-        let Some(end) = self.trail_end(run) else {
-            return Holder::Unknown;
-        };
-        if self.holds(end) {
-            return Holder::Live(end);
-        }
-        let holder = self.recorded_end_holder(end);
+    pub(super) fn resolve_holder(
+        &self,
+        hold: &CommitHold<'_>,
+        run: ProcessOwner,
+        include_source: bool,
+    ) -> Result<Holder> {
+        let (source, holder) = self.trace_holder(run, include_source)?;
         if let Holder::Live(next) = holder
-            && let Err(error) = self.remember_hand_up(hold, end, next)
+            && next != source
         {
-            self.report_problem(
-                format!("process ownership for {end}"),
-                format!("Could not save the ownership of {end} by {next}: {error}"),
-            );
-            return Holder::Unknown;
+            self.remember_hand_up(hold, source, next)?;
         }
-        holder
+        Ok(holder)
     }
 
-    fn recorded_end_holder(&self, end: ProcessOwner) -> Holder {
-        if self.disposition(end) == Some(Disposition::Stopped) {
-            return Holder::Nobody;
+    pub(super) fn settle_holder(&self, hold: &CommitHold<'_>, run: ProcessOwner) -> Holder {
+        match self.resolve_holder(hold, run, true) {
+            Ok(holder) => holder,
+            Err(error) => {
+                self.report_problem(format!("process ownership for {run}"), error.to_string());
+                Holder::Unknown
+            }
         }
-        self.holder(end)
     }
 
     pub(super) fn mark_dead_hand_ups(&self) {
@@ -208,7 +214,11 @@ impl Runtime {
             .filter(|run| self.current_holder(*run) == Holder::Nobody)
             .collect();
         assert!(dead.len() <= recorded.len(), "only recorded hand-ups die");
-        if let Err(error) = self.mark_stopped(&hold, dead) {
+        let mut commit = Commit::new();
+        for run in dead {
+            commit.push_mutation(Disposition::Stopped.mutation(run));
+        }
+        if let Err(error) = self.apply_keeping(&hold, commit) {
             self.report_problem("process ownership".into(), error.to_string());
         }
     }
