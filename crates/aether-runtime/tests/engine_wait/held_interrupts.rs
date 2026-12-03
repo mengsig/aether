@@ -125,14 +125,17 @@ async fn assert_waits_on(h: &Harness, agent: AgentId, task: TaskId, again: bool)
     );
 }
 
-/// A person's message ends a `wait_for` beside a running job and is steered
-/// to the engine at once; the agent that only replies still waits again.
+/// An external trigger ends a `wait_for` beside a running job and is steered
+/// to the engine before the wait replies; the agent still waits again.
 #[tokio::test]
-async fn a_wait_for_a_person_interrupts_resumes_after_the_reply() {
+async fn a_wait_for_a_steered_trigger_interrupts_resumes_after_the_reply() {
     let mut h = acking_job_harness(|_| {}).await;
     let (turn, child_task, pending) = waiting_on_a_child(&mut h).await;
     let parent = turn.agent;
-    tell(&h, parent, "left half first, please");
+    let payload = json!({"status": "red"});
+    h.runtime
+        .trigger_agent(parent, "ci".into(), payload, Actor::user())
+        .expect("trigger");
 
     let woken = reply_of(pending).await;
     assert!(woken.contains(RESUMES), "{woken}");
