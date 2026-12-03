@@ -1,6 +1,6 @@
 .PHONY: ci ci-checks fmt lint test build install bench-release bench-calibrate bench-memory
-# `ci` holds one of the host-wide CI slots (scripts/ci_slot.sh, CI_HOST_SLOTS,
-# default 1) while scripts/ci.sh runs; `ci-checks` runs it without one.
+# `ci` uses the shared host policy (or CI_HOST_SLOTS) in scripts/ci_slot.sh.
+# `ci-checks` runs scripts/ci.sh without a slot.
 ci:      ; sh scripts/ci_slot.sh ./scripts/ci.sh
 ci-checks: ; ./scripts/ci.sh
 fmt:     ; cargo fmt --all

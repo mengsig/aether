@@ -57,8 +57,14 @@ tools in a step of their own, so none of those checks is skipped there.
 ### Host CI slots
 
 `make ci` shares the host with other heavy CI runs, such as Archon's `make ci`
-and the stages of every Archon run. It first takes one of `CI_HOST_SLOTS`
-(default 1) host-wide slots, a `flock` on
+and the stages of every Archon run. Set a common slot count for both projects
+in `${XDG_RUNTIME_DIR:-/tmp}/heavy-ci/slots`. The file must contain a single
+positive decimal integer with no leading zeros and an optional final newline.
+A valid file overrides a differing `CI_HOST_SLOTS` with one warning. An
+invalid file stops the command with an error naming the file. Without a
+policy file, the count comes from `CI_HOST_SLOTS` and defaults to 1.
+
+Each slot is a `flock` on
 `${XDG_RUNTIME_DIR:-/tmp}/heavy-ci/slot-<i>.lock` for `i` in `0..N-1`, the
 contract Archon's `make ci` keeps (`scripts/ci_slot.sh`). When all are taken
 it joins a FIFO queue and says its position and the holder once while it waits.
@@ -74,13 +80,12 @@ after validating the holder, its lock descriptor and their ancestry. Archon
 clients sharing this contract should preserve and validate this marker.
 When unset, `CARGO_BUILD_JOBS` is set from available memory, capped at the
 number of CPUs; set it explicitly to override the choice. Disabled and nested
-slot calls leave this setting to their caller. A head waiter with fewer configured
-slots can delay later waiters even when a higher numbered slot is free. The slot is released
+slot calls leave this setting to their caller. The slot is released
 when `make ci` ends, whether it passes, fails or is interrupted with Ctrl-C.
-`CI_HOST_SLOTS=0 make ci` skips the slots, and `make ci-checks` and
-`scripts/ci.sh` run the same checks without one. Without `flock` (util-linux)
-it runs without a slot and says so. GitHub CI runs `scripts/ci.sh`, one job
-per runner, and is unaffected.
+`CI_HOST_SLOTS=0 make ci` skips the slots when there is no policy file.
+`make ci-checks` and `scripts/ci.sh` run the same checks without a slot.
+Without `flock` (util-linux), `make ci` runs without a slot and says so.
+GitHub CI runs `scripts/ci.sh`, one job per runner, and is unaffected.
 
 Once it holds a slot, the slot waits until `MemAvailable` in `/proc/meminfo`
 reaches `CI_MIN_FREE_GIB` GiB (default 6; 0 disables). It says so once, then

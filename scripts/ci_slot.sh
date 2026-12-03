@@ -7,8 +7,39 @@ require_whole() {
         '' | *[!0-9]*) echo "ci-slot: $1 must be a whole number, not '$2'" >&2; exit 2 ;;
     esac
 }
-slots=${CI_HOST_SLOTS:-1}
-require_whole CI_HOST_SLOTS "$slots"
+policy_path_searchable() (
+    ancestor=$1
+    while [ ! -d "$ancestor" ]; do
+        [ ! -e "$ancestor" ] && [ ! -L "$ancestor" ] || return 1
+        case "$ancestor" in
+            */*) ancestor=${ancestor%/*}; ancestor=${ancestor:-/} ;;
+            *) [ -x . ]; return ;;
+        esac
+    done
+    [ -x "$ancestor" ]
+)
+
+dir="${XDG_RUNTIME_DIR:-/tmp}/heavy-ci"
+policy="$dir/slots"
+if [ -e "$policy" ] || [ -L "$policy" ]; then
+    if ! { [ -f "$policy" ] &&
+        slots=$(LC_ALL=C awk 'NR == 1 && /^[1-9][0-9]*$/ { count = $0 }
+            END { if (NR != 1 || count == "") exit 1; print count }' < "$policy") &&
+        [ "$slots" -gt 0 ] 2>/dev/null; }; then
+        echo "ci-slot: invalid host slot policy in $policy (expected one positive whole number)" >&2
+        exit 2
+    fi
+    if [ "${CI_HOST_SLOTS+x}" ] && [ "$CI_HOST_SLOTS" != "$slots" ]; then
+        printf 'ci-slot: host policy is %s slots; ignoring CI_HOST_SLOTS=%s\n' "$slots" "$CI_HOST_SLOTS" >&2
+    fi
+else
+    if ! policy_path_searchable "$dir"; then
+        printf 'ci-slot: cannot access host slot policy in %s\n' "$policy" >&2
+        exit 2
+    fi
+    slots=${CI_HOST_SLOTS:-1}
+    require_whole CI_HOST_SLOTS "$slots"
+fi
 min_free_gib=${CI_MIN_FREE_GIB:-6}
 require_whole CI_MIN_FREE_GIB "$min_free_gib"
 mem_wait_max_min=${CI_MEM_WAIT_MAX_MIN:-30}
@@ -24,7 +55,6 @@ require_whole CI_SLOT_MEM_POLL_SECS "$mem_poll"
 require_whole CI_SLOT_MEM_PROGRESS_SECS "$mem_progress"
 require_whole CI_SLOT_MEM_WAIT_MAX_SECS "$mem_cap_secs"
 [ "$mem_poll" -gt 0 ] || { echo "ci-slot: CI_SLOT_MEM_POLL_SECS must be positive" >&2; exit 2; }
-dir="${XDG_RUNTIME_DIR:-/tmp}/heavy-ci"
 
 process_start() { sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | awk '{print $20}'; }
 process_alive() {
