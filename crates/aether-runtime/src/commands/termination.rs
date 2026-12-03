@@ -184,6 +184,7 @@ impl Runtime {
                 agent.id, row.generation, agent.generation
             )));
         }
+        self.settle_deferred_descendants(hold, agent.id)?;
         let mut failure_notified = false;
         let mut structured = None;
         let status = match status {

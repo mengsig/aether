@@ -126,6 +126,7 @@ impl Runtime {
         if !row.status.is_terminal() {
             return Ok(());
         }
+        self.settle_deferred_descendants(hold, run.agent)?;
         let handle = tokio::runtime::Handle::try_current().map_err(|error| {
             RuntimeError::Invalid(format!(
                 "no async runtime to stop processes for {run}: {error}"
@@ -154,15 +155,21 @@ impl Runtime {
 
     pub(crate) fn prepare_reap_on_wake(
         &self,
-        _hold: &CommitHold<'_>,
+        hold: &CommitHold<'_>,
         agent: &Agent,
-    ) -> Option<PendingReap> {
+    ) -> Result<Option<PendingReap>> {
+        if matches!(
+            agent.status,
+            AgentStatus::Failed { .. } | AgentStatus::Completed { .. }
+        ) {
+            self.settle_deferred_descendants(hold, agent.id)?;
+        }
         if !self.wake_needs_reap(agent) {
-            return None;
+            return Ok(None);
         }
         let run = agent.process_owner();
         self.awaiting_reap.lock().insert(run);
-        Some(PendingReap(Some(run)))
+        Ok(Some(PendingReap(Some(run))))
     }
 
     /// Record the completed run's destination with its terminal transition.

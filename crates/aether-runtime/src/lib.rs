@@ -351,6 +351,8 @@ pub struct Runtime {
     pub(crate) process_dispositions: parking_lot::Mutex<
         std::collections::HashMap<aether_core::agent::ProcessOwner, commands::Disposition>,
     >,
+    /// Unresolved process hand-offs, indexed for lifecycle changes under the commit hold.
+    pub(crate) deferred_handoffs: parking_lot::Mutex<HashSet<aether_core::agent::ProcessOwner>>,
     pub(crate) tools: Arc<ToolRegistry>,
     /// Resource keys held by mutating tool calls in flight, across agents.
     pub(crate) resources: Arc<resources::ResourceLeases>,
@@ -490,6 +492,12 @@ impl Runtime {
                 .with_publisher(Arc::new(move |event| bus.publish_event(event.clone())))
         };
         let process_dispositions = Self::stored_dispositions(store.as_ref())?;
+        let deferred_handoffs = process_dispositions
+            .iter()
+            .filter_map(|(run, disposition)| {
+                (*disposition == commands::Disposition::Deferred).then_some(*run)
+            })
+            .collect();
         let runtime = Arc::new_cyclic(|me| Self {
             me: me.clone(),
             memory: match config.memory_index.clone() {
@@ -527,6 +535,7 @@ impl Runtime {
             awaiting_reap: Default::default(),
             native_waits: Default::default(),
             process_dispositions: parking_lot::Mutex::new(process_dispositions),
+            deferred_handoffs: parking_lot::Mutex::new(deferred_handoffs),
             storage_gc_lock: parking_lot::Mutex::new(()),
             storage_last_run: parking_lot::Mutex::new(None),
             seeded_repositories: parking_lot::Mutex::new(std::collections::HashSet::new()),

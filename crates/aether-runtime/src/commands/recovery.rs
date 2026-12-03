@@ -311,7 +311,7 @@ impl Runtime {
         // racing on this row must either see this write or precede it.
         let mut hold = self.hold();
         if let Some(agent) = self.store.agent(id)?
-            && let Some(pending) = self.prepare_reap_on_wake(&hold, &agent)
+            && let Some(pending) = self.prepare_reap_on_wake(&hold, &agent)?
         {
             drop(hold);
             self.reap_ended_agent(pending);
@@ -344,6 +344,7 @@ impl Runtime {
             ))
         })?;
         self.refuse_unwakeable(hold, &agent)?;
+        self.settle_deferred_descendants(hold, id)?;
         self.refuse_unsettled_end(&agent)?;
         let generation = agent.generation;
         let at = now();

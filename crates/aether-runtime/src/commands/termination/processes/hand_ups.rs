@@ -95,21 +95,51 @@ impl Runtime {
 
     /// Called before dispatch so a temporarily unreadable deferred owner is retried.
     pub(super) fn enqueue_deferred_reaps(&self) {
-        let deferred: Vec<_> = self
-            .process_dispositions
-            .lock()
-            .iter()
-            .filter_map(|(run, disposition)| {
-                (*disposition == Disposition::Deferred).then_some(*run)
-            })
-            .collect();
+        let deferred = self.deferred_handoffs.lock().clone();
         self.awaiting_reap.lock().extend(deferred);
     }
 
     pub(crate) fn update_dispositions(&self, changes: Vec<(ProcessOwner, Disposition)>) {
-        if !changes.is_empty() {
-            self.process_dispositions.lock().extend(changes);
+        if changes.is_empty() {
+            return;
         }
+        let mut dispositions = self.process_dispositions.lock();
+        let mut deferred = self.deferred_handoffs.lock();
+        for (run, disposition) in changes {
+            if disposition == Disposition::Deferred {
+                deferred.insert(run);
+            } else {
+                deferred.remove(&run);
+            }
+            dispositions.insert(run, disposition);
+        }
+    }
+
+    /// Fix descendant destinations while the ancestor still has its old lifecycle state.
+    pub(crate) fn settle_deferred_descendants(
+        &self,
+        hold: &CommitHold<'_>,
+        ancestor: aether_core::id::AgentId,
+    ) -> Result<()> {
+        let deferred = self.deferred_handoffs.lock().clone();
+        let mut commit = Commit::new();
+        for run in deferred {
+            assert_eq!(self.disposition(run), Some(Disposition::Deferred));
+            if run.agent == ancestor || !self.store.is_descendant(ancestor, run.agent)? {
+                continue;
+            }
+            let disposition = match self.holder(run)? {
+                Holder::Live(owner) => Disposition::HandedTo(owner),
+                Holder::Nobody => Disposition::Stopped,
+                Holder::Unknown => {
+                    return Err(RuntimeError::Invalid(format!(
+                        "cannot change agent {ancestor}'s lifecycle while ownership of {run} is unresolved"
+                    )));
+                }
+            };
+            commit.push_mutation(disposition.mutation(run));
+        }
+        self.apply_keeping(hold, commit)
     }
 
     pub(super) fn disposition(&self, owner: ProcessOwner) -> Option<Disposition> {

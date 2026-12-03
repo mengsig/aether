@@ -199,3 +199,31 @@ async fn cancelled_cleanup_retries_after_an_unreadable_handed_up_child() {
         Some(Disposition::Stopped)
     );
 }
+
+#[tokio::test]
+async fn a_skipped_parents_wake_does_not_take_a_deferred_handoff() {
+    let fixture = Fixture::new().await;
+    let runtime = &fixture.runtime;
+    let grandparent = idle_agent(runtime, None).await;
+    let parent = idle_agent(runtime, Some(grandparent)).await;
+    let child = idle_agent(runtime, Some(parent)).await;
+    end_and_reap(runtime, parent, failed());
+    let body = fixture.hide_row(parent);
+    let pending = end_pending(runtime, child, completed());
+    assert_eq!(
+        runtime.disposition(first(child)),
+        Some(Disposition::Deferred)
+    );
+
+    fixture.set_body(parent, &body);
+    runtime.wake_agent(parent, Actor::user()).unwrap();
+    runtime.reap_ended_agent(pending);
+    assert_eq!(
+        runtime.disposition(first(child)),
+        Some(Disposition::HandedTo(first(grandparent)))
+    );
+    assert_eq!(
+        runtime.current_holder(first(child)),
+        Holder::Live(first(grandparent))
+    );
+}
