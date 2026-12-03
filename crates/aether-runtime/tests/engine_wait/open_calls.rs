@@ -340,18 +340,20 @@ async fn a_held_wait_parks_only_once_a_call_started_beside_its_last_job_returns(
     let question = json!({"question": "which half?"});
     let (h, turn, pending) = held_call(h, "ask_user", question).await;
 
-    let mut held = pin!(raw_call(&h, &turn, "list_tasks", json!({})));
-    queue(held.as_mut()).await;
-    gate.entered.acquire().await.expect("gate").forget();
-    let finished = EngineEvent::BackgroundTask {
-        id: "build".into(),
-        running: false,
-    };
-    emit(&turn, finished).await;
-    emit(&turn, sibling_call()).await;
-    gate.release.add_permits(1);
-    let (reply, is_error) = held.await;
-    assert!(!is_error, "{reply}");
+    {
+        let mut held = pin!(raw_call(&h, &turn, "list_tasks", json!({})));
+        queue(held.as_mut()).await;
+        gate.entered.acquire().await.expect("gate").forget();
+        let finished = EngineEvent::BackgroundTask {
+            id: "build".into(),
+            running: false,
+        };
+        emit(&turn, finished).await;
+        emit(&turn, sibling_call()).await;
+        gate.release.add_permits(1);
+        let (reply, is_error) = held.await;
+        assert!(!is_error, "{reply}");
+    }
     // Decided after both events: a parked turn would answer that it is over.
     let (reply, is_error) = raw_call(&h, &turn, "wait_for", wait()).await;
     assert!(is_error && reply.contains("pending"), "{reply}");

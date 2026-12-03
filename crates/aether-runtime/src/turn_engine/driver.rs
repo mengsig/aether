@@ -519,6 +519,8 @@ pub(super) async fn drive(
             }
             () = tokio::time::sleep_until(settle_by.unwrap_or_else(tokio::time::Instant::now)), if settle_by.is_some() => {
                 released = deferred.take().map(|(req, _)| (req, true));
+                // Decided after what the engine reported while it was deferred.
+                events_ahead = kept.len() + run.events.len();
             }
             () = tokio::time::sleep_until(accounting_deadline.unwrap_or_else(tokio::time::Instant::now)), if accounting_deadline.is_some() => {
                 let commits_before = runtime.store.commits();
@@ -629,6 +631,7 @@ pub(super) async fn drive(
                         // The command its batch started is live: serve the wait now.
                         if let Some((req, _)) = deferred.take() {
                             released = Some((req, true));
+                            events_ahead = kept.len() + run.events.len();
                         }
                     } else if background.remove(&id) && background.is_empty() {
                         // The last result a parked turn was waiting for is
@@ -846,11 +849,18 @@ pub(super) async fn drive(
                 // The guard below must see every call and result the engine
                 // reported before asking, whichever channel was read first.
                 let buffered = kept.len() + run.events.len();
+                touch_pending = true;
+                tool_touch_pending = true;
+                // A call after a held result means the engine is still at work.
+                if next.is_some() && park.is_none() && reap_grace.is_none() {
+                    reopen_held_result(&mut held_result, &mut settled, &mut settle_deadline, &mut answered_over_jobs);
+                }
                 let next = match next {
                     Some((req, settled, true))
                         if buffered > 0 && super::native_wait::parks_turn(&req.name, &req.input) =>
                     {
-                        // Received, so the run is not retried as one that did nothing.
+                        // Received all the same: no earlier result ends the turn under it.
+                        receipt_seen = false;
                         activity_seen = true;
                         events_ahead = buffered;
                         released = Some((req, settled));
@@ -860,12 +870,6 @@ pub(super) async fn drive(
                     None => None,
                 };
                 events_ahead = 0;
-                touch_pending = true;
-                tool_touch_pending = true;
-                // A call after a held result means the engine is still at work.
-                if next.is_some() && park.is_none() && reap_grace.is_none() {
-                    reopen_held_result(&mut held_result, &mut settled, &mut settle_deadline, &mut answered_over_jobs);
-                }
                 if let Some((req, settled)) = next {
                     receipt_seen = false;
                     activity_seen = true;
