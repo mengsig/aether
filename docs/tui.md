@@ -299,7 +299,11 @@ auto-approve toggle.
 - **Ctrl+F** finds text in the viewed transcript, ignoring case. The bar
   replaces the hint row: Enter or ↓ for the next match, ↑ for the previous,
   Esc to close. The counter counts individual occurrences; only the current
-  occurrence is bold, underlined and shown in reverse video.
+  occurrence is bold, underlined and shown in reverse video. Find searches
+  everything a row can show, summary or details: a schedule's name and its
+  id both match, whichever is on screen. It never changes the details
+  setting. When only a row's details hold the current match, that one row
+  shows its details until the match moves on or find closes.
 - **Ctrl+T** toggles details: full tool outputs and reasoning instead of the
   summaries.
 - **PgUp / PgDn** scroll by a page and **Shift+↑ / Shift+↓** by a line.
@@ -947,9 +951,10 @@ AETHER_VIEW_MODE=brief aether
 Named modes show inter-agent deliveries immediately, promote the same cell when
 consumed, retain full outbound message bodies, and show deduplicated own-task
 results. Standard keeps consumption-time display and its normal outgoing preview.
-Find searches full retained text of visible cells and enables details when a hit
-needs them. Compact rows prefer shown occurrences and reindex when the pane
-width changes; hidden categories do not create phantom matches. Mouse copy uses the
+Find searches full retained text of visible cells and, when a hit needs them,
+shows the details of that hit's row alone. Compact rows prefer shown occurrences
+and reindex when the pane width changes; hidden categories do not create phantom
+matches. Mouse copy uses the
 shown rows; `/copy` retains its last-assistant-reply behavior. ASCII decoration,
 mono/NO_COLOR and reduced motion continue to use the existing accessibility
 preferences; mode files cannot override them.

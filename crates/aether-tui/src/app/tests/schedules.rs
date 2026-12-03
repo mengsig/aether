@@ -259,30 +259,52 @@ fn find_searches_a_titled_delivery_under_its_listed_schedule_name() {
         "find searches the name the transcript draws"
     );
     app.reduce(key(KeyCode::Enter));
-    assert!(app.details, "only details show the whole subject");
+    assert!(!app.details, "find opens the row, not every row");
     let details = crate::testing::render_to(&app, 80, 30);
     let row = details
         .lines()
-        .find(|row| row.contains("unique-tail"))
+        .find(|row| row.contains("unique-tail") && !row.contains("find "))
         .unwrap_or_else(|| panic!("the match is on screen:\n{details}"));
     assert!(row.starts_with("│ "), "{details}");
     assert!(details.contains("build-42"), "{details}");
 }
 
-/// An app showing a titled delivery from the listed schedule `nightly`.
-fn nightly_delivery() -> App {
+/// An app showing a titled delivery from the listed schedule `nightly`,
+/// under a listing whose compact preview hides `ux-file-03`.
+fn nightly_delivery() -> (App, aether_core::id::ScheduleId) {
+    use crate::app::transcript::{CallStatus, CellModel};
     let (mut app, target) = app_with_agent();
     app.board.open = false;
-    app.reduce(AppEvent::Resize(120, 30));
+    app.reduce(AppEvent::Resize(120, 40));
+    let output = (1..=20)
+        .map(|i| format!("ux-file-{i:02}.txt"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let listing = CellModel::Exec {
+        call: None,
+        command: "ls".into(),
+        status: CallStatus::Succeeded,
+        output,
+        exit: Some(0),
+        duration_ms: Some(10),
+        is_search: false,
+        artifacts: Vec::new(),
+    };
+    let transcript = app
+        .transcripts
+        .get_mut(&target)
+        .expect("the agent's transcript");
+    transcript.push_for_test(now(), listing);
     let mut job = crate::testing::schedule(target);
     job.name = "nightly".into();
+    let schedule = job.id;
     let payload = serde_json::json!("Outcome (build-42): shipped");
-    let delivery = schedule_delivery_with_payload(target, job.id, 1, payload);
+    let delivery = schedule_delivery_with_payload(target, schedule, 1, payload);
     app.on_reply(Then::Schedules, Ok(Reply::Schedules(vec![job])));
     app.reduce(AppEvent::Frame(SubscriptionFrame::Event(Box::new(
         delivery,
     ))));
-    app
+    (app, schedule)
 }
 
 fn find_count(app: &mut App, query: &str) -> Option<usize> {
@@ -291,24 +313,115 @@ fn find_count(app: &mut App, query: &str) -> Option<usize> {
     app.bottom.find.as_ref().map(|bar| bar.matches.len())
 }
 
-#[test]
-fn find_on_a_visible_schedule_name_leaves_details_off() {
-    let mut app = nightly_delivery();
-    let shown = crate::testing::render_to(&app, 120, 30);
-    assert!(shown.contains("schedule nightly / build-42"), "{shown}");
-    assert_eq!(find_count(&mut app, "nightly"), Some(1));
-    app.reduce(key(KeyCode::Enter));
-    assert!(!app.details, "the match is already on screen");
+fn find_reveal(app: &App) -> Option<crate::app::transcript::CellId> {
+    app.bottom.find.as_ref().and_then(|bar| bar.reveal)
+}
+
+/// Whether the transcript draws `phrase` as the current find hit; `None`
+/// when no transcript row holds it.
+fn drawn_as_current_hit(app: &App, phrase: &str) -> Option<bool> {
+    let (shown, current) = super::notices::frame(app, 120, 40);
+    let (row, text) = shown
+        .lines()
+        .enumerate()
+        .find(|(_, row)| row.contains(phrase) && !row.contains("find "))?;
+    let col = text[..text.find(phrase)?].chars().count();
+    let cells = &current[row][col..col + phrase.chars().count()];
+    Some(cells.iter().all(|&on| on))
 }
 
 #[test]
-fn find_with_details_on_searches_the_name_details_draw() {
-    let mut app = nightly_delivery();
+fn find_by_schedule_id_opens_only_that_row_with_details_off() {
+    let (mut app, schedule) = nightly_delivery();
+    let id = schedule.to_string();
+    assert_eq!(
+        drawn_as_current_hit(&app, &id),
+        None,
+        "compact leaves it out"
+    );
+    assert_eq!(find_count(&mut app, &id), Some(1));
+    app.reduce(key(KeyCode::Enter));
+    assert!(!app.details, "find leaves the details setting alone");
+    assert!(find_reveal(&app).is_some());
+    assert_eq!(drawn_as_current_hit(&app, &id), Some(true));
+    let shown = crate::testing::render_to(&app, 120, 40);
+    assert!(shown.contains("ux-file-02"), "{shown}");
+    assert!(
+        !shown.contains("ux-file-03"),
+        "other rows stay compact: {shown}"
+    );
+
+    app.reduce(key(KeyCode::Esc));
+    assert_eq!(drawn_as_current_hit(&app, &id), None, "compact again");
+}
+
+#[test]
+fn find_by_schedule_id_matches_with_details_on() {
+    let (mut app, schedule) = nightly_delivery();
     app.reduce(ctrl_key(KeyCode::Char('t')));
-    assert!(app.details);
-    let shown = crate::testing::render_to(&app, 120, 30);
-    assert!(!shown.contains("nightly / build-42"), "{shown}");
-    assert_eq!(find_count(&mut app, "nightly / build-42"), Some(0));
+    let id = schedule.to_string();
+    assert_eq!(find_count(&mut app, &id), Some(1));
+    app.reduce(key(KeyCode::Enter));
+    assert!(app.details, "find leaves the details setting alone");
+    assert_eq!(drawn_as_current_hit(&app, &id), Some(true));
+}
+
+#[test]
+fn find_on_a_visible_schedule_name_opens_nothing() {
+    for details in [false, true] {
+        let (mut app, schedule) = nightly_delivery();
+        if details {
+            app.reduce(ctrl_key(KeyCode::Char('t')));
+        }
+        assert_eq!(
+            find_count(&mut app, "nightly"),
+            Some(1),
+            "details {details}"
+        );
+        app.reduce(key(KeyCode::Enter));
+        assert_eq!(app.details, details, "find never toggles details");
+        assert_eq!(find_reveal(&app), None, "the match is already on screen");
+        assert_eq!(drawn_as_current_hit(&app, "nightly"), Some(true));
+        let id_shown = drawn_as_current_hit(&app, &schedule.to_string()).is_some();
+        assert_eq!(id_shown, details, "the row keeps the form it had");
+    }
+}
+
+/// `nightly / build-42` is drawn only without the id that details put between.
+#[test]
+fn find_counts_a_compact_only_phrase_whatever_the_details_setting() {
+    let phrase = "nightly / build-42";
+    for details in [false, true] {
+        let (mut app, _) = nightly_delivery();
+        if details {
+            app.reduce(ctrl_key(KeyCode::Char('t')));
+        }
+        assert_eq!(find_count(&mut app, phrase), Some(1), "details {details}");
+        app.reduce(key(KeyCode::Enter));
+        assert_eq!(app.details, details, "find never toggles details");
+        assert_eq!(find_reveal(&app), None, "no detail holds the phrase");
+        let drawn = drawn_as_current_hit(&app, phrase);
+        assert_eq!(drawn, (!details).then_some(true), "details {details}");
+    }
+}
+
+/// A hit the listing's preview hides opens the listing, and the next hit closes it.
+#[test]
+fn find_moves_the_opened_row_with_the_current_hit() {
+    let (mut app, _) = nightly_delivery();
+    assert_eq!(find_count(&mut app, "ux-file-03"), Some(1));
+    let listing = find_reveal(&app).expect("only the listing's detail holds the hit");
+    assert_eq!(drawn_as_current_hit(&app, "ux-file-03"), Some(true));
+
+    app.reduce(ctrl_key(KeyCode::Char('u')));
+    app.reduce(AppEvent::Paste("build-42".into()));
+    assert_eq!(find_reveal(&app), None, "the header shows this hit");
+    assert_ne!(
+        app.bottom.find.as_ref().map(|bar| bar.matches.clone()),
+        Some(vec![listing])
+    );
+    assert_eq!(drawn_as_current_hit(&app, "build-42"), Some(true));
+    assert_eq!(drawn_as_current_hit(&app, "ux-file-03"), None);
 }
 
 fn schedule_delivery(target: AgentId, schedule: aether_core::id::ScheduleId, seq: u64) -> Event {

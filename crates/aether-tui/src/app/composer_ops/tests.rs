@@ -1024,24 +1024,31 @@ fn push_listing(app: &mut App, id: AgentId) -> crate::app::transcript::CellId {
 }
 
 #[test]
-fn find_reaches_tool_output_the_preview_hides_and_turns_details_on() {
+fn find_reaches_tool_output_the_preview_hides_and_opens_only_that_row() {
     let (mut app, id) = app_with(AgentStatus::Ready);
     let cell = push_listing(&mut app, id);
     app.open_find();
     for c in "ux-file-20".chars() {
         app.popup_key(key(KeyCode::Char(c)));
     }
-    assert_eq!(app.bottom.find.as_ref().unwrap().matches, [cell]);
-    assert!(!app.details, "a hit the preview shows needs no details");
+    let bar = app.bottom.find.as_ref().unwrap();
+    assert_eq!(bar.matches, [cell]);
+    assert_eq!(bar.reveal, None, "a hit the preview shows opens nothing");
 
     app.popup_key(ctrl('u'));
     for c in "ux-file-03".chars() {
         app.popup_key(key(KeyCode::Char(c)));
     }
-    assert_eq!(app.bottom.find.as_ref().unwrap().matches, [cell]);
-    assert!(app.details, "the hit is only in details");
-    let flash = app.live_flash().unwrap_or_default().to_owned();
-    assert!(flash.contains("details on"), "{flash}");
+    let bar = app.bottom.find.as_ref().unwrap();
+    assert_eq!(bar.matches, [cell]);
+    assert_eq!(
+        bar.reveal,
+        Some(cell),
+        "the hit is only in the row's detail"
+    );
+    assert!(!app.details, "find leaves the details setting alone");
+    let flash = app.live_flash().unwrap_or_default();
+    assert!(!flash.contains("details"), "{flash}");
     let last = app.scroll_log.since(0).last().copied().unwrap();
     assert_eq!(last.intent, ScrollIntent::Reveal(cell));
 }

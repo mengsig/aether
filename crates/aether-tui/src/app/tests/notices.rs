@@ -167,7 +167,7 @@ fn a_header_cut_at_a_narrow_width_still_names_the_note_level() {
 }
 
 /// The rendered rows, and whether each cell is drawn as the current find hit.
-fn frame(app: &App, w: u16, h: u16) -> (String, Vec<Vec<bool>>) {
+pub(super) fn frame(app: &App, w: u16, h: u16) -> (String, Vec<Vec<bool>>) {
     let mut terminal = Terminal::new(TestBackend::new(w, h)).expect("a test terminal");
     let mut cache = crate::ui::transcript::ViewCache::default();
     terminal
@@ -214,13 +214,13 @@ fn find_reveals_a_match_in_a_clipped_notice_subject() {
         Some(1)
     );
     app.reduce(key(KeyCode::Enter));
-    assert!(app.details, "only details show the whole subject");
+    assert!(!app.details, "find opens the row, not every row");
 
     let (shown, current) = frame(&app, 60, 30);
     let (row, text) = shown
         .lines()
         .enumerate()
-        .find(|(_, row)| row.contains("candidate-tail"))
+        .find(|(_, row)| row.contains("candidate-tail") && !row.contains("find "))
         .unwrap_or_else(|| panic!("the match is on screen:\n{shown}"));
     assert!(
         text.starts_with("│ "),
@@ -234,4 +234,75 @@ fn find_reveals_a_match_in_a_clipped_notice_subject() {
         hit.iter().all(|&on| on),
         "the current hit is drawn: {shown}"
     );
+}
+
+/// The viewer takes half the columns, so a header whole at 120 is cut at 60.
+#[test]
+fn find_reveals_a_subject_the_file_viewer_narrows_the_header_past() {
+    let (mut app, id) = app_with_agent();
+    app.board.open = false;
+    app.reduce(AppEvent::Resize(120, 30));
+    let subject = "qi_01M8VW48B1WG7E9RNGNSQCVPNB-release-candidate-tail";
+    deliver(
+        &mut app,
+        1,
+        id,
+        note(NoteLevel::Info, &format!("Outcome ({subject}): Done")),
+    );
+    app.reduce(ctrl_key(KeyCode::Char('f')));
+    app.reduce(AppEvent::Paste("candidate-tail".into()));
+    let reveal = |app: &App| app.bottom.find.as_ref().and_then(|bar| bar.reveal);
+    assert_eq!(reveal(&app), None, "the whole header shows the subject");
+
+    app.viewer.open = true;
+    assert!(crate::viewer::visible(&app));
+    app.reduce(AppEvent::Resize(120, 30));
+    assert!(
+        reveal(&app).is_some(),
+        "beside the viewer the header cuts it"
+    );
+    assert!(!app.details, "find opens the row, not every row");
+    let (shown, current) = frame(&app, 120, 30);
+    let (row, text) = shown
+        .lines()
+        .enumerate()
+        .find(|(_, row)| row.contains("candidate-tail") && !row.contains("find "))
+        .unwrap_or_else(|| panic!("the match is on screen:\n{shown}"));
+    assert!(text.starts_with("│ "), "the row gives it whole: {shown}");
+    let col = text[..text.find("candidate-tail").expect("the match")]
+        .chars()
+        .count();
+    let hit = &current[row][col..col + "candidate-tail".len()];
+    assert!(hit.iter().all(|&on| on), "the hit is drawn: {shown}");
+}
+
+#[test]
+fn a_resize_lays_out_again_only_the_rows_that_follow_the_width() {
+    use aether_core::model::MessageRole;
+    let (mut app, id) = app_with_agent();
+    app.board.open = false;
+    app.reduce(AppEvent::Resize(120, 30));
+    crate::testing::push_message(&mut app, id, MessageRole::Assistant, "the release is cut");
+    let outcome = note(NoteLevel::Info, "Outcome (release-7): Done");
+    deliver(&mut app, 1, id, outcome);
+    app.reduce(ctrl_key(KeyCode::Char('f')));
+    app.reduce(AppEvent::Paste("release".into()));
+    let bar = app.bottom.find.as_ref().expect("find is open");
+    assert_eq!(bar.matches.len(), 2);
+    let before = crate::ui::bottom::find::layouts(bar);
+    let headed = app.transcripts[&id]
+        .cells
+        .iter()
+        .filter(|cell| crate::ui::cells::notice::has_dashed_header(&cell.model))
+        .count();
+    assert!(
+        0 < headed && headed < before,
+        "{headed} of {before} follow it"
+    );
+
+    app.reduce(AppEvent::Resize(90, 30));
+    let bar = app.bottom.find.as_ref().expect("find is open");
+    assert_eq!(bar.matches.len(), 2);
+    let again = crate::ui::bottom::find::layouts(bar) - before;
+    assert_eq!(again, headed, "a reply reads the same at any width");
 }

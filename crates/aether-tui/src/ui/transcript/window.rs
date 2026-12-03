@@ -80,6 +80,8 @@ pub struct Rows<'a> {
     pub stream: Option<StreamView<'a>>,
     pub width: u16,
     pub detail: bool,
+    /// The cell Find draws whole to show a hit only its detail holds.
+    pub revealed: Option<CellId>,
     pub theme: &'a Theme,
     pub keys: &'a crate::keys::KeyBindings,
     pub theme_epoch: u32,
@@ -156,13 +158,22 @@ impl<'a> Rows<'a> {
             cell: cell.id,
             revision: cell.revision,
             width: self.width,
-            detail: self.detail || self.policy.expands(&cell.model),
+            detail: self.detail || self.policy.expands(&cell.model) || self.reveals(cell),
             theme_epoch: self.theme_epoch,
             names: self.names,
             presentation: self.presentation,
-            compact: self.policy.compact(&cell.model),
+            compact: self.compact(cell),
             unseen: self.divider_count(cell.id),
         }
+    }
+
+    fn reveals(&self, cell: &Cell) -> bool {
+        self.revealed == Some(cell.id)
+    }
+
+    /// Whether the mode draws `cell` on one line; never the cell Find reveals.
+    pub fn compact(&self, cell: &Cell) -> bool {
+        self.policy.compact(&cell.model) && !self.reveals(cell)
     }
 
     pub fn divider_rows(&self, id: CellId) -> usize {
@@ -198,7 +209,7 @@ impl<'a> Rows<'a> {
         if let Some(lines) = cache.get(&key) {
             return ItemLines::Cell(lines);
         }
-        if self.policy.compact(&cell.model)
+        if key.compact
             && let Some(line) = crate::ui::cells::compact::line(&cell.model, self.width, self.theme)
         {
             let layout = Arc::new(
@@ -214,7 +225,7 @@ impl<'a> Rows<'a> {
                 let job = self.schedules.iter().find(|job| job.id == id)?;
                 Some(job.name.clone())
             },
-            self.detail,
+            self.detail || self.reveals(cell),
         );
         let model = scheduled.as_ref().unwrap_or(model);
         let mut layout = if matches!(model, CellModel::Header { .. }) {

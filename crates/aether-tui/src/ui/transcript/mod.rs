@@ -180,7 +180,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, cache: &mut ViewCache, t
                 if let Some(cell) = cell
                     && let Some(body_row) = layout_row.checked_sub(divider_rows)
                 {
-                    if !rows.policy.compact(&cell.model) {
+                    if !rows.compact(cell) {
                         cells::decorate_live(
                             &mut line,
                             (body_row, lines.len() - divider_rows),
@@ -388,6 +388,11 @@ fn rows_for<'a>(
         }
     });
     let unseen = app.arrivals.unseen(agent);
+    let revealed = app
+        .bottom
+        .find
+        .as_ref()
+        .and_then(|find| find.revealed_in(agent));
     Rows {
         visible: projection.committed,
         pending: projection.pending,
@@ -400,6 +405,7 @@ fn rows_for<'a>(
         stream,
         width,
         detail: app.details,
+        revealed,
         theme,
         keys: &app.keys,
         theme_epoch: app.theme_epoch,
@@ -614,9 +620,8 @@ fn pinned_prompt(
         .find(|&i| matches!(rows.cell(i).map(|c| &c.model), Some(CellModel::User { .. })))?;
     let cell = rows.cell(item)?;
     // Full user blocks start with padding; compact coordination cells start with text.
-    let text_row = rows.gap(item, layout)
-        + rows.divider_rows(cell.id)
-        + usize::from(!rows.policy.compact(&cell.model));
+    let text_row =
+        rows.gap(item, layout) + rows.divider_rows(cell.id) + usize::from(!rows.compact(cell));
     if item == top.item && top.row <= text_row {
         return None;
     }
