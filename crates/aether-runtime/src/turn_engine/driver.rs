@@ -404,10 +404,21 @@ pub(super) async fn drive(
                 .ready(runtime, ctx, steering.sent_up_to)?
                 .unwrap_or(what);
             let steerable = input.is_some();
+            // Held past its last job, beside a call still open.
+            let outlived_jobs = wait.is_held() && background.is_empty();
             if let Some((tool, call, reply)) =
                 wait.release(&what, steerable, runtime, ctx, &mut steering, effects)?
             {
                 state.remember_bridge_reply(tool, call, reply);
+                // Its answer lets the engine go on: an earlier result is stale.
+                if outlived_jobs && park.is_none() && reap_grace.is_none() {
+                    reopen_held_result(
+                        &mut held_result,
+                        &mut settled,
+                        &mut settle_deadline,
+                        &mut answered_over_jobs,
+                    );
+                }
             }
         }
         if held_park_due && kept.is_empty() && run.events.is_empty() {
@@ -456,7 +467,8 @@ pub(super) async fn drive(
             || reap_grace.is_some()
             || question.is_some()
             || native_wait.is_some()
-            || deferred.is_some();
+            || deferred.is_some()
+            || released.is_some();
         let stall_deadline = watchdog.deadline(waiting);
         // A held wait reports in through the harness; only a plain call is bounded.
         let held = native_wait.is_some()
@@ -599,7 +611,8 @@ pub(super) async fn drive(
                         settled = Some(o);
                         continue;
                     }
-                    let owed = !background.is_empty() || !steering.outstanding.is_empty();
+                    // A call the harness has yet to answer is owed like a job's result.
+                    let owed = !background.is_empty() || !steering.outstanding.is_empty() || native_wait.is_some();
                     // Claude Code can stream on after a successful result; a failed one goes to
                     // the cleanup below, which merges any later receipt and refuses later calls.
                     let quiet = engine.kind() == super::EngineKind::CLAUDE_CODE && !effects.terminal() && !o.is_error;
@@ -834,10 +847,15 @@ pub(super) async fn drive(
                 break settled.take().unwrap_or_default();
             }
             // What the engine owed was not answered in time.
-            () = tokio::time::sleep_until(settle_deadline.unwrap_or_else(tokio::time::Instant::now)), if settle_deadline.is_some() => {
-                drop(input.take());
-                if let Some(o) = settled.take() {
-                    break o;
+            () = tokio::time::sleep_until(settle_deadline.unwrap_or_else(tokio::time::Instant::now)), if settle_deadline.is_some() && released.is_none() => {
+                if req_rx.is_empty() {
+                    drop(input.take());
+                    if let Some(o) = settled.take() {
+                        break o;
+                    }
+                } else {
+                    // A request already sent is served first, and reopens the result.
+                    settle_deadline = None;
                 }
             }
             next = async {
@@ -1020,6 +1038,7 @@ pub(super) async fn drive(
         // answer; then the turn ends and unacknowledged messages stay queued.
         if settled.is_some()
             && background.is_empty()
+            && native_wait.is_none()
             && settle_deadline.is_none()
             && reap_grace.is_none()
         {
@@ -1036,6 +1055,10 @@ pub(super) async fn drive(
             settle_deadline = Some(tokio::time::Instant::now() + STEER_GRACE);
         }
     };
+    // A request put back and never decided is told so, not left without a reply.
+    if let Some((request, _)) = released.take() {
+        let _ = request.reply.send((TURN_IS_OVER.to_owned(), true));
+    }
     if let Some(reason) = overdue_reason {
         super::overdue::keep_reason(&mut outcome, reason);
     }
