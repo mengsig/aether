@@ -284,7 +284,7 @@ fn a_resize_lays_out_again_only_the_rows_that_follow_the_width() {
     app.reduce(AppEvent::Resize(120, 30));
     crate::testing::push_message(&mut app, id, MessageRole::Assistant, "the release is cut");
     let outcome = note(NoteLevel::Info, "Outcome (release-7): Done");
-    deliver(&mut app, 1, id, outcome);
+    deliver(&mut app, 2, id, outcome);
     app.reduce(ctrl_key(KeyCode::Char('f')));
     app.reduce(AppEvent::Paste("release".into()));
     let bar = app.bottom.find.as_ref().expect("find is open");
