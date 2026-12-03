@@ -26,6 +26,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 export XDG_RUNTIME_DIR="$testdir"
+unset CI_HOST_SLOTS
 CARGO_BUILD_JOBS=2; export CARGO_BUILD_JOBS
 CI_LOW_PRIORITY=0 CI_MIN_FREE_GIB=0; export CI_LOW_PRIORITY CI_MIN_FREE_GIB
 
