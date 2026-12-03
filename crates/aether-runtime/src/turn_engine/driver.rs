@@ -453,6 +453,22 @@ pub(super) async fn drive(
                 park = Some(started);
             }
         }
+        // Background work and a call awaiting its answer have no deadline. Once
+        // neither is left, the engine gets bounded time to answer. Set before
+        // the select, so the pass that answered the call already runs under it.
+        if settled.is_some()
+            && background.is_empty()
+            && native_wait.is_none()
+            && settle_deadline.is_none()
+            && reap_grace.is_none()
+        {
+            let grace = if steering.outstanding.is_empty() {
+                BACKGROUND_GRACE
+            } else {
+                STEER_GRACE
+            };
+            settle_deadline = Some(tokio::time::Instant::now() + grace);
+        }
         let slot = (native_wait.is_some(), park.is_some());
         super::native_wait::follow_slot(runtime, ctx.agent.id, cancel, slot, &mut off_slot).await;
         let native_deadline = native_wait.as_ref().and_then(|wait| wait.deadline());
@@ -1032,22 +1048,6 @@ pub(super) async fn drive(
                     }
                 }
             }
-        }
-        // Background work has no deadline. Once it is done, or while a steered
-        // message awaits its acknowledgement, the engine gets bounded time to
-        // answer; then the turn ends and unacknowledged messages stay queued.
-        if settled.is_some()
-            && background.is_empty()
-            && native_wait.is_none()
-            && settle_deadline.is_none()
-            && reap_grace.is_none()
-        {
-            let grace = if steering.outstanding.is_empty() {
-                BACKGROUND_GRACE
-            } else {
-                STEER_GRACE
-            };
-            settle_deadline = Some(tokio::time::Instant::now() + grace);
         }
         // A message steered into a quiet hold gets the steering grace to be folded in.
         if held_result == Some(HeldResult::Quiet) && !steering.outstanding.is_empty() {
