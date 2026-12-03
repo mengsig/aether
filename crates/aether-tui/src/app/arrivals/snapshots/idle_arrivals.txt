@@ -11,7 +11,7 @@
 ╌╌ Outcome · qi_01M8C6RX156NXJH82V2FSD8KTD ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
 │ Done: the nightly build is green and the release notes are drafted · https://example.com/pull/12
 
-╌╌ Blocker · qi_01M8C6RX156NXJH82V2FSD8KTD ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+╌╌ Blocker · archon / qi_01M8C6RX156NXJH82V2FSD8KTD ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
 │ waiting for a review before the merge
 
 • Working (0s • esc to interrupt) · 3 agents running
@@ -33,7 +33,7 @@
 ╌╌ Outcome · qi_01M8C6RX156NXJH82V2FSD8KTD ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
 │ Done: the nightly build is green and the release notes are drafted · https://example.com/pull/12
 
-╌╌ Blocker · qi_01M8C6RX156NXJH82V2FSD8KTD ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+╌╌ Blocker · archon / qi_01M8C6RX156NXJH82V2FSD8KTD ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
 │ waiting for a review before the merge
 
 • Working (0s • esc to interrupt) · 3 agents running
@@ -55,7 +55,7 @@
 │ the release notes are drafted ·
 │ https://example.com/pull/12
 
-╌╌ Blocker · qi_01M8C6RX156NXJH82V2F… ╌╌
+╌╌ Blocker · archon / qi_01M8C6RX156… ╌╌
 │ waiting for a review before the merge
 
 • Working (0s • esc to interrupt)
@@ -77,7 +77,7 @@
 │ the release notes are drafted ·
 │ https://example.com/pull/12
 
-╌╌ Blocker · qi_01M8C6RX156NXJH82V2F… ╌╌
+╌╌ Blocker · archon / qi_01M8C6RX156… ╌╌
 │ waiting for a review before the merge
 
 • Working (0s • esc to interrupt)
