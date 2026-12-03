@@ -199,7 +199,7 @@ fn post(
     rows
 }
 
-/// Cells that open with [`dashed_header`], whose subject it may cut.
+/// Cells that open with the dashed header, whose subject it may cut.
 pub fn has_dashed_header(cell: &CellModel) -> bool {
     matches!(
         cell,
