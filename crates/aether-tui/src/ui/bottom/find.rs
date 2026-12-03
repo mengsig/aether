@@ -56,19 +56,11 @@ struct Searchable {
 }
 
 impl Searchable {
-    /// `compact` and `detail` are the cell as each mode draws it, which can
-    /// differ in more than layout: a schedule's name, say. `theme` is
-    /// `plain_theme()`, resolved once per refresh rather than per cell.
-    fn of(
-        compact: &impl ChatCell,
-        detail: &impl ChatCell,
-        revision: CellRevision,
-        width: u16,
-        theme: &Theme,
-    ) -> Self {
+    /// `theme` is `plain_theme()`, resolved once per refresh rather than per cell.
+    fn of(cell: &impl ChatCell, revision: CellRevision, width: u16, theme: &Theme) -> Self {
         debug_assert!(width > 0, "a zero width lays out nothing to search");
-        let compact = compact.layout(width, false, theme).rejoined().join("\n");
-        let detail = detail.layout(width, true, theme).rejoined().join("\n");
+        let compact = cell.layout(width, false, theme).rejoined().join("\n");
+        let detail = cell.layout(width, true, theme).rejoined().join("\n");
         Searchable {
             revision,
             detail: (detail != compact).then_some(detail),
@@ -168,6 +160,8 @@ pub fn refresh(bar: &mut FindBar, app: &App) {
         index.scans += 1;
     }
     let theme = plain_theme();
+    // Keyed by `app.details` and `names_version`, so a toggle or rename re-lays out.
+    let jobs = &app.schedules.jobs;
     let searcher = Needle::new(&bar.query);
     let mut matches = Vec::new();
     let named = policy.definition.is_some() || app.details && app.view_mode != "standard";
@@ -194,9 +188,9 @@ pub fn refresh(bar: &mut FindBar, app: &App) {
         let entry = index
             .cells
             .entry(cell.id)
-            .or_insert_with(|| drawn(cell, &app.schedules.jobs, layout_width, &theme));
+            .or_insert_with(|| drawn(cell, jobs, app.details, layout_width, &theme));
         if entry.revision != cell.revision {
-            *entry = drawn(cell, &app.schedules.jobs, layout_width, &theme);
+            *entry = drawn(cell, jobs, app.details, layout_width, &theme);
         }
         // These rows are already expanded; finding them must not reveal hidden categories.
         if policy.expands(&cell.model)
@@ -230,19 +224,20 @@ pub fn refresh(bar: &mut FindBar, app: &App) {
     set_matches(bar, matches);
 }
 
-/// The cell's searchable text as the transcript draws it, with a scheduled
-/// trigger under its listed name: a long name can cut what the raw id leaves.
-fn drawn(cell: &Cell, jobs: &[Schedule], width: u16, theme: &Theme) -> Searchable {
+/// The cell's searchable text as the transcript draws it: a scheduled
+/// trigger under its listed name, which `details` adds the id to.
+fn drawn(cell: &Cell, jobs: &[Schedule], details: bool, width: u16, theme: &Theme) -> Searchable {
     let name_of = |id: ScheduleId| {
         let job = jobs.iter().find(|job| job.id == id)?;
         Some(job.name.clone())
     };
-    let compact = cell.model.with_schedule_name(name_of, false);
-    let detail = cell.model.with_schedule_name(name_of, true);
-    debug_assert_eq!(compact.is_some(), detail.is_some(), "both modes name it");
+    let named = cell.model.with_schedule_name(name_of, details);
+    debug_assert!(
+        named.is_none() || matches!(cell.model, CellModel::Notice { .. }),
+        "only a scheduled trigger takes a schedule's name"
+    );
     Searchable::of(
-        compact.as_ref().unwrap_or(&cell.model),
-        detail.as_ref().unwrap_or(&cell.model),
+        named.as_ref().unwrap_or(&cell.model),
         cell.revision,
         width,
         theme,
@@ -297,9 +292,7 @@ pub(crate) fn matching_cells<'a, C: ChatCell + 'a>(
     let theme = plain_theme();
     cells
         .filter(|(_, cell)| {
-            Searchable::of(*cell, *cell, CellRevision::default(), FIND_WIDTH, &theme)
-                .matches(&needle)
-                > 0
+            Searchable::of(*cell, CellRevision::default(), FIND_WIDTH, &theme).matches(&needle) > 0
         })
         .map(|(id, _)| id)
         .collect()

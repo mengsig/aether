@@ -269,6 +269,48 @@ fn find_searches_a_titled_delivery_under_its_listed_schedule_name() {
     assert!(details.contains("build-42"), "{details}");
 }
 
+/// An app showing a titled delivery from the listed schedule `nightly`.
+fn nightly_delivery() -> App {
+    let (mut app, target) = app_with_agent();
+    app.board.open = false;
+    app.reduce(AppEvent::Resize(120, 30));
+    let mut job = crate::testing::schedule(target);
+    job.name = "nightly".into();
+    let payload = serde_json::json!("Outcome (build-42): shipped");
+    let delivery = schedule_delivery_with_payload(target, job.id, 1, payload);
+    app.on_reply(Then::Schedules, Ok(Reply::Schedules(vec![job])));
+    app.reduce(AppEvent::Frame(SubscriptionFrame::Event(Box::new(
+        delivery,
+    ))));
+    app
+}
+
+fn find_count(app: &mut App, query: &str) -> Option<usize> {
+    app.reduce(ctrl_key(KeyCode::Char('f')));
+    app.reduce(AppEvent::Paste(query.into()));
+    app.bottom.find.as_ref().map(|bar| bar.matches.len())
+}
+
+#[test]
+fn find_on_a_visible_schedule_name_leaves_details_off() {
+    let mut app = nightly_delivery();
+    let shown = crate::testing::render_to(&app, 120, 30);
+    assert!(shown.contains("schedule nightly / build-42"), "{shown}");
+    assert_eq!(find_count(&mut app, "nightly"), Some(1));
+    app.reduce(key(KeyCode::Enter));
+    assert!(!app.details, "the match is already on screen");
+}
+
+#[test]
+fn find_with_details_on_searches_the_name_details_draw() {
+    let mut app = nightly_delivery();
+    app.reduce(ctrl_key(KeyCode::Char('t')));
+    assert!(app.details);
+    let shown = crate::testing::render_to(&app, 120, 30);
+    assert!(!shown.contains("nightly / build-42"), "{shown}");
+    assert_eq!(find_count(&mut app, "nightly / build-42"), Some(0));
+}
+
 fn schedule_delivery(target: AgentId, schedule: aether_core::id::ScheduleId, seq: u64) -> Event {
     schedule_delivery_with_payload(target, schedule, seq, serde_json::Value::Null)
 }
