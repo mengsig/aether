@@ -753,13 +753,15 @@ carrier that carries the tag of an agent with no turn in flight (a dev server,
 a database, a `docker compose` client an agent started), or the keep entry, is
 left alone there. Before it runs any turn the start then stops
 what no live run holds. A process keeps its original tag and any engine
-scope. The daemon follows the durable hand-offs for that generation to find
-its current owner, including when either agent has since been woken. An
+scope. The generation is in `AETHER_ENGINE_GENERATION`. The daemon follows
+durable hand-offs to find its current owner, including when either agent has since been woken. An
 older process without a generation tag belongs to its agent's first
 generation. For completions from before hand-offs were stored, recovery
 infers an owner from the live ancestry. A live run's own processes and what
 was handed to it are spared, with no repeat notification. Handed-up host
-background jobs keep their ownership through the journal. Their live shell
+background jobs keep their ownership through the journal. If an ancestor
+could not be read at completion, the journal retains those jobs until
+recovery settles their ownership. Their live shell
 handles and attached streams end with the daemon. Aether records a
 foreground shell call before its command starts and until it ends. On startup
 the daemon kills

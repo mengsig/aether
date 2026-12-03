@@ -72,10 +72,45 @@ impl Runtime {
         match self.reap_pending_run(&hold, run) {
             Ok(()) => {
                 assert!(self.awaiting_reap.lock().remove(&run));
-                self.resources.release_quarantine(run.agent);
                 self.clear_problem(&problem);
             }
             Err(error) => self.report_problem(problem, error.to_string()),
+        }
+    }
+
+    /// Retry pending terminal cleanups off the scheduler's task.
+    pub(crate) fn spawn_process_cleanup(&self) {
+        self.enqueue_deferred_reaps();
+        let me = self.me.clone();
+        let shutdown = self.shutdown.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => return,
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                }
+                let Some(runtime) = me.upgrade() else {
+                    return;
+                };
+                if runtime.awaiting_reap.lock().is_empty() {
+                    continue;
+                }
+                let result =
+                    tokio::task::spawn_blocking(move || runtime.retry_process_cleanup()).await;
+                if let Err(error) = result {
+                    tracing::error!(%error, "pending process cleanup did not finish");
+                }
+            }
+        });
+    }
+
+    fn retry_process_cleanup(&self) {
+        let pending: Vec<_> = self.awaiting_reap.lock().iter().copied().collect();
+        for run in pending {
+            if self.shutdown.is_cancelled() {
+                return;
+            }
+            self.reap_ended_agent(PendingReap(Some(run)));
         }
     }
 
@@ -109,7 +144,8 @@ impl Runtime {
         let run = agent.process_owner();
         match agent.status {
             AgentStatus::Completed { .. } => {
-                self.awaiting_reap.lock().contains(&run) || self.disposition(run).is_none()
+                self.awaiting_reap.lock().contains(&run)
+                    || matches!(self.disposition(run), None | Some(Disposition::Deferred))
             }
             AgentStatus::Failed { .. } => self.holds_handed_processes(run),
             _ => false,
@@ -142,10 +178,10 @@ impl Runtime {
         let disposition = match self.nearest_holder(agent.parent) {
             Ok(Holder::Live(holder)) => Disposition::HandedTo(holder),
             Ok(Holder::Nobody) => Disposition::Stopped,
-            Ok(Holder::Unknown) => return,
+            Ok(Holder::Unknown) => Disposition::Deferred,
             Err(error) => {
                 tracing::warn!(%run, %error, "deferring process ownership until reap");
-                return;
+                Disposition::Deferred
             }
         };
         commit.push_mutation(disposition.mutation(run));

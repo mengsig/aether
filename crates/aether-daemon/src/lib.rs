@@ -388,8 +388,8 @@ pub async fn run(config: DaemonConfig, shutdown: CancellationToken) -> anyhow::R
     let builtins = tool_registry(models.config(), models.registry(), tcp.as_ref());
     let mut unstopped_calls = match builtins.background() {
         Some(background) => {
-            let handed_up = Runtime::handed_up_process_origins(store.as_ref())?;
-            background.recover_host_jobs_preserving(&store_path, |run| handed_up.contains(&run))?
+            let retained = Runtime::retained_background_origins(store.as_ref())?;
+            background.recover_host_jobs_preserving(&store_path, |run| retained.contains(&run))?
         }
         None => Default::default(),
     };

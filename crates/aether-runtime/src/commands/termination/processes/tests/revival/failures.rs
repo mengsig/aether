@@ -3,7 +3,7 @@ use super::*;
 struct Fixture {
     runtime: std::sync::Arc<Runtime>,
     conn: rusqlite::Connection,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     _config: tempfile::TempDir,
 }
 
@@ -13,14 +13,16 @@ impl Fixture {
         let path = dir.path().join("state.db");
         let config = tempfile::tempdir().unwrap();
         let store = std::sync::Arc::new(aether_store::SqliteStore::open(&path).unwrap());
-        let (runtime, config) = crate::test_runtime_on(store, config, |_| {}).await;
-        runtime.shutdown.cancel();
+        let (runtime, config) = crate::test_runtime_on(store, config, |config| {
+            config.max_concurrent_turns = 0;
+        })
+        .await;
         let conn = rusqlite::Connection::open(&path).unwrap();
         aether_store::register_sql_functions(&conn).unwrap();
         Self {
             runtime,
             conn,
-            _dir: dir,
+            dir,
             _config: config,
         }
     }
@@ -51,6 +53,12 @@ impl Fixture {
     }
 }
 
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.runtime.shutdown.cancel();
+    }
+}
+
 #[tokio::test]
 async fn an_unreadable_ancestor_defers_the_handoff_until_it_can_be_read() {
     let fixture = Fixture::new().await;
@@ -60,7 +68,10 @@ async fn an_unreadable_ancestor_defers_the_handoff_until_it_can_be_read() {
     let parent_body = fixture.hide_row(parent);
 
     let pending = end_pending(runtime, child, completed());
-    assert_eq!(runtime.disposition(first(child)), None);
+    assert_eq!(
+        runtime.disposition(first(child)),
+        Some(Disposition::Deferred)
+    );
     runtime.reap_ended_agent(pending);
     assert!(runtime.awaiting_reap.lock().contains(&first(child)));
 
@@ -81,7 +92,7 @@ async fn an_unreadable_worker_keeps_cleanup_pending_until_its_jobs_are_handed_up
     let child = idle_agent(runtime, Some(parent)).await;
     let jobs = runtime.tools.background().unwrap();
     let job = jobs
-        .start(child, "sleep 30", &tool_context(child, fixture._dir.path()))
+        .start(child, "sleep 30", &tool_context(child, fixture.dir.path()))
         .unwrap();
     let pending = end_pending(runtime, child, completed());
     let child_body = fixture.hide_row(child);
@@ -141,4 +152,50 @@ async fn waking_a_failed_holder_retries_its_stop_after_a_failed_write() {
         Some(Disposition::Stopped)
     );
     assert_eq!(runtime.current_holder(first(child)), Holder::Nobody);
+}
+
+#[tokio::test]
+async fn cancelled_cleanup_retries_after_an_unreadable_handed_up_child() {
+    let fixture = Fixture::new().await;
+    let runtime = &fixture.runtime;
+    let parent = idle_agent(runtime, None).await;
+    let child = idle_agent(runtime, Some(parent)).await;
+    end_and_reap(runtime, child, completed());
+    let body = fixture.hide_row(child);
+    let jobs = runtime.tools.background().unwrap();
+    let job = jobs
+        .start(
+            parent,
+            "sleep 30",
+            &tool_context(parent, fixture.dir.path()),
+        )
+        .unwrap();
+    runtime.resources.quarantine(
+        parent,
+        vec![aether_core::tool::ResourceKey("port/8000".into())],
+    );
+    let pending = end_pending(runtime, parent, AgentStatus::Cancelled { reason: None });
+    assert!(runtime.resources.quarantined_keys(parent).is_empty());
+    runtime.reap_ended_agent(pending);
+    assert!(runtime.awaiting_reap.lock().contains(&first(parent)));
+    assert!(
+        jobs.list(parent)
+            .unwrap()
+            .iter()
+            .any(|status| status.id == job.id && status.running)
+    );
+
+    fixture.set_body(child, &body);
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        while runtime.awaiting_reap.lock().contains(&first(parent)) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("terminal cleanup retries without a wake");
+    assert!(jobs.list(parent).unwrap().is_empty());
+    assert_eq!(
+        runtime.disposition(first(child)),
+        Some(Disposition::Stopped)
+    );
 }

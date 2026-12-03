@@ -47,7 +47,7 @@ fn stored(runtime: &Runtime) -> HashMap<ProcessOwner, ProcessOwner> {
         .into_iter()
         .filter_map(|(from, disposition)| match disposition {
             Disposition::HandedTo(to) => Some((from, to)),
-            Disposition::Stopped => None,
+            Disposition::Stopped | Disposition::Deferred => None,
         })
         .collect()
 }
@@ -440,3 +440,6 @@ async fn an_unreadable_hand_up_record_is_refused() {
 mod processes;
 
 mod failures;
+
+#[cfg(target_os = "linux")]
+mod crash_journal;

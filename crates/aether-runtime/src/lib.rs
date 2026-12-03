@@ -581,6 +581,7 @@ impl Runtime {
                 "stopped processes a previous daemon's agents left running"
             );
         }
+        runtime.spawn_process_cleanup();
         disk::spawn(runtime.clone());
         scheduler::spawn(runtime.clone());
         retention::spawn(runtime.clone());
@@ -748,6 +749,9 @@ impl Runtime {
         let ending = pending_process_reaps(&commit);
         let events = self.off_the_async_worker(|| write(self.store.as_ref(), commit))?;
         self.update_dispositions(changes);
+        for run in &ending {
+            self.resources.release_quarantine(run.agent);
+        }
         if !ending.is_empty() {
             self.awaiting_reap.lock().extend(ending);
         }

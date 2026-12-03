@@ -20,12 +20,15 @@ fn hand_up_key(from: ProcessOwner) -> String {
 pub(crate) enum Disposition {
     HandedTo(ProcessOwner),
     Stopped,
+    Deferred,
 }
 
 impl Disposition {
     fn parse(from: ProcessOwner, value: &str) -> Option<Self> {
-        if value == "stopped" {
-            return Some(Self::Stopped);
+        match value {
+            "stopped" => return Some(Self::Stopped),
+            "deferred" => return Some(Self::Deferred),
+            _ => {}
         }
         let to = value.parse::<ProcessOwner>().ok()?;
         (from.agent != to.agent).then_some(Self::HandedTo(to))
@@ -38,6 +41,7 @@ impl Disposition {
                 to.to_string()
             }
             Self::Stopped => "stopped".to_owned(),
+            Self::Deferred => "deferred".to_owned(),
         };
         Mutation::SetMeta {
             key: hand_up_key(run),
@@ -79,16 +83,27 @@ impl Runtime {
         Ok(dispositions)
     }
 
-    /// Origins whose journal records are recovered by the runtime ownership sweep.
-    pub fn handed_up_process_origins(
+    /// Host jobs the startup journal leaves to the runtime's ownership sweep.
+    pub fn retained_background_origins(
         store: &dyn Store,
     ) -> Result<std::collections::HashSet<ProcessOwner>> {
         Ok(Self::stored_dispositions(store)?
             .into_iter()
-            .filter_map(|(run, disposition)| {
-                matches!(disposition, Disposition::HandedTo(_)).then_some(run)
-            })
+            .filter_map(|(run, disposition)| (disposition != Disposition::Stopped).then_some(run))
             .collect())
+    }
+
+    /// Called before dispatch so a temporarily unreadable deferred owner is retried.
+    pub(super) fn enqueue_deferred_reaps(&self) {
+        let deferred: Vec<_> = self
+            .process_dispositions
+            .lock()
+            .iter()
+            .filter_map(|(run, disposition)| {
+                (*disposition == Disposition::Deferred).then_some(*run)
+            })
+            .collect();
+        self.awaiting_reap.lock().extend(deferred);
     }
 
     pub(crate) fn update_dispositions(&self, changes: Vec<(ProcessOwner, Disposition)>) {
@@ -108,7 +123,7 @@ impl Runtime {
         to: ProcessOwner,
     ) -> Result<()> {
         assert!(
-            self.disposition(from).is_none(),
+            matches!(self.disposition(from), None | Some(Disposition::Deferred)),
             "ownership was already recorded"
         );
         self.apply_keeping(
@@ -155,7 +170,7 @@ impl Runtime {
                     run = next;
                 }
                 Some(Disposition::Stopped) => return Ok((run, Holder::Nobody)),
-                None => return Ok((run, self.holder(run)?)),
+                Some(Disposition::Deferred) | None => return Ok((run, self.holder(run)?)),
             }
         }
         Err(RuntimeError::Invalid(format!(
@@ -180,10 +195,15 @@ impl Runtime {
         include_source: bool,
     ) -> Result<Holder> {
         let (source, holder) = self.trace_holder(run, include_source)?;
-        if let Holder::Live(next) = holder
-            && next != source
-        {
-            self.remember_hand_up(hold, source, next)?;
+        match holder {
+            Holder::Live(next) if next != source => self.remember_hand_up(hold, source, next)?,
+            Holder::Nobody if self.disposition(source) == Some(Disposition::Deferred) => {
+                self.apply_keeping(
+                    hold,
+                    Commit::new().mutate(Disposition::Stopped.mutation(source)),
+                )?;
+            }
+            _ => {}
         }
         Ok(holder)
     }
@@ -230,7 +250,7 @@ impl Runtime {
             .iter()
             .filter_map(|(run, disposition)| match disposition {
                 Disposition::HandedTo(to) => Some((*run, *to)),
-                Disposition::Stopped => None,
+                Disposition::Stopped | Disposition::Deferred => None,
             })
             .collect()
     }
