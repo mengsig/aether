@@ -40,6 +40,10 @@ release is also the text of its GitHub release.
 
 ### Fixed
 
+- **Local CI can use one host-wide slot count.** Aether reads the shared
+  `${XDG_RUNTIME_DIR:-/tmp}/heavy-ci/slots` policy before joining the queue.
+  A valid policy overrides `CI_HOST_SLOTS`, so jobs can use any free slot
+  even when they start with different environment settings.
 - **Daemon restart failures keep the connected daemon's identity.** Startup
   reports a failed restart even if its socket alias has disappeared. Update
   JSON distinguishes an unsent shutdown, an unconfirmed exit and a confirmed
