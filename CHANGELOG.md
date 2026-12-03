@@ -47,11 +47,16 @@ release is also the text of its GitHub release.
   job is no longer ended as a cycle, since the job's end ends it. Checking a
   `wait_for` reads only the waits it depends on, so an unreadable inbox row in
   another run no longer fails it; a scheduler pass reports such a row as a
-  problem and still ends every cycle not through it. A held `delegate` that a
-  child's report ends early now returns the parent to its wait after a reply
-  that only acknowledges it, and the held reply says so. A cycle notice event
-  still queued when the daemon stops is lost with the turn it ended, which a
-  restart does not resume.
+  problem and still ends every cycle not through it, and a failed notice
+  commit in the same pass no longer hides that problem or the parked notices.
+  A branch already met (a passed deadline, a finished task) no longer makes a
+  wait look stuck or names its agents, and a notice names every link of the
+  cycles it ends. A held `delegate`, or a native `wait_for`, that an urgent
+  message ends early now returns the agent to its wait after a reply that only
+  acknowledges it, and the reply says so; a wait its job or deadline ended is
+  not kept, and a new wait replaces the kept one. A cycle notice event still
+  queued when the daemon stops is lost with the turn it ended, which a restart
+  does not resume.
 - **Daemon restart failures keep the connected daemon's identity.** Startup
   reports a failed restart even if its socket alias has disappeared. Update
   JSON distinguishes an unsent shutdown, an unconfirmed exit and a confirmed

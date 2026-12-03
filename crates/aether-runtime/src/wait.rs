@@ -17,6 +17,8 @@ pub(crate) use native_waits::{NativeEntry, NativeWaits, Wakes};
 pub(crate) use runtime::{RuntimeOracle, settlement_in_flight, task_turn_running};
 
 #[cfg(test)]
+mod cycle_graph_tests;
+#[cfg(test)]
 mod cycle_set_tests;
 #[cfg(test)]
 mod cycle_tests;

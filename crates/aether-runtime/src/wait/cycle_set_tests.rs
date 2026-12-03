@@ -7,10 +7,10 @@ use aether_core::agent::{Agent, AgentStatus, WaitCondition};
 use aether_core::id::{AgentId, TaskId};
 
 use super::cycle_tests::{
-    agent_with_task, cycle_events, family, live, message, park, resumed, runtime, status,
+    agent_with_task, cycle_events, family, live, message, park, pass, resumed, runtime, status,
     wake_notes,
 };
-use super::cycles::{closed_by, detect, publish_native_for_test};
+use super::cycles::{closed_by, detect, detect_with, publish_native_for_test};
 use super::{NativeEntry, Wakes};
 use crate::{Runtime, RuntimeError, scheduler};
 
@@ -118,7 +118,7 @@ async fn a_wait_a_free_child_can_end_is_no_cycle_unless_it_needs_both() {
         // Only one child waits on the parent; the other can still finish.
         park(&runtime, asking.id, asks_parent(&trio));
 
-        let found = detect(&runtime, &live(&runtime)).expect("detect").notices;
+        let found = pass(&runtime);
         let refused = closed_by(&runtime, &trio.parent, &condition, false).expect("check");
         if kind != "all" {
             assert!(found.is_empty(), "{kind}: {found:?}");
@@ -159,7 +159,7 @@ async fn a_wait_for_a_running_job_ends_is_no_cycle() {
     // A build the turn started while it waits: its end ends the wait.
     runtime.native_waits.lock().job_started(parent.id, building);
 
-    let found = detect(&runtime, &live(&runtime)).expect("detect").notices;
+    let found = pass(&runtime);
     assert!(found.is_empty(), "{found:?}");
     assert_eq!(
         runtime.native_waits.lock().notice(parent.id, building),
@@ -172,7 +172,7 @@ async fn a_wait_for_a_running_job_ends_is_no_cycle() {
     // With no job left, the same wait is stuck.
     runtime.native_waits.lock().remove(parent.id, building);
     let idle = hold_wait_for(&runtime, parent.id, awaiting.clone(), false);
-    detect(&runtime, &live(&runtime)).expect("detect");
+    pass(&runtime);
     let notice = runtime.native_waits.lock().notice(parent.id, idle);
     let notice = notice.expect("the cycle's notice");
     assert!(notice.contains(&format!("{} waits on task {child_task}", parent.id)));
@@ -229,26 +229,38 @@ fn queue_failed_event(runtime: &Runtime, agent: AgentId) {
     assert_eq!(cycle_events(runtime, agent), 0);
 }
 
+/// A parent waiting on its child's task while the child waits for it.
+fn parked_cycle(runtime: &Runtime) -> (Agent, TaskId) {
+    let (parent, child, child_task) = family(runtime);
+    park(runtime, parent.id, WaitCondition::Task { id: child_task });
+    let asks = WaitCondition::MessageFrom { agent: parent.id };
+    park(runtime, child.id, asks);
+    (parent, child_task)
+}
+
+/// Another run's cycle, through a lead whose unread message cannot be read.
+/// Returns the lead, its helper and its sibling, and the lead's wait.
+fn unreadable_cycle(runtime: &Runtime, path: &Path) -> ([Agent; 3], WaitCondition) {
+    let (lead, helper, helper_task) = family(runtime);
+    let (sibling, _) = agent_with_task(runtime, Some(lead.id));
+    let lead_waits = WaitCondition::Task { id: helper_task };
+    park(runtime, lead.id, lead_waits.clone());
+    let helper_asks = WaitCondition::MessageFrom { agent: lead.id };
+    park(runtime, helper.id, helper_asks);
+    message(runtime, lead.id, sibling.id, "an aside");
+    corrupt_inbox(path, lead.id);
+    ([lead, helper, sibling], lead_waits)
+}
+
 #[tokio::test]
 async fn an_unreadable_wait_holds_back_only_the_cycles_through_it() {
     let (runtime, path, _dirs) = runtime_on_file().await;
-    let (parent, child, child_task) = family(&runtime);
-    park(&runtime, parent.id, WaitCondition::Task { id: child_task });
-    let asks = WaitCondition::MessageFrom { agent: parent.id };
-    park(&runtime, child.id, asks);
-    // Another run's cycle, through a wait whose unread message cannot be read.
-    let (lead, helper, helper_task) = family(&runtime);
-    let (sibling, _) = agent_with_task(&runtime, Some(lead.id));
-    let lead_waits = WaitCondition::Task { id: helper_task };
-    park(&runtime, lead.id, lead_waits.clone());
-    let helper_asks = WaitCondition::MessageFrom { agent: lead.id };
-    park(&runtime, helper.id, helper_asks);
-    message(&runtime, lead.id, sibling.id, "an aside");
-    corrupt_inbox(&path, lead.id);
+    let (parent, child_task) = parked_cycle(&runtime);
+    let ([lead, helper, sibling], lead_waits) = unreadable_cycle(&runtime, &path);
     queue_failed_event(&runtime, sibling.id);
 
-    let found = detect(&runtime, &live(&runtime)).expect("the pass runs");
-    let error = found.unreadable.expect("the unreadable wait is reported");
+    let found = detect(&runtime, &live(&runtime));
+    let error = found.failed.expect("the unreadable wait is reported");
     assert!(error.to_string().contains(&lead.id.to_string()), "{error}");
     let woken: Vec<_> = found.notices.keys().collect();
     assert_eq!(woken, [&parent.id], "the readable cycle only");
@@ -272,4 +284,84 @@ async fn an_unreadable_wait_holds_back_only_the_cycles_through_it() {
     assert_eq!(resumed(&runtime, parent.id), ["wait cycle"]);
     assert!(resumed(&runtime, helper.id).is_empty(), "nothing guessed");
     assert_eq!(cycle_events(&runtime, sibling.id), 1, "committed once");
+}
+
+#[tokio::test]
+async fn a_failed_commit_hides_neither_the_unreadable_wait_nor_the_parked_notices() {
+    let (runtime, path, _dirs) = runtime_on_file().await;
+    let (parent, _) = parked_cycle(&runtime);
+    let ([lead, _, sibling], _) = unreadable_cycle(&runtime, &path);
+    queue_failed_event(&runtime, sibling.id);
+
+    let down = |_| Err(RuntimeError::Internal("store is down".into()));
+    let found = detect_with(&runtime, &live(&runtime), down);
+    let woken: Vec<_> = found.notices.keys().collect();
+    assert_eq!(woken, [&parent.id], "the parked notice still holds");
+    let error = found.failed.expect("both failures").to_string();
+    assert!(error.contains(&lead.id.to_string()), "{error}");
+    assert!(error.contains("store is down"), "{error}");
+    assert_eq!(
+        cycle_events(&runtime, sibling.id),
+        0,
+        "requeued, not dropped"
+    );
+
+    let found = detect(&runtime, &live(&runtime));
+    let error = found.failed.expect("the bad row stays").to_string();
+    assert!(!error.contains("store is down"), "{error}");
+    assert_eq!(
+        cycle_events(&runtime, sibling.id),
+        1,
+        "committed by the next pass"
+    );
+}
+
+/// Register a held `delegate` of `agent` on `condition` that reads its inbox
+/// after `cursor`, as the bridge does.
+fn hold_delegate(runtime: &Runtime, agent: AgentId, condition: WaitCondition, cursor: u64) -> u64 {
+    let entry = NativeEntry {
+        condition,
+        inbox_cursor: cursor,
+        wakes: Wakes::Urgently,
+        jobs_running: false,
+    };
+    runtime.native_waits.lock().register(agent, entry)
+}
+
+#[tokio::test]
+async fn a_held_wait_is_judged_on_the_items_its_engine_loop_reads() {
+    let (runtime, _dir) = runtime().await;
+    let (parent, child, child_task) = family(&runtime);
+    park(
+        &runtime,
+        child.id,
+        WaitCondition::MessageFrom { agent: parent.id },
+    );
+    let registered = runtime
+        .store
+        .agent(parent.id)
+        .expect("read")
+        .expect("parent");
+    let awaiting = WaitCondition::Task { id: child_task };
+    let serial = hold_delegate(&runtime, parent.id, awaiting, registered.inbox_cursor);
+    // A person's message, which reaches a waiting agent at once.
+    let said = vec![aether_core::model::ContentBlock::text("left half first")];
+    runtime
+        .send_message(parent.id, said, crate::Actor::user())
+        .expect("send");
+
+    assert!(pass(&runtime).is_empty());
+    assert_eq!(runtime.native_waits.lock().notice(parent.id, serial), None);
+
+    // Its engine loop already handed that message over: it is no news.
+    let handed = runtime.store.inbox_last_seq(parent.id).expect("inbox");
+    assert!(handed > registered.inbox_cursor);
+    runtime
+        .native_waits
+        .lock()
+        .hears_after(parent.id, serial, handed);
+    pass(&runtime);
+    let notice = runtime.native_waits.lock().notice(parent.id, serial);
+    let notice = notice.expect("the cycle it is held in");
+    assert!(notice.contains(&format!("{} waits on task {child_task}", parent.id)));
 }

@@ -194,7 +194,9 @@ holds inside its turn for live background jobs; a held wait that ends before
 the answer says so. Such a held wait's reply also says that the turn's end
 returns the agent to it unless it settles its task or waits for something
 else, so a parent that only acknowledges a child's report goes back to
-waiting on the child.
+waiting on the child. The same holds for an engine-held `wait_for` that an
+urgent message ends, but not for one its job or its deadline ended. Any new
+wait the agent starts replaces the one kept for the turn's end.
 
 `wait_for` refuses at once a wait on the caller's own task or on an ancestor's
 task, which cannot finish while the caller waits. A child may wait for a
@@ -207,7 +209,10 @@ parent waiting on that task again before answering, is refused. A wait a cycle
 ends is not restored after the turn, which would rebuild the cycle. A cycle
 is judged over every wait at once: a parent waiting on any one of several
 children (`any` or `at_least`) is as stuck as one waiting on all of them when
-each child waits for its message, and its notice names every child. A
+each child waits for its message, and its notice names every link of the
+cycles it ends. A part of a wait already met, such as a passed deadline or a
+finished task, never makes it stuck; a deadline still to come is a timeout a
+cycle ends early, except inside `all`, where it only delays the wait. A
 `wait_for` an engine holds while a background job of its turn runs is in no
 cycle, since the job's end ends it. Checking a `wait_for` reads only the waits
 it depends on, so an unreadable wait elsewhere never fails it. A scheduler

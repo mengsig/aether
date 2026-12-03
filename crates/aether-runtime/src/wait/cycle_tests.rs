@@ -95,6 +95,15 @@ pub(super) fn live(runtime: &Runtime) -> Vec<Agent> {
         .expect("agents")
 }
 
+/// One cycle pass over every live wait, which must fail nowhere: its notices.
+pub(super) fn pass(runtime: &Runtime) -> std::collections::HashMap<AgentId, String> {
+    let found = detect(runtime, &live(runtime));
+    if let Some(error) = found.failed {
+        panic!("the pass failed: {error}");
+    }
+    found.notices
+}
+
 pub(super) fn status(runtime: &Runtime, id: AgentId) -> AgentStatus {
     runtime
         .store
@@ -195,12 +204,7 @@ async fn a_wait_the_other_side_can_end_is_no_cycle() {
     park(&runtime, parent.id, WaitCondition::Task { id: child_task });
     // A bare inbox wait ends on anyone's message, so it holds nobody.
     park(&runtime, child.id, WaitCondition::Inbox);
-    assert!(
-        detect(&runtime, &live(&runtime))
-            .expect("detect")
-            .notices
-            .is_empty()
-    );
+    assert!(pass(&runtime).is_empty());
 
     // The parent's answer is already there: the child wakes on its own.
     park(
@@ -209,12 +213,7 @@ async fn a_wait_the_other_side_can_end_is_no_cycle() {
         WaitCondition::MessageFrom { agent: parent.id },
     );
     message(&runtime, child.id, parent.id, "use sqlite");
-    assert!(
-        detect(&runtime, &live(&runtime))
-            .expect("detect")
-            .notices
-            .is_empty()
-    );
+    assert!(pass(&runtime).is_empty());
 }
 
 #[tokio::test]
@@ -331,12 +330,12 @@ async fn a_native_wait_in_a_cycle_gets_its_notice_once_per_registration() {
         .lock()
         .register(parent.id, entry.clone());
 
-    let parked = detect(&runtime, &live(&runtime)).expect("detect").notices;
+    let parked = pass(&runtime);
     assert!(parked.is_empty(), "the child keeps waiting: {parked:?}");
     let notice = runtime.native_waits.lock().notice(parent.id, first);
     let notice = notice.expect("the native waiter's notice");
     assert!(notice.contains(&format!("{} waits on task {child_task}", parent.id)));
-    detect(&runtime, &live(&runtime)).expect("detect again");
+    pass(&runtime);
     assert_eq!(cycle_events(&runtime, parent.id), 1, "one event per notice");
 
     // A notice for an ended wait never reaches the wait that replaced it.
@@ -350,7 +349,7 @@ async fn a_native_wait_in_a_cycle_gets_its_notice_once_per_registration() {
             .note(parent.id, first, parent.run, "stale")
     );
     assert_eq!(runtime.native_waits.lock().notice(parent.id, second), None);
-    detect(&runtime, &live(&runtime)).expect("detect the new wait");
+    pass(&runtime);
     assert!(
         runtime
             .native_waits

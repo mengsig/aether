@@ -1,8 +1,5 @@
-//! Wait cycles: agents that each wait on another's task or message, in a ring
-//! no wait in it can leave. A scheduler pass ends the task waits in such a
-//! ring with a notice naming who waits on whom; `wait_for` refuses an
-//! ancestor's wait that would close one. The reads are here; which waits are
-//! stuck, judged over all of them at once, is [`super::cycle_graph`]'s.
+//! Wait cycles read from the store: a scheduler pass ends the waits a ring
+//! holds, and `wait_for` refuses one closing a ring; see [`super::cycle_graph`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
@@ -63,15 +60,23 @@ impl WaitOracle for Facts {
 pub(crate) struct Detected {
     /// The notice ending each parked wait a cycle ends.
     pub notices: HashMap<AgentId, String>,
-    /// The waits that could not be read, left out of this pass as if able to
-    /// act; every other wait was checked.
-    pub unreadable: Option<RuntimeError>,
+    /// Every failure of the pass: waits it could not read, left out as if
+    /// able to act, and native notice events that did not commit.
+    pub failed: Option<RuntimeError>,
 }
 
-/// The parked waits' notices for every cycle, and the reads that failed.
-/// Engine-held waits get theirs through [`NativeWaits::notice`], each
-/// published once as an event that also wakes the engine loop holding it.
-pub(crate) fn detect(runtime: &Runtime, live: &[Agent]) -> Result<Detected> {
+/// The parked waits' notices for every cycle, and what failed. Engine-held
+/// waits get theirs through [`NativeWaits::notice`] and a published event.
+pub(crate) fn detect(runtime: &Runtime, live: &[Agent]) -> Detected {
+    detect_with(runtime, live, |commit| runtime.apply(commit).map(|_| ()))
+}
+
+/// [`detect`] committing native notice events through `commit_events`.
+pub(super) fn detect_with(
+    runtime: &Runtime,
+    live: &[Agent],
+    commit_events: impl FnOnce(aether_store::Commit) -> Result<()>,
+) -> Detected {
     let mut waiters: Vec<Waiter> = live.iter().filter_map(parked_waiter).collect();
     waiters.extend(native_waiters(runtime, live));
     // A held wait outlives its turn's parked status only in a race: the parked one counts.
@@ -82,19 +87,30 @@ pub(crate) fn detect(runtime: &Runtime, live: &[Agent]) -> Result<Detected> {
     } else {
         every_cycle(runtime, &waiters)
     };
-    let notices = settle(&runtime.native_waits, &waiters, found, |commit| {
-        runtime.apply(commit).map(|_| ())
-    })?;
+    let (notices, unpublished) = settle(&runtime.native_waits, &waiters, found, commit_events);
     debug_assert!(notices.keys().all(|id| live.iter().any(|a| a.id == *id)));
-    Ok(Detected {
+    debug_assert!(
+        notices.keys().all(|id| seen.contains(id)),
+        "only waiters are woken"
+    );
+    Detected {
         notices,
-        unreadable,
-    })
+        failed: joined(unreadable, unpublished.err()),
+    }
 }
 
-/// The notice for every waiter a cycle among `waiters` wakes, and the error
-/// naming the waits that could not be read. Those are left out as if able to
-/// act: that only frees waits, so every cycle found is real whatever they hold.
+/// One error carrying both failures of a pass, so neither hides the other.
+fn joined(first: Option<RuntimeError>, second: Option<RuntimeError>) -> Option<RuntimeError> {
+    match (first, second) {
+        (Some(first), Some(second)) => {
+            Some(RuntimeError::Internal(format!("{first}; and {second}")))
+        }
+        (first, second) => first.or(second),
+    }
+}
+
+/// The notices of every cycle among `waiters`, and the error naming any wait
+/// not read. Those count as able to act, so every cycle found is real.
 fn every_cycle(
     runtime: &Runtime,
     waiters: &[Waiter],
@@ -134,13 +150,13 @@ fn unreadable(failed: &[(AgentId, RuntimeError)]) -> Option<RuntimeError> {
 }
 
 /// Publish the native waits' notices among `found` and every event still
-/// queued, then return the parked waits' notices.
+/// queued. The parked waits' notices hold whether or not that commits.
 fn settle(
     waits: &parking_lot::Mutex<NativeWaits>,
     waiters: &[Waiter],
     mut found: HashMap<AgentId, String>,
     commit_events: impl FnOnce(aether_store::Commit) -> Result<()>,
-) -> Result<HashMap<AgentId, String>> {
+) -> (HashMap<AgentId, String>, Result<()>) {
     let fresh: Vec<Fresh> = waiters
         .iter()
         .filter_map(|waiter| {
@@ -149,20 +165,17 @@ fn settle(
             Some((waiter.agent.id, waiter.agent.run, serial, notice))
         })
         .collect();
-    publish_native(waits, fresh, commit_events)?;
+    let published = publish_native(waits, fresh, commit_events);
     debug_assert!(
         waiters
             .iter()
             .all(|w| w.serial.is_none() || !found.contains_key(&w.agent.id))
     );
-    Ok(found)
+    (found, published)
 }
 
-/// The refusal for a wait of `caller` on `condition` that would close a cycle
-/// with waits held now, through an agent below it. A wait on an ancestor is
-/// never refused here: the next pass wakes the ancestor to answer instead.
-/// Only the caller's own dependencies are read. A wait held beside running
-/// native jobs (`jobs_running`) ends when one does, so it closes no cycle.
+/// The refusal for `caller`'s wait when it closes a cycle through an agent
+/// below it, reading only its own dependencies; `jobs_running` ends it anyway.
 pub(crate) fn closed_by(
     runtime: &Runtime,
     caller: &Agent,
@@ -194,9 +207,8 @@ pub(crate) fn closed_by(
     Ok(cycle_graph::refusal(caller.id, &below, &edges))
 }
 
-/// The wait `start` and every wait it reaches through the agents each wait
-/// that cannot end at once names, `start` first. Nothing outside these
-/// dependencies is read, so no unrelated wait's state can fail this one.
+/// The wait `start` and every wait it reaches through the agents named by
+/// waits that cannot end at once, `start` first; nothing else is read.
 fn reachable(runtime: &Runtime, start: Waiter) -> Result<Vec<Node>> {
     let mut seen = BTreeSet::from([start.agent.id]);
     let mut queue = VecDeque::from([start]);
@@ -261,8 +273,8 @@ fn native_waiters(runtime: &Runtime, live: &[Agent]) -> Vec<Waiter> {
         .collect()
 }
 
-/// An engine-held wait that can be stuck: on a task or a sender, and not
-/// one a running job of its turn ends.
+/// An engine-held wait that can be stuck, reading the inbox after the cursor
+/// its engine loop last read from. One a running job of its turn ends is not.
 fn native_waiter(mut agent: Agent, serial: u64, entry: NativeEntry) -> Option<Waiter> {
     if entry.jobs_running || !names_others(&entry.condition) {
         return None;
@@ -292,6 +304,7 @@ fn node(runtime: &Runtime, waiter: &Waiter) -> Result<Node> {
         owned: facts.owned,
         heard: facts.senders,
         free,
+        now: now(),
     })
 }
 

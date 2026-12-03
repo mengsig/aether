@@ -278,9 +278,9 @@ fn pass(runtime: &Arc<Runtime>, faults: &mut Faults) -> Result<()> {
 fn wait_cycles(runtime: &Runtime, faults: &mut Faults, live: &[Agent]) -> HashMap<AgentId, String> {
     let mut cycles = HashMap::new();
     isolated(runtime, faults, "detect wait cycles", || {
-        let found = crate::wait::detect_cycles(runtime, live)?;
+        let found = crate::wait::detect_cycles(runtime, live);
         cycles = found.notices;
-        found.unreadable.map_or(Ok(()), Err)
+        found.failed.map_or(Ok(()), Err)
     });
     cycles
 }

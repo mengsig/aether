@@ -508,7 +508,7 @@ async fn a_held_wait_parks_once_its_last_native_job_finishes() {
     h.runtime.shutdown().await;
 }
 
-fn one_turn_slot(config: &mut RuntimeConfig) {
+pub(super) fn one_turn_slot(config: &mut RuntimeConfig) {
     config.max_concurrent_turns = 1;
     config.max_concurrent_engine_turns = Some(1);
 }

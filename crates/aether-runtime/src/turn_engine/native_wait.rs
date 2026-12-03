@@ -158,6 +158,14 @@ impl Published {
             .lock()
             .job_started(self.agent, self.serial);
     }
+
+    /// Let the cycle check read the same urgent items as the latest look.
+    fn hears_after(&self, runtime: &Runtime, cursor: u64) {
+        runtime
+            .native_waits
+            .lock()
+            .hears_after(self.agent, self.serial, cursor);
+    }
 }
 
 impl Drop for Published {
@@ -174,7 +182,7 @@ impl NativeWait {
     pub(super) fn new(
         runtime: &Arc<Runtime>,
         condition: WaitCondition,
-        ctx: &TurnCtx,
+        ctx: &mut TurnCtx,
         (reply, input): (oneshot::Sender<(String, bool)>, Value),
         jobs_running: bool,
     ) -> Self {
@@ -182,10 +190,12 @@ impl NativeWait {
         Self::published(runtime, condition, ctx, (reply, input), wakes)
     }
 
+    /// Register a new wait. It replaces any wait an interruption kept for the
+    /// turn's end: the agent chose to wait for something else.
     fn published(
         runtime: &Arc<Runtime>,
         condition: WaitCondition,
-        ctx: &TurnCtx,
+        ctx: &mut TurnCtx,
         (reply, input): (oneshot::Sender<(String, bool)>, Value),
         (wakes, jobs_running): (Wakes, bool),
     ) -> Self {
@@ -193,6 +203,7 @@ impl NativeWait {
             !jobs_running || wakes == Wakes::OnAnyItem,
             "a held wait outlives its jobs"
         );
+        ctx.agent.resume_wait = None;
         let entry = NativeEntry {
             condition: condition.clone(),
             inbox_cursor: ctx.agent.inbox_cursor,
@@ -215,7 +226,7 @@ impl NativeWait {
     pub(super) fn held(
         runtime: &Arc<Runtime>,
         condition: WaitCondition,
-        ctx: &TurnCtx,
+        ctx: &mut TurnCtx,
         reply: oneshot::Sender<(String, bool)>,
         input: Value,
         question: Option<u64>,
@@ -331,8 +342,22 @@ impl NativeWait {
             return Ok(Some(held_wake(&self.condition, &oracle)));
         }
         let mut unheard = ctx.agent.clone();
-        unheard.inbox_cursor = since.max(handed_up_to);
+        unheard.inbox_cursor = self.news_after(handed_up_to);
+        debug_assert!(
+            unheard.inbox_cursor >= since,
+            "news comes after the wait began"
+        );
+        self.published.hears_after(runtime, unheard.inbox_cursor);
         crate::scheduler::urgent_inbox(runtime, &unheard, Some(&self.condition))
+    }
+
+    /// The inbox seq after which items are news to this wait. A held wait
+    /// skips what was handed to the engine; a `wait_for` hears every item.
+    fn news_after(&self, handed_up_to: u64) -> u64 {
+        match &self.held {
+            Some(held) => self.inbox_cursor.max(held.asked_at_inbox).max(handed_up_to),
+            None => self.inbox_cursor,
+        }
     }
 
     /// A tracked job started: the end of it ends a `wait_for`, so the wait
@@ -425,11 +450,8 @@ impl NativeWait {
         Ok(Some((held.tool, self.input, result)))
     }
 
-    /// Keep this wait for the turn's end when an urgent item reached it before
-    /// its condition held, as the scheduler does for a parked wait, so an agent
-    /// that only replies goes back to it. Returns the reply's note saying so.
-    /// A cycle's notice ended the wait instead, and a question's wait is over
-    /// once anything arrives.
+    /// Keep this wait for the turn's end when an urgent item ended it early, as
+    /// the scheduler does for a parked wait. Returns the reply's note saying so.
     fn keep_if_interrupted(
         &self,
         runtime: &Runtime,
@@ -440,8 +462,10 @@ impl NativeWait {
             .held
             .as_ref()
             .is_some_and(|held| held.question.is_some());
-        let ended = self.published.cycle_notice(runtime).is_some();
-        if asks || ended || self.condition.involves_approval() {
+        // Its job, its deadline or a cycle's notice ended it; a question's
+        // wait is over once anything arrives.
+        let over = self.ended.is_some() || self.published.cycle_notice(runtime).is_some();
+        if asks || over || self.condition.involves_approval() {
             return Ok(None);
         }
         debug_assert!(
@@ -458,11 +482,14 @@ impl NativeWait {
             return Ok(None);
         }
         let mut unheard = ctx.agent.clone();
-        unheard.inbox_cursor = self.inbox_cursor.max(handed_up_to);
+        unheard.inbox_cursor = self.news_after(handed_up_to);
         if crate::scheduler::urgent_inbox(runtime, &unheard, Some(&self.condition))?.is_none() {
             return Ok(None);
         }
-        // Only ever set, never cleared: an earlier interrupted wait still holds.
+        debug_assert!(
+            ctx.agent.resume_wait.is_none(),
+            "this wait replaced a kept one"
+        );
         ctx.agent.resume_wait = Some(self.condition.clone());
         Ok(Some(format!(
             "Unless you settle your task or wait for something else, this turn's end returns \
@@ -514,9 +541,8 @@ impl NativeWait {
         })
     }
 
-    /// Answer a `wait_for`, handing over `delivered` when the engine cannot
-    /// be steered and would otherwise never see what woke it, then `notes`.
-    /// `None` when the reply could not be sent.
+    /// Answer a `wait_for` with `delivered`, for an engine that cannot be
+    /// steered, then `notes`; `None` when the reply could not be sent.
     fn finish(
         self,
         reason: &str,
@@ -590,9 +616,8 @@ fn latest_inbox_seq(runtime: &Runtime, ctx: &TurnCtx) -> Result<u64> {
     Ok(items.last().map_or(cursor, |item| item.seq))
 }
 
-/// A held action's reply once its wait ended inside the turn: what ended it,
-/// the jobs that finished meanwhile, what arrived or `follows` it, the wait
-/// the turn's end `resumes`, the questions still open, then the action's own reply.
+/// A held action's reply once its wait ended: why, the jobs finished meanwhile,
+/// what arrived, the wait it `resumes`, open questions, then its own reply.
 fn held_reply(
     what: &str,
     held: &Held,

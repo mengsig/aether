@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use aether_core::agent::WaitCondition;
 use aether_core::id::{AgentId, TaskId};
+use aether_core::time::Timestamp;
 
 /// One wait as the graph sees it.
 #[derive(Debug)]
@@ -17,7 +18,13 @@ pub(super) struct Node {
     pub heard: BTreeSet<AgentId>,
     /// It ends at the next look anyway, whatever the others do.
     pub free: bool,
+    /// When the wait was read: a deadline before it has passed.
+    pub now: Timestamp,
 }
+
+/// A stuck agent a wait holds on, and the awaited task of its that holds
+/// it; `None` for a message it has not sent.
+type Hold = (AgentId, Option<TaskId>);
 
 impl Node {
     /// The agents this wait may need to act first: the owners of its open
@@ -32,16 +39,62 @@ impl Node {
 
     /// Whether the wait could end with every agent outside `stuck` acting.
     fn can_end(&self, stuck: &BTreeSet<AgentId>) -> bool {
+        self.held_by(&self.condition, stuck).is_none()
+    }
+
+    /// The stuck agents holding `condition`, `None` when it can still end. A
+    /// deadline to come is a timeout a cycle ends early, but a gate under `All`.
+    fn held_by(
+        &self,
+        condition: &WaitCondition,
+        stuck: &BTreeSet<AgentId>,
+    ) -> Option<BTreeSet<Hold>> {
         let held = |agent: &AgentId| *agent != self.id && stuck.contains(agent);
-        let blocked = |leaf: &WaitCondition| match leaf {
+        match condition {
             WaitCondition::Task { id } => self
                 .owned
                 .iter()
-                .any(|(owner, tasks)| held(owner) && tasks.contains(id)),
-            WaitCondition::MessageFrom { agent } => held(agent) && !self.heard.contains(agent),
-            _ => false,
-        };
-        self.condition.could_end_without(&blocked)
+                .find(|(owner, tasks)| held(owner) && tasks.contains(id))
+                .map(|(owner, _)| BTreeSet::from([(*owner, Some(*id))])),
+            WaitCondition::MessageFrom { agent } => (held(agent) && !self.heard.contains(agent))
+                .then(|| BTreeSet::from([(*agent, None)])),
+            WaitCondition::Deadline { at } => (*at > self.now).then(BTreeSet::new),
+            WaitCondition::Any { of } => self.held_unless(1, of, stuck, false),
+            WaitCondition::All { of } => self.held_unless(of.len(), of, stuck, true),
+            WaitCondition::AtLeast { n, of } => self.held_unless(*n, of, stuck, false),
+            WaitCondition::Inbox | WaitCondition::Approval { .. } => None,
+        }
+    }
+
+    /// `None` when at least `n` of `of` can still end, else what holds the
+    /// parts that cannot. A deadline to come only delays a part of `gates`.
+    fn held_unless(
+        &self,
+        n: usize,
+        of: &[WaitCondition],
+        stuck: &BTreeSet<AgentId>,
+        gates: bool,
+    ) -> Option<BTreeSet<Hold>> {
+        let mut able = 0;
+        let mut holds = BTreeSet::new();
+        for part in of {
+            let gate = gates && matches!(part, WaitCondition::Deadline { .. });
+            match if gate {
+                None
+            } else {
+                self.held_by(part, stuck)
+            } {
+                None => able += 1,
+                Some(by) => holds.extend(by),
+            }
+        }
+        debug_assert!(able <= of.len());
+        debug_assert!(
+            holds
+                .iter()
+                .all(|(on, _)| *on != self.id && stuck.contains(on))
+        );
+        (able < n).then_some(holds)
     }
 }
 
@@ -56,10 +109,8 @@ fn referrers(nodes: &[Node]) -> HashMap<AgentId, Vec<usize>> {
     out
 }
 
-/// The waits that cannot end: each needs an agent of the set to act first.
-/// Judged over the whole set, so a wait on any one of several stuck agents is
-/// stuck too, and a wait some agent outside the set can end frees the waits
-/// that hold on it. A wait is checked again only when one it names is freed.
+/// The waits that cannot end, judged over the whole set: each needs one of the
+/// set to act first. A wait is checked again only when one it names is freed.
 pub(super) fn stuck(nodes: &[Node]) -> BTreeSet<AgentId> {
     debug_assert_eq!(
         nodes
@@ -111,18 +162,20 @@ impl Link {
 
 pub(super) type Edges = BTreeMap<AgentId, Vec<Link>>;
 
-/// The edges between stuck waits: from each to every stuck agent it names.
+/// The edges between stuck waits: from each to the stuck agents that hold
+/// it, never to one named only by a part that can still end.
 pub(super) fn links(nodes: &[Node], stuck: &BTreeSet<AgentId>) -> Edges {
     let mut edges = BTreeMap::new();
     for node in nodes.iter().filter(|node| stuck.contains(&node.id)) {
-        let out: Vec<Link> = node
-            .partners()
+        let holds = node.held_by(&node.condition, stuck);
+        debug_assert!(holds.is_some(), "a stuck wait is held: {node:?}");
+        let out: Vec<Link> = holds
+            .unwrap_or_default()
             .into_iter()
-            .filter(|on| stuck.contains(on))
-            .map(|on| Link {
+            .map(|(on, task)| Link {
                 waiter: node.id,
                 on,
-                task: node.owned.get(&on).and_then(|tasks| tasks.first().copied()),
+                task,
             })
             .collect();
         edges.insert(node.id, out);
@@ -138,88 +191,135 @@ pub(super) fn links(nodes: &[Node], stuck: &BTreeSet<AgentId>) -> Edges {
     edges
 }
 
-/// A path of links from `start` back to it whose first link is one of `first`.
-pub(super) fn cycle_via(start: AgentId, first: &[Link], edges: &Edges) -> Option<Vec<Link>> {
-    debug_assert!(first.iter().all(|link| link.waiter == start));
-    let mut seen = BTreeSet::from([start]);
-    let mut path: Vec<&Link> = Vec::new();
-    let mut stack = vec![first.iter()];
-    while let Some(frame) = stack.last_mut() {
-        let Some(link) = frame.next() else {
-            stack.pop();
-            path.pop();
-            continue;
-        };
-        if link.on == start {
-            path.push(link);
-            return Some(path.into_iter().cloned().collect());
-        }
-        if !seen.insert(link.on) {
-            continue;
-        }
-        if let Some(next) = edges.get(&link.on) {
-            path.push(link);
-            stack.push(next.iter());
-        }
-        debug_assert_eq!(path.len() + 1, stack.len());
+/// The rings among stuck waits: each strongly connected set of two or more.
+/// A link lies on some cycle exactly when both its ends share a ring.
+fn rings(edges: &Edges) -> Vec<BTreeSet<AgentId>> {
+    let mut reversed: BTreeMap<AgentId, Vec<AgentId>> = BTreeMap::new();
+    for link in edges.values().flatten() {
+        reversed.entry(link.on).or_default().push(link.waiter);
     }
-    None
-}
-
-/// The notice for every waiter a cycle wakes, naming every link of every
-/// cycle that wakes it, so a wait on several stuck agents hears of them all.
-pub(super) fn notices(edges: &Edges) -> HashMap<AgentId, String> {
-    let mut named: BTreeMap<AgentId, Vec<Link>> = BTreeMap::new();
-    for (start, first) in edges {
-        let Some(cycle) = cycle_via(*start, first, edges) else {
+    let mut placed = BTreeSet::new();
+    let mut rings = Vec::new();
+    // Kosaraju: walking back from each latest-finished agent finds its ring.
+    for root in finish_order(edges).into_iter().rev() {
+        if !placed.insert(root) {
             continue;
-        };
-        debug_assert!(cycle.len() >= 2, "a wait on oneself is refused: {cycle:?}");
-        for waiter in woken(&cycle) {
-            merge(named.entry(waiter).or_default(), &cycle);
+        }
+        let mut ring = BTreeSet::from([root]);
+        let mut stack = vec![root];
+        while let Some(at) = stack.pop() {
+            for &from in reversed.get(&at).into_iter().flatten() {
+                if placed.insert(from) {
+                    ring.insert(from);
+                    stack.push(from);
+                }
+            }
+        }
+        if ring.len() > 1 {
+            rings.push(ring);
         }
     }
-    debug_assert!(named.keys().all(|id| edges.contains_key(id)));
-    named
-        .into_iter()
-        .map(|(me, links)| (me, cycle_notice(&links, me)))
-        .collect()
+    debug_assert_eq!(placed.len(), edges.len(), "every stuck wait is placed once");
+    rings
 }
 
-/// Who a cycle wakes: those waiting on a task, who can answer or cancel. A
-/// wait for a message from one of them stays, since its sender now hears of
-/// it. A cycle of message waits only wakes everyone in it.
-fn woken(cycle: &[Link]) -> Vec<AgentId> {
-    let on_tasks: Vec<AgentId> = cycle
+/// Every agent of `edges` in the order a depth-first walk finishes it.
+fn finish_order(edges: &Edges) -> Vec<AgentId> {
+    let mut seen = BTreeSet::new();
+    let mut order = Vec::with_capacity(edges.len());
+    for (&root, links) in edges {
+        if !seen.insert(root) {
+            continue;
+        }
+        let mut stack = vec![(root, links.iter())];
+        while let Some((at, next)) = stack.last_mut() {
+            let (at, step) = (*at, next.next().map(|link| link.on));
+            match step {
+                Some(on) if seen.insert(on) => {
+                    stack.push((on, edges.get(&on).map(|l| l.iter()).unwrap_or_default()));
+                }
+                Some(_) => {}
+                None => {
+                    order.push(at);
+                    stack.pop();
+                }
+            }
+        }
+    }
+    debug_assert_eq!(order.len(), seen.len(), "each agent finishes once");
+    order
+}
+
+/// The links of `edges` inside `ring`, those of `first` first.
+fn ring_links(edges: &Edges, ring: &BTreeSet<AgentId>, first: AgentId) -> Vec<Link> {
+    debug_assert!(ring.contains(&first));
+    let mut links: Vec<Link> = ring
         .iter()
-        .filter(|link| link.task.is_some())
-        .map(|link| link.waiter)
+        .flat_map(|id| edges.get(id).into_iter().flatten())
+        .filter(|link| ring.contains(&link.on))
+        .cloned()
         .collect();
-    let woken = if on_tasks.is_empty() {
-        cycle.iter().map(|link| link.waiter).collect()
-    } else {
-        on_tasks
-    };
-    debug_assert!(!woken.is_empty(), "every cycle wakes someone");
+    links.sort_by_key(|link| link.waiter != first);
+    debug_assert!(
+        links.len() >= ring.len(),
+        "each member of a ring waits on it"
+    );
+    links
+}
+
+/// The notice for every waiter a ring wakes, naming every link inside it, so
+/// a wait on several stuck agents hears of every cycle through them.
+pub(super) fn notices(edges: &Edges) -> HashMap<AgentId, String> {
+    let mut out = HashMap::new();
+    for ring in rings(edges) {
+        for waiter in woken(edges, &ring) {
+            let links = ring_links(edges, &ring, waiter);
+            out.insert(waiter, cycle_notice(&links, waiter));
+        }
+    }
+    debug_assert!(out.keys().all(|id| edges.contains_key(id)));
+    out
+}
+
+/// Who a ring wakes: its task waiters and those on a cycle of message waits
+/// alone. Any other message wait stays, since its sender now hears of it.
+fn woken(edges: &Edges, ring: &BTreeSet<AgentId>) -> BTreeSet<AgentId> {
+    let inside = |link: &&Link| ring.contains(&link.on);
+    let mut woken = BTreeSet::new();
+    let mut messages = Edges::new();
+    for id in ring {
+        let links = edges.get(id).into_iter().flatten().filter(inside);
+        let (on_tasks, on_messages): (Vec<&Link>, Vec<&Link>) =
+            links.partition(|link| link.task.is_some());
+        if !on_tasks.is_empty() {
+            woken.insert(*id);
+        }
+        messages.insert(*id, on_messages.into_iter().cloned().collect());
+    }
+    woken.extend(rings(&messages).into_iter().flatten());
+    debug_assert!(!woken.is_empty(), "every ring wakes someone");
+    debug_assert!(woken.is_subset(ring));
     woken
 }
 
 /// The refusal for `caller`'s wait when it closes a cycle through one of the
-/// agents `below` it, naming every such cycle; `None` when it closes none.
+/// agents `below` it, naming every link of its ring; `None` when it closes none.
 pub(super) fn refusal(caller: AgentId, below: &BTreeSet<AgentId>, edges: &Edges) -> Option<String> {
-    let mut links = Vec::new();
+    let ring = rings(edges)
+        .into_iter()
+        .find(|ring| ring.contains(&caller))?;
     let mut asked = Vec::new();
-    for first in edges.get(&caller)?.iter().filter(|l| below.contains(&l.on)) {
-        let Some(cycle) = cycle_via(caller, std::slice::from_ref(first), edges) else {
-            continue;
-        };
-        debug_assert_eq!(cycle[0], *first, "the path starts at the caller's link");
-        merge(&mut links, &cycle);
-        asked.push(first.on.to_string());
+    for link in edges.get(&caller)?.iter() {
+        let on = link.on.to_string();
+        if below.contains(&link.on) && ring.contains(&link.on) && !asked.contains(&on) {
+            asked.push(on);
+        }
     }
     if asked.is_empty() {
         return None;
     }
+    let links = ring_links(edges, &ring, caller);
+    debug_assert_eq!(links[0].waiter, caller, "the chain starts at the caller");
     let waits = if asked.len() == 1 { "waits" } else { "wait" };
     Some(format!(
         "This wait would never end: {}. Do first what {} {waits} for from you \
@@ -228,14 +328,6 @@ pub(super) fn refusal(caller: AgentId, below: &BTreeSet<AgentId>, edges: &Edges)
         chain(&links),
         asked.join(", ")
     ))
-}
-
-fn merge(into: &mut Vec<Link>, cycle: &[Link]) {
-    for link in cycle {
-        if !into.contains(link) {
-            into.push(link.clone());
-        }
-    }
 }
 
 fn chain(links: &[Link]) -> String {
