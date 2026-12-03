@@ -458,6 +458,8 @@ fn find_counts_a_header_phrase_and_the_same_phrase_in_the_payload_apart() {
         ("Outcome (build-42): shipped", true),
         (long.as_str(), false),
         (long.as_str(), true),
+        ("Outcome (build-42)", false),
+        ("Outcome (build-42)", true),
     ] {
         let payload = serde_json::json!({
             "summary": summary,

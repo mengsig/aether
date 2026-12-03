@@ -1089,6 +1089,77 @@ fn find_counts_a_command_once_though_details_quote_it() {
 
 /// Of seven output lines the preview hides the third and fourth: the hidden
 /// `repeat` is the first hit and opens the row, the tail's is the second.
+/// The cell each hit of `query` lies in, and whether each opens its row.
+fn find_reveals(app: &mut App, query: &str) -> (Vec<crate::app::transcript::CellId>, Vec<bool>) {
+    type_in_find(app, query);
+    let hits = app.bottom.find.as_ref().unwrap().matches.clone();
+    let mut reveals = Vec::with_capacity(hits.len());
+    for at in 0..hits.len() {
+        let bar = app.bottom.find.as_ref().unwrap();
+        assert_eq!(bar.current, Some(at));
+        reveals.push(bar.reveal.is_some());
+        app.popup_key(key(KeyCode::Down));
+    }
+    assert!(!app.details, "find leaves the details setting alone");
+    (hits, reveals)
+}
+
+#[test]
+fn find_keeps_the_row_closed_on_the_last_of_many_equal_lines() {
+    let (mut app, id) = app_with(AgentStatus::Ready);
+    let output = format!("head\nstart\n{}done\nok", "retrying\n".repeat(35));
+    let cell = push_exec(&mut app, id, "ls", &output);
+    let closed = crate::testing::render_to(&app, 100, 30);
+    assert_eq!(closed.matches("retrying").count(), 1, "{closed}");
+
+    let (hits, reveals) = find_reveals(&mut app, "retrying");
+    assert_eq!(hits, vec![cell; 35]);
+    assert!(reveals[..34].iter().all(|opens| *opens), "{reveals:?}");
+    assert!(!reveals[34], "the preview shows the last");
+}
+
+#[test]
+fn find_tells_the_shell_wrapper_from_the_command_it_runs() {
+    let (mut app, id) = app_with(AgentStatus::Ready);
+    let command = "/usr/bin/zsh -lc 'echo /usr/bin/env foo'";
+    let cell = push_exec(&mut app, id, command, "ok");
+    let closed = crate::testing::render_to(&app, 100, 30);
+    assert_eq!(closed.matches("/usr/bin").count(), 1, "{closed}");
+
+    let (hits, reveals) = find_reveals(&mut app, "bin");
+    assert_eq!(hits, [cell, cell]);
+    assert_eq!(reveals, [true, false], "only the open row draws the shell");
+}
+
+#[test]
+fn find_tells_the_hidden_lines_marker_from_a_hidden_line() {
+    let (mut app, id) = app_with(AgentStatus::Ready);
+    let cell = push_exec(&mut app, id, "ls", "a\nb\nlines.txt\nd\ne\nf\ng");
+    let closed = crate::testing::render_to(&app, 100, 30);
+    assert!(closed.contains("+2 lines"), "{closed}");
+    assert!(!closed.contains("lines.txt"), "{closed}");
+
+    let (hits, reveals) = find_reveals(&mut app, "lines");
+    assert_eq!(hits, [cell, cell]);
+    assert_eq!(reveals, [false, true], "the marker, then the hidden file");
+}
+
+#[test]
+fn find_pairs_a_long_tail_line_by_its_place_not_its_start() {
+    let (mut app, id) = app_with(AgentStatus::Ready);
+    let record = format!("snapshot {}", "x".repeat(1_090));
+    let output = format!("head\nstart\n{record} first\nmiddle\n{record} second\ndone\nok");
+    let cell = push_exec(&mut app, id, "ls", &output);
+
+    let (hits, reveals) = find_reveals(&mut app, "snapshot");
+    assert_eq!(hits, [cell, cell]);
+    assert_eq!(
+        reveals,
+        [true, false],
+        "the preview shows the second record"
+    );
+}
+
 #[test]
 fn find_tells_a_hidden_line_from_an_equal_line_the_preview_shows() {
     let (mut app, id) = app_with(AgentStatus::Ready);
