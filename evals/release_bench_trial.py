@@ -169,7 +169,7 @@ def _price(row, arm, context):
         usage = row.get("archon_usage") or {}
         return usage.get("api_equivalent_usd"), usage.get("total_tokens")
     if arm["harness"] == DIRECT_API:
-        report = DirectApiStoreProbe(Path(row["trial_dir"], "data")).report()
+        report = DirectApiStoreProbe(Path(row["trial_dir"], "data")).report(final=True)
         if report is None:
             return None, None
         row["usage_report"] = report

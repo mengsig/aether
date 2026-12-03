@@ -86,7 +86,8 @@ along with `input_tokens`, `output_tokens`, `cache_read_tokens`,
 `cache_write_tokens` and `reasoning_tokens`. Input includes cache reads
 and writes. Reasoning is part of output. The trial's `result.json` records
 the usage receipt and its coverage. When no usage is captured, token
-fields are null. Costs are in API-equivalent USD.
+fields are null. Interrupted trials retain committed counters and leave
+`cost_usd` null when spend is incomplete. Costs are in API-equivalent USD.
 
 Each trial gets a fresh git workspace with the task's files. The workspace
 sits under the work root, outside the repository, so no solver can read the

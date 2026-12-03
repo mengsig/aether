@@ -2,16 +2,16 @@
 import json
 import sqlite3
 import tempfile
+import threading
 import tomllib
 import unittest
-from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
 import harness_bench
 from release_bench_arms import build_arm, parse_arms
 from release_bench_report import render
-from release_bench_spend import DirectApiStoreProbe, max_call_usd
+from release_bench_spend import DirectApiStoreProbe, SpendGuard, max_call_usd
 from release_bench_trial import _guarded_solve, _price, record
 from test_release_bench_shared import rec
 
@@ -62,36 +62,6 @@ class DirectApiTests(unittest.TestCase):
         self.assertAlmostEqual(max_call_usd(price_table(), "haiku", api_model=arm["condition"]["model"]), 1.89)
         self.assertAlmostEqual(max_call_usd(price_table(), "haiku"), 0.57)
 
-    def test_compact_record_carries_durable_tokens_cache_and_cost(self):
-        arm = build_arm("haiku", "direct-api")
-        raw = {"input_tokens": 100, "output_tokens": 20, "cache_read_tokens": 40, "cache_write_tokens": 10,
-               "reasoning_tokens": 5, "cost_usd": 0.00022, "cost_complete": True}
-        spec = {"id": "generic-1", "family": "generic", "template": "generic", "checks": 2}
-        grade = {"passed": 2, "total": 2, "error": None}
-        with tempfile.TemporaryDirectory() as directory:
-            data_dir = Path(directory, "data")
-            data_dir.mkdir()
-            probe = DirectApiStoreProbe(data_dir)
-            self.assertIsNone(probe(), "no database yet")
-            with closing(sqlite3.connect(data_dir / "aether.db")) as db:
-                db.execute("CREATE TABLE agents (id TEXT PRIMARY KEY, body TEXT)")
-                self.assertEqual(probe(), 0, "initialized database before any spend")
-                db.executemany("INSERT INTO agents VALUES (?, ?)", [
-                    (agent, json.dumps({"stats": {"usage": raw}})) for agent in ("root", "child")])
-                db.commit()
-                self.assertEqual(probe(), 0.00044)
-            row = {"trial_dir": directory, "workflow_status": "completed", "started_at": "fixture"}
-            cost, tokens = _price(row, arm, {})
-            result = record(spec, arm, 0, row, grade, cost, tokens)
-            self.assertTrue(result["passed"])
-            self.assertEqual((result["tokens"], result["cost_usd"], result["input_tokens"]), (340, 0.00044, 300))
-            self.assertEqual((result["output_tokens"], result["reasoning_tokens"]), (40, 10))
-            self.assertEqual((result["cache_read_tokens"], result["cache_write_tokens"]), (80, 20))
-            row.pop("usage_report")
-            self.assertIsNone(record(spec, arm, 0, row, grade, None, None)["cache_read_tokens"])
-            cli = build_arm("haiku", "new")
-            self.assertNotIn("cache_read_tokens", record(spec, cli, 0, row, grade, None, None))
-
     def test_report_pairs_on_task_and_repeat(self):
         cli, api = "luna/new", "luna/direct-api"
         records = [rec("generic-1", cli, True), rec("generic-1", api, True),
@@ -101,3 +71,87 @@ class DirectApiTests(unittest.TestCase):
         self.assertIn("## Direct API comparison", report["text"])
         self.assertIn("luna/direct-api vs luna/new, 1 tasks, 1 pairs", report["text"])
         self.assertFalse(report["verdicts"])
+
+
+class DirectApiAccountingTests(unittest.TestCase):
+    EMPTY = {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0,
+             "cost_usd": 0.0, "cost_complete": True, "cost_basis": "unknown"}
+    RECEIPT = {"input_tokens": 100, "output_tokens": 20, "cache_read_tokens": 40, "cache_write_tokens": 10,
+               "reasoning_tokens": 5, "cost_usd": 0.00022, "cost_complete": True, "cost_basis": "list_price"}
+
+    def setUp(self):
+        self.trial_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        data = self.trial_dir / "data"
+        data.mkdir()
+        self.probe = DirectApiStoreProbe(data)
+        self.assertIsNone(self.probe(), "no database yet")
+        self.db = sqlite3.connect(data / "aether.db")
+        self.addCleanup(self.db.close)
+        self.db.executescript("""
+            CREATE TABLE agents (id TEXT PRIMARY KEY, status TEXT, body TEXT);
+            CREATE TABLE snapshots (id TEXT PRIMARY KEY, agent_id TEXT, turn INTEGER);
+            CREATE TABLE invocations (snapshot_id TEXT, agent_id TEXT, turn INTEGER);
+        """)
+        self.assertEqual(self.probe(), 0, "initialized database before any spend")
+
+    def write_agent(self, agent, state, usage):
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO agents VALUES (?, ?, ?)",
+                            (agent, state, json.dumps({"stats": {"usage": usage}})))
+
+    def price(self):
+        row = {"trial_dir": self.trial_dir, "workflow_status": "completed", "started_at": "fixture"}
+        cost, tokens = _price(row, build_arm("haiku", "direct-api"), {})
+        return row, cost, tokens
+
+    def test_compact_record_carries_durable_tokens_cache_and_cost(self):
+        arm = build_arm("haiku", "direct-api")
+        spec = {"id": "generic-1", "family": "generic", "template": "generic", "checks": 2}
+        grade = {"passed": 2, "total": 2, "error": None}
+        self.write_agent("root", "completed", self.RECEIPT)
+        self.write_agent("child", "completed", {**self.RECEIPT, "cost_basis": "provider_reported"})
+        self.write_agent("unused", "cancelled", self.EMPTY)
+        self.assertEqual(self.probe(), 0.00044)
+        row, cost, tokens = self.price()
+        coverage = row["usage_report"]["coverage"]["api_equivalent_cost_usd"]
+        self.assertEqual((coverage["estimated"], coverage["billed"], coverage["unpriced"]), (1, 1, 0))
+        result = record(spec, arm, 0, row, grade, cost, tokens)
+        self.assertTrue(result["passed"])
+        self.assertEqual((result["tokens"], result["cost_usd"], result["input_tokens"]), (340, 0.00044, 300))
+        self.assertEqual((result["output_tokens"], result["reasoning_tokens"]), (40, 10))
+        self.assertEqual((result["cache_read_tokens"], result["cache_write_tokens"]), (80, 20))
+        row.pop("usage_report")
+        self.assertIsNone(record(spec, arm, 0, row, grade, None, None)["cache_read_tokens"])
+        cli = build_arm("haiku", "new")
+        self.assertNotIn("cache_read_tokens", record(spec, cli, 0, row, grade, None, None))
+
+    def test_interrupted_call_preserves_observed_usage_without_settling_cost(self):
+        self.write_agent("root", "running", self.EMPTY)
+        with self.db:
+            self.db.execute("INSERT INTO snapshots VALUES ('first', 'root', 1)")
+        self.assertEqual(self.probe(), 0, "the live guard allows its first invocation to finish")
+        row, cost, tokens = self.price()
+        self.assertEqual((cost, tokens), (None, None))
+        self.assertIsNone(row["usage_report"]["usage"]["cache_read_tokens"])
+
+        self.write_agent("root", "cancelled", self.RECEIPT)
+        with self.db:
+            self.db.execute("INSERT INTO invocations VALUES ('first', 'root', 1)")
+            self.db.execute("INSERT INTO snapshots VALUES ('second', 'root', 2)")
+        row, cost, tokens = self.price()
+        self.assertEqual((cost, tokens), (None, 170))
+        self.assertEqual(row["usage_report"]["usage"]["api_equivalent_cost_usd"], 0.00022)
+        self.assertFalse(row["usage_report"]["coverage"]["api_equivalent_cost_usd"]["complete"])
+
+    def test_live_guard_times_out_incomplete_spend_and_trips_at_its_floor(self):
+        for floor in (0.0, 0.2, 0.5):
+            with self.subTest(floor=floor):
+                self.write_agent("root", "running", {**self.RECEIPT, "cost_usd": floor, "cost_complete": False})
+                stopped = threading.Event()
+                guard = SpendGuard(self.probe, 0.5, "fixture", poll_seconds=0.01,
+                                   stop=lambda _: stopped.set(), unobservable_seconds=0.05)
+                with guard:
+                    self.assertTrue(stopped.wait(1), "the guard must stop without an operator")
+                self.assertEqual(guard.peak_usd, floor)
+                self.assertEqual(guard.unobserved, floor < 0.5)
+                self.assertIn("incomplete cost" if floor < 0.5 else "reached the runaway allowance", guard.tripped)
