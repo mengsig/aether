@@ -1,6 +1,7 @@
 //! Ctrl+F find in the viewed transcript (footer bar). Owner: W4.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -346,17 +347,22 @@ fn scan(index: &mut PlainIndex, app: &App, searcher: &Needle) -> Vec<CellId> {
             continue;
         }
         let width = index_width(&cell.model, screen);
-        let kept = index.cells.get(&cell.id);
-        if kept.is_none_or(|entry| entry.revision != cell.revision || entry.width != width) {
-            index
-                .cells
-                .insert(cell.id, drawn(cell, jobs, width, &theme));
-            #[cfg(test)]
+        let entry = match index.cells.entry(cell.id) {
+            Entry::Occupied(kept)
+                if kept.get().revision == cell.revision && kept.get().width == width =>
             {
-                index.layouts += 1;
+                kept.into_mut()
             }
-        }
-        let entry = index.cells.get_mut(&cell.id).expect("laid out above");
+            stale => {
+                #[cfg(test)]
+                {
+                    index.layouts += 1;
+                }
+                stale
+                    .insert_entry(drawn(cell, jobs, width, &theme))
+                    .into_mut()
+            }
+        };
         entry.fit(cell, &policy, compact_width, &theme);
         let hit = match entry.hit {
             Some(hit) => hit,
