@@ -56,14 +56,10 @@ struct Searchable {
 }
 
 impl Searchable {
-    /// `theme` is `plain_theme()`, resolved once per refresh rather than per cell.
-    fn of(cell: &impl ChatCell, revision: CellRevision, width: u16, theme: &Theme) -> Self {
-        Self::of_forms(cell, cell, revision, width, theme)
-    }
-
     /// `compact` and `detail` are the cell as each mode draws it, which can
-    /// differ in more than layout: a schedule's name, say.
-    fn of_forms(
+    /// differ in more than layout: a schedule's name, say. `theme` is
+    /// `plain_theme()`, resolved once per refresh rather than per cell.
+    fn of(
         compact: &impl ChatCell,
         detail: &impl ChatCell,
         revision: CellRevision,
@@ -244,7 +240,7 @@ fn drawn(cell: &Cell, jobs: &[Schedule], width: u16, theme: &Theme) -> Searchabl
     let compact = cell.model.with_schedule_name(name_of, false);
     let detail = cell.model.with_schedule_name(name_of, true);
     debug_assert_eq!(compact.is_some(), detail.is_some(), "both modes name it");
-    Searchable::of_forms(
+    Searchable::of(
         compact.as_ref().unwrap_or(&cell.model),
         detail.as_ref().unwrap_or(&cell.model),
         cell.revision,
@@ -301,7 +297,9 @@ pub(crate) fn matching_cells<'a, C: ChatCell + 'a>(
     let theme = plain_theme();
     cells
         .filter(|(_, cell)| {
-            Searchable::of(*cell, CellRevision::default(), FIND_WIDTH, &theme).matches(&needle) > 0
+            Searchable::of(*cell, *cell, CellRevision::default(), FIND_WIDTH, &theme)
+                .matches(&needle)
+                > 0
         })
         .map(|(id, _)| id)
         .collect()
