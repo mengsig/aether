@@ -71,6 +71,23 @@ side by side: each `--release v1.0.0=<aether 1.0.0>` (through `EXTRA`) adds a
 binary that arms such as `haiku/v1.0.0` run exactly as they run `old`
 ([history](release-bench/history.md)).
 
+To compare the candidate's direct provider adapter with its CLI-backed engine,
+select both arms, for example `ARMS=luna/new,luna/direct-api`. The opt-in
+`direct-api` arm uses the candidate Aether binary on the same tier and effort.
+`haiku/direct-api` calls Anthropic Messages with `ANTHROPIC_API_KEY`.
+`luna/direct-api` and `sol/direct-api` call OpenAI Responses with
+`OPENAI_API_KEY`. Provider API calls incur API charges. The arm uses the same
+task blocks, grader, timeout and runaway allowance as the other arms. The
+report pairs it with `new` by task and repeat for pass rate, check fraction
+and cost. The release gates still compare the existing arms.
+
+Each direct API row in `results.jsonl` includes `tokens` and `cost_usd`
+along with `input_tokens`, `output_tokens`, `cache_read_tokens`,
+`cache_write_tokens` and `reasoning_tokens`. Input includes cache reads
+and writes. Reasoning is part of output. The trial's `result.json` records
+the usage receipt and its coverage. When no usage is captured, token
+fields are null. Costs are in API-equivalent USD.
+
 Each trial gets a fresh git workspace with the task's files. The workspace
 sits under the work root, outside the repository, so no solver can read the
 generators and their reference solutions. Each trial also gets its own XDG

@@ -164,6 +164,20 @@ def _report(source, units, warnings, **metadata):
             "accounting_scope": "observed counters; missing work is not estimated", **metadata}
 
 
+def aether_agent_usage(totals):
+    """Report cumulative direct-API usage from persisted agent rows."""
+    units = []
+    for agent, raw in totals.items():
+        usage = normalize_usage(raw, "aether")
+        if usage["total_tokens"] is None or type(raw.get("cost_complete")) is not bool:
+            raise UsageError("direct API agent totals require token counters and cost coverage")
+        units.append({"agent_id": agent, "terminal": True, "usage": usage,
+                      "cost_complete": raw["cost_complete"]})
+    return _report("aether agent totals", units, [
+        "Counts reflect committed usage. A call in flight at forced shutdown may be missing.",
+    ])
+
+
 def _jsonl(text):
     if not isinstance(text, str):
         raise UsageError("JSONL input must be text")

@@ -341,6 +341,8 @@ def capture_stopped_run(env, run_id, root_id, trial_dir, result, requested_effor
     if root_id is None:
         result["usage_error"] = "no root agent was created"
         return
+    if condition and condition.get("direct_api"):
+        return
     try:
         result["usage_report"] = usage_module.parse_aether_events(
             events, root_id, initial_efforts={root_id: requested_effort})
@@ -368,8 +370,14 @@ def run_aether_trial(binary, condition, task_text, workspace, timeout, trial_dir
 
 
 def _run_isolated_aether_trial(binary, env, condition, task_text, workspace, timeout, trial_dir, real_claude, result):
-    # Both sides of a Claude pair start without the machine user's MCP servers (protocol version 2).
-    receipts_dir = install_claude_receipt_proxy(env, trial_dir, real_claude, strict_mcp=not loads_user_mcp(condition))
+    receipts_dir = None
+    if condition.get("direct_api"):
+        providers_path = Path(env["AETHER_CONFIG_DIR"], "providers.toml")
+        assert not providers_path.exists(), "an isolated trial's providers config starts empty"
+        with providers_path.open("x", encoding="utf-8") as providers:
+            providers.write("[providers.claude-code]\nenabled = false\n[providers.codex]\nenabled = false\n")
+    else:
+        receipts_dir = install_claude_receipt_proxy(env, trial_dir, real_claude, strict_mcp=not loads_user_mcp(condition))
     if "max_concurrent_turns" in condition:
         config_path = Path(env["AETHER_CONFIG_DIR"], "config.toml")
         assert not config_path.exists(), "an isolated trial's config starts empty"
@@ -433,7 +441,8 @@ def _run_isolated_aether_trial(binary, env, condition, task_text, workspace, tim
                 capture_stopped_run(env, run_id, root_id, trial_dir, result, requested_effort, condition)
             except Exception as error:
                 result["telemetry_error"] = f"{type(error).__name__}: {error}"
-        captures = attribute_claude_receipts(condition, root_id, read_claude_receipts(receipts_dir))
+        captures = (attribute_claude_receipts(condition, root_id, read_claude_receipts(receipts_dir))
+                    if receipts_dir is not None else [])
         result["claude_receipts"] = captures
         if captures and "usage_report" in result:
             try:

@@ -27,7 +27,7 @@ from harness_bench import fetch_price_table, save_json
 from harness_bench_assets import native_cli_provenance, pin_binary, sha256_file
 from harness_bench_config import scrub_session_env
 from harness_bench_metadata import native_configured_defaults
-from release_bench_arms import ARCHON_DEFAULTS, ARCHON_REVIEWS, MODELS, build_arm, is_release_label, parse_arms
+from release_bench_arms import ARCHON_DEFAULTS, ARCHON_REVIEWS, DIRECT_API, MODELS, build_arm, is_release_label, parse_arms
 from release_bench_archon import PIPELINE_STAGES
 from release_bench_calibrate import CALIBRATION_HARNESSES, SELECTION_DEFAULTS, acceptance, select, task_rates
 from release_bench_calibrate import render as render_calibration
@@ -119,7 +119,7 @@ def parse_args(argv):
     run.add_argument("--old", type=Path, required=True, help="aether binary of the last release")
     run.add_argument("--new", type=Path, required=True, help="aether binary of the release candidate")
     run.add_argument("--arms", default="all", help='"all" (every tier), a model tier (haiku, luna, sol), several tiers such as haiku,sol, '
-                     'or keys such as haiku/native,sol/new')
+                     'or keys such as haiku/native,sol/new,luna/direct-api')
     run.add_argument("--release", type=_release, action="append", default=[], metavar="TAG=PATH",
                      help="an extra release binary, such as v1.0.0=<aether 1.0.0>, run by arms like haiku/v1.0.0")
     run.add_argument("--archon-old", type=Path, help="archon of the last Archon release; adds <model>/archon-old "
@@ -362,7 +362,8 @@ def execute(specs, arm_keys, args, run_dir, context, should_stop=None):
     def reservation_of(triple):
         task, _, key = triple
         arm = arms[(task, key)]
-        return reservation_usd(table, arm["model"], arm["max_agents"], arm["allowance_usd"])
+        api_model = arm["condition"]["model"] if arm["harness"] == DIRECT_API else None
+        return reservation_usd(table, arm["model"], arm["max_agents"], arm["allowance_usd"], api_model=api_model)
 
     check_budget(args.budget, args.jobs, [reservation_of((task, 0, key)) for task, key in arms])
     order = schedule(sorted(by_id), arm_keys, args.repeats, args.seed)

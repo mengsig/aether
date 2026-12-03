@@ -20,6 +20,7 @@ from harness_bench_reprice import rebuild_trial_usage
 from release_bench_archon import run_archon_trial
 from release_bench_arms import (
     ABLATION_ENV,
+    DIRECT_API,
     archon_side,
     is_ablation,
     is_archon,
@@ -39,6 +40,7 @@ from release_bench_spend import (
     AetherStoreProbe,
     ClaudeStreamProbe,
     CodexRolloutProbe,
+    DirectApiStoreProbe,
     SpendGuard,
     stop_marked,
     price_of,
@@ -82,6 +84,10 @@ def trial_env(trial_dir, marker):
 def _guard(arm, trial_dir, context, marker):
     """The spend guard of one trial, reading whatever its harness writes as it runs."""
     model, harness = arm["model"], arm["harness"]
+    allowance = arm["allowance_usd"]
+    assert allowance >= ALLOWANCE_USD[model], "no arm runs under less than its tier's allowance"
+    if harness == DIRECT_API:
+        return SpendGuard(DirectApiStoreProbe(Path(trial_dir, "data")), allowance, marker)
     price = price_of(context["price_manifest"]["price_table"], model)
     if is_native(harness):
         stdout = Path(trial_dir, "native-stdout.jsonl")
@@ -90,8 +96,6 @@ def _guard(arm, trial_dir, context, marker):
         probe = AetherStoreProbe(Path(trial_dir, "archon", "data", "aether"), price)
     else:
         probe = AetherStoreProbe(Path(trial_dir, "data"), price)
-    allowance = arm["allowance_usd"]
-    assert allowance >= ALLOWANCE_USD[model], "no arm runs under less than its tier's allowance"
     return SpendGuard(probe, allowance, marker)
 
 
@@ -135,7 +139,7 @@ def _solve_in(arm, task_text, workspace, trial_dir, context, result, marker, env
 def _guarded_solve(arm, task_text, workspace, trial_dir, context, result, marker, env):
     condition, timeout = arm["condition"], context["timeout"]
     real_claude = context.get("real_claude")
-    if wants_capture(trial_dir):
+    if arm["harness"] != DIRECT_API and wants_capture(trial_dir):
         env, real_claude = capture_env(env, trial_dir, real_claude)
     if condition.get("ablate"):
         env = {**env, ABLATION_ENV: ",".join(condition["ablate"])}
@@ -164,6 +168,15 @@ def _price(row, arm, context):
     if is_archon(arm["harness"]):
         usage = row.get("archon_usage") or {}
         return usage.get("api_equivalent_usd"), usage.get("total_tokens")
+    if arm["harness"] == DIRECT_API:
+        report = DirectApiStoreProbe(Path(row["trial_dir"], "data")).report()
+        if report is None:
+            return None, None
+        row["usage_report"] = report
+        row.pop("usage_error", None)
+        usage = report["usage"]
+        cost = usage["api_equivalent_cost_usd"] if report["coverage"]["api_equivalent_cost_usd"]["complete"] else None
+        return cost, usage["total_tokens"]
     rebuild_trial_usage(row, context["price_manifest"])
     summary = trial_summary(row)
     if summary["cost_priced"] and is_native(arm["harness"]) and PRICED_MODEL[arm["model"]][0] == "codex":
@@ -304,6 +317,11 @@ def record(spec, arm, repeat, row, grade_result, cost, tokens):
     error, cleanup = cleanup_outcome(row, grade_result, arm["harness"])
     failure = None if error else harness_failure(row, arm["harness"])
     passed = error is None and failure is None and grade_result["passed"] == grade_result["total"]
+    usage_fields = {}
+    if arm["harness"] == DIRECT_API:
+        usage = (row.get("usage_report") or {}).get("usage", {})
+        usage_fields = {field: usage.get(field) for field in ("input_tokens", "output_tokens", "cache_read_tokens",
+                                                              "cache_write_tokens", "reasoning_tokens")}
     return {"task": spec["id"], "family": spec["family"], "template": spec["template"], "arm": arm["key"],
             "model": arm["model"], "harness": arm["harness"], "repeat": repeat, "passed": passed,
             "checks_passed": grade_result["passed"], "checks_total": grade_result["total"],
@@ -313,7 +331,7 @@ def record(spec, arm, repeat, row, grade_result, cost, tokens):
             "harness_cleanup": cleanup,
             "workflow_error": str(row["workflow_error"])[:300] if row.get("workflow_error") else None,
             "children": _children(row), "trial_dir": row["trial_dir"],
-            "started_at": row["started_at"]}
+            "started_at": row["started_at"], **usage_fields}
 
 
 def _children(row):
@@ -403,5 +421,7 @@ def _grade_workspace(spec, workspace, trial_dir, row, ungraded, context):
 
 def _condition_name(arm):
     """The harness_bench cell an arm runs, which its usage accounting keys on."""
+    if arm["harness"] == DIRECT_API:
+        return arm["key"]
     kind = arm["condition"]["kind"]
     return f"{'native' if kind.startswith('native-') else 'aether-single'}-{arm['model']}-low"

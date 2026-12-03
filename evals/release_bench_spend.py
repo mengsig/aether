@@ -2,7 +2,7 @@
 
 No harness under test gets a budget: the bench measures accuracy, not accuracy within a budget.
 While a trial runs, its spend is read from what its harness writes anyway
-(Claude Code's stream-json, Codex's session rollouts, Aether's event store) and
+(Claude Code's stream-json, Codex's session rollouts, Aether's store) and
 priced on the run's pinned table. When it reaches the guard's allowance, the
 tier allowance times one runaway factor and the same for every arm of the tier,
 every process carrying the trial's marker is stopped. The run's budget reserves the
@@ -20,7 +20,7 @@ from contextlib import closing
 from pathlib import Path
 
 from harness_bench_pricing import estimate_cost, resolve_price
-from harness_bench_usage import UsageError, normalize_usage
+from harness_bench_usage import UsageError, aether_agent_usage, normalize_usage
 
 # A tier's typical trial spend; Sol's is Luna's scaled by their price ratio (USD 2.00 against 0.10 per million
 # input tokens). The guard stops a trial only at RUNAWAY_FACTOR times this, far above what a working trial spends.
@@ -50,23 +50,24 @@ def _engine_row(table, model):
     return rows[0]
 
 
-def price_of(table, model):
+def price_of(table, model, *, api_model=None):
     """The pinned price entry an arm's usage is priced on."""
-    provider, name = PRICED_MODEL[model]
+    provider, name = api_model.split("/", 1) if api_model else PRICED_MODEL[model]
     price = resolve_price(table, provider, name)
     if price is None:
         raise ValueError(f"the pinned price table has no price for {provider}/{name}")
     return price
 
 
-def max_call_usd(table, model):
+def max_call_usd(table, model, *, api_model=None):
     """The most one model call can cost: a full context at the dearest input rate plus a full output."""
-    cost = price_of(table, model)["capabilities"]["cost"]
+    price = price_of(table, model, api_model=api_model)
+    cost = price["capabilities"]["cost"]
     tiers = [cost] + ([cost["above_threshold"]] if "above_threshold" in cost else [])
     input_rate = max(tier.get(key, 0) for tier in tiers
                      for key in ("input_per_mtok", "cache_write_per_mtok", "cache_write_1h_per_mtok"))
     output_rate = max(tier["output_per_mtok"] for tier in tiers)
-    capabilities = _engine_row(table, model)["capabilities"]
+    capabilities = price["capabilities"] if api_model else _engine_row(table, model)["capabilities"]
     assert capabilities["context_window"] > 0 and capabilities["max_output_tokens"] > 0, "limits are positive"
     return (capabilities["context_window"] * input_rate + capabilities["max_output_tokens"] * output_rate) / 1e6
 
@@ -78,11 +79,11 @@ def guard_allowance_usd(model, runaway_factor=RUNAWAY_FACTOR):
     return round(ALLOWANCE_USD[model] * runaway_factor, 6)
 
 
-def reservation_usd(table, model, agents, allowance_usd):
+def reservation_usd(table, model, agents, allowance_usd, *, api_model=None):
     """What the run's budget holds for one trial: its guard allowance plus the bounded overshoot."""
     assert agents >= 1, "a trial runs at least one agent"
     assert allowance_usd >= ALLOWANCE_USD[model], "no arm reserves less than its tier's allowance"
-    reserve = allowance_usd + OVERSHOOT_CALLS * agents * max_call_usd(table, model)
+    reserve = allowance_usd + OVERSHOOT_CALLS * agents * max_call_usd(table, model, api_model=api_model)
     assert reserve > allowance_usd, "a reservation covers more than the allowance"
     return reserve
 
@@ -281,6 +282,30 @@ class AetherStoreProbe:
 
     def output_tokens(self):
         return sum(normalize_usage(total, "aether")["output_tokens"] or 0 for total in self.totals.values())
+
+
+class DirectApiStoreProbe:
+    """Read direct-API usage committed on the agent row after each invocation."""
+
+    def __init__(self, data_dir):
+        self.database = Path(data_dir) / "aether.db"
+
+    def report(self):
+        if not self.database.exists():
+            return None
+        try:
+            uri = self.database.resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=2)) as db:
+                rows = db.execute("SELECT id, json_extract(body, '$.stats.usage') FROM agents").fetchall()
+            return aether_agent_usage({agent: json.loads(raw) for agent, raw in rows})
+        except (sqlite3.Error, TypeError, ValueError) as error:
+            raise ProbeError(f"{self.database}: cannot read direct API usage: {error}") from error
+
+    def __call__(self):
+        report = self.report()
+        if report is None:
+            return None
+        return report["usage"]["api_equivalent_cost_usd"] or 0.0
 
 
 def marked_pids(value):
