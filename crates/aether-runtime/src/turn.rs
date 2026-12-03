@@ -243,8 +243,8 @@ pub(crate) struct TurnCtx {
     /// The turn's latest tool result, when it was an error and no tool call
     /// came after it. Recorded at the turn's end as unanswered.
     pub(crate) unanswered_tool_error: Option<FailedToolCall>,
-    /// The inbox seq `agent.resume_wait` hears answers after: where that wait
-    /// began, so an answer this turn took in still ends it.
+    /// The inbox seq `agent.resume_wait` hears answers after: where it began
+    /// (where the agent parked, for a scheduler-kept wait), so taken-in answers count.
     pub(crate) resume_since: u64,
 }
 
@@ -411,13 +411,9 @@ fn begin_turn(
         .store
         .agent(agent_id)?
         .ok_or_else(|| RuntimeError::NotFound(agent_id.to_string()))?;
-    if agent.status.kind() != AgentStatusKind::Ready {
-        return Ok(None);
-    }
-    // §3.8: the scheduler read `paused` at the top of its tick and did store
-    // I/O before dispatching, so a pause taken in that window would otherwise
-    // let a whole turn run after the caller was told the pause was in force.
-    if agent.paused {
+    // §3.8: a pause taken after the scheduler's tick read `paused` would
+    // otherwise let a whole turn run after the caller was told it was in force.
+    if agent.status.kind() != AgentStatusKind::Ready || agent.paused {
         return Ok(None);
     }
     let turn = agent.stats.turns + 1;
@@ -450,7 +446,6 @@ fn begin_turn(
         reply_given_unrecorded: false,
         start_handoff,
         unanswered_tool_error: None,
-        // A wait the scheduler kept began where the agent parked, its cursor since.
         resume_since: agent.inbox_cursor,
     };
     let mut commit = start_commit(&ctx, &lease, task.as_mut(), at)?;

@@ -125,6 +125,33 @@ impl WaitCondition {
         }
     }
 
+    /// What is still unmet, with met parts dropped; `None` once met. A wait
+    /// parked again on it keeps parts met by items its cursor has passed.
+    pub fn remaining(&self, oracle: &dyn WaitOracle) -> Option<Self> {
+        if self.is_satisfied(oracle) {
+            return None;
+        }
+        let unmet =
+            |of: &[Self]| -> Vec<Self> { of.iter().filter_map(|c| c.remaining(oracle)).collect() };
+        let rest = match self {
+            // No part of an unmet `Any` is met; each may still shrink.
+            Self::Any { of } => Self::Any { of: unmet(of) },
+            Self::All { of } => Self::All { of: unmet(of) },
+            Self::AtLeast { n, of } => {
+                let rest = unmet(of);
+                let met = of.len() - rest.len();
+                debug_assert!(met < *n, "an unmet AtLeast needs more parts");
+                Self::AtLeast {
+                    n: n - met,
+                    of: rest,
+                }
+            }
+            leaf => leaf.clone(),
+        };
+        debug_assert!(!rest.is_satisfied(oracle), "what remains is unmet");
+        Some(rest)
+    }
+
     /// Whether the wait could still end without the leaves `blocked` names
     /// and without a deadline: every other leaf is assumed to happen.
     pub fn could_end_without(&self, blocked: &dyn Fn(&WaitCondition) -> bool) -> bool {

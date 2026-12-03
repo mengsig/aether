@@ -50,8 +50,9 @@ pub(crate) fn prose_only_next(
     if let Some(interrupted) = ctx.agent.resume_wait.clone() {
         debug_assert!(ctx.resume_since <= ctx.agent.inbox_cursor);
         let reads = (ctx.agent.id, ctx.resume_since);
-        if !crate::wait::condition_met(runtime, reads, &interrupted)? {
-            return Ok(Next::Waiting(interrupted));
+        // Parts met since it began stay met, though the turn moved the cursor past them.
+        if let Some(rest) = crate::wait::unmet_part(runtime, reads, &interrupted)? {
+            return Ok(Next::Waiting(rest));
         }
     }
     let Some(task) = ctx.task.as_ref().filter(|t| !t.status.is_terminal()) else {

@@ -10,7 +10,7 @@ use super::cycle_tests::{
     agent_with_task, cycle_events, family, live, message, park, pass, resumed, runtime, status,
     wake_notes,
 };
-use super::cycles::{closed_by, condition_met, detect, detect_with, publish_native_for_test};
+use super::cycles::{closed_by, detect, detect_with, publish_native_for_test, unmet_part};
 use super::{NativeEntry, Wakes};
 use crate::{Runtime, RuntimeError, scheduler};
 
@@ -235,7 +235,11 @@ async fn a_wait_whose_task_cannot_be_read_is_never_judged_unmet() {
     let (parent, _, child_task) = family(&runtime);
     let awaiting = WaitCondition::Task { id: child_task };
     let reads = (parent.id, parent.inbox_cursor);
-    assert!(!condition_met(&runtime, reads, &awaiting).expect("readable"));
+    assert!(
+        unmet_part(&runtime, reads, &awaiting)
+            .expect("readable")
+            .is_some()
+    );
 
     corrupt_task(&path, child_task);
     let oracle = super::RuntimeOracle {
@@ -247,7 +251,7 @@ async fn a_wait_whose_task_cannot_be_read_is_never_judged_unmet() {
         !awaiting.is_satisfied(&oracle),
         "the oracle guesses not yet"
     );
-    let failed = condition_met(&runtime, reads, &awaiting).expect_err("the read fails");
+    let failed = unmet_part(&runtime, reads, &awaiting).expect_err("the read fails");
     assert!(!failed.to_string().is_empty());
 }
 

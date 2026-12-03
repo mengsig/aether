@@ -124,8 +124,8 @@ impl Woken {
         Self { why, urgent: false }
     }
 
-    /// What holds after queuing for a slot: the `later` look's reason, still
-    /// cut short if either look found an urgent item, which may since be past.
+    /// What holds after queuing for a slot: the `later` look's reason, cut
+    /// short only if the look that ended the wait found an urgent item.
     pub(super) fn updated(self, later: Option<Woken>) -> Woken {
         let Some(later) = later else {
             return self;
@@ -133,7 +133,7 @@ impl Woken {
         debug_assert!(!self.why.is_empty() && !later.why.is_empty());
         Woken {
             why: later.why,
-            urgent: self.urgent || later.urgent,
+            urgent: self.urgent,
         }
     }
 }
@@ -442,10 +442,8 @@ impl NativeWait {
             .get_or_insert_with(|| "the requested deadline was reached".into());
     }
 
-    /// Answer a wait whose condition was met. A held wait hands over the
-    /// inbox items that met it, which the engine may have no other way to see.
-    /// `woken` is why it ended, as [`Self::ready`] said. An engine that takes
-    /// no input mid-turn (`steerable` false) gets what arrived in the reply.
+    /// Answer a wait that `woken` ended, handing over what arrived; an engine
+    /// taking no input mid-turn (`steerable` false) gets it in the reply.
     pub(super) fn release(
         mut self,
         woken: &Woken,
@@ -472,7 +470,7 @@ impl NativeWait {
         };
         let delivered = pending.as_ref().map(|p| p.message.text());
         let Some(held) = self.held.take() else {
-            let unanswered = self.unanswered(runtime, ctx.agent.id, resumes.is_some());
+            let unanswered = self.unanswered(runtime, ctx.agent.id, resumes.is_some())?;
             let notes = [unanswered, resumes];
             let notes = notes.into_iter().flatten().collect::<Vec<_>>().join(" ");
             let finished = self.finish(what, delivered.as_deref(), &notes);
@@ -529,7 +527,7 @@ impl NativeWait {
             self.condition
         );
         let reads = (ctx.agent.id, self.inbox_cursor);
-        if crate::wait::condition_met(runtime, reads, &self.condition)? {
+        if crate::wait::unmet_part(runtime, reads, &self.condition)?.is_none() {
             return Ok(None);
         }
         debug_assert!(
@@ -566,31 +564,30 @@ impl NativeWait {
 
     /// Says which awaited senders have not written yet, so a wait that ended
     /// on something else is never read as the answer having arrived.
-    fn unanswered(&self, runtime: &Runtime, agent: AgentId, kept: bool) -> Option<String> {
-        let oracle = crate::wait::RuntimeOracle {
-            runtime,
-            agent,
-            inbox_cursor: self.inbox_cursor,
-        };
-        let missing: Vec<String> = self
-            .condition
-            .message_senders()
-            .into_iter()
-            .filter(|sender| !oracle.has_unconsumed_message_from(*sender))
+    /// A failed inbox read is an error, never "no message".
+    fn unanswered(&self, runtime: &Runtime, agent: AgentId, kept: bool) -> Result<Option<String>> {
+        let awaited = self.condition.message_senders();
+        if awaited.is_empty() {
+            return Ok(None);
+        }
+        let heard = crate::wait::senders_after(runtime, agent, self.inbox_cursor)?;
+        let missing: Vec<String> = awaited
+            .difference(&heard)
             .map(|sender| sender.to_string())
             .collect();
+        debug_assert!(missing.len() <= awaited.len());
         if missing.is_empty() {
-            return None;
+            return Ok(None);
         }
         let missing = missing.join(", ");
         // A kept wait goes on by itself: calling wait_for again would replace it.
         if kept {
-            return Some(format!("No message from {missing} has arrived yet."));
+            return Ok(Some(format!("No message from {missing} has arrived yet.")));
         }
-        Some(format!(
+        Ok(Some(format!(
             "No message from {missing} has arrived yet: call wait_for with message_from again \
              to keep waiting for it."
-        ))
+        )))
     }
 
     /// Answer a `wait_for` with `delivered`, for an engine that cannot be

@@ -12,7 +12,9 @@ mod cycle_graph;
 mod cycles;
 mod native_waits;
 mod runtime;
-pub(crate) use cycles::{closed_by as cycle_closed_by, condition_met, detect as detect_cycles};
+pub(crate) use cycles::{
+    closed_by as cycle_closed_by, detect as detect_cycles, senders_after, unmet_part,
+};
 pub(crate) use native_waits::{NativeEntry, NativeWaits, Wakes};
 pub(crate) use runtime::{RuntimeOracle, settlement_in_flight, task_turn_running};
 

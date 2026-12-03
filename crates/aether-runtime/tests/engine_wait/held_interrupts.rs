@@ -255,9 +255,8 @@ fn set_status(h: &Harness, agent: AgentId, status: AgentStatus) -> AgentStatus {
     before
 }
 
-/// A child waiting on its parent's answer asks it, cutting the parent's held
-/// delegate short. The asker stops waiting while the parent queues for the
-/// only slot: the wait was still interrupted, so it is kept.
+/// A waiting child's question cuts the parent's held delegate short; it stays
+/// kept though the asker stops waiting while the parent queues for the slot.
 #[tokio::test]
 async fn a_delegate_a_question_cut_short_is_kept_once_the_asker_stops_waiting() {
     let h = acking_job_harness(one_turn_slot).await;

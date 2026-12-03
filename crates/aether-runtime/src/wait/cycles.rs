@@ -6,6 +6,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use aether_core::agent::{Agent, AgentStatus, WaitCondition};
 use aether_core::event::{EventDraft, EventKind};
 use aether_core::id::RunId;
+use aether_core::inbox::InboxItem;
+use aether_store::StoreError;
 
 use super::cycle_graph::{self, Node};
 use super::native_waits::{NativeEntry, NativeWaits, Wakes};
@@ -312,19 +314,21 @@ fn node(runtime: &Runtime, waiter: &Waiter) -> Result<Node> {
     })
 }
 
-/// Whether `condition` is met for `agent` reading its inbox after `cursor`.
-/// Unlike [`RuntimeOracle`], a failed read is an error, never "not yet".
-pub(crate) fn condition_met(
+/// What of `condition` is unmet for `agent` reading its inbox after `cursor`;
+/// `None` once met. Unlike [`RuntimeOracle`], a failed read is an error.
+pub(crate) fn unmet_part(
     runtime: &Runtime,
     (agent, cursor): (AgentId, u64),
     condition: &WaitCondition,
-) -> Result<bool> {
+) -> Result<Option<WaitCondition>> {
     let facts = read_facts(runtime, (agent, cursor), condition)?;
     debug_assert!(
         facts.resolved.is_empty() || condition.involves_approval(),
         "only awaited approvals are read"
     );
-    Ok(condition.is_satisfied(&facts))
+    let unmet = condition.remaining(&facts);
+    debug_assert_eq!(unmet.is_none(), condition.is_satisfied(&facts));
+    Ok(unmet)
 }
 
 /// The awaited tasks' states and the inbox read after `cursor`, from the store.
@@ -334,22 +338,7 @@ fn read_facts(
     condition: &WaitCondition,
 ) -> Result<Facts> {
     let mut facts = Facts::default();
-    for id in condition.task_ids() {
-        // A missing task can never complete: as for the scheduler, it is met.
-        let Some(task) = runtime.store.task(id)? else {
-            facts.terminal.insert(id);
-            continue;
-        };
-        if task.status.is_terminal() {
-            if !task_turn_running(runtime, id) {
-                facts.terminal.insert(id);
-            }
-            continue;
-        }
-        if let Some(owner) = task.owner {
-            facts.owned.entry(owner).or_default().insert(id);
-        }
-    }
+    let unread = read_tasks(runtime, condition, &mut facts);
     facts.resolved = resolved_approvals(runtime, condition)?;
     let items = runtime.store.inbox(agent, cursor)?;
     debug_assert!(
@@ -361,16 +350,8 @@ fn read_facts(
     facts.any_item = items
         .iter()
         .any(|item| !settlement_in_flight(runtime, &item.kind));
-    facts.senders = items
-        .iter()
-        .filter_map(|item| match &item.kind {
-            InboxKind::Message {
-                from: Actor::Agent { id },
-                ..
-            } => Some(*id),
-            _ => None,
-        })
-        .collect();
+    facts.senders = senders_of(&items);
+    fail_on_needed(condition, &facts, unread)?;
     debug_assert!(
         facts
             .owned
@@ -379,6 +360,95 @@ fn read_facts(
             .all(|t| !facts.terminal.contains(t))
     );
     Ok(facts)
+}
+
+/// Reads each awaited task into `facts`, returning the reads that failed: a
+/// task only a met part names is never needed, so its failure may not count.
+fn read_tasks(
+    runtime: &Runtime,
+    condition: &WaitCondition,
+    facts: &mut Facts,
+) -> BTreeMap<TaskId, StoreError> {
+    let mut unread = BTreeMap::new();
+    for id in condition.task_ids() {
+        let task = match runtime.store.task(id) {
+            Ok(task) => task,
+            Err(error) => {
+                unread.insert(id, error);
+                continue;
+            }
+        };
+        // A missing task can never complete: as for the scheduler, it is met.
+        let Some(task) = task else {
+            facts.terminal.insert(id);
+            continue;
+        };
+        debug_assert_eq!(task.id, id, "the store returned another task");
+        if task.status.is_terminal() {
+            if !task_turn_running(runtime, id) {
+                facts.terminal.insert(id);
+            }
+            continue;
+        }
+        if let Some(owner) = task.owner {
+            facts.owned.entry(owner).or_default().insert(id);
+        }
+    }
+    unread
+}
+
+/// The first failed task read the wait's unmet part needs, as an error.
+fn fail_on_needed(
+    condition: &WaitCondition,
+    facts: &Facts,
+    mut unread: BTreeMap<TaskId, StoreError>,
+) -> Result<()> {
+    if unread.is_empty() {
+        return Ok(());
+    }
+    debug_assert!(
+        unread.keys().all(|id| !facts.terminal.contains(id)),
+        "an unread task is neither met nor owned"
+    );
+    // An unread task counts as unfinished, so its part is never dropped as met.
+    let needed = condition
+        .remaining(facts)
+        .map(|rest| rest.task_ids())
+        .unwrap_or_default();
+    match needed.iter().find_map(|id| unread.remove(id)) {
+        Some(error) => Err(error.into()),
+        None => Ok(()),
+    }
+}
+
+/// The agents with a message in `agent`'s inbox after `cursor`. Unlike
+/// [`RuntimeOracle`], a failed read is an error.
+pub(crate) fn senders_after(
+    runtime: &Runtime,
+    agent: AgentId,
+    cursor: u64,
+) -> Result<BTreeSet<AgentId>> {
+    let items = runtime.store.inbox(agent, cursor)?;
+    debug_assert!(
+        items
+            .iter()
+            .all(|item| item.agent_id == agent && item.seq > cursor),
+        "only this agent's items after the cursor"
+    );
+    Ok(senders_of(&items))
+}
+
+fn senders_of(items: &[InboxItem]) -> BTreeSet<AgentId> {
+    items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            InboxKind::Message {
+                from: Actor::Agent { id },
+                ..
+            } => Some(*id),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The approvals `condition` waits on that are resolved, or gone and so
@@ -393,6 +463,10 @@ fn resolved_approvals(
     let mut resolved = BTreeSet::new();
     for id in awaited {
         let approval = runtime.store.approval(id)?;
+        debug_assert!(
+            approval.as_ref().is_none_or(|a| a.id == id),
+            "the store returned another approval for {id}"
+        );
         if approval.is_none_or(|a| matches!(a.status, ApprovalStatus::Resolved { .. })) {
             resolved.insert(id);
         }
