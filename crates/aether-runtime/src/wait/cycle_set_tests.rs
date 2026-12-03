@@ -1,0 +1,275 @@
+//! Wait cycles judged over every wait at once: a wait on any of several stuck
+//! agents, a `wait_for` a running job ends, and waits that cannot be read.
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use aether_core::agent::{Agent, AgentStatus, WaitCondition};
+use aether_core::id::{AgentId, TaskId};
+
+use super::cycle_tests::{
+    agent_with_task, cycle_events, family, live, message, park, resumed, runtime, status,
+    wake_notes,
+};
+use super::cycles::{closed_by, detect, publish_native_for_test};
+use super::{NativeEntry, Wakes};
+use crate::{Runtime, RuntimeError, scheduler};
+
+const KINDS: [&str; 3] = ["any", "at_least(1)", "all"];
+
+/// A parent and two children, each child with an open task of its own.
+struct Trio {
+    parent: Agent,
+    children: [(Agent, TaskId); 2],
+}
+
+fn trio(runtime: &Runtime) -> Trio {
+    let (parent, _) = agent_with_task(runtime, None);
+    let children = [
+        agent_with_task(runtime, Some(parent.id)),
+        agent_with_task(runtime, Some(parent.id)),
+    ];
+    Trio { parent, children }
+}
+
+/// The parent's wait on its children's tasks, needing `kind` of them.
+fn on_children(kind: &str, trio: &Trio) -> WaitCondition {
+    let of = trio
+        .children
+        .iter()
+        .map(|(_, task)| WaitCondition::Task { id: *task })
+        .collect();
+    match kind {
+        "any" => WaitCondition::Any { of },
+        "at_least(1)" => WaitCondition::AtLeast { n: 1, of },
+        "all" => WaitCondition::All { of },
+        other => unreachable!("no such wait: {other}"),
+    }
+}
+
+fn asks_parent(trio: &Trio) -> WaitCondition {
+    WaitCondition::MessageFrom {
+        agent: trio.parent.id,
+    }
+}
+
+#[tokio::test]
+async fn a_parent_waiting_on_either_child_while_both_wait_on_it_is_woken() {
+    for kind in KINDS {
+        let (runtime, _dir) = runtime().await;
+        let trio = trio(&runtime);
+        park(&runtime, trio.parent.id, on_children(kind, &trio));
+        for (child, _) in &trio.children {
+            park(&runtime, child.id, asks_parent(&trio));
+        }
+
+        scheduler::tick(&runtime).expect("tick");
+
+        let notes = wake_notes(&runtime, trio.parent.id);
+        assert_eq!(notes.len(), 1, "{kind}: {notes:?}");
+        assert!(notes[0].starts_with("Wait cycle:"), "{kind}: {}", notes[0]);
+        for (child, task) in &trio.children {
+            let parent = trio.parent.id;
+            let waits_on = format!("{parent} waits on task {task} of {}", child.id);
+            let asks = format!("{} waits for a message from {parent}", child.id);
+            assert!(notes[0].contains(&waits_on), "{kind}: {}", notes[0]);
+            assert!(notes[0].contains(&asks), "{kind}: {}", notes[0]);
+            // Its question now reaches the parent, so its wait can end.
+            let waiting = AgentStatus::Waiting {
+                condition: asks_parent(&trio),
+            };
+            assert_eq!(status(&runtime, child.id), waiting, "{kind}");
+        }
+        assert_eq!(resumed(&runtime, trio.parent.id), ["wait cycle"], "{kind}");
+    }
+}
+
+#[tokio::test]
+async fn a_wait_on_either_child_while_both_wait_on_the_parent_is_refused() {
+    for kind in KINDS {
+        let (runtime, _dir) = runtime().await;
+        let trio = trio(&runtime);
+        for (child, _) in &trio.children {
+            park(&runtime, child.id, asks_parent(&trio));
+        }
+
+        let refusal = closed_by(&runtime, &trio.parent, &on_children(kind, &trio), false)
+            .expect("check")
+            .unwrap_or_else(|| panic!("{kind}: the wait closes a cycle"));
+        let (chain, asked) = refusal
+            .split_once(". Do first what ")
+            .unwrap_or_else(|| panic!("{kind}: {refusal}"));
+        assert!(asked.contains(" wait for from you"), "{kind}: {refusal}");
+        for (child, task) in &trio.children {
+            let waits_on = format!("{} waits on task {task} of {}", trio.parent.id, child.id);
+            assert!(chain.contains(&waits_on), "{kind}: {refusal}");
+            assert!(asked.contains(&child.id.to_string()), "{kind}: {refusal}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_wait_a_free_child_can_end_is_no_cycle_unless_it_needs_both() {
+    for kind in KINDS {
+        let (runtime, _dir) = runtime().await;
+        let trio = trio(&runtime);
+        let condition = on_children(kind, &trio);
+        let [(asking, _), (free, _)] = &trio.children;
+        park(&runtime, trio.parent.id, condition.clone());
+        // Only one child waits on the parent; the other can still finish.
+        park(&runtime, asking.id, asks_parent(&trio));
+
+        let found = detect(&runtime, &live(&runtime)).expect("detect").notices;
+        let refused = closed_by(&runtime, &trio.parent, &condition, false).expect("check");
+        if kind != "all" {
+            assert!(found.is_empty(), "{kind}: {found:?}");
+            assert_eq!(refused, None, "{kind}");
+            continue;
+        }
+        let notice = found
+            .get(&trio.parent.id)
+            .expect("all needs the asking child");
+        assert!(notice.contains(&asking.id.to_string()), "{notice}");
+        assert!(!notice.contains(&free.id.to_string()), "{notice}");
+        assert!(refused.is_some_and(|r| !r.contains(&free.id.to_string())));
+    }
+}
+
+/// Register an engine-held `wait_for` of `agent`, as the bridge does.
+fn hold_wait_for(runtime: &Runtime, agent: AgentId, condition: WaitCondition, jobs: bool) -> u64 {
+    let entry = NativeEntry {
+        condition,
+        inbox_cursor: 0,
+        wakes: Wakes::OnAnyItem,
+        jobs_running: jobs,
+    };
+    runtime.native_waits.lock().register(agent, entry)
+}
+
+#[tokio::test]
+async fn a_wait_for_a_running_job_ends_is_no_cycle() {
+    let (runtime, _dir) = runtime().await;
+    let (parent, child, child_task) = family(&runtime);
+    let awaiting = WaitCondition::Task { id: child_task };
+    park(
+        &runtime,
+        child.id,
+        WaitCondition::MessageFrom { agent: parent.id },
+    );
+    let building = hold_wait_for(&runtime, parent.id, awaiting.clone(), false);
+    // A build the turn started while it waits: its end ends the wait.
+    runtime.native_waits.lock().job_started(parent.id, building);
+
+    let found = detect(&runtime, &live(&runtime)).expect("detect").notices;
+    assert!(found.is_empty(), "{found:?}");
+    assert_eq!(
+        runtime.native_waits.lock().notice(parent.id, building),
+        None
+    );
+    assert_eq!(cycle_events(&runtime, parent.id), 0);
+    let check = closed_by(&runtime, &parent, &awaiting, true).expect("check");
+    assert_eq!(check, None, "a wait beside a running job is never refused");
+
+    // With no job left, the same wait is stuck.
+    runtime.native_waits.lock().remove(parent.id, building);
+    let idle = hold_wait_for(&runtime, parent.id, awaiting.clone(), false);
+    detect(&runtime, &live(&runtime)).expect("detect");
+    let notice = runtime.native_waits.lock().notice(parent.id, idle);
+    let notice = notice.expect("the cycle's notice");
+    assert!(notice.contains(&format!("{} waits on task {child_task}", parent.id)));
+    let check = closed_by(&runtime, &parent, &awaiting, false).expect("check");
+    assert!(check.is_some(), "no job ends it now");
+}
+
+#[tokio::test]
+async fn a_wait_on_a_child_whose_job_ends_its_wait_is_not_refused() {
+    let (runtime, _dir) = runtime().await;
+    let (parent, child, child_task) = family(&runtime);
+    let awaiting = WaitCondition::Task { id: child_task };
+    let asks = WaitCondition::MessageFrom { agent: parent.id };
+    let building = hold_wait_for(&runtime, child.id, asks.clone(), true);
+
+    let check = closed_by(&runtime, &parent, &awaiting, false).expect("check");
+    assert_eq!(check, None, "the child's running job ends its wait");
+
+    runtime.native_waits.lock().remove(child.id, building);
+    hold_wait_for(&runtime, child.id, asks, false);
+    let check = closed_by(&runtime, &parent, &awaiting, false).expect("check");
+    assert!(
+        check.is_some(),
+        "with its job done, the child holds on the parent"
+    );
+}
+
+/// A runtime over a store file the test can also write to directly.
+async fn runtime_on_file() -> (Arc<Runtime>, PathBuf, [tempfile::TempDir; 2]) {
+    let data = tempfile::tempdir().expect("data dir");
+    let path = data.path().join("aether.db");
+    let store = Arc::new(aether_store::SqliteStore::open(&path).expect("store"));
+    let config = tempfile::tempdir().expect("config dir");
+    let (runtime, config) = crate::test_runtime_on(store, config, |_| {}).await;
+    // Each test runs the passes it means to; the background loop would race it.
+    runtime.shutdown.cancel();
+    (runtime, path, [data, config])
+}
+
+/// Make `agent`'s one inbox row unreadable, as a torn write would.
+fn corrupt_inbox(path: &Path, agent: AgentId) {
+    let conn = rusqlite::Connection::open(path).expect("raw store");
+    let sql = "UPDATE inbox SET body = '{\"truncated\":' WHERE agent_id = ?1";
+    let rows = conn.execute(sql, [agent.to_string()]).expect("corrupt");
+    assert_eq!(rows, 1, "one row corrupted");
+}
+
+/// Queue a cycle notice event for `agent` whose first commit failed.
+fn queue_failed_event(runtime: &Runtime, agent: AgentId) {
+    let serial = hold_wait_for(runtime, agent, WaitCondition::Inbox, false);
+    let down = |_| Err(RuntimeError::Internal("store is down".into()));
+    let failed = publish_native_for_test(&runtime.native_waits, agent, serial, down);
+    failed.expect_err("the first commit fails");
+    assert_eq!(cycle_events(runtime, agent), 0);
+}
+
+#[tokio::test]
+async fn an_unreadable_wait_holds_back_only_the_cycles_through_it() {
+    let (runtime, path, _dirs) = runtime_on_file().await;
+    let (parent, child, child_task) = family(&runtime);
+    park(&runtime, parent.id, WaitCondition::Task { id: child_task });
+    let asks = WaitCondition::MessageFrom { agent: parent.id };
+    park(&runtime, child.id, asks);
+    // Another run's cycle, through a wait whose unread message cannot be read.
+    let (lead, helper, helper_task) = family(&runtime);
+    let (sibling, _) = agent_with_task(&runtime, Some(lead.id));
+    let lead_waits = WaitCondition::Task { id: helper_task };
+    park(&runtime, lead.id, lead_waits.clone());
+    let helper_asks = WaitCondition::MessageFrom { agent: lead.id };
+    park(&runtime, helper.id, helper_asks);
+    message(&runtime, lead.id, sibling.id, "an aside");
+    corrupt_inbox(&path, lead.id);
+    queue_failed_event(&runtime, sibling.id);
+
+    let found = detect(&runtime, &live(&runtime)).expect("the pass runs");
+    let error = found.unreadable.expect("the unreadable wait is reported");
+    assert!(error.to_string().contains(&lead.id.to_string()), "{error}");
+    let woken: Vec<_> = found.notices.keys().collect();
+    assert_eq!(woken, [&parent.id], "the readable cycle only");
+    assert_eq!(
+        cycle_events(&runtime, sibling.id),
+        1,
+        "the queued event commits"
+    );
+
+    // A wait_for reads only its own dependencies.
+    let awaiting = WaitCondition::Task { id: child_task };
+    let check = closed_by(&runtime, &parent, &awaiting, false).expect("check");
+    assert!(check.is_some(), "another run's bad row does not fail it");
+    closed_by(&runtime, &lead, &lead_waits, false).expect_err("its own bad row fails it");
+
+    scheduler::tick(&runtime).expect_err("the unreadable wait is the tick's error");
+    let problems = runtime.problems().expect("problems");
+    let reported =
+        |p: &String| p.contains("detect wait cycles") && p.contains(&lead.id.to_string());
+    assert!(problems.iter().any(reported), "{problems:?}");
+    assert_eq!(resumed(&runtime, parent.id), ["wait cycle"]);
+    assert!(resumed(&runtime, helper.id).is_empty(), "nothing guessed");
+    assert_eq!(cycle_events(&runtime, sibling.id), 1, "committed once");
+}

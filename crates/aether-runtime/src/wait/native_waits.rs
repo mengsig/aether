@@ -1,5 +1,6 @@
 //! The waits engines hold inside a live turn, which stored statuses do not
-//! show, and the wait-cycle notices that end them.
+//! show, and the wait-cycle notices that end them. All of it lives in memory:
+//! a held wait ends with its turn, so a restart has nothing of it to resume.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -21,6 +22,9 @@ pub(crate) struct NativeEntry {
     pub condition: WaitCondition,
     pub inbox_cursor: u64,
     pub wakes: Wakes,
+    /// A tracked background job of its turn is running whose end ends this
+    /// wait, so it is never stuck: a `wait_for`'s jobs. A held wait outlives them.
+    pub jobs_running: bool,
 }
 
 /// A recorded cycle notice whose event has not committed yet.
@@ -35,6 +39,8 @@ pub(crate) struct Unpublished {
 /// The native waits by agent, each under the serial it was registered with,
 /// the cycle notices recorded for exactly those registrations, and the
 /// notices whose events are still to commit, kept after their wait ends.
+/// Each event commits at most once: one still queued when the daemon stops is
+/// lost with the turn whose wait it ended, which a restart does not resume.
 #[derive(Debug, Default)]
 pub(crate) struct NativeWaits {
     serial: u64,
@@ -63,6 +69,21 @@ impl NativeWaits {
         debug_assert!(self.waits.get(&agent).is_none_or(|(s, _)| *s != serial));
     }
 
+    /// Record that a job whose end ends the wait registered as `serial` runs.
+    pub(crate) fn job_started(&mut self, agent: AgentId, serial: u64) {
+        let Some((current, entry)) = self.waits.get_mut(&agent) else {
+            return;
+        };
+        if *current == serial {
+            debug_assert_eq!(
+                entry.wakes,
+                Wakes::OnAnyItem,
+                "only a wait_for ends on a job"
+            );
+            entry.jobs_running = true;
+        }
+    }
+
     /// The senders `agent`'s native wait expects a message from.
     pub(crate) fn senders(&self, agent: AgentId) -> BTreeSet<AgentId> {
         self.waits
@@ -77,6 +98,12 @@ impl NativeWaits {
             .get(&agent)
             .filter(|(s, _)| *s == serial)
             .map(|(_, notice)| notice.clone())
+    }
+
+    /// `agent`'s registered wait with its serial, if it holds one.
+    pub(crate) fn of(&self, agent: AgentId) -> Option<(u64, NativeEntry)> {
+        let (serial, entry) = self.waits.get(&agent)?;
+        Some((*serial, entry.clone()))
     }
 
     /// Every registered wait with its serial.
@@ -106,7 +133,8 @@ impl NativeWaits {
     }
 
     /// Take every queued event out to commit; [`Self::requeue`] puts back
-    /// those whose commit failed, so each commits exactly once.
+    /// those whose commit failed, so none commits twice and none is dropped
+    /// while the daemon runs.
     pub(crate) fn take_outbox(&mut self) -> Vec<Unpublished> {
         let taken = std::mem::take(&mut self.outbox);
         debug_assert!(self.outbox.is_empty());

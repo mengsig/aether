@@ -310,7 +310,7 @@ pub(super) async fn hold(h: &Harness, turn: &TurnStarted, name: &str, input: Val
 }
 
 /// The child's id once `parent`'s delegate created it.
-fn only_child(h: &Harness, parent: AgentId) -> AgentId {
+pub(super) fn only_child(h: &Harness, parent: AgentId) -> AgentId {
     let mut children = h
         .store
         .agents(&AgentFilter {

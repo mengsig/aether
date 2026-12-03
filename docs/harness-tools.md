@@ -191,7 +191,10 @@ message from the agent owning a task the recipient waits on; the interrupted
 wait is restored after its turn. Any other message from a child waits until the
 parent's condition is met. This holds for a parked wait and for one an engine
 holds inside its turn for live background jobs; a held wait that ends before
-the answer says so.
+the answer says so. Such a held wait's reply also says that the turn's end
+returns the agent to it unless it settles its task or waits for something
+else, so a parent that only acknowledges a child's report goes back to
+waiting on the child.
 
 `wait_for` refuses at once a wait on the caller's own task or on an ancestor's
 task, which cannot finish while the caller waits. A child may wait for a
@@ -201,7 +204,15 @@ a notice naming who waits on whom, so the parent can answer or cancel; the
 child keeps waiting. A cycle of message waits alone ends every wait in it. A
 wait that would close a cycle with an agent below the caller, such as the
 parent waiting on that task again before answering, is refused. A wait a cycle
-ends is not restored after the turn, which would rebuild the cycle. No
+ends is not restored after the turn, which would rebuild the cycle. A cycle
+is judged over every wait at once: a parent waiting on any one of several
+children (`any` or `at_least`) is as stuck as one waiting on all of them when
+each child waits for its message, and its notice names every child. A
+`wait_for` an engine holds while a background job of its turn runs is in no
+cycle, since the job's end ends it. Checking a `wait_for` reads only the waits
+it depends on, so an unreadable wait elsewhere never fails it. A scheduler
+pass that cannot read a wait reports it as a problem, leaves it out as if it
+could act, and still ends every cycle that does not run through it. No
 count caps questions; only an exhausted budget or a cancel stops an agent from
 asking. Each `ask_user` is its own question under its own sequence, never
 refused for being a second: one asked while an engine holds a native wait for

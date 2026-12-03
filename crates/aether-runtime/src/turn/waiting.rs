@@ -46,7 +46,9 @@ pub(crate) fn validate_wait(
     if let Some(refusal) = silent_sender_refusal(runtime, ctx, condition)? {
         return Ok(Some(refusal));
     }
-    if let Some(refusal) = crate::wait::cycle_closed_by(runtime, &ctx.agent, condition)? {
+    if let Some(refusal) =
+        crate::wait::cycle_closed_by(runtime, &ctx.agent, condition, native_jobs)?
+    {
         return Ok(Some(ToolOutcome::error(refusal)));
     }
     for id in condition.task_ids() {

@@ -40,6 +40,18 @@ release is also the text of its GitHub release.
 
 ### Fixed
 
+- **Wait cycles are found over every wait at once (#507).** A parent waiting
+  on any one of several children (`any`, `at_least`) that each wait for its
+  message is now woken and refused like one waiting on all of them, with a
+  notice naming every child. A native `wait_for` beside a running background
+  job is no longer ended as a cycle, since the job's end ends it. Checking a
+  `wait_for` reads only the waits it depends on, so an unreadable inbox row in
+  another run no longer fails it; a scheduler pass reports such a row as a
+  problem and still ends every cycle not through it. A held `delegate` that a
+  child's report ends early now returns the parent to its wait after a reply
+  that only acknowledges it, and the held reply says so. A cycle notice event
+  still queued when the daemon stops is lost with the turn it ended, which a
+  restart does not resume.
 - **Daemon restart failures keep the connected daemon's identity.** Startup
   reports a failed restart even if its socket alias has disappeared. Update
   JSON distinguishes an unsent shutdown, an unconfirmed exit and a confirmed

@@ -654,6 +654,10 @@ pub(super) async fn drive(
                     if running {
                         if background.len() < MAX_BACKGROUND_IDS {
                             background.insert(id);
+                            // Its end would end a pending `wait_for`: no wait cycle holds it.
+                            if let Some(wait) = native_wait.as_ref() {
+                                wait.job_started(runtime);
+                            }
                         } else {
                             tracing::warn!(agent = %ctx.agent.id, %id, "engine reported more background tasks than the turn tracks; not waiting on this one");
                         }

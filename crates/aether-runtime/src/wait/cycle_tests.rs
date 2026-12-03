@@ -11,14 +11,14 @@ use super::*;
 use crate::commands::CreateAgentSpec;
 use crate::{Runtime, scheduler};
 
-async fn runtime() -> (Arc<Runtime>, tempfile::TempDir) {
+pub(super) async fn runtime() -> (Arc<Runtime>, tempfile::TempDir) {
     let (runtime, dir) = crate::test_runtime(|_| {}).await;
     // Each test runs the passes it means to; the background loop would race it.
     runtime.shutdown.cancel();
     (runtime, dir)
 }
 
-fn agent_with_task(runtime: &Runtime, parent: Option<AgentId>) -> (Agent, TaskId) {
+pub(super) fn agent_with_task(runtime: &Runtime, parent: Option<AgentId>) -> (Agent, TaskId) {
     let by = parent.map_or_else(Actor::user, Actor::agent);
     let spec = CreateAgentSpec {
         role: "worker".into(),
@@ -39,13 +39,13 @@ fn agent_with_task(runtime: &Runtime, parent: Option<AgentId>) -> (Agent, TaskId
 }
 
 /// A parent and its child, each with an open task of its own.
-fn family(runtime: &Runtime) -> (Agent, Agent, TaskId) {
+pub(super) fn family(runtime: &Runtime) -> (Agent, Agent, TaskId) {
     let (parent, _) = agent_with_task(runtime, None);
     let (child, child_task) = agent_with_task(runtime, Some(parent.id));
     (parent, child, child_task)
 }
 
-fn park(runtime: &Runtime, id: AgentId, condition: WaitCondition) {
+pub(super) fn park(runtime: &Runtime, id: AgentId, condition: WaitCondition) {
     let mut agent = runtime.store.agent(id).expect("read").expect("agent");
     agent.status = AgentStatus::Waiting { condition };
     runtime
@@ -54,13 +54,13 @@ fn park(runtime: &Runtime, id: AgentId, condition: WaitCondition) {
         .expect("park");
 }
 
-fn message(runtime: &Runtime, to: AgentId, from: AgentId, text: &str) {
+pub(super) fn message(runtime: &Runtime, to: AgentId, from: AgentId, text: &str) {
     runtime
         .send_message(to, vec![ContentBlock::text(text)], Actor::agent(from))
         .expect("send");
 }
 
-fn wake_notes(runtime: &Runtime, id: AgentId) -> Vec<String> {
+pub(super) fn wake_notes(runtime: &Runtime, id: AgentId) -> Vec<String> {
     let items = runtime.store.inbox(id, 0).expect("inbox");
     items
         .into_iter()
@@ -71,7 +71,7 @@ fn wake_notes(runtime: &Runtime, id: AgentId) -> Vec<String> {
         .collect()
 }
 
-fn resumed(runtime: &Runtime, id: AgentId) -> Vec<String> {
+pub(super) fn resumed(runtime: &Runtime, id: AgentId) -> Vec<String> {
     let events = runtime
         .store
         .events(0, 10_000, &EventFilter::for_agent(id))
@@ -85,7 +85,7 @@ fn resumed(runtime: &Runtime, id: AgentId) -> Vec<String> {
         .collect()
 }
 
-fn live(runtime: &Runtime) -> Vec<Agent> {
+pub(super) fn live(runtime: &Runtime) -> Vec<Agent> {
     runtime
         .store
         .agents(&aether_store::AgentFilter {
@@ -95,7 +95,7 @@ fn live(runtime: &Runtime) -> Vec<Agent> {
         .expect("agents")
 }
 
-fn status(runtime: &Runtime, id: AgentId) -> AgentStatus {
+pub(super) fn status(runtime: &Runtime, id: AgentId) -> AgentStatus {
     runtime
         .store
         .agent(id)
@@ -198,6 +198,7 @@ async fn a_wait_the_other_side_can_end_is_no_cycle() {
     assert!(
         detect(&runtime, &live(&runtime))
             .expect("detect")
+            .notices
             .is_empty()
     );
 
@@ -211,6 +212,7 @@ async fn a_wait_the_other_side_can_end_is_no_cycle() {
     assert!(
         detect(&runtime, &live(&runtime))
             .expect("detect")
+            .notices
             .is_empty()
     );
 }
@@ -270,10 +272,13 @@ async fn only_the_ancestor_side_of_a_cycle_is_refused() {
     let ask = WaitCondition::MessageFrom { agent: parent.id };
 
     // The child may ask: the next pass wakes the parent to answer.
-    assert_eq!(closed_by(&runtime, &child, &ask).expect("check"), None);
+    assert_eq!(
+        closed_by(&runtime, &child, &ask, false).expect("check"),
+        None
+    );
     park(&runtime, child.id, ask);
 
-    let refusal = closed_by(&runtime, &parent, &awaiting)
+    let refusal = closed_by(&runtime, &parent, &awaiting, false)
         .expect("check")
         .expect("the parent's wait closes a cycle");
     assert!(
@@ -289,12 +294,12 @@ async fn only_the_ancestor_side_of_a_cycle_is_refused() {
     // Answered first, the child's wait can end, so the parent may wait.
     message(&runtime, child.id, parent.id, "use sqlite");
     assert_eq!(
-        closed_by(&runtime, &parent, &awaiting).expect("check"),
+        closed_by(&runtime, &parent, &awaiting, false).expect("check"),
         None
     );
 }
 
-fn cycle_events(runtime: &Runtime, id: AgentId) -> usize {
+pub(super) fn cycle_events(runtime: &Runtime, id: AgentId) -> usize {
     runtime
         .store
         .events(0, 10_000, &EventFilter::for_agent(id))
@@ -319,13 +324,14 @@ async fn a_native_wait_in_a_cycle_gets_its_notice_once_per_registration() {
         condition: WaitCondition::Task { id: child_task },
         inbox_cursor: 0,
         wakes: Wakes::Urgently,
+        jobs_running: false,
     };
     let first = runtime
         .native_waits
         .lock()
         .register(parent.id, entry.clone());
 
-    let parked = detect(&runtime, &live(&runtime)).expect("detect");
+    let parked = detect(&runtime, &live(&runtime)).expect("detect").notices;
     assert!(parked.is_empty(), "the child keeps waiting: {parked:?}");
     let notice = runtime.native_waits.lock().notice(parent.id, first);
     let notice = notice.expect("the native waiter's notice");
@@ -369,7 +375,7 @@ fn cycle_event_serials(commit: &Commit) -> Vec<u64> {
 }
 
 /// The engine may read the notice and end its wait while the event's commit
-/// is failing; the event still commits on a later pass, exactly once.
+/// is failing; the event still commits on a later pass, once, while the daemon runs.
 #[test]
 fn a_notice_whose_event_fails_to_commit_is_published_again() {
     let waits = parking_lot::Mutex::new(NativeWaits::default());
@@ -378,6 +384,7 @@ fn a_notice_whose_event_fails_to_commit_is_published_again() {
         condition: WaitCondition::Inbox,
         inbox_cursor: 0,
         wakes: Wakes::OnAnyItem,
+        jobs_running: false,
     };
     let serial = waits.lock().register(agent, entry.clone());
 
@@ -412,37 +419,4 @@ fn a_notice_whose_event_fails_to_commit_is_published_again() {
         panic!("a committed event is never published again")
     })
     .expect("nothing left");
-}
-
-/// A queued event commits on the next pass even when that pass's cycle reads
-/// fail, whose error is still returned, and it commits only once.
-#[test]
-fn a_queued_notice_event_commits_while_cycle_reads_fail() {
-    let waits = parking_lot::Mutex::new(NativeWaits::default());
-    let agent = AgentId::new();
-    let entry = NativeEntry {
-        condition: WaitCondition::Inbox,
-        inbox_cursor: 0,
-        wakes: Wakes::OnAnyItem,
-    };
-    let serial = waits.lock().register(agent, entry);
-    let down = || Err(crate::RuntimeError::Internal("store is down".into()));
-    super::cycles::publish_native_for_test(&waits, agent, serial, |_| down())
-        .expect_err("the first commit fails");
-    let read_failed = || Err(crate::RuntimeError::Internal("inbox read failed".into()));
-
-    let mut committed = Vec::new();
-    let error = super::cycles::settle_for_test(&waits, read_failed(), |commit| {
-        committed = cycle_event_serials(&commit);
-        Ok(())
-    })
-    .expect_err("the read failure is still returned");
-    assert!(error.to_string().contains("inbox read failed"), "{error}");
-    assert_eq!(committed, [serial], "the queued event committed anyway");
-
-    let error = super::cycles::settle_for_test(&waits, read_failed(), |_| {
-        panic!("a committed event is never published again")
-    })
-    .expect_err("still failing reads");
-    assert!(error.to_string().contains("inbox read failed"), "{error}");
 }
