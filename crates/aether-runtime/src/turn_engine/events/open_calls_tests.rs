@@ -168,3 +168,18 @@ async fn a_start_its_message_abandoned_is_dropped_by_the_next_message() {
     );
     turn.runtime.shutdown().await;
 }
+
+/// A block the adapter does not report can hide that a new message began.
+/// The next call's own commit still shows it: blocks commit in order.
+#[tokio::test]
+async fn a_commit_drops_abandoned_starts_below_its_block() {
+    let mut turn = Turn::start().await;
+    turn.streams(0, "toolu_lost", "Bash");
+    turn.streams(1, "toolu_wait", WAIT);
+    assert_eq!(turn.open("wait_for"), ["Bash"]);
+    turn.commits("toolu_wait", WAIT, json!({"timeout_seconds": 60}));
+    assert!(turn.open("wait_for").is_empty(), "a lost start outlived it");
+    turn.streams(2, "toolu_next", "Read");
+    assert_eq!(turn.open("wait_for"), ["Read"], "a later block stays open");
+    turn.runtime.shutdown().await;
+}

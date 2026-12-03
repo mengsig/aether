@@ -181,10 +181,22 @@ impl StreamState {
         debug_assert!(self.tool_names.keys().all(|known| *known < index));
     }
 
-    /// The call `id` is no longer only a streamed start: its message
-    /// committed it, or its own result settled it.
+    /// The call `id` is settled by its own result: no longer a streamed start.
     fn forget_streamed(&mut self, id: &str) {
         self.tool_names.retain(|_, (_, streamed)| streamed != id);
+    }
+
+    /// Its message committed the call `id`. Blocks commit in order, so a
+    /// streamed start below its block is of a message the engine gave up.
+    fn commit_streamed(&mut self, id: &str) {
+        let committed = self
+            .tool_names
+            .iter()
+            .find_map(|(index, (_, streamed))| (streamed == id).then_some(*index));
+        if let Some(committed) = committed {
+            self.tool_names.retain(|index, _| *index > committed);
+        }
+        debug_assert!(self.tool_names.values().all(|(_, streamed)| streamed != id));
     }
 
     pub(super) fn is_bridge_reply(&self, id: &str, name: &str, input: &serde_json::Value) -> bool {
@@ -566,7 +578,7 @@ pub(super) fn handle_event(
             }
             for block in &content {
                 if let ContentBlock::ToolUse { id, name, input } = block {
-                    state.forget_streamed(id);
+                    state.commit_streamed(id);
                     let class = engine_call_class(runtime, ctx.agent.id, name, input)?;
                     // The engine ran this itself, so Aether has no outcome to
                     // replay; the key still says which calls are one effect.

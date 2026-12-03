@@ -5,7 +5,7 @@ use std::future::Future;
 use std::pin::{Pin, pin};
 use std::task::Poll;
 
-use super::background::{held_call, job_harness, reply_of};
+use super::background::{held_call, reply_of};
 use super::stream_cancel::emit;
 use super::*;
 
@@ -123,11 +123,15 @@ async fn wait_queued_behind(
     asked.await
 }
 
-async fn gated_turn() -> (Harness, TurnStarted, Arc<Gate>) {
-    let gate = Arc::new(Gate {
+fn new_gate() -> Arc<Gate> {
+    Arc::new(Gate {
         entered: tokio::sync::Semaphore::new(0),
         release: tokio::sync::Semaphore::new(0),
-    });
+    })
+}
+
+async fn gated_turn() -> (Harness, TurnStarted, Arc<Gate>) {
+    let gate = new_gate();
     let tool = Arc::new(GateTool(gate.clone()));
     let mut h = harness_with_tool(Duration::from_secs(30), tool).await;
     let parent = start_coordinator(&h);
@@ -319,36 +323,116 @@ async fn a_wait_past_the_grant_ends_the_turn_despite_an_open_call() {
     h.runtime.shutdown().await;
 }
 
-/// A held question parks once its last native job finishes. Beside a call
-/// with no result yet it stays held in the live session instead.
+/// A held question parks once its last native job finishes, but not over a
+/// call the engine started meanwhile, though the loop reads the job's end
+/// first. It parks when that call has returned too.
 #[tokio::test]
-async fn a_held_wait_does_not_park_over_an_open_call_when_its_job_finishes() {
+async fn a_held_wait_parks_only_once_a_call_started_beside_its_last_job_returns() {
+    let gate = new_gate();
+    let jobs = Script {
+        background: Some("build".into()),
+        ..Default::default()
+    };
+    let on_kill = OnKill::Report(vec![cancelled_with(Usage::default())]);
+    let tool: Arc<dyn Tool> = Arc::new(GateTool(gate.clone()));
+    let grace = Duration::from_millis(100);
+    let h = build(grace, on_kill, jobs, Some(tool), ("", |_| {})).await;
     let question = json!({"question": "which half?"});
-    let (h, turn, pending) = held_call(job_harness().await, "ask_user", question).await;
-    emit(&turn, sibling_call()).await;
+    let (h, turn, pending) = held_call(h, "ask_user", question).await;
+
+    let mut held = pin!(raw_call(&h, &turn, "list_tasks", json!({})));
+    queue(held.as_mut()).await;
+    gate.entered.acquire().await.expect("gate").forget();
     let finished = EngineEvent::BackgroundTask {
         id: "build".into(),
         running: false,
     };
     emit(&turn, finished).await;
+    emit(&turn, sibling_call()).await;
+    gate.release.add_permits(1);
+    let (reply, is_error) = held.await;
+    assert!(!is_error, "{reply}");
     // Decided after both events: a parked turn would answer that it is over.
     let (reply, is_error) = raw_call(&h, &turn, "wait_for", wait()).await;
-    assert!(is_error && reply.contains("already pending"), "{reply}");
-    assert!(!pending.is_finished(), "the held question ended the turn");
+    assert!(is_error && reply.contains("pending"), "{reply}");
+    assert!(!pending.is_finished(), "the question parked over the call");
     assert!(!turn.observed.stopped() && !turn.observed.cancelled());
 
-    let asked = aether_runtime::pending_questions(h.store.as_ref(), turn.agent).expect("pending");
-    assert_eq!(asked.len(), 1, "the held question is the only one pending");
-    let answer = vec![ContentBlock::text("the left half")];
-    h.runtime
-        .reply_to_question(turn.agent, asked[0].seq, answer, Actor::user(), None)
-        .expect("the reply is accepted");
-    let woken = reply_of(pending).await;
+    emit(&turn, sibling_result()).await;
+    let reply = reply_of(pending).await;
     assert!(
-        woken.starts_with("Wait ended: the operator answered question"),
-        "{woken}"
+        reply.contains("Question recorded") && reply.contains("Your turn ends here"),
+        "{reply}"
     );
-    assert!(!turn.observed.stopped() && !turn.observed.cancelled());
+    let _ = turn.end.send(());
+    h.runtime.shutdown().await;
+}
+
+/// A stream the engine gave up leaves a start that no message commits. Behind
+/// a block the adapter does not report, the next message does not show it is
+/// stale; the wait's own commit does, so later waits are not refused for it.
+#[tokio::test]
+async fn a_start_from_an_abandoned_claude_stream_does_not_refuse_later_waits() {
+    const LOST: &str = r#"{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_lost","name":"Bash","input":{}}}}"#;
+    const UNREPORTED: &str = r#"{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"opaque"}}}"#;
+    const WAIT_START: &str = r#"{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_wait","name":"mcp__aether__wait_for","input":{}}}}"#;
+    const WAIT_MESSAGE: &str = r#"{"type":"assistant","message":{"id":"msg_2","role":"assistant","model":"claude-haiku","content":[{"type":"tool_use","id":"toolu_wait","name":"mcp__aether__wait_for","input":{"timeout_seconds":3600}}]}}"#;
+    let mut h = harness(Duration::from_secs(30)).await;
+    let parent = start_coordinator(&h);
+    let turn = turn_of(&mut h, parent).await;
+    let mut claude = aether_engine::claude_code::ParseState::default();
+    for event in aether_engine::claude_code::parse_line(LOST, &mut claude) {
+        emit(&turn, event).await;
+    }
+    let refused = raw_call(&h, &turn, "wait_for", wait()).await;
+    assert_refused("wait_for", "Bash", &refused);
+    for line in [UNREPORTED, WAIT_START, WAIT_MESSAGE] {
+        for event in aether_engine::claude_code::parse_line(line, &mut claude) {
+            emit(&turn, event).await;
+        }
+    }
+    let (reply, is_error) = raw_call(&h, &turn, "wait_for", wait()).await;
+    assert!(
+        !is_error,
+        "refused for a start no message committed: {reply}"
+    );
+    let (reply, _) = raw_call(&h, &turn, "list_agents", json!({})).await;
+    assert!(reply.contains(TURN_IS_OVER), "{reply}");
+    let _ = turn.end.send(());
+    h.runtime.shutdown().await;
+}
+
+/// What the engine goes on emitting cannot hold a wait back for good: the
+/// wait is decided after the events buffered when it arrived, not after all.
+#[tokio::test]
+async fn a_wait_is_decided_though_the_engine_keeps_emitting() {
+    let mut h = harness(Duration::from_secs(30)).await;
+    let parent = start_coordinator(&h);
+    let turn = turn_of(&mut h, parent).await;
+    emit(&turn, sibling_call()).await;
+    let emitting = Arc::new(AtomicBool::new(true));
+    let events = turn.events.upgrade().expect("running engine");
+    let flood = tokio::spawn({
+        let emitting = emitting.clone();
+        async move {
+            while emitting.load(Ordering::Relaxed) {
+                let delta = aether_core::model::StreamEvent::TextDelta {
+                    index: 0,
+                    text: "more".into(),
+                };
+                events
+                    .send(EngineEvent::Delta(delta))
+                    .await
+                    .expect("open stream");
+                tokio::task::yield_now().await;
+            }
+        }
+    });
+    let refused = raw_call(&h, &turn, "wait_for", wait()).await;
+    emitting.store(false, Ordering::Relaxed);
+    flood.await.expect("flood");
+    assert_refused("wait_for", "Bash", &refused);
+    assert_not_parked(&h, &turn).await;
     let _ = turn.end.send(());
     h.runtime.shutdown().await;
 }

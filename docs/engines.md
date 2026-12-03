@@ -502,8 +502,8 @@ MCP tool call, ahead of its completion. Only its own result closes it.
 Everything the engine reported before it asked is taken into account first,
 and a call spent past the token grant still ends the turn on the grant. A
 call the engine has not reported yet is not known to Aether. A question or
-waiting `delegate` held beside background jobs stays held, rather than
-parking, when the last job finishes while such a call is open.
+waiting `delegate` held beside background jobs parks when the last job
+finishes only once every such call has returned as well.
 
 The agent's final answer still ends the turn and stops the session's jobs
 with it; for a one-shot agent, an answer given while jobs ran keeps its
