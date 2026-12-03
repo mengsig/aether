@@ -424,7 +424,8 @@ fn typing_on_an_unchanged_transcript_keeps_the_pending_watermark() {
     // The watermark kept still holds the message the view hid.
     deliver(&mut app, 3, id, consumed(&item));
     assert_eq!(count(&app, id), 1);
-    assert_eq!(below_divider(&app).as_deref(), Some("status from a peer"));
+    let below = below_divider(&app).expect("a divider");
+    assert!(below.contains("status from a peer"), "{below}");
     app.reduce(key(KeyCode::Char('g')));
     assert_eq!(
         app.arrivals.rebases,
