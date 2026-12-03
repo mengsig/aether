@@ -291,6 +291,7 @@ pub enum CellModel {
     /// An important note: a host's readable post, drawn as markdown.
     Post {
         text: String,
+        level: aether_core::note::NoteLevel,
     },
     Reasoning {
         title: Option<String>,

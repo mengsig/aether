@@ -15,6 +15,7 @@ use super::{Tone, bullet};
 use crate::app::transcript::{CellModel, CompactionState, NoticeKind, NoticeText};
 use crate::format;
 use crate::ui::markdown;
+use crate::ui::text_width::display_width;
 use crate::ui::theme::tokens::Theme;
 
 /// Rows an error's cause takes in the compact view.
@@ -243,20 +244,12 @@ impl Post {
         let label = match kind {
             NoticeKind::Trigger { .. } => "Trigger",
             NoticeKind::Echo => "Command",
-            NoticeKind::Note(NoteLevel::Info) => "Note",
-            NoticeKind::Note(NoteLevel::Applied) => "Applied",
-            NoticeKind::Note(NoteLevel::Refused) => "Refused",
+            NoticeKind::Note(level) => level_label(*level),
             _ => "Notice",
         };
         if let Some((title, id, body)) = titled(rest) {
-            // Hue alone would carry the level, which plain text loses; it leads
-            // so a header cut at a narrow width still names it.
             let kind = match kind {
-                NoticeKind::Note(NoteLevel::Applied | NoteLevel::Refused)
-                    if !title.eq_ignore_ascii_case(label) =>
-                {
-                    format!("{label}: {title}")
-                }
+                NoticeKind::Note(level) => leveled(*level, title),
                 _ => title.to_owned(),
             };
             let subject = match source {
@@ -275,6 +268,28 @@ impl Post {
             id: source.map(str::to_owned),
             body: rest.to_owned(),
         }
+    }
+}
+
+/// The header word of an untitled note at `level`.
+fn level_label(level: NoteLevel) -> &'static str {
+    match level {
+        NoteLevel::Info => "Note",
+        NoteLevel::Applied => "Applied",
+        NoteLevel::Refused => "Refused",
+    }
+}
+
+/// A titled note's header kind. Hue alone would carry an applied or refused
+/// level, which plain text loses; it leads so a cut header still names it.
+fn leveled(level: NoteLevel, title: &str) -> String {
+    debug_assert!(!title.is_empty(), "a titled note has a title");
+    let label = level_label(level);
+    match level {
+        NoteLevel::Applied | NoteLevel::Refused if !title.eq_ignore_ascii_case(label) => {
+            format!("{label}: {title}")
+        }
+        _ => title.to_owned(),
     }
 }
 
@@ -299,12 +314,13 @@ fn titled(text: &str) -> Option<(&str, &str, &str)> {
 }
 
 /// An important host note: the dashed header, then its markdown behind the gutter.
-pub fn host_post(text: &str, width: u16, detail: bool, theme: &Theme) -> Layout {
+pub fn host_post(text: &str, level: NoteLevel, width: u16, detail: bool, theme: &Theme) -> Layout {
     let width = usize::from(width);
-    let (kind, id, body) = titled(text).map_or(("Note", None, text), |(kind, id, body)| {
-        (kind, Some(id), body)
-    });
-    let mut rows = headed(kind, id, theme.accent(), width, detail, theme);
+    let (kind, id, body) = titled(text).map_or_else(
+        || (level_label(level).to_owned(), None, text),
+        |(title, id, body)| (leveled(level, title), Some(id), body),
+    );
+    let mut rows = headed(&kind, id, theme.accent(), width, detail, theme);
     let gutter = span(format!("{} ", theme.glyphs().pipe), theme.rule());
     let prefix = gutter.content.width();
     let mut body = markdown::render_layout(body, width.saturating_sub(prefix), theme.text(), theme);
@@ -316,8 +332,8 @@ pub fn host_post(text: &str, width: u16, detail: bool, theme: &Theme) -> Layout 
     rows
 }
 
-/// The dashed header; when it cuts the subject, details give it whole on
-/// the gutter rows below.
+/// The dashed header; when it cuts the kind or the subject, details give
+/// what it cut whole on the gutter rows below.
 fn headed(
     kind: &str,
     id: Option<&str>,
@@ -328,35 +344,59 @@ fn headed(
 ) -> Layout {
     let (header, cut) = dashed_header(kind, id, hue, width, theme);
     let mut rows = Layout::unmapped(vec![header]);
-    if let Some(id) = id.filter(|_| detail && cut) {
-        let gutter = vec![span(format!("{} ", theme.glyphs().pipe), theme.rule())];
-        rows.append(wrap_text_layout(
-            &clean(id),
-            theme.secondary(),
-            width,
-            gutter.clone(),
-            gutter,
-        ));
+    if !detail {
+        return rows;
     }
+    let whole = match (cut, id) {
+        (Cut::Kind, Some(id)) => format!("{kind} {} {id}", theme.glyphs().dot),
+        (Cut::Kind, None) => kind.to_owned(),
+        (Cut::Subject, Some(id)) => id.to_owned(),
+        (Cut::None, _) | (Cut::Subject, None) => return rows,
+    };
+    let gutter = vec![span(format!("{} ", theme.glyphs().pipe), theme.rule())];
+    rows.append(wrap_text_layout(
+        &clean(&whole),
+        theme.secondary(),
+        width,
+        gutter.clone(),
+        gutter,
+    ));
     rows
 }
 
+/// What a dashed header could not show whole; a cut kind leaves no room
+/// for the subject.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cut {
+    None,
+    Subject,
+    Kind,
+}
+
 /// `╌╌ Outcome · qi_01M8… ╌╌╌╌╌╌╌╌`: the kind, the subject cut with an
-/// ellipsis rather than wrapped, and dashes out to the full width. True when
-/// the subject did not fit whole.
+/// ellipsis rather than wrapped, and dashes out to the full width.
 fn dashed_header(
     kind: &str,
     id: Option<&str>,
     hue: ratatui::style::Style,
     width: usize,
     theme: &Theme,
-) -> (Line<'static>, bool) {
+) -> (Line<'static>, Cut) {
     let g = theme.glyphs();
     let lead = format!("{0}{0} ", g.dash);
     // Room for the id: the lead, the kind, ` · `, a space and two dashes stay.
-    let fixed = lead.width() + kind.width() + 3 + 1 + 2;
+    // Measured as `truncate` measures, or a cut it makes goes unflagged.
+    let fixed = display_width(&lead) + display_width(kind) + 3 + 1 + 2;
     let room = width.saturating_sub(fixed);
-    let cut = id.is_some_and(|id| clean(id).width() > room || room < 2);
+    let subject_cut = id.is_some_and(|id| display_width(&clean(id)) > room || room < 2);
+    // The lead, the kind and the space before the dashes must fit uncut.
+    let cut = if display_width(&lead) + display_width(kind) + 1 > width {
+        Cut::Kind
+    } else if subject_cut {
+        Cut::Subject
+    } else {
+        Cut::None
+    };
     let id = id
         .filter(|_| room >= 2)
         .map(|id| truncate(vec![span(clean(id), theme.secondary())], room, theme));

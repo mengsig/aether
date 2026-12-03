@@ -2348,7 +2348,7 @@ fn an_important_note_is_a_readable_post_with_its_links() {
     feed.on(agent, draft.kind);
     let models = feed.models(agent);
     assert_eq!(models.len(), before + 1, "one cell for one post");
-    let Some(CellModel::Post { text }) = models.last() else {
+    let Some(CellModel::Post { text, .. }) = models.last() else {
         panic!("{models:?}");
     };
     assert_eq!(

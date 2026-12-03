@@ -18,7 +18,9 @@ pub fn display_lines(cell: &CellModel, width: u16, theme: &Theme) -> Vec<Line<'s
 pub fn layout(cell: &CellModel, width: u16, detail: bool, theme: &Theme) -> Layout {
     let text = match cell {
         CellModel::Assistant { text } => text,
-        CellModel::Post { text } => return super::notice::host_post(text, width, detail, theme),
+        CellModel::Post { text, level } => {
+            return super::notice::host_post(text, *level, width, detail, theme);
+        }
         _ => return Layout::default(),
     };
     let bullet_style = theme.secondary();

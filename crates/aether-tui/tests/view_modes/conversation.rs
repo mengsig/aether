@@ -144,7 +144,7 @@ fn drawn_entries(app: &App) -> Vec<String> {
         .map(|cell| match &cell.model {
             CellModel::User { text, .. }
             | CellModel::Assistant { text }
-            | CellModel::Post { text }
+            | CellModel::Post { text, .. }
             | CellModel::Question { text, .. } => text.clone(),
             other => format!("{other:?}"),
         })

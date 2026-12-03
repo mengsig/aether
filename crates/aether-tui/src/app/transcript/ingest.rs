@@ -1678,6 +1678,7 @@ fn own_event(t: &mut AgentTranscript, agent: AgentId, event: &Event, look: &Look
                         at,
                         CellModel::Post {
                             text: post_text(&note),
+                            level: note.level,
                         },
                     );
                     return;

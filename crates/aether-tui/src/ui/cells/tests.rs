@@ -1035,6 +1035,7 @@ fn pinned_prompt_uses_a_bounded_unicode_prefix() {
 fn an_important_host_note_opens_with_the_dashed_header() {
     let cell = CellModel::Post {
         text: "Outcome (qi_01EXAMPLE): Done: **shipped**\n\n- https://example.com/pull/12".into(),
+        level: aether_core::note::NoteLevel::Info,
     };
     let shown = text_of(&cell.display_lines(60, &unicode()));
     let rows: Vec<&str> = shown.lines().collect();
@@ -1047,6 +1048,7 @@ fn an_important_host_note_opens_with_the_dashed_header() {
     assert!(shown.contains("example.com/pull/12"), "{shown}");
     let untitled = CellModel::Post {
         text: "The nightly build is green".into(),
+        level: aether_core::note::NoteLevel::Info,
     };
     let shown = text_of(&untitled.display_lines(60, &ascii()));
     assert!(shown.starts_with(".. Note ...."), "{shown}");
@@ -1076,4 +1078,30 @@ fn a_trigger_source_holding_the_separator_stays_in_the_header() {
             );
         }
     }
+}
+
+#[test]
+fn details_restore_a_subject_cut_by_grapheme_width() {
+    // `ｶﾞ` is narrower to unicode-width than to the terminal's grapheme rule.
+    let cell = CellModel::Post {
+        text: "Outcome (AｶﾞZ): done".into(),
+        level: aether_core::note::NoteLevel::Info,
+    };
+    let mut cuts = 0;
+    for width in 12..=40 {
+        let compact = text_of(&cell.display_lines(width, &unicode()));
+        let header = compact.lines().next().expect("a header row");
+        if header.contains("AｶﾞZ") {
+            continue;
+        }
+        cuts += 1;
+        let detail = text_of(&cell.detail_lines(width, &unicode()));
+        assert!(
+            detail
+                .lines()
+                .any(|row| row.starts_with('│') && row.contains("AｶﾞZ")),
+            "{width}: {detail}"
+        );
+    }
+    assert!(cuts > 0, "some width cuts the subject");
 }

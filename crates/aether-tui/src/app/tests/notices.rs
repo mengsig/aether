@@ -30,12 +30,16 @@ fn trigger(id: AgentId, seq: u64, source: &str, payload: serde_json::Value) -> E
 }
 
 fn note(level: NoteLevel, text: &str) -> EventKind {
+    note_marked(level, text, false)
+}
+
+fn note_marked(level: NoteLevel, text: &str, important: bool) -> EventKind {
     let note = Note {
         text: text.into(),
         links: Vec::new(),
         context: NoteContext::None,
         level,
-        important: false,
+        important,
     };
     EventKind::Custom {
         name: NOTE_EVENT.into(),
@@ -94,6 +98,41 @@ fn titled_applied_and_refused_notes_name_their_level_without_colour() {
 }
 
 #[test]
+fn an_important_note_names_its_level_in_its_post_header() {
+    for (level, header) in [
+        (NoteLevel::Applied, "Applied: Outcome · i "),
+        (NoteLevel::Refused, "Refused: Outcome · i "),
+        (NoteLevel::Info, "╌╌ Outcome · i "),
+    ] {
+        let (mut app, id) = app_with_agent();
+        deliver(
+            &mut app,
+            1,
+            id,
+            note_marked(level, "Outcome (i): denied", true),
+        );
+        for details in [false, true] {
+            if details {
+                app.reduce(ctrl_key(KeyCode::Char('t')));
+            }
+            assert_eq!(app.details, details);
+            let shown = crate::testing::render_to(&app, 120, 30);
+            assert!(shown.contains(header), "{level:?}: {shown}");
+            assert!(shown.contains("│ denied"), "{level:?}: {shown}");
+        }
+    }
+    let (mut app, id) = app_with_agent();
+    deliver(
+        &mut app,
+        1,
+        id,
+        note_marked(NoteLevel::Refused, "The deploy was declined", true),
+    );
+    let shown = crate::testing::render_to(&app, 120, 30);
+    assert!(shown.contains("╌╌ Refused ╌"), "{shown}");
+}
+
+#[test]
 fn a_header_cut_at_a_narrow_width_still_names_the_note_level() {
     let text = "Deployment Authorization (i): merged";
     for (level, word) in [
@@ -115,6 +154,15 @@ fn a_header_cut_at_a_narrow_width_still_names_the_note_level() {
             "the title is cut: {header}"
         );
         assert!(shown.contains("│ merged"), "{shown}");
+        assert!(!shown.contains("Authorization"), "{shown}");
+
+        app.reduce(ctrl_key(KeyCode::Char('t')));
+        let details = crate::testing::render_to(&app, 28, 30);
+        let whole = details
+            .lines()
+            .find(|row| row.contains("Authorization"))
+            .unwrap_or_else(|| panic!("details give the cut title whole:\n{details}"));
+        assert!(whole.starts_with("│ "), "{details}");
     }
 }
 
