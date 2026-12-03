@@ -487,15 +487,23 @@ that sees no running job therefore waits up to 500 ms for one to be
 reported. It goes ahead as soon as a job starts or the window passes, so
 a turn with no command pays at most 500 ms per such call and never hangs.
 
-With no job running, a `wait_for` parks the turn, which ends the engine's
-session. So a `wait_for` sent while another call of the same turn has had no
-result yet (a foreground shell command in the same parallel batch, or a
-harness call still queued behind it) is refused with an error that names
-those calls, and nothing parks. The agent collects their results and calls
-`wait_for` again. Refusing rather than waiting for them keeps the bridge's one
-call at a time free for the very calls the wait would otherwise block. Only
-calls Aether has seen the engine report count; a call reported after the
-wait arrives is not known to it.
+With no job running, a `wait_for`, an `ask_user` or a waiting `delegate`
+parks the turn, which ends the engine's session. So one sent while another
+call of the same turn has had no result yet (a foreground shell command in
+the same parallel batch, or a harness call still queued behind it) is
+refused with an error that names those calls, and nothing parks. The agent
+collects their results and makes the call again. Refusing rather than
+waiting for them keeps the bridge's one call at a time free for the very
+calls the wait would otherwise block.
+
+A call is open from the first the engine says of it: Claude's streamed tool
+start, ahead of the message that carries the call, and Codex's start of an
+MCP tool call, ahead of its completion. Only its own result closes it.
+Everything the engine reported before it asked is taken into account first,
+and a call spent past the token grant still ends the turn on the grant. A
+call the engine has not reported yet is not known to Aether. A question or
+waiting `delegate` held beside background jobs parks when the last job
+finishes only once every such call has returned as well.
 
 The agent's final answer still ends the turn and stops the session's jobs
 with it; for a one-shot agent, an answer given while jobs ran keeps its

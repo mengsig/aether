@@ -350,9 +350,16 @@ pub(super) async fn drive(
     // a command its batch started reports in or the settle bound passes;
     // then released to be served.
     let mut deferred: Option<(EngineRequest, tokio::time::Instant)> = None;
-    let mut released: Option<EngineRequest> = None;
+    // A parking request due to be decided, and whether its deferral is spent:
+    // released from `deferred`, or put back behind engine events still buffered.
+    let mut released: Option<(EngineRequest, bool)> = None;
+    // How many buffered engine events a request put back is decided after.
+    let mut events_ahead: usize = 0;
     // Events that arrived while an approval wait watched for the engine leaving.
     let mut kept: VecDeque<EngineEvent> = VecDeque::new();
+    // A held action's last job finished: it parks once no job, no buffered
+    // engine event and no call of the turn without a result is left.
+    let mut held_park_due = false;
     // The park's stop runs on its own timer (`Park::arm_stop`); this is only
     // how the loop learns that it fired.
     let (stop_fired_tx, mut stop_fired_rx) = mpsc::channel::<()>(1);
@@ -397,11 +404,70 @@ pub(super) async fn drive(
                 .ready(runtime, ctx, steering.sent_up_to)?
                 .unwrap_or(what);
             let steerable = input.is_some();
+            // Held past its last job, beside a call still open.
+            let outlived_jobs = wait.is_held() && background.is_empty();
             if let Some((tool, call, reply)) =
                 wait.release(&what, steerable, runtime, ctx, &mut steering, effects)?
             {
                 state.remember_bridge_reply(tool, call, reply);
+                // Its answer lets the engine go on: an earlier result is stale.
+                if outlived_jobs && park.is_none() && reap_grace.is_none() {
+                    reopen_held_result(
+                        &mut held_result,
+                        &mut settled,
+                        &mut settle_deadline,
+                        &mut answered_over_jobs,
+                    );
+                }
             }
+        }
+        if held_park_due && kept.is_empty() && run.events.is_empty() {
+            let held = native_wait.as_ref().and_then(|wait| wait.held_tool());
+            held_park_due = park.is_none() && background.is_empty() && held.is_some();
+            // Beside a call with no result yet it stays held, and is decided again.
+            if held_park_due
+                && held.is_some_and(|tool| state.open_beside(tool).is_empty())
+                && let Some(wait) = native_wait.take()
+            {
+                held_park_due = false;
+                let replied = wait.into_park(effects).map(|(tool, input, reply)| {
+                    state.remember_bridge_reply(tool.clone(), input.clone(), reply);
+                    (tool, input)
+                });
+                park_reply = replied
+                    .filter(|_| engine.kind() == super::EngineKind::CLAUDE_CODE && stop.is_some());
+                let started = begin_park(
+                    runtime,
+                    ctx.agent.id,
+                    effects,
+                    &background,
+                    &mut input,
+                    stop.as_ref(),
+                    &engine_cancel,
+                    stop_fired_tx.clone(),
+                    park_reply.is_some(),
+                );
+                if started.killed() {
+                    reap_grace = Some(ReapGrace::start());
+                }
+                park = Some(started);
+            }
+        }
+        // Background work and a call awaiting its answer have no deadline. Once
+        // neither is left, the engine gets bounded time to answer. Set before
+        // the select, so the pass that answered the call already runs under it.
+        if settled.is_some()
+            && background.is_empty()
+            && native_wait.is_none()
+            && settle_deadline.is_none()
+            && reap_grace.is_none()
+        {
+            let grace = if steering.outstanding.is_empty() {
+                BACKGROUND_GRACE
+            } else {
+                STEER_GRACE
+            };
+            settle_deadline = Some(tokio::time::Instant::now() + grace);
         }
         let slot = (native_wait.is_some(), park.is_some());
         super::native_wait::follow_slot(runtime, ctx.agent.id, cancel, slot, &mut off_slot).await;
@@ -417,7 +483,8 @@ pub(super) async fn drive(
             || reap_grace.is_some()
             || question.is_some()
             || native_wait.is_some()
-            || deferred.is_some();
+            || deferred.is_some()
+            || released.is_some();
         let stall_deadline = watchdog.deadline(waiting);
         // A held wait reports in through the harness; only a plain call is bounded.
         let held = native_wait.is_some()
@@ -446,6 +513,8 @@ pub(super) async fn drive(
             reap_grace = Some(ReapGrace::start());
             continue;
         }
+        // Only the events buffered when it arrived: later ones cannot hold it back.
+        let behind_events = events_ahead > 0 && !(kept.is_empty() && run.events.is_empty());
         tokio::select! {
             // The check above stops the turn on the next pass.
             () = tokio::time::sleep_until(overdue_at.unwrap_or_else(tokio::time::Instant::now)), if overdue_at.is_some() => {}
@@ -477,7 +546,9 @@ pub(super) async fn drive(
                 }
             }
             () = tokio::time::sleep_until(settle_by.unwrap_or_else(tokio::time::Instant::now)), if settle_by.is_some() => {
-                released = deferred.take().map(|(req, _)| req);
+                released = deferred.take().map(|(req, _)| (req, true));
+                // Decided after what the engine reported while it was deferred.
+                events_ahead = kept.len() + run.events.len();
             }
             () = tokio::time::sleep_until(accounting_deadline.unwrap_or_else(tokio::time::Instant::now)), if accounting_deadline.is_some() => {
                 let commits_before = runtime.store.commits();
@@ -485,6 +556,7 @@ pub(super) async fn drive(
                 subtree.note_own_commits(runtime.store.commits().saturating_sub(commits_before));
             }
             ev = next_event(&mut run.events, &mut kept) => {
+                events_ahead = events_ahead.saturating_sub(1);
                 touch_pending = true;
                 if ev.as_ref().is_some_and(|event| state.accounting.flush_before(event)) {
                     // Held readings precede what this commits, and are never
@@ -555,7 +627,8 @@ pub(super) async fn drive(
                         settled = Some(o);
                         continue;
                     }
-                    let owed = !background.is_empty() || !steering.outstanding.is_empty();
+                    // A call the harness has yet to answer is owed like a job's result.
+                    let owed = !background.is_empty() || !steering.outstanding.is_empty() || native_wait.is_some();
                     // Claude Code can stream on after a successful result; a failed one goes to
                     // the cleanup below, which merges any later receipt and refuses later calls.
                     let quiet = engine.kind() == super::EngineKind::CLAUDE_CODE && !effects.terminal() && !o.is_error;
@@ -586,7 +659,8 @@ pub(super) async fn drive(
                         }
                         // The command its batch started is live: serve the wait now.
                         if let Some((req, _)) = deferred.take() {
-                            released = Some(req);
+                            released = Some((req, true));
+                            events_ahead = kept.len() + run.events.len();
                         }
                     } else if background.remove(&id) && background.is_empty() {
                         // The last result a parked turn was waiting for is
@@ -598,21 +672,9 @@ pub(super) async fn drive(
                         {
                             park.stop_now(&engine_cancel);
                             reap_grace = Some(ReapGrace::start());
-                        } else if park.is_none()
-                            && native_wait.as_ref().is_some_and(|wait| wait.is_held())
-                            && let Some(wait) = native_wait.take()
-                        {
-                            // Nothing is left to keep attached: the held action parks.
-                            let replied = wait.into_park(effects).map(|(tool, input, reply)| {
-                                state.remember_bridge_reply(tool.clone(), input.clone(), reply);
-                                (tool, input)
-                            });
-                            park_reply = replied.filter(|_| engine.kind() == super::EngineKind::CLAUDE_CODE && stop.is_some());
-                            let started = begin_park(runtime, ctx.agent.id, effects, &background, &mut input, stop.as_ref(), &engine_cancel, stop_fired_tx.clone(), park_reply.is_some());
-                            if started.killed() {
-                                reap_grace = Some(ReapGrace::start());
-                            }
-                            park = Some(started);
+                        } else if park.is_none() {
+                            // Decided at the loop's top, once buffered events are handled.
+                            held_park_due = true;
                         }
                     }
                 }
@@ -801,24 +863,47 @@ pub(super) async fn drive(
                 break settled.take().unwrap_or_default();
             }
             // What the engine owed was not answered in time.
-            () = tokio::time::sleep_until(settle_deadline.unwrap_or_else(tokio::time::Instant::now)), if settle_deadline.is_some() => {
-                drop(input.take());
-                if let Some(o) = settled.take() {
-                    break o;
+            () = tokio::time::sleep_until(settle_deadline.unwrap_or_else(tokio::time::Instant::now)), if settle_deadline.is_some() && released.is_none() => {
+                if req_rx.is_empty() {
+                    drop(input.take());
+                    if let Some(o) = settled.take() {
+                        break o;
+                    }
+                } else {
+                    // A request already sent is served first, and reopens the result.
+                    settle_deadline = None;
                 }
             }
             next = async {
                 match released.take() {
-                    Some(req) => Some((req, true)),
-                    None => req_rx.recv().await.map(|req| (req, false)),
+                    Some((req, settled)) => Some((req, settled, false)),
+                    None => req_rx.recv().await.map(|req| (req, false, true)),
                 }
-            }, if deferred.is_none() => {
+            }, if deferred.is_none() && !behind_events => {
+                // The guard below must see every call and result the engine
+                // reported before asking, whichever channel was read first.
+                let buffered = kept.len() + run.events.len();
                 touch_pending = true;
                 tool_touch_pending = true;
                 // A call after a held result means the engine is still at work.
                 if next.is_some() && park.is_none() && reap_grace.is_none() {
                     reopen_held_result(&mut held_result, &mut settled, &mut settle_deadline, &mut answered_over_jobs);
                 }
+                let next = match next {
+                    Some((req, settled, true))
+                        if buffered > 0 && super::native_wait::parks_turn(&req.name, &req.input) =>
+                    {
+                        // Received all the same: no earlier result ends the turn under it.
+                        receipt_seen = false;
+                        activity_seen = true;
+                        events_ahead = buffered;
+                        released = Some((req, settled));
+                        continue;
+                    }
+                    Some((req, settled, _)) => Some((req, settled)),
+                    None => None,
+                };
+                events_ahead = 0;
                 if let Some((req, settled)) = next {
                     receipt_seen = false;
                     activity_seen = true;
@@ -840,16 +925,6 @@ pub(super) async fn drive(
                     }
                     if let Some(refusal) = native_wait.as_ref().and_then(|wait| wait.refusal(&req.name, &req.input)) {
                         let _ = req.reply.send((refusal.into(), true));
-                        continue;
-                    }
-                    // Only an idle session's wait parks; beside jobs it is held in the turn.
-                    if req.name == "wait_for"
-                        && park.is_none()
-                        && native_state(&native_wait, &background) == super::bridge::Native::Idle
-                        && let Some(refusal) = super::native_wait::open_calls_refusal(&state.open_beside_wait(&background))
-                    {
-                        tracing::info!(agent = %ctx.agent.id, "wait_for refused beside open calls of its turn");
-                        let _ = req.reply.send((refusal, true));
                         continue;
                     }
                     let name = req.name.clone();
@@ -897,6 +972,9 @@ pub(super) async fn drive(
                         if let Some(park) = park.as_mut() {
                             park.refused(&name);
                         }
+                    } else if let Some(refusal) = parks_under_open_calls(&req, &state, park.is_some(), native_state(&native_wait, &background)) {
+                        tracing::info!(agent = %ctx.agent.id, tool = %name, "parking call refused beside open calls of its turn");
+                        let _ = req.reply.send((refusal, true));
                     } else {
                         let reply = (engine.kind() == super::EngineKind::CLAUDE_CODE && stop.is_some())
                             .then(|| (req.name.clone(), req.input.clone()));
@@ -971,27 +1049,16 @@ pub(super) async fn drive(
                 }
             }
         }
-        // Background work has no deadline. Once it is done, or while a steered
-        // message awaits its acknowledgement, the engine gets bounded time to
-        // answer; then the turn ends and unacknowledged messages stay queued.
-        if settled.is_some()
-            && background.is_empty()
-            && settle_deadline.is_none()
-            && reap_grace.is_none()
-        {
-            let grace = if steering.outstanding.is_empty() {
-                BACKGROUND_GRACE
-            } else {
-                STEER_GRACE
-            };
-            settle_deadline = Some(tokio::time::Instant::now() + grace);
-        }
         // A message steered into a quiet hold gets the steering grace to be folded in.
         if held_result == Some(HeldResult::Quiet) && !steering.outstanding.is_empty() {
             held_result = Some(HeldResult::Owed);
             settle_deadline = Some(tokio::time::Instant::now() + STEER_GRACE);
         }
     };
+    // A request put back and never decided is told so, not left without a reply.
+    if let Some((request, _)) = released.take() {
+        let _ = request.reply.send((TURN_IS_OVER.to_owned(), true));
+    }
     if let Some(reason) = overdue_reason {
         super::overdue::keep_reason(&mut outcome, reason);
     }
@@ -1169,6 +1236,22 @@ pub(super) async fn drive(
         uncommitted,
         stalled,
     })
+}
+
+/// Why `req` may not be served now: it would park the turn, which ends the
+/// engine's session, under calls of the turn that have no result yet. Only an
+/// idle session's call parks; beside jobs or a pending wait it is held.
+fn parks_under_open_calls(
+    req: &EngineRequest,
+    state: &StreamState,
+    parked: bool,
+    native: super::bridge::Native,
+) -> Option<String> {
+    let parks = super::native_wait::parks_turn(&req.name, &req.input);
+    if !parks || parked || native != super::bridge::Native::Idle {
+        return None;
+    }
+    super::native_wait::open_calls_refusal(&req.name, &state.open_beside(&req.name))
 }
 
 /// What native work a bridge call runs beside: a pending wait, jobs, or none.

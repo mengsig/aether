@@ -41,14 +41,15 @@ pub(super) fn parks_turn(name: &str, input: &Value) -> bool {
     }
 }
 
-/// Why a `wait_for` may not park while other calls of its turn are open:
-/// parking ends the turn, which would leave them without a result. The wait
-/// is refused rather than delayed, so the engine finishes them and asks again.
-pub(super) fn open_calls_refusal(open: &[&str]) -> Option<String> {
+/// Why the parking call `request` is refused while other calls of its turn
+/// are `open`: parking ends the turn, which would leave them without a
+/// result. Refused rather than delayed, so the engine finishes them and asks again.
+pub(super) fn open_calls_refusal(request: &str, open: &[&str]) -> Option<String> {
     const LISTED: usize = 8;
     if open.is_empty() {
         return None;
     }
+    debug_assert!(parks_turn(request, &Value::Null), "{request} never parks");
     let mut names = open
         .iter()
         .take(LISTED)
@@ -60,9 +61,9 @@ pub(super) fn open_calls_refusal(open: &[&str]) -> Option<String> {
     }
     debug_assert!(!names.is_empty(), "an open call has a tool name");
     Some(format!(
-        "wait_for refused: {} other tool call(s) from this turn have not returned yet ({names}). \
-         Waiting now would end your turn and drop them. Wait for their results first, then \
-         call wait_for again.",
+        "{request} refused: {} other tool call(s) from this turn have not returned yet ({names}). \
+         It would end your turn and drop them. Wait for their results first, then call \
+         {request} again.",
         open.len()
     ))
 }
@@ -234,6 +235,11 @@ impl NativeWait {
 
     pub(super) fn is_held(&self) -> bool {
         self.held.is_some()
+    }
+
+    /// The harness tool whose reply this wait holds, when it holds one.
+    pub(super) fn held_tool(&self) -> Option<&str> {
+        self.held.as_ref().map(|held| held.tool.as_str())
     }
 
     /// Why a call cannot run while this wait is pending: one wait at a time,
