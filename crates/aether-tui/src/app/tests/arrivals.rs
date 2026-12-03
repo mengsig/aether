@@ -361,6 +361,48 @@ fn the_wheel_over_an_unhandled_area_clears_what_was_new_and_redraws() {
     assert!(app.dirty, "clearing the divider must repaint the frame");
 }
 
+fn mouse_at(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+    MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
+#[test]
+fn the_wheel_during_a_drag_keeps_the_divider_under_the_selection() {
+    use crossterm::event::MouseButton;
+    let (mut app, id) = app_with_agent();
+    deliver(&mut app, 1, id, answer("working"));
+    app.track_arrivals(true);
+    deliver(&mut app, 2, id, answer("news line one\n\nnews line two"));
+    app.size = (100, 30);
+    let mut cache = ViewCache::default();
+    let painted = crate::testing::render_with(&app, &mut cache, 100, 30);
+    let row = painted
+        .lines()
+        .position(|l| l.contains("news line one"))
+        .expect("the first body row is painted") as u16;
+    assert!(painted.contains(" new ──"), "{painted}");
+    let x = cache.regions.transcript.x;
+    let t = std::time::Instant::now();
+    let left = MouseButton::Left;
+    app.dispatch_mouse_at(mouse_at(MouseEventKind::Down(left), x, row), &mut cache, t);
+    app.dispatch_mouse_at(mouse_at(MouseEventKind::Drag(left), 60, row), &mut cache, t);
+    app.dispatch_mouse_at(mouse_at(MouseEventKind::ScrollDown, 60, row), &mut cache, t);
+    assert_eq!(count(&app, id), 1, "a wheel inside a drag is not input");
+    let effects = app.dispatch_mouse_at(mouse_at(MouseEventKind::Up(left), 60, row), &mut cache, t);
+    let copied = effects.iter().find_map(|e| match e {
+        Effect::Copy(text) => Some(text.as_str()),
+        _ => None,
+    });
+    assert!(
+        copied.is_some_and(|c| c.contains("news line one")),
+        "{copied:?}"
+    );
+}
+
 #[test]
 fn only_typed_keys_clear_arrivals_after_a_terminal_reply() {
     let (mut app, id) = with_arrival();
