@@ -123,13 +123,14 @@ fn search(
     max_results: usize,
     cancel: &CancellationToken,
 ) -> Result<(Vec<String>, usize, Option<String>), ToolError> {
-    if cancel.is_cancelled() {
-        return Err(ToolError::Cancelled);
-    }
     let mut hits = Hits::default();
     let mut total = 0;
-    let mut walker = crate::walk::Walk::new(root, crate::walk::Options::default())?;
-    while let Some(entry) = walker.next_entry(Some(cancel)) {
+    let mut walker = crate::walk::Walk::with_cancel(
+        root,
+        crate::walk::Options::default(),
+        Some(cancel.clone()),
+    )?;
+    for entry in walker.by_ref() {
         let entry = entry?;
         if !entry.is_file() {
             continue;
@@ -287,6 +288,21 @@ mod tests {
         );
         assert!(out.truncated);
         assert_eq!(out.structured.unwrap(), json!({"matches": 200}));
+    }
+
+    #[test]
+    fn never_fills_slack_with_a_path_ranked_after_an_omission() {
+        let time = Reverse(SystemTime::UNIX_EPOCH);
+        let best = (time, "a".repeat(SEARCH_PREVIEW_BYTES - 20));
+        let evicted = (time, "b".repeat(30));
+        let short = (time, "c".to_owned());
+        let mut hits = Hits::default();
+        hits.push(evicted.clone(), 10);
+        hits.push(best.clone(), 10);
+        assert_eq!(hits.first_omitted, Some(evicted));
+        assert!(hits.bytes + short.1.len() <= SEARCH_PREVIEW_BYTES);
+        hits.push(short, 10);
+        assert_eq!(hits.kept.into_sorted_vec(), vec![best]);
     }
 
     #[tokio::test]

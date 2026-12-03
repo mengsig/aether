@@ -147,13 +147,14 @@ impl Search {
         root: &Path,
         cancel: &CancellationToken,
     ) -> Result<(Preview, Option<Limit>, Option<String>), ToolError> {
-        if cancel.is_cancelled() {
-            return Err(ToolError::Cancelled);
-        }
         let mut preview = Preview::default();
-        let mut walker = crate::walk::Walk::new(root, crate::walk::Options::default())?;
+        let mut walker = crate::walk::Walk::with_cancel(
+            root,
+            crate::walk::Options::default(),
+            Some(cancel.clone()),
+        )?;
         let mut limit = None;
-        while let Some(entry) = walker.next_entry(Some(cancel)) {
+        for entry in walker.by_ref() {
             let entry = entry?;
             if !entry.is_file() || entry.size().is_none_or(|size| size > MAX_FILE_BYTES) {
                 continue;

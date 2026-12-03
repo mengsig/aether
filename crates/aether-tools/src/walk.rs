@@ -2,7 +2,7 @@
 
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{self, BufRead};
+use std::io::{self, BufRead, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -100,6 +100,7 @@ type AfterOpen = Box<dyn FnMut(&Path)>;
 
 pub(crate) struct Walk {
     options: Options,
+    cancel: Option<CancellationToken>,
     pending: Option<Entry>,
     frames: Vec<Frame>,
     rules: Vec<Rules>,
@@ -112,6 +113,15 @@ pub(crate) struct Walk {
 
 impl Walk {
     pub fn new(root: &Path, options: Options) -> Result<Self, ToolError> {
+        Self::with_cancel(root, options, None)
+    }
+
+    pub fn with_cancel(
+        root: &Path,
+        options: Options,
+        cancel: Option<CancellationToken>,
+    ) -> Result<Self, ToolError> {
+        check_cancel(cancel.as_ref())?;
         let name = root_name(root)?;
         let parent = if root.parent().is_some() {
             open_parent(root, false)
@@ -134,28 +144,17 @@ impl Walk {
             kind: SFlag::from_bits_truncate(stat.st_mode),
             depth: 0,
         };
-        let mut rules = Vec::new();
-        if entry.is_dir() {
-            for ancestor in root
-                .ancestors()
-                .skip(1)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-            {
-                let directory = open_directory(ancestor, false)?;
-                let (rule, errors) = Rules::load(&directory, ancestor);
-                if !errors.is_empty() {
-                    return Err(ToolError::Internal(
-                        ignore::Error::Partial(errors).to_string(),
-                    ));
-                }
-                rules.push(rule);
-            }
-        }
+        let rules = if entry.is_dir() {
+            ancestor_rules(root, cancel.as_ref())?
+        } else {
+            Vec::new()
+        };
+        check_cancel(cancel.as_ref())?;
         let global = global_rules();
+        check_cancel(cancel.as_ref())?;
         Ok(Self {
             options,
+            cancel,
             pending: Some(entry),
             frames: Vec::new(),
             rules,
@@ -184,11 +183,7 @@ impl Walk {
         Some(notices.join("\n"))
     }
 
-    fn descend(
-        &mut self,
-        entry: &Entry,
-        cancel: Option<&CancellationToken>,
-    ) -> Result<(), ToolError> {
+    fn descend(&mut self, entry: &Entry) -> Result<(), ToolError> {
         // Bound daemon-wide descriptor pressure without reopening mutable directory paths.
         if self.frames.len() == MAX_OPEN_DIRECTORIES {
             if self.skipped_directories.len() < MAX_SKIPPED_PATHS {
@@ -206,7 +201,7 @@ impl Walk {
         if let Some(hook) = &mut self.after_open {
             hook(entry.path());
         }
-        let (rules, errors) = Rules::load(&directory, entry.path());
+        let (rules, errors) = Rules::load(&directory, entry.path(), self.cancel.as_ref())?;
         // WalkBuilder attaches child parse errors to entries; these tools use the valid rules.
         for error in errors {
             tracing::debug!(%error, "directory ignore rules partially loaded");
@@ -216,9 +211,7 @@ impl Walk {
         // Close the stream's duplicate before retaining the single anchored directory handle.
         let mut entries = Vec::new();
         for child in dir {
-            if cancel.is_some_and(CancellationToken::is_cancelled) {
-                return Err(ToolError::Cancelled);
-            }
+            check_cancel(self.cancel.as_ref())?;
             let child = child.map_err(|error| walk_error(entry.path(), error.into()))?;
             let name = OsStr::from_bytes(child.file_name().to_bytes());
             if name != "." && name != ".." {
@@ -254,19 +247,20 @@ impl Walk {
         }
         !self.options.include_hidden && entry.file_name().as_bytes().starts_with(b".")
     }
+}
 
-    pub fn next_entry(
-        &mut self,
-        cancel: Option<&CancellationToken>,
-    ) -> Option<Result<Entry, ToolError>> {
-        if cancel.is_some_and(CancellationToken::is_cancelled) {
-            return Some(Err(ToolError::Cancelled));
+impl Iterator for Walk {
+    type Item = Result<Entry, ToolError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Err(error) = check_cancel(self.cancel.as_ref()) {
+            return Some(Err(error));
         }
         if let Some(entry) = self.pending.take() {
             // Descend on the next call so a result cap never opens an unneeded directory.
             if entry.is_dir()
                 && self.options.max_depth.is_none_or(|max| entry.depth < max)
-                && let Err(error) = self.descend(&entry, cancel)
+                && let Err(error) = self.descend(&entry)
             {
                 return Some(Err(error));
             }
@@ -275,8 +269,8 @@ impl Walk {
             }
         }
         loop {
-            if cancel.is_some_and(CancellationToken::is_cancelled) {
-                return Some(Err(ToolError::Cancelled));
+            if let Err(error) = check_cancel(self.cancel.as_ref()) {
+                return Some(Err(error));
             }
             let frame = self.frames.last_mut()?;
             let Some((name, file_type)) = frame.entries.next() else {
@@ -319,14 +313,6 @@ impl Walk {
     }
 }
 
-impl Iterator for Walk {
-    type Item = Result<Entry, ToolError>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.next_entry(None)
-    }
-}
-
 fn open_directory_at(parent: &File, name: &Path, access: OFlag) -> io::Result<File> {
     openat(
         parent,
@@ -345,32 +331,63 @@ fn walk_error(path: &Path, error: io::Error) -> ToolError {
     ))
 }
 
+fn check_cancel(cancel: Option<&CancellationToken>) -> Result<(), ToolError> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(ToolError::Cancelled);
+    }
+    Ok(())
+}
+
+fn ancestor_rules(
+    root: &Path,
+    cancel: Option<&CancellationToken>,
+) -> Result<Vec<Rules>, ToolError> {
+    let mut rules = Vec::new();
+    let ancestors: Vec<_> = root.ancestors().skip(1).collect();
+    for ancestor in ancestors.into_iter().rev() {
+        check_cancel(cancel)?;
+        let directory = open_directory(ancestor, false)?;
+        let (rule, errors) = Rules::load(&directory, ancestor, cancel)?;
+        if !errors.is_empty() {
+            return Err(ToolError::Internal(
+                ignore::Error::Partial(errors).to_string(),
+            ));
+        }
+        rules.push(rule);
+    }
+    Ok(rules)
+}
+
 struct Rules {
     matchers: [Gitignore; 3],
 }
 
 impl Rules {
-    fn load(directory: &File, path: &Path) -> (Self, Vec<ignore::Error>) {
+    fn load(
+        directory: &File,
+        path: &Path,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<(Self, Vec<ignore::Error>), ToolError> {
         // Local .ignore, .gitignore and .git symlinks deliberately do not redirect rule reads.
         let mut errors = Vec::new();
-        let ignore = read_ignore(directory, path, ".ignore", &mut errors);
-        let gitignore = read_ignore(directory, path, ".gitignore", &mut errors);
+        let ignore = read_ignore(directory, path, ".ignore", &mut errors, cancel)?;
+        let gitignore = read_ignore(directory, path, ".gitignore", &mut errors, cancel)?;
         // With require_git(false), WalkBuilder reads .git/info/exclude without gitdir redirects.
         let exclude = open_directory_at(directory, Path::new(".git"), directory_search_flags())
             .and_then(|git| open_directory_at(&git, Path::new("info"), directory_search_flags()));
         let exclude = match exclude {
-            Ok(info) => read_ignore(&info, path, ".git/info/exclude", &mut errors),
+            Ok(info) => read_ignore(&info, path, ".git/info/exclude", &mut errors, cancel)?,
             Err(error) => {
                 tracing::trace!(%error, path = %path.display(), "optional git exclude directory unavailable");
                 Gitignore::empty()
             }
         };
-        (
+        Ok((
             Self {
                 matchers: [ignore, gitignore, exclude],
             },
             errors,
-        )
+        ))
     }
 }
 
@@ -388,18 +405,53 @@ fn read_ignore(
     base: &Path,
     name: impl AsRef<Path>,
     errors: &mut Vec<ignore::Error>,
-) -> Gitignore {
+    cancel: Option<&CancellationToken>,
+) -> Result<Gitignore, ToolError> {
+    check_cancel(cancel)?;
     let path = base.join(name);
     let file = match open_regular_at(directory, &path, OFlag::O_RDONLY) {
         Ok(file) => file,
         Err(error) => {
             // Optional ignore-file I/O failures are nonfatal, matching ignore::WalkBuilder.
             tracing::trace!(%error, path = %path.display(), "optional ignore file unavailable");
-            return Gitignore::empty();
+            return Ok(Gitignore::empty());
         }
     };
+    let reader = IgnoreReader {
+        reader: file,
+        cancel,
+    };
+    parse_ignore_lines(
+        base,
+        &path,
+        io::BufReader::new(reader).lines(),
+        errors,
+        cancel,
+    )
+}
+
+struct IgnoreReader<'a, R> {
+    reader: R,
+    cancel: Option<&'a CancellationToken>,
+}
+
+impl<R: Read> Read for IgnoreReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        check_cancel(self.cancel).map_err(io::Error::other)?;
+        self.reader.read(buf)
+    }
+}
+
+fn parse_ignore_lines(
+    base: &Path,
+    path: &Path,
+    lines: impl Iterator<Item = io::Result<String>>,
+    errors: &mut Vec<ignore::Error>,
+    cancel: Option<&CancellationToken>,
+) -> Result<Gitignore, ToolError> {
     let mut builder = GitignoreBuilder::new(base);
-    for (i, line) in io::BufReader::new(file).lines().enumerate() {
+    for (i, line) in lines.enumerate() {
+        check_cancel(cancel)?;
         let line = match line {
             Ok(line) => line,
             Err(error) => {
@@ -412,9 +464,9 @@ fn read_ignore(
         } else {
             &line
         };
-        if let Err(error) = builder.add_line(Some(path.clone()), line) {
+        if let Err(error) = builder.add_line(Some(path.to_path_buf()), line) {
             errors.push(ignore::Error::WithPath {
-                path: path.clone(),
+                path: path.to_path_buf(),
                 err: Box::new(ignore::Error::WithLineNumber {
                     line: (i + 1) as u64,
                     err: Box::new(error),
@@ -422,13 +474,16 @@ fn read_ignore(
             });
         }
     }
-    match builder.build() {
+    check_cancel(cancel)?;
+    let matcher = builder.build();
+    check_cancel(cancel)?;
+    Ok(match matcher {
         Ok(matcher) => matcher,
         Err(error) => {
             errors.push(error);
             Gitignore::empty()
         }
-    }
+    })
 }
 
 #[cfg(test)]
@@ -682,22 +737,37 @@ mod tests {
         let child = root.join("child");
         std::fs::create_dir(&child).unwrap();
         std::fs::write(child.join("leaf"), "").unwrap();
-        let mut walk = Walk::new(&root, Options::default()).unwrap();
         let cancel = CancellationToken::new();
-        assert_eq!(
-            walk.next_entry(Some(&cancel)).unwrap().unwrap().path(),
-            root
-        );
-        assert_eq!(
-            walk.next_entry(Some(&cancel)).unwrap().unwrap().path(),
-            child
-        );
+        let mut walk = Walk::with_cancel(&root, Options::default(), Some(cancel.clone())).unwrap();
+        assert_eq!(walk.next().unwrap().unwrap().path(), root);
+        assert_eq!(walk.next().unwrap().unwrap().path(), child);
         let active_scan = cancel.clone();
         walk.after_open = Some(Box::new(move |_| active_scan.cancel()));
-        assert!(matches!(
-            walk.next_entry(Some(&cancel)),
-            Some(Err(ToolError::Cancelled))
-        ));
+        assert!(matches!(walk.next(), Some(Err(ToolError::Cancelled))));
+    }
+
+    #[test]
+    fn cancellation_interrupts_processing_ignore_rules() {
+        let cancel = CancellationToken::new();
+        let lines = ["*.log", "cancel", "must not be read"]
+            .into_iter()
+            .map(|line| {
+                assert_ne!(line, "must not be read");
+                if line == "cancel" {
+                    cancel.cancel();
+                }
+                Ok(line.to_owned())
+            });
+        let mut errors = Vec::new();
+        let outcome = parse_ignore_lines(
+            Path::new("."),
+            Path::new(".ignore"),
+            lines,
+            &mut errors,
+            Some(&cancel),
+        );
+        assert!(matches!(outcome, Err(ToolError::Cancelled)));
+        assert!(errors.is_empty());
     }
 
     #[test]
