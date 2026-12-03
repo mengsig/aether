@@ -804,6 +804,21 @@ mod tests {
     }
 
     #[test]
+    fn the_current_find_hit_is_bold_underlined_and_reversed_in_every_theme() {
+        let weight = Modifier::BOLD | Modifier::UNDERLINED | Modifier::REVERSED;
+        for spec in matrix() {
+            let theme = Theme::resolve(spec);
+            let current = theme.find_hit(true);
+            assert!(current.add_modifier.contains(weight), "{spec:?}");
+            assert_ne!(current, theme.find_hit(false), "{spec:?}");
+            assert!(
+                !theme.find_hit(false).add_modifier.contains(weight),
+                "{spec:?}: another hit must not look current"
+            );
+        }
+    }
+
+    #[test]
     fn quantized_bands_remain_distinct_from_probed_backgrounds() {
         for bg in [
             Rgb(0x30, 0x0a, 0x24),
