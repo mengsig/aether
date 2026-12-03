@@ -20,6 +20,7 @@ class AgentConfig(TypedDict, total=False):
     delegation_policy: _protocol.DelegationPolicy | None  # optional
     effort: _protocol.Effort | None  # optional
     host_context: _protocol.HostContext  # optional
+    inherited_preamble: str | None  # optional
     instructions: str | None  # optional
     interactive: bool | None  # optional
     leaf: bool  # optional

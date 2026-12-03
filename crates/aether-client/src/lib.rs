@@ -480,6 +480,7 @@ impl Client {
             ));
         }
         self.check_introduced(&command)?;
+        self.check_config_features(&command)?;
         self.check_images_supported(&command)?;
         let keyed = self.prepare_remote_command(&mut command)?;
         let mutating = self.carrier.is_some() && delivery::is_mutating(&command);

@@ -459,3 +459,42 @@ async fn a_legacy_daemon_feature_hint_is_scoped_to_its_socket() {
     assert!(advice.contains("--socket"), "{advice}");
     assert!(advice.contains("If a launcher manages it"), "{advice}");
 }
+
+fn create_with(config: aether_core::agent::AgentConfig) -> Command {
+    Command::CreateAgent(aether_protocol::CreateAgent {
+        role: "stage".into(),
+        config: Some(config),
+        ..Default::default()
+    })
+}
+
+#[tokio::test]
+async fn a_config_field_passes_once_its_feature_is_announced() {
+    let preamble = aether_core::agent::AgentConfig {
+        child_preamble: Some("context".into()),
+        ..Default::default()
+    };
+    let (client, _peer) = connected_at(PROTOCOL_VERSION, vec![]);
+    assert!(matches!(
+        client.check_config_features(&create_with(preamble.clone())),
+        Err(ClientError::Incompatible(_))
+    ));
+    assert!(
+        client
+            .check_config_features(&create_with(Default::default()))
+            .is_ok(),
+        "a config naming no gated field needs no feature"
+    );
+    let announced = vec![aether_protocol::features::CHILD_PREAMBLE.to_owned()];
+    let (client, _peer) = connected_at(PROTOCOL_VERSION, announced);
+    assert!(client.check_config_features(&create_with(preamble)).is_ok());
+    let both = aether_core::agent::AgentConfig {
+        child_preamble: Some("context".into()),
+        build_cache: Some("/srv/cache".into()),
+        ..Default::default()
+    };
+    let refused = client
+        .check_config_features(&create_with(both))
+        .expect_err("build_cache is still unannounced");
+    assert!(refused.to_string().contains("build_cache"), "{refused}");
+}

@@ -8,11 +8,8 @@ use aether_protocol::{
 
 impl Client {
     /// A daemon that cannot derive a repository from `repository_root` would
-    /// create the agent under its workspace's repository instead, and one
-    /// without `build_cache` would build elsewhere, and one without
-    /// `compaction_tokens` would compact at the model's threshold, and one
-    /// without `child_preamble` would start children without it, so all are
-    /// refused here.
+    /// create the agent under its workspace's repository instead, so that is
+    /// refused here; [`Client::request`] refuses config fields the same way.
     pub async fn create_agent(&self, req: CreateAgent) -> Result<Agent> {
         let supports = |wanted: &str| {
             self.welcome()
@@ -21,30 +18,6 @@ impl Client {
         if req.repository_root.is_some() && !supports(aether_protocol::features::REPOSITORY_ROOT) {
             return Err(ClientError::Incompatible(
                 "daemon cannot derive a repository from repository_root; update Aether".into(),
-            ));
-        }
-        let names_cache = req.config.as_ref().is_some_and(|c| c.build_cache.is_some());
-        if names_cache && !supports(aether_protocol::features::BUILD_CACHE) {
-            return Err(ClientError::Incompatible(
-                "daemon cannot set an agent's build_cache; update Aether".into(),
-            ));
-        }
-        let names_threshold = req
-            .config
-            .as_ref()
-            .is_some_and(|c| c.compaction_tokens.is_some());
-        if names_threshold && !supports(aether_protocol::features::COMPACTION_TOKENS) {
-            return Err(ClientError::Incompatible(
-                "daemon cannot set an agent's compaction_tokens; update Aether".into(),
-            ));
-        }
-        let names_preamble = req
-            .config
-            .as_ref()
-            .is_some_and(|c| c.child_preamble.is_some());
-        if names_preamble && !supports(aether_protocol::features::CHILD_PREAMBLE) {
-            return Err(ClientError::Incompatible(
-                "daemon cannot set an agent's child_preamble; update Aether".into(),
             ));
         }
         match self.request(Command::CreateAgent(req)).await? {

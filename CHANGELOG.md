@@ -11,8 +11,11 @@ release is also the text of its GitHub release.
 - **A host can give every delegated agent a fixed preamble.**
   `AgentConfig.child_preamble`, set at `create_agent`, is prepended verbatim
   and delimited to the instructions of every child the agent delegates, and
-  descendants inherit it. Over 16 KiB, or blank, the create is refused.
-  Feature `child_preamble`.
+  descendants inherit it. A child keeps it in `config.inherited_preamble`,
+  apart from its instructions, so updating those keeps the preamble. Over
+  16 KiB, or blank, the create is refused. Feature `child_preamble`; the Rust
+  client refuses either field, in `create_agent` or a spawn schedule's
+  config, to a daemon that does not announce it.
 
 ### Changed
 
