@@ -16,6 +16,10 @@ use crate::app::transcript::{Cell, CellId, CellModel, CellRevision, TranscriptEp
 use crate::ui::cells::{ChatCell, plain_theme};
 use crate::ui::theme::tokens::Theme;
 
+mod pairing;
+
+use pairing::Hit;
+
 /// Layout width for indexing; source lines rejoin soft wraps before matching.
 const FIND_WIDTH: u16 = 1_000;
 
@@ -28,6 +32,8 @@ pub struct FindBar {
     /// The current hit's cell while only its detail holds the hit: that row
     /// alone draws its detail, and the details setting stays as it is.
     pub reveal: Option<CellId>,
+    /// Where the current hit is in each form its row can draw.
+    pub(crate) hit: Option<Hit>,
     /// Plain lines per cell revision: rendering every cell on each key misses the frame.
     pub plain: PlainIndex,
 }
@@ -90,11 +96,33 @@ impl Searchable {
     }
 
     fn matches(&self, needle: &Needle) -> usize {
-        let compact = needle.count(&self.compact);
         match &self.detail {
-            Some(detail) => compact.max(needle.count(detail)),
-            None => compact,
+            Some(_) => self.hits(needle).len(),
+            None => needle.count(&self.compact),
         }
+    }
+
+    /// The cell's hits in order: those the closed row shows, then the rest.
+    fn hits(&self, needle: &Needle) -> Vec<Hit> {
+        let Some(detail) = &self.detail else {
+            let both = |at| Hit {
+                shown: Some(at),
+                whole: Some(at),
+            };
+            return (0..needle.count(&self.compact)).map(both).collect();
+        };
+        if !self.one_line {
+            return pairing::hits(&self.compact, detail, needle);
+        }
+        // One line sums the cell up in other words: its hits stand for the
+        // first as many of the whole cell's.
+        let (shown, whole) = (needle.count(&self.compact), needle.count(detail));
+        (0..shown.max(whole))
+            .map(|at| Hit {
+                shown: (at < shown).then_some(at),
+                whole: (at < whole).then_some(at),
+            })
+            .collect()
     }
 
     /// Fit the texts to how `policy` draws the cell: whole, or on one line.
@@ -128,103 +156,37 @@ impl Searchable {
         self.compact = compact;
         self.hit = None;
     }
-
-    /// Whether occurrence `index` shows only in details: the compact text
-    /// has no such occurrence, or has another one there.
-    fn only_in_detail(&self, needle: &Needle, index: usize) -> bool {
-        if self.one_line {
-            return index >= needle.count(&self.compact);
-        }
-        let Some(detail) = &self.detail else {
-            return false;
-        };
-        let Some(hit) = Occurrence::at(detail, needle, index) else {
-            return false;
-        };
-        let parted = first_difference(&self.compact, detail);
-        Occurrence::at(&self.compact, needle, index).is_none_or(|shown| !shown.shows(&hit, parted))
-    }
-}
-
-/// One occurrence of the query: its line within the cell's text, and its bytes in that line.
-#[derive(Debug)]
-struct Occurrence<'a> {
-    row: usize,
-    line: &'a str,
-    start: usize,
-    end: usize,
-}
-
-impl<'a> Occurrence<'a> {
-    fn at(text: &'a str, needle: &Needle, mut index: usize) -> Option<Self> {
-        for (row, line) in text.split('\n').enumerate() {
-            let hits = needle.ranges(line);
-            if let Some(&(start, end)) = hits.get(index) {
-                debug_assert!(start < end && line.is_char_boundary(end));
-                return Some(Occurrence {
-                    row,
-                    line,
-                    start,
-                    end,
-                });
-            }
-            index -= hits.len();
-        }
-        None
-    }
-
-    /// Whether this compact occurrence is the detail one `hit`. Up to row
-    /// `parted` both texts are the same lines; on it details may add text.
-    fn shows(&self, hit: &Occurrence<'_>, parted: usize) -> bool {
-        debug_assert!(self.end <= self.line.len() && hit.end <= hit.line.len());
-        if self.line == hit.line {
-            return (self.start, self.end) == (hit.start, hit.end);
-        }
-        if self.row != parted || hit.row != parted {
-            return false;
-        }
-        let shared = shared_prefix(self.line, hit.line);
-        if self.end <= shared {
-            return (self.start, self.end) == (hit.start, hit.end);
-        }
-        // Past where they part, as after the id details put behind a name:
-        // the same text has to lead up to both.
-        self.start >= shared
-            && hit.end >= shared
-            && hit.line[shared..hit.end].ends_with(&self.line[shared..self.end])
-    }
-}
-
-/// The first line at which two texts differ: up to it both are the same rows.
-fn first_difference(compact: &str, detail: &str) -> usize {
-    compact
-        .split('\n')
-        .zip(detail.split('\n'))
-        .take_while(|(shown, whole)| shown == whole)
-        .count()
-}
-
-/// How many bytes two lines start alike with, whole characters only.
-fn shared_prefix(a: &str, b: &str) -> usize {
-    let parted = a
-        .char_indices()
-        .zip(b.chars())
-        .find(|((_, in_a), in_b)| in_a != in_b);
-    let shared = parted.map_or(a.len().min(b.len()), |((at, _), _)| at);
-    debug_assert!(a.is_char_boundary(shared) && b.is_char_boundary(shared));
-    debug_assert_eq!(a[..shared], b[..shared]);
-    shared
 }
 
 impl FindBar {
-    /// The current hit's cell when only its detail holds the hit.
-    fn reveal_target(&self) -> Option<CellId> {
+    /// Where the current hit is in its row's two forms, once the index holds the row.
+    fn current_hit(&self) -> Option<Hit> {
         let cell = *self.matches.get(self.current?)?;
-        let occurrence = self.occurrence_in(cell)?;
+        let ordinal = self.occurrence_in(cell)?;
         let entry = self.plain.cells.get(&cell)?;
-        entry
-            .only_in_detail(&Needle::new(&self.query), occurrence)
-            .then_some(cell)
+        let hits = entry.hits(&Needle::new(&self.query));
+        debug_assert!(ordinal < hits.len(), "a match is one of its row's hits");
+        hits.get(ordinal).copied()
+    }
+
+    /// Point `hit` and `reveal` at the current match.
+    fn aim(&mut self) {
+        self.hit = self.current_hit();
+        let hidden = self.hit.is_some_and(|hit| hit.shown.is_none());
+        let cell = self.current.and_then(|at| self.matches.get(at).copied());
+        debug_assert!(!hidden || cell.is_some(), "a hit has a row");
+        self.reveal = cell.filter(|_| hidden);
+    }
+
+    /// Which occurrence in `cell` as drawn is the current hit: `whole` when
+    /// the row draws its detail. `None` when that form does not show the hit.
+    pub(crate) fn drawn_occurrence(&self, cell: CellId, whole: bool) -> Option<usize> {
+        let ordinal = self.occurrence_in(cell)?;
+        // A bar no index has aimed yet knows one form: the hit's place among the matches.
+        let Some(hit) = self.hit else {
+            return Some(ordinal);
+        };
+        if whole { hit.whole } else { hit.shown }
     }
 
     /// The cell to draw whole in `agent`'s transcript, when that is the one searched.
@@ -232,7 +194,7 @@ impl FindBar {
         self.reveal.filter(|_| self.plain.agent == Some(agent))
     }
 
-    pub(crate) fn occurrence_in(&self, cell: CellId) -> Option<usize> {
+    fn occurrence_in(&self, cell: CellId) -> Option<usize> {
         let current = self.current?;
         if self.matches.get(current) != Some(&cell) {
             return None;
@@ -457,7 +419,7 @@ pub(crate) fn set_matches(bar: &mut FindBar, matches: Vec<CellId>) {
         })
         .or((!matches.is_empty()).then_some(0));
     bar.matches = matches;
-    bar.reveal = bar.reveal_target();
+    bar.aim();
 }
 
 /// Next (`1`) or previous (`-1`) match, wrapping. `false` when there is none.
@@ -470,7 +432,7 @@ pub fn step(bar: &mut FindBar, delta: isize) -> bool {
     let current = isize::try_from(current).unwrap_or(0);
     let next = (current + delta).rem_euclid(len);
     bar.current = usize::try_from(next).ok();
-    bar.reveal = bar.reveal_target();
+    bar.aim();
     true
 }
 

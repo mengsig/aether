@@ -272,6 +272,10 @@ fn find_searches_a_titled_delivery_under_its_listed_schedule_name() {
 /// An app showing a titled delivery from the listed schedule `nightly`,
 /// under a listing whose compact preview hides `ux-file-03`.
 fn nightly_delivery() -> (App, aether_core::id::ScheduleId) {
+    nightly_delivery_of(serde_json::json!("Outcome (build-42): shipped"))
+}
+
+fn nightly_delivery_of(payload: serde_json::Value) -> (App, aether_core::id::ScheduleId) {
     use crate::app::transcript::{CallStatus, CellModel};
     let (mut app, target) = app_with_agent();
     app.board.open = false;
@@ -298,7 +302,6 @@ fn nightly_delivery() -> (App, aether_core::id::ScheduleId) {
     let mut job = crate::testing::schedule(target);
     job.name = "nightly".into();
     let schedule = job.id;
-    let payload = serde_json::json!("Outcome (build-42): shipped");
     let delivery = schedule_delivery_with_payload(target, schedule, 1, payload);
     app.on_reply(Then::Schedules, Ok(Reply::Schedules(vec![job])));
     app.reduce(AppEvent::Frame(SubscriptionFrame::Event(Box::new(
@@ -402,6 +405,74 @@ fn find_counts_a_compact_only_phrase_whatever_the_details_setting() {
         assert_eq!(find_reveal(&app), None, "no detail holds the phrase");
         let drawn = drawn_as_current_hit(&app, phrase);
         assert_eq!(drawn, (!details).then_some(true), "details {details}");
+    }
+}
+
+/// At 60 columns the id leaves the open header no room for the subject, which
+/// moves to the row below; the closed header shows it all the same.
+#[test]
+fn find_on_a_subject_the_closed_header_shows_opens_nothing_where_details_move_it() {
+    let (mut app, _) = nightly_delivery();
+    app.reduce(AppEvent::Resize(60, 40));
+    let closed = crate::testing::render_to(&app, 60, 40);
+    assert!(closed.contains("nightly / build-42 ╌"), "{closed}");
+    app.reduce(ctrl_key(KeyCode::Char('t')));
+    let open = crate::testing::render_to(&app, 60, 40);
+    let moved = open.lines().find(|row| row.contains("build-42"));
+    let moved = moved.unwrap_or_else(|| panic!("details give the subject:\n{open}"));
+    assert!(moved.starts_with("│ "), "below the header: {open}");
+    app.reduce(ctrl_key(KeyCode::Char('t')));
+    assert!(!app.details);
+
+    assert_eq!(find_count(&mut app, "build-42"), Some(1));
+    assert_eq!(find_reveal(&app), None, "the closed header shows the hit");
+    app.reduce(key(KeyCode::Enter));
+    assert_eq!(find_reveal(&app), None, "the closed header shows the hit");
+    assert!(!app.details, "find leaves the details setting alone");
+}
+
+/// A phrase that starts in the blank before the id details add.
+#[test]
+fn find_on_a_phrase_that_begins_where_details_add_the_id_opens_nothing() {
+    for details in [false, true] {
+        let (mut app, _) = nightly_delivery();
+        if details {
+            app.reduce(ctrl_key(KeyCode::Char('t')));
+        }
+        assert_eq!(find_count(&mut app, " / build-42"), Some(1));
+        assert_eq!(find_reveal(&app), None, "both forms show the hit");
+        assert_eq!(drawn_as_current_hit(&app, " / build-42"), Some(true));
+        assert_eq!(app.details, details, "find never toggles details");
+    }
+}
+
+/// The closed header and the payload details add hold the phrase once each:
+/// two hits, and only the second opens the row.
+#[test]
+fn find_counts_a_header_phrase_and_the_same_phrase_in_the_payload_apart() {
+    let phrase = "nightly / build-42";
+    let payload = serde_json::json!({
+        "summary": "Outcome (build-42): shipped",
+        "memo": phrase,
+    });
+    for details in [false, true] {
+        let (mut app, _) = nightly_delivery_of(payload.clone());
+        if details {
+            app.reduce(ctrl_key(KeyCode::Char('t')));
+        }
+        assert_eq!(find_count(&mut app, phrase), Some(2), "details {details}");
+        assert_eq!(find_reveal(&app), None, "the closed header shows the first");
+        // With details on the header holds the id, so only the payload draws the phrase.
+        let first = drawn_as_current_hit(&app, phrase);
+        assert_eq!(first, Some(!details), "details {details}");
+
+        app.reduce(key(KeyCode::Enter));
+        assert!(
+            find_reveal(&app).is_some(),
+            "only the payload holds the second"
+        );
+        assert_eq!(app.details, details, "find never toggles details");
+        assert_eq!(drawn_as_current_hit(&app, phrase), Some(true));
     }
 }
 

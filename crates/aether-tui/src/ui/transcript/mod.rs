@@ -163,8 +163,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, cache: &mut ViewCache, t
         let current_hit = cell
             .and_then(|cell| {
                 let find = app.bottom.find.as_ref()?;
-                let occurrence = find.occurrence_in(cell.id)?;
                 let key = rows.key(cell);
+                let occurrence = find.drawn_occurrence(cell.id, key.detail)?;
                 Some(cache.find_hit.rows(key, &lines, &find.query, occurrence))
             })
             .unwrap_or_default();
@@ -451,11 +451,10 @@ fn apply_scroll(app: &App, area: Rect, cache: &mut ViewCache, theme: &Theme) {
             ScrollIntent::Reveal(cell) => match rows.find(cell) {
                 Some(item) => {
                     let lines = rows.lines(item, layout);
-                    let find = app
-                        .bottom
-                        .find
-                        .as_ref()
-                        .and_then(|bar| Some((bar.query.as_str(), bar.occurrence_in(cell)?)));
+                    let whole = rows.cell(item).is_some_and(|row| rows.key(row).detail);
+                    let find = app.bottom.find.as_ref().and_then(|bar| {
+                        Some((bar.query.as_str(), bar.drawn_occurrence(cell, whole)?))
+                    });
                     let hit = Pos {
                         item,
                         row: rows.gap(item, layout)

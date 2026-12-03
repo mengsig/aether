@@ -301,8 +301,8 @@ auto-approve toggle.
   Esc to close. The counter counts individual occurrences; only the current
   occurrence is bold, underlined and shown in reverse video. Find searches
   everything a row can show, summary or details: a schedule's name and its
-  id both match, whichever is on screen. It never changes the details
-  setting. When only a row's details hold the current match, that one row
+  id both match, whichever is on screen, and text both forms show counts
+  once. It never changes the details setting. When only a row's details hold the current match, that one row
   shows its details until the match moves on or find closes.
 - **Ctrl+T** toggles details: full tool outputs and reasoning instead of the
   summaries.
