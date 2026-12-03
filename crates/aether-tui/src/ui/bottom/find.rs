@@ -7,10 +7,11 @@ use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use aether_core::id::AgentId;
+use aether_core::id::{AgentId, ScheduleId};
+use aether_core::schedule::Schedule;
 
 use crate::app::App;
-use crate::app::transcript::{CellId, CellModel, CellRevision, TranscriptEpoch};
+use crate::app::transcript::{Cell, CellId, CellModel, CellRevision, TranscriptEpoch};
 use crate::ui::cells::{ChatCell, plain_theme};
 use crate::ui::theme::tokens::Theme;
 
@@ -57,9 +58,21 @@ struct Searchable {
 impl Searchable {
     /// `theme` is `plain_theme()`, resolved once per refresh rather than per cell.
     fn of(cell: &impl ChatCell, revision: CellRevision, width: u16, theme: &Theme) -> Self {
+        Self::of_forms(cell, cell, revision, width, theme)
+    }
+
+    /// `compact` and `detail` are the cell as each mode draws it, which can
+    /// differ in more than layout: a schedule's name, say.
+    fn of_forms(
+        compact: &impl ChatCell,
+        detail: &impl ChatCell,
+        revision: CellRevision,
+        width: u16,
+        theme: &Theme,
+    ) -> Self {
         debug_assert!(width > 0, "a zero width lays out nothing to search");
-        let compact = cell.layout(width, false, theme).rejoined().join("\n");
-        let detail = cell.layout(width, true, theme).rejoined().join("\n");
+        let compact = compact.layout(width, false, theme).rejoined().join("\n");
+        let detail = detail.layout(width, true, theme).rejoined().join("\n");
         Searchable {
             revision,
             detail: (detail != compact).then_some(detail),
@@ -185,9 +198,9 @@ pub fn refresh(bar: &mut FindBar, app: &App) {
         let entry = index
             .cells
             .entry(cell.id)
-            .or_insert_with(|| Searchable::of(&cell.model, cell.revision, layout_width, &theme));
+            .or_insert_with(|| drawn(cell, &app.schedules.jobs, layout_width, &theme));
         if entry.revision != cell.revision {
-            *entry = Searchable::of(&cell.model, cell.revision, layout_width, &theme);
+            *entry = drawn(cell, &app.schedules.jobs, layout_width, &theme);
         }
         // These rows are already expanded; finding them must not reveal hidden categories.
         if policy.expands(&cell.model)
@@ -219,6 +232,25 @@ pub fn refresh(bar: &mut FindBar, app: &App) {
         matches.extend(std::iter::repeat_n(cell.id, hit));
     }
     set_matches(bar, matches);
+}
+
+/// The cell's searchable text as the transcript draws it, with a scheduled
+/// trigger under its listed name: a long name can cut what the raw id leaves.
+fn drawn(cell: &Cell, jobs: &[Schedule], width: u16, theme: &Theme) -> Searchable {
+    let name_of = |id: ScheduleId| {
+        let job = jobs.iter().find(|job| job.id == id)?;
+        Some(job.name.clone())
+    };
+    let compact = cell.model.with_schedule_name(name_of, false);
+    let detail = cell.model.with_schedule_name(name_of, true);
+    debug_assert_eq!(compact.is_some(), detail.is_some(), "both modes name it");
+    Searchable::of_forms(
+        compact.as_ref().unwrap_or(&cell.model),
+        detail.as_ref().unwrap_or(&cell.model),
+        cell.revision,
+        width,
+        theme,
+    )
 }
 
 /// A dashed header cuts its subject to the transcript's width, and only at

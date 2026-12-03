@@ -227,6 +227,48 @@ fn a_titled_schedule_delivery_still_identifies_the_schedule() {
     assert!(details.contains("│ shipped"), "{details}");
 }
 
+#[test]
+fn find_searches_a_titled_delivery_under_its_listed_schedule_name() {
+    let (mut app, target) = app_with_agent();
+    app.board.open = false;
+    app.reduce(AppEvent::Resize(80, 30));
+    let mut job = crate::testing::schedule(target);
+    job.name = "nightly-integration-build-for-the-whole-release-train-unique-tail".into();
+    let delivery = schedule_delivery_with_payload(
+        target,
+        job.id,
+        1,
+        serde_json::json!("Outcome (build-42): shipped"),
+    );
+    app.on_reply(Then::Schedules, Ok(Reply::Schedules(vec![job])));
+    app.reduce(AppEvent::Frame(SubscriptionFrame::Event(Box::new(
+        delivery,
+    ))));
+    let compact = crate::testing::render_to(&app, 80, 30);
+    assert!(compact.contains("Outcome · schedule nightly-"), "{compact}");
+    assert!(
+        !compact.contains("unique-tail") && !compact.contains("build-42"),
+        "the listed name cuts the header: {compact}"
+    );
+
+    app.reduce(ctrl_key(KeyCode::Char('f')));
+    app.reduce(AppEvent::Paste("unique-tail".into()));
+    assert_eq!(
+        app.bottom.find.as_ref().map(|bar| bar.matches.len()),
+        Some(1),
+        "find searches the name the transcript draws"
+    );
+    app.reduce(key(KeyCode::Enter));
+    assert!(app.details, "only details show the whole subject");
+    let details = crate::testing::render_to(&app, 80, 30);
+    let row = details
+        .lines()
+        .find(|row| row.contains("unique-tail"))
+        .unwrap_or_else(|| panic!("the match is on screen:\n{details}"));
+    assert!(row.starts_with("│ "), "{details}");
+    assert!(details.contains("build-42"), "{details}");
+}
+
 fn schedule_delivery(target: AgentId, schedule: aether_core::id::ScheduleId, seq: u64) -> Event {
     schedule_delivery_with_payload(target, schedule, seq, serde_json::Value::Null)
 }
