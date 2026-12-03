@@ -447,10 +447,10 @@ completed-run history. `engine_sessions_days` inherits `retention_days` (14 by
 default); zero disables deletion. Only exact recorded Claude Code or Codex log
 files qualify. Their native session identity must match the record within the
 first 64 KiB, and the file modification time, ownership creation time and latest
-owner state must all be outside the retention window. Completed and Cancelled
-owners qualify once their turns have ended. Failed owners remain resumable,
-including when archived or blocked by limits, unless a durable restart successor
-permanently prevents waking the original agent. Restart uses a fresh native
+owner state must all be outside the retention window. Cancelled owners qualify
+once their turns have ended. Completed and failed owners remain resumable,
+including when archived or blocked by limits. A failed owner qualifies after
+a durable restart successor prevents waking the original agent. Restart uses a fresh native
 session, so it does not require the predecessor's native log. When history
 expiry removes an agent, that same transaction records its terminal status and
 latest state time in session ownership. This evidence permits later native-log
@@ -624,7 +624,7 @@ What an agent leaves running when it ends depends on how it ends.
   the system listing each process it took over by pid and command line, past
   the first 50 by pid alone. The
   child records the same as an `agent.processes_handed_up` event with `to`,
-  `pids`, `processes` and `jobs`. A child that delegated a server to run on
+  `generation`, `to_generation`, `pids`, `processes` and `jobs`. A child that delegated a server to run on
   thus leaves it running for its parent to use. The message arrives once the
   child's turn is over, after the result of its task. If the ancestor ended
   meanwhile, the jobs go on as its own end would have sent them, and the
@@ -639,7 +639,9 @@ What an agent leaves running when it ends depends on how it ends.
   agent that handed up to it, and of those that handed up to them in turn.
   The daemon records each hand-up, so this follows who took what, not the
   agents' current ancestry: a failed agent a child handed up past does not
-  take that child's processes if it is woken later.
+  take that child's processes if it is woken later. A wake after completion
+  starts the agent's next process generation. It owns what it starts from
+  then on, and its earlier hand-offs stay with their recorded owners.
 - An agent that has ended but whose own stop has not run yet still counts as
   live for both rules: a child completing meanwhile hands up to it, and its
   stop decides what happens to that, while a sweep of the agent it handed to
@@ -750,16 +752,19 @@ as Claude Code runs each, which the resumed turn must not race. A token
 carrier that carries the tag of an agent with no turn in flight (a dev server,
 a database, a `docker compose` client an agent started), or the keep entry, is
 left alone there. Before it runs any turn the start then stops
-what no live agent holds: the processes tagged
-with, or in an engine scope of, each of its own agents that has ended, unless
-it completed under a live ancestor. That ancestor then holds them again, as
-the hand-up the dead daemon recorded only in memory said, and they stop with
-its end; it is not told again. An ended ancestor between them is passed
-over even if it failed after the child completed: the start cannot tell
-whether it held them, and spares them. A live agent's own processes, and what a
-completed child handed up to it, are spared, so the agents recovery resumes
-find their servers up. A foreground call of Aether's own shell tool is
-recorded before its command starts and until it ends, and the start kills
+what no live run holds. A process keeps its original tag and any engine
+scope. The generation is in `AETHER_ENGINE_GENERATION`. The daemon follows
+durable hand-offs to find its current owner, including when either agent has since been woken. An
+older process without a generation tag belongs to its agent's first
+generation. For completions from before hand-offs were stored, recovery
+infers an owner from the live ancestry. A live run's own processes and what
+was handed to it are spared, with no repeat notification. Handed-up host
+background jobs keep their ownership through the journal. If an ancestor
+could not be read at completion, the journal retains those jobs until
+recovery settles their ownership. Their live shell
+handles and attached streams end with the daemon. Aether records a
+foreground shell call before its command starts and until it ends. On startup
+the daemon kills
 the process group of each one a crash cut short, as the call's end would
 have: through its leader, held stopped while the group is signalled, while
 that leader still has the recorded pid and start time, or, once the leader

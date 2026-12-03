@@ -1,25 +1,32 @@
 //! Where an engine runs, so its agent's end can find every process it left.
 //!
-//! An engine is tagged with its agent's id in its environment, which its
+//! An engine is tagged in its environment with its agent's id and, for an
+//! agent woken after it completed, with that run's generation, which its
 //! descendants inherit. On Linux, once it is running, it is also moved into a
-//! transient systemd user scope named after the agent: the scope's cgroup holds
+//! transient systemd user scope named after that run: the scope's cgroup holds
 //! the descendants that cleared their environment or left the process group.
 //! The engine is spawned before systemd is asked, so a missing or failing user
 //! manager costs the scope, never the spawn.
 
-use aether_core::id::AgentId;
+use aether_core::agent::{PROCESS_GENERATION_ENV, ProcessOwner};
 
 /// Environment variable naming the agent an engine and its descendants run for.
 pub(crate) const AGENT_ENV: &str = aether_core::agent::PROCESS_AGENT_ENV;
 
-/// The command to spawn `program` as an engine of `agent`. The caller still
-/// spawns it in a new session with [`crate::spawn_gated`] and passes the
-/// child to [`adopt`].
-pub(crate) fn command(program: &str, agent: Option<AgentId>) -> tokio::process::Command {
+/// The command to spawn `program` as an engine of `owner`'s run. The caller
+/// still spawns it in a new session with [`crate::spawn_gated`] and passes
+/// the child to [`adopt`].
+pub(crate) fn command(program: &str, owner: Option<ProcessOwner>) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(program);
-    if let Some(agent) = agent {
-        command.env(AGENT_ENV, agent.to_string());
-    }
+    let Some(owner) = owner else {
+        return command;
+    };
+    command.env(AGENT_ENV, owner.agent.to_string());
+    // A first run carries the agent's tag alone, whatever the daemon inherited.
+    match owner.generation_value() {
+        Some(generation) => command.env(PROCESS_GENERATION_ENV, generation),
+        None => command.env_remove(PROCESS_GENERATION_ENV),
+    };
     command
 }
 
@@ -28,57 +35,56 @@ pub(crate) fn command(program: &str, agent: Option<AgentId>) -> tokio::process::
 #[cfg(target_os = "linux")]
 pub(crate) const ADOPTION_BUDGET: std::time::Duration = std::time::Duration::from_secs(16);
 
-/// Agents with an engine spawned but not yet in its scope, once per engine.
-static ADOPTING: std::sync::Mutex<Vec<AgentId>> = std::sync::Mutex::new(Vec::new());
+/// Engines spawned but not yet in their scopes, by owning run.
+static ADOPTING: std::sync::Mutex<Vec<ProcessOwner>> = std::sync::Mutex::new(Vec::new());
 static ADOPTED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
-fn adopting() -> std::sync::MutexGuard<'static, Vec<AgentId>> {
+fn adopting() -> std::sync::MutexGuard<'static, Vec<ProcessOwner>> {
     // The list stays valid whatever panicked while holding it.
     ADOPTING
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// An engine of an agent spawned but not yet moved into its scope. Begun
+/// An engine of an agent's run spawned but not yet moved into its scope. Begun
 /// under the spawn gate, so a sweep after a fence waits for it ([`settled`]).
 #[derive(Debug)]
-pub(crate) struct Adoption(Option<AgentId>);
+pub(crate) struct Adoption(Option<ProcessOwner>);
 
 impl Adoption {
-    pub(crate) fn begin(agent: Option<AgentId>) -> Self {
-        if let Some(agent) = agent {
-            adopting().push(agent);
+    pub(crate) fn begin(owner: Option<ProcessOwner>) -> Self {
+        if let Some(owner) = owner {
+            adopting().push(owner);
         }
-        Self(agent)
+        Self(owner)
     }
 }
 
 impl Drop for Adoption {
     fn drop(&mut self) {
-        let Some(agent) = self.0 else {
+        let Some(owner) = self.0 else {
             return;
         };
         let mut adopting = adopting();
-        match adopting.iter().position(|pending| *pending == agent) {
+        match adopting.iter().position(|pending| *pending == owner) {
             Some(at) => drop(adopting.swap_remove(at)),
-            None => tracing::error!(%agent, "an engine adoption was not recorded"),
+            None => tracing::error!(%owner, "an engine adoption was not recorded"),
         }
         drop(adopting);
         ADOPTED.notify_waiters();
     }
 }
 
-/// Wait until no engine of `agents` is between its spawn and its scope, at
-/// most `budget`; false when one still is.
+/// Wait at most `budget` for every engine of `owners` to join its scope.
 #[cfg(target_os = "linux")]
-pub(crate) async fn settled(agents: &[AgentId], budget: std::time::Duration) -> bool {
-    assert!(!agents.is_empty(), "no agent to wait for");
+pub(crate) async fn settled(owners: &[ProcessOwner], budget: std::time::Duration) -> bool {
+    assert!(!owners.is_empty(), "no run to wait for");
     let deadline = tokio::time::Instant::now() + budget;
     loop {
         let notified = ADOPTED.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        if !adopting().iter().any(|pending| agents.contains(pending)) {
+        if !adopting().iter().any(|pending| owners.contains(pending)) {
             return true;
         }
         if tokio::time::timeout_at(deadline, notified).await.is_err() {
@@ -87,12 +93,12 @@ pub(crate) async fn settled(agents: &[AgentId], budget: std::time::Duration) -> 
     }
 }
 
-/// Move the running engine `pid` of `adoption`'s agent into a scope of its
+/// Move the running engine `pid` of `adoption`'s run into a scope of its
 /// own, where systemd can make one. A failure is logged; the engine runs on.
 pub(crate) async fn adopt(pid: Option<u32>, adoption: Adoption) {
     #[cfg(target_os = "linux")]
-    if let (Some(pid), Some(agent)) = (pid, adoption.0) {
-        linux::adopt(pid, agent).await;
+    if let (Some(pid), Some(owner)) = (pid, adoption.0) {
+        linux::adopt(pid, owner).await;
     }
     #[cfg(not(target_os = "linux"))]
     let _ = pid;
@@ -107,7 +113,7 @@ mod slice;
 pub use slice::{agent_slice_status, agent_slice_status_with_pressure, set_agent_slice};
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::{Unit, agent_units, agents_with_units, belongs_to, in_unit};
+pub(crate) use linux::{Unit, belongs_to, in_unit, owner_units, owners_with_units};
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -116,7 +122,7 @@ mod linux {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
-    use aether_core::id::AgentId;
+    use aether_core::agent::ProcessOwner;
 
     /// Set to `0` to run engines in their process group alone.
     const DISABLE_ENV: &str = "AETHER_ENGINE_SCOPE";
@@ -124,7 +130,7 @@ mod linux {
     const SYSTEMD_BUDGET: Duration = Duration::from_secs(5);
     const MOVE_POLL: Duration = Duration::from_millis(5);
 
-    /// A live scope of one agent's engines.
+    /// A live scope of the engines of one run of an agent.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(crate) struct Unit {
         pub name: String,
@@ -135,13 +141,36 @@ mod linux {
     /// What every engine scope's name starts with.
     const UNIT_STEM: &str = "aether-engine-";
 
-    fn unit_prefix(agent: AgentId) -> String {
-        format!("{UNIT_STEM}{agent}-")
+    /// What marks the generation in the scope name of a run after the first.
+    const GENERATION_MARK: char = 'g';
+
+    /// What the name of every scope of `owner`'s engines starts with. A first
+    /// run's is the agent alone, as before runs were told apart.
+    pub(super) fn unit_prefix(owner: ProcessOwner) -> String {
+        match owner.generation {
+            0 => format!("{UNIT_STEM}{}-", owner.agent),
+            later => format!("{UNIT_STEM}{}-{GENERATION_MARK}{later}-", owner.agent),
+        }
     }
 
-    /// Whether `unit` is a scope of `agent`'s engines.
-    pub(crate) fn belongs_to(unit: &Unit, agent: AgentId) -> bool {
-        unit.name.starts_with(&unit_prefix(agent))
+    /// The run the engine scope `name` was made for; none for any other unit.
+    pub(super) fn unit_owner(name: &str) -> Option<ProcessOwner> {
+        let mut parts = name
+            .strip_prefix(UNIT_STEM)?
+            .strip_suffix(".scope")?
+            .split('-');
+        let agent = parts.next()?.parse().ok()?;
+        // A process id holds a `_`, so it is never read as a generation.
+        let generation = match parts.next()?.strip_prefix(GENERATION_MARK) {
+            Some(digits) if !digits.contains('_') => digits.parse().ok().filter(|g| *g > 0)?,
+            _ => 0,
+        };
+        Some(ProcessOwner::new(agent, generation))
+    }
+
+    /// Whether `unit` is a scope of the engines of `owner`'s run.
+    pub(crate) fn belongs_to(unit: &Unit, owner: ProcessOwner) -> bool {
+        unit_owner(&unit.name) == Some(owner)
     }
 
     pub(super) fn disabled() -> bool {
@@ -150,16 +179,18 @@ mod linux {
 
     /// Ask the user manager for a transient scope holding `pid`, as
     /// `systemd-run --scope` does for itself; collected once it is empty.
-    pub(super) async fn adopt(pid: u32, agent: AgentId) {
+    pub(super) async fn adopt(pid: u32, owner: ProcessOwner) {
         assert!(pid > 1, "not an engine pid: {pid}");
         if disabled() {
             return;
         }
+        let agent = owner.agent;
         let unit = format!(
             "{}{}.scope",
-            unit_prefix(agent),
+            unit_prefix(owner),
             aether_core::id::ProcessId::new()
         );
+        debug_assert_eq!(unit_owner(&unit), Some(owner), "the name reads back");
         let slice = super::slice::joined().await;
         if let Err(error) = start_scope(pid, &unit, slice).await {
             // A machine without a user manager would repeat this for every engine.
@@ -241,21 +272,20 @@ mod linux {
         ))
     }
 
-    /// The live scopes of `agents`' engines, but none holding this process:
-    /// a daemon started from an agent's shell must not stop itself.
-    pub(crate) async fn agent_units(agents: &[AgentId]) -> Vec<Unit> {
-        if disabled() || agents.is_empty() {
+    /// The live scopes of the engines of `owners`' runs, but none holding
+    /// this process: a daemon started from an agent's shell must not stop itself.
+    pub(crate) async fn owner_units(owners: &[ProcessOwner]) -> Vec<Unit> {
+        if disabled() || owners.is_empty() {
             return Vec::new();
         }
-        let prefixes: Vec<String> = agents.iter().map(|agent| unit_prefix(*agent)).collect();
-        let pattern = match prefixes.as_slice() {
-            [one] => format!("{one}*"),
+        let pattern = match owners {
+            [one] => format!("{}*", unit_prefix(*one)),
             _ => format!("{UNIT_STEM}*"),
         };
         let Some(listed) = list_scopes(&pattern).await else {
             return Vec::new();
         };
-        let names = unit_names(&listed, &prefixes);
+        let names = unit_names(&listed, owners);
         if names.is_empty() {
             return Vec::new();
         }
@@ -264,7 +294,7 @@ mod linux {
         let shown = match systemctl(&args).await {
             Ok(shown) => shown,
             Err(error) => {
-                tracing::warn!(?agents, %error, "cannot read the agents' engine scopes");
+                tracing::warn!(?owners, %error, "cannot read the agents' engine scopes");
                 return Vec::new();
             }
         };
@@ -272,7 +302,7 @@ mod linux {
         let own = match std::fs::read_to_string("/proc/self/cgroup") {
             Ok(own) => own,
             Err(error) => {
-                tracing::warn!(?agents, %error, "cannot read the daemon's own cgroup; sparing engine scopes");
+                tracing::warn!(?owners, %error, "cannot read the daemon's own cgroup; sparing engine scopes");
                 return Vec::new();
             }
         };
@@ -282,16 +312,16 @@ mod linux {
             .collect()
     }
 
-    /// The agents any engine scope of this user manager is named after, of
+    /// The runs any engine scope of this user manager is named after, of
     /// this daemon or another.
-    pub(crate) async fn agents_with_units() -> Vec<AgentId> {
+    pub(crate) async fn owners_with_units() -> Vec<ProcessOwner> {
         if disabled() {
             return Vec::new();
         }
         let Some(listed) = list_scopes(&format!("{UNIT_STEM}*")).await else {
             return Vec::new();
         };
-        unit_agents(&listed)
+        unit_owners(&listed)
     }
 
     /// `list-units` output for the scopes matching `pattern`; none without a
@@ -320,43 +350,28 @@ mod linux {
         }
     }
 
-    /// The scope names of `list-units --plain --no-legend` output that carry one of `prefixes`.
-    pub(super) fn unit_names(listed: &str, prefixes: &[String]) -> Vec<String> {
-        assert!(
-            prefixes.iter().all(|prefix| prefix.starts_with(UNIT_STEM)),
-            "a prefix that is not an engine's would match foreign scopes: {prefixes:?}"
-        );
+    /// The scope names of `list-units --plain --no-legend` output made for
+    /// one of `owners`' runs.
+    pub(super) fn unit_names(listed: &str, owners: &[ProcessOwner]) -> Vec<String> {
         listed
             .lines()
             .filter_map(|line| line.split_whitespace().next())
-            .filter(|name| name.ends_with(".scope"))
-            .filter(|name| {
-                prefixes
-                    .iter()
-                    .any(|prefix| name.starts_with(prefix.as_str()))
-            })
+            .filter(|name| unit_owner(name).is_some_and(|owner| owners.contains(&owner)))
             .map(str::to_owned)
             .collect()
     }
 
-    /// The agents the engine scopes of `list-units` output are named after,
+    /// The runs the engine scopes of `list-units` output are named after,
     /// sorted and deduplicated.
-    pub(super) fn unit_agents(listed: &str) -> Vec<AgentId> {
-        let mut agents: Vec<AgentId> = listed
+    pub(super) fn unit_owners(listed: &str) -> Vec<ProcessOwner> {
+        let mut owners: Vec<ProcessOwner> = listed
             .lines()
             .filter_map(|line| line.split_whitespace().next())
-            .filter(|name| name.ends_with(".scope"))
-            .filter_map(|name| {
-                name.strip_prefix(UNIT_STEM)?
-                    .split('-')
-                    .next()?
-                    .parse()
-                    .ok()
-            })
+            .filter_map(unit_owner)
             .collect();
-        agents.sort_unstable();
-        agents.dedup();
-        agents
+        owners.sort_unstable();
+        owners.dedup();
+        owners
     }
 
     /// Units of `show --property=Id,ControlGroup` output that still have a cgroup.
@@ -427,10 +442,12 @@ mod linux {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::linux::{
-        Unit, in_unit, start_scope, start_scope_args, unit_agents, unit_names, units_from_show,
+        Unit, belongs_to, in_unit, start_scope, start_scope_args, unit_names, unit_owner,
+        unit_owners, unit_prefix, units_from_show,
     };
     use super::slice::{AgentSlice, set_property_args};
     use super::{Adoption, settled};
+    use aether_core::agent::ProcessOwner;
     use aether_core::agent_slice::AgentSliceLimits;
     use aether_core::id::AgentId;
     use std::path::Path;
@@ -440,27 +457,29 @@ mod tests {
     /// for no other agent's.
     #[tokio::test]
     async fn a_sweep_waits_for_its_agents_adoptions_alone() {
-        let (agent, other) = (AgentId::new(), AgentId::new());
-        let adoption = Adoption::begin(Some(agent));
+        let agent = AgentId::new();
+        let earlier = ProcessOwner::first(agent);
+        let owner = ProcessOwner::new(agent, 1);
+        let adoption = Adoption::begin(Some(owner));
         assert!(
-            !settled(&[agent], Duration::from_millis(50)).await,
+            !settled(&[owner], Duration::from_millis(50)).await,
             "settled while an engine was joining its scope"
         );
         assert!(
-            settled(&[other], Duration::from_millis(50)).await,
-            "waited for another agent's engine"
+            settled(&[earlier], Duration::from_millis(50)).await,
+            "waited for an engine from an earlier run"
         );
         let finished = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(50)).await;
             drop(adoption);
         });
         assert!(
-            settled(&[agent], Duration::from_secs(30)).await,
+            settled(&[owner], Duration::from_secs(30)).await,
             "never settled once the engine joined its scope"
         );
         finished.await.unwrap();
         drop(Adoption::begin(None));
-        assert!(settled(&[agent], Duration::ZERO).await);
+        assert!(settled(&[owner], Duration::ZERO).await);
     }
 
     #[test]
@@ -649,37 +668,70 @@ mod tests {
     }
 
     #[test]
-    fn lists_only_the_agents_scopes() {
-        let listed = "aether-engine-agt_A-prc_1.scope loaded active running aether-engine-agt_A-prc_1.scope\n\
-                      aether-engine-agt_AB-prc_2.scope loaded active running x\n\
-                      other.scope loaded active running y\n";
-        let a = "aether-engine-agt_A-".to_owned();
-        assert_eq!(
-            unit_names(listed, std::slice::from_ref(&a)),
-            vec!["aether-engine-agt_A-prc_1.scope".to_owned()]
+    fn lists_only_the_scopes_of_the_runs_asked_for() {
+        let (a, b) = (AgentId::new(), AgentId::new());
+        let (first, revived) = (ProcessOwner::first(a), ProcessOwner::new(a, 1));
+        let listed = format!(
+            "aether-engine-{a}-proc_1.scope loaded active running x\n\
+             aether-engine-{a}-g1-proc_2.scope loaded active running x\n\
+             aether-engine-{b}-proc_3.scope loaded active running x\n\
+             other.scope loaded active running y\n"
         );
         assert_eq!(
-            unit_names(listed, &[a.clone(), "aether-engine-agt_AB-".to_owned()]).len(),
+            unit_names(&listed, &[first]),
+            vec![format!("aether-engine-{a}-proc_1.scope")]
+        );
+        assert_eq!(
+            unit_names(&listed, &[revived]),
+            vec![format!("aether-engine-{a}-g1-proc_2.scope")]
+        );
+        assert_eq!(
+            unit_names(&listed, &[first, ProcessOwner::first(b)]).len(),
             2
         );
-        assert!(unit_names("", &[a]).is_empty());
+        assert!(unit_names("", &[first]).is_empty());
     }
 
     #[test]
-    fn names_the_agents_of_engine_scopes_only() {
-        let a = aether_core::id::AgentId::new();
-        let b = aether_core::id::AgentId::new();
+    fn names_the_runs_of_engine_scopes_only() {
+        let a = AgentId::new();
+        let b = AgentId::new();
         let listed = format!(
-            "aether-engine-{a}-prc_1.scope loaded active running x\n\
-             aether-engine-{a}-prc_2.scope loaded active running x\n\
-             aether-engine-{b}-prc_3.scope loaded inactive dead x\n\
-             aether-engine-garbage-prc_4.scope loaded active running x\n\
+            "aether-engine-{a}-proc_1.scope loaded active running x\n\
+             aether-engine-{a}-proc_2.scope loaded active running x\n\
+             aether-engine-{a}-g2-proc_5.scope loaded active running x\n\
+             aether-engine-{b}-proc_3.scope loaded inactive dead x\n\
+             aether-engine-garbage-proc_4.scope loaded active running x\n\
+             aether-engine-{b}-g0-proc_6.scope loaded active running x\n\
+             aether-engine-{b}-gx-proc_7.scope loaded active running x\n\
              other-{a}.scope loaded active running y\n"
         );
-        let mut expected = vec![a, b];
+        let mut expected = vec![
+            ProcessOwner::first(a),
+            ProcessOwner::new(a, 2),
+            ProcessOwner::first(b),
+        ];
         expected.sort_unstable();
-        assert_eq!(unit_agents(&listed), expected);
-        assert!(unit_agents("").is_empty());
+        assert_eq!(unit_owners(&listed), expected);
+        assert!(unit_owners("").is_empty());
+    }
+
+    #[test]
+    fn a_scope_name_reads_back_as_its_run_and_no_other() {
+        let agent = AgentId::new();
+        let process = aether_core::id::ProcessId::new();
+        for owner in [ProcessOwner::first(agent), ProcessOwner::new(agent, 3)] {
+            let name = format!("{}{process}.scope", unit_prefix(owner));
+            assert_eq!(unit_owner(&name), Some(owner), "{name}");
+            let unit = Unit {
+                name,
+                procs: "/sys/fs/cgroup/a.scope/cgroup.procs".into(),
+            };
+            assert!(belongs_to(&unit, owner));
+            let other = ProcessOwner::new(agent, owner.generation + 1);
+            assert!(!belongs_to(&unit, other), "{unit:?} is not {other}'s");
+        }
+        assert_eq!(unit_owner(&format!("aether-engine-{agent}.scope")), None);
     }
 
     #[test]

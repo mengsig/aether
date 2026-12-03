@@ -121,17 +121,26 @@ pub(crate) fn prepare_interactive(
     }
 }
 
+/// Tag `cmd` with the run it is started for. What the command detaches
+/// still carries the tag, so that run's end finds it, and no other run's does.
+fn tag_owner(cmd: &mut tokio::process::Command, ctx: &ToolContext) {
+    use aether_core::agent::{PROCESS_AGENT_ENV, PROCESS_GENERATION_ENV, ProcessOwner};
+
+    let owner = ProcessOwner::new(ctx.agent_id, ctx.generation);
+    cmd.env(PROCESS_AGENT_ENV, owner.agent.to_string());
+    match owner.generation_value() {
+        Some(generation) => cmd.env(PROCESS_GENERATION_ENV, generation),
+        None => cmd.env_remove(PROCESS_GENERATION_ENV),
+    };
+}
+
 fn host_command(command: &str, ctx: &ToolContext) -> Result<tokio::process::Command, ToolError> {
     let mut cmd = tokio::process::Command::new("bash");
     cmd.arg("-lc")
         .arg(command)
         .current_dir(&ctx.cwd)
-        .envs(&ctx.env)
-        // What the command detaches still carries it, so the agent's end finds it.
-        .env(
-            aether_core::agent::PROCESS_AGENT_ENV,
-            ctx.agent_id.to_string(),
-        );
+        .envs(&ctx.env);
+    tag_owner(&mut cmd, ctx);
     pipes(&mut cmd, ctx);
     if let Some(dir) = &ctx.temp_dir {
         aether_core::agent_temp::ensure_agent_leaf(dir, ctx.agent_id, &ctx.instance_id)
@@ -477,6 +486,28 @@ mod tests {
         let prepared = prepare("echo hi", &ctx).expect("prepare");
         assert!(prepared.teardown.is_none());
         assert_eq!(rendered(&prepared.command), "bash -lc echo hi");
+    }
+
+    /// A first run carries no generation, even one the context tried to set,
+    /// and a later run carries its own.
+    #[tokio::test]
+    async fn host_commands_carry_the_generation_of_their_run_alone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let name = aether_core::agent::PROCESS_GENERATION_ENV;
+        let script = format!(r#"printf '%s' "${{{name}-unset}}""#);
+        for (generation, expected) in [(0, "unset"), (3, "3")] {
+            let mut ctx = ctx_in(dir.path());
+            ctx.generation = generation;
+            ctx.env.insert(name.into(), "9".into());
+            let output = prepare(&script, &ctx)
+                .expect("prepare")
+                .command
+                .output()
+                .await
+                .expect("run");
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+        }
     }
 
     #[tokio::test]

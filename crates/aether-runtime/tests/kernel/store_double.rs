@@ -741,6 +741,9 @@ impl Store for CommitsMidPass {
     fn meta(&self, key: &str) -> Result<Option<String>> {
         self.inner.meta(key)
     }
+    fn metas_with_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        self.inner.metas_with_prefix(prefix)
+    }
     fn instance_id(&self) -> Result<String> {
         self.inner.instance_id()
     }

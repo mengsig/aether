@@ -701,7 +701,10 @@ pub(crate) async fn execute(
                     .is_some_and(|task| task.status.is_terminal());
             let decided = matches!(
                 next,
-                Next::Completed(_) | Next::Failed(_) | Next::Cancelled(_)
+                Next::Completed(_)
+                    | Next::ImplicitlyCompleted { .. }
+                    | Next::Failed(_)
+                    | Next::Cancelled(_)
             );
             // A late hard exhaustion overrides only an open decision (a wait).
             if !hard_exhaustion || decided || settled_this_turn || cancel.is_cancelled() {

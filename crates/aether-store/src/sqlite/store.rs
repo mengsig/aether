@@ -1029,6 +1029,10 @@ impl Store for SqliteStore {
         self.read_metas(keys)
     }
 
+    fn metas_with_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        self.read_metas_with_prefix(prefix)
+    }
+
     fn instance_id(&self) -> Result<String> {
         self.meta("instance_id")?
             .ok_or_else(|| StoreError::Corrupt("missing instance_id".into()))

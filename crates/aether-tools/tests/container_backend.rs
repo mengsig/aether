@@ -75,6 +75,7 @@ fn required_image() -> String {
 fn ctx(root: &std::path::Path, image: String) -> ToolContext {
     ToolContext {
         agent_id: AgentId::new(),
+        generation: 0,
         task_id: None,
         instance_id: "test-instance".into(),
         scope: Scope {

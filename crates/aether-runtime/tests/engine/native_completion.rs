@@ -120,18 +120,37 @@ async fn native_completion_preserves_a_prose_answer_on_the_last_allowed_turn() {
     assert!(result.implicit);
     assert_eq!(result.summary, "done");
     assert!(h.store.inbox(agent.id, 0).unwrap().is_empty());
+    let refused = h.runtime.wake_agent(agent.id, Actor::user()).unwrap_err();
+    assert!(refused.to_string().contains("turn limit"));
+    h.runtime
+        .update_agent(
+            agent.id,
+            aether_runtime::AgentUpdate {
+                max_turns: Some(2),
+                ..Default::default()
+            },
+            Actor::user(),
+        )
+        .unwrap();
+    let revived = h.runtime.wake_agent(agent.id, Actor::user()).unwrap();
+    assert_eq!(revived.generation, 1);
+    assert_eq!(revived.current_task, None);
     h.runtime.shutdown().await;
 }
 
 #[tokio::test]
-async fn native_completion_nudges_the_same_session_then_leaves_the_worker_terminal() {
+async fn a_woken_native_worker_uses_the_same_session_as_its_completion_reminder() {
     let mut first = vec![EngineEvent::Session {
         id: "original-session".into(),
         model: None,
         tools: vec![],
     }];
     first.extend(answered("Still working."));
-    let engine = QueuedEngine::new(vec![first, answered("Stopped early.")]);
+    let engine = QueuedEngine::new(vec![
+        first,
+        answered("Stopped early."),
+        answered("I can continue from here."),
+    ]);
     let h = harness_with_engine(engine.clone(), Arc::default(), Arc::default()).await;
     let (id, task) = engine_worker(&h, "Finish the task");
     let done = wait_for(h.store.as_ref(), id, |a| a.status.is_terminal()).await;
@@ -143,11 +162,23 @@ async fn native_completion_nudges_the_same_session_then_leaves_the_worker_termin
     );
     let original = h.store.task(task).unwrap().unwrap();
     assert!(original.result().expect("completed").implicit);
-    let error = h
-        .runtime
-        .wake_agent(id, Actor::user())
-        .expect_err("implicit completion ends the worker");
-    assert!(error.to_string().contains("is completed"), "{error}");
+    let woken = h.runtime.wake_agent(id, Actor::user()).expect("wake");
+    assert_eq!(woken.id, id);
+    assert_eq!(woken.generation, 1);
+    assert_eq!(woken.engine_session.as_deref(), Some("original-session"));
+    assert_eq!(woken.current_task, None);
+    wait_for(h.store.as_ref(), id, |a| {
+        a.stats.turns == 3 && a.status.kind() == AgentStatusKind::Waiting
+    })
+    .await;
+    assert_eq!(
+        *engine.sessions.lock().unwrap(),
+        [
+            None,
+            Some("original-session".into()),
+            Some("original-session".into())
+        ],
+    );
     assert_eq!(h.store.task(task).unwrap().unwrap(), original);
     h.runtime.shutdown().await;
 }

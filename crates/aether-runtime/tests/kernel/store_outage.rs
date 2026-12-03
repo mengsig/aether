@@ -461,6 +461,9 @@ impl Store for FullDisk {
     fn meta(&self, key: &str) -> StoreResult<Option<String>> {
         self.inner.meta(key)
     }
+    fn metas_with_prefix(&self, prefix: &str) -> StoreResult<Vec<(String, String)>> {
+        self.inner.metas_with_prefix(prefix)
+    }
     fn instance_id(&self) -> StoreResult<String> {
         self.inner.instance_id()
     }

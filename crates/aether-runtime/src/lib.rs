@@ -342,13 +342,17 @@ pub struct Runtime {
     pub(crate) engine_spawns: aether_engine::SpawnGate,
     /// Ended agents whose reap has not run yet, which still hold what is
     /// handed to them. Changed only under the commit hold.
-    pub(crate) awaiting_reap: parking_lot::Mutex<std::collections::HashSet<AgentId>>,
+    pub(crate) awaiting_reap:
+        parking_lot::Mutex<std::collections::HashSet<aether_core::agent::ProcessOwner>>,
     /// The waits engines hold inside a live turn (for background jobs), which
     /// stored statuses do not show, and the wait-cycle notices ending them.
     pub(crate) native_waits: parking_lot::Mutex<wait::NativeWaits>,
-    /// Each completed agent whose processes were handed up, to the agent it
-    /// handed them to, until a stop takes them. Changed only under the commit hold.
-    pub(crate) handed_to: parking_lot::Mutex<std::collections::HashMap<AgentId, AgentId>>,
+    /// Durable process dispositions, changed only under the commit hold.
+    pub(crate) process_dispositions: parking_lot::Mutex<
+        std::collections::HashMap<aether_core::agent::ProcessOwner, commands::Disposition>,
+    >,
+    /// Unresolved process hand-offs, indexed for lifecycle changes under the commit hold.
+    pub(crate) deferred_handoffs: parking_lot::Mutex<HashSet<aether_core::agent::ProcessOwner>>,
     pub(crate) tools: Arc<ToolRegistry>,
     /// Resource keys held by mutating tool calls in flight, across agents.
     pub(crate) resources: Arc<resources::ResourceLeases>,
@@ -487,6 +491,13 @@ impl Runtime {
                 .with_retrieval(config.memory_retrieval.clone())
                 .with_publisher(Arc::new(move |event| bus.publish_event(event.clone())))
         };
+        let process_dispositions = Self::stored_dispositions(store.as_ref())?;
+        let deferred_handoffs = process_dispositions
+            .iter()
+            .filter_map(|(run, disposition)| {
+                (*disposition == commands::Disposition::Deferred).then_some(*run)
+            })
+            .collect();
         let runtime = Arc::new_cyclic(|me| Self {
             me: me.clone(),
             memory: match config.memory_index.clone() {
@@ -523,7 +534,8 @@ impl Runtime {
             engine_spawns: Default::default(),
             awaiting_reap: Default::default(),
             native_waits: Default::default(),
-            handed_to: Default::default(),
+            process_dispositions: parking_lot::Mutex::new(process_dispositions),
+            deferred_handoffs: parking_lot::Mutex::new(deferred_handoffs),
             storage_gc_lock: parking_lot::Mutex::new(()),
             storage_last_run: parking_lot::Mutex::new(None),
             seeded_repositories: parking_lot::Mutex::new(std::collections::HashSet::new()),
@@ -578,6 +590,7 @@ impl Runtime {
                 "stopped processes a previous daemon's agents left running"
             );
         }
+        runtime.spawn_process_cleanup();
         disk::spawn(runtime.clone());
         scheduler::spawn(runtime.clone());
         retention::spawn(runtime.clone());
@@ -682,6 +695,26 @@ impl Runtime {
         self.apply_held_by(hold, commit, |store, commit| Ok(store.commit(commit)?))
     }
 
+    /// Commit a record that carries no event under a hold the caller keeps,
+    /// for a decision that must be stored before the hold is released.
+    pub(crate) fn apply_keeping(&self, _hold: &CommitHold<'_>, commit: Commit) -> Result<()> {
+        assert!(
+            commit.events.is_empty(),
+            "events are published by `apply_held`, which releases the hold"
+        );
+        if commit.is_empty() {
+            return Ok(());
+        }
+        let changes = commit
+            .mutations
+            .iter()
+            .filter_map(commands::disposition_change)
+            .collect();
+        self.off_the_async_worker(|| self.store.commit(commit))?;
+        self.update_dispositions(changes);
+        Ok(())
+    }
+
     /// `apply_held` for a turn's record that exists only in memory until it
     /// lands: a locked database is waited out with the hold kept, so the same
     /// commit lands in order (`turn::commit_through_lock`).
@@ -717,7 +750,20 @@ impl Runtime {
                 .iter()
                 .find(|e| e.agent_id.is_some() && e.run.is_none())
         );
+        let changes = commit
+            .mutations
+            .iter()
+            .filter_map(commands::disposition_change)
+            .collect();
+        let ending = pending_process_reaps(&commit);
         let events = self.off_the_async_worker(|| write(self.store.as_ref(), commit))?;
+        self.update_dispositions(changes);
+        for run in &ending {
+            self.resources.release_quarantine(run.agent);
+        }
+        if !ending.is_empty() {
+            self.awaiting_reap.lock().extend(ending);
+        }
         // Published before the next commit can land, so subscribers see the
         // log in seq order; the send never blocks, so the hold stays short.
         for event in &events {
@@ -838,11 +884,12 @@ impl Runtime {
     /// Stop scheduling, cancel running turns, and record the stop.
     pub async fn shutdown(&self) -> ShutdownOutcome {
         self.shutdown.cancel();
-        let (tokens, interrupted): (Vec<CancellationToken>, HashSet<AgentId>) = {
+        let (tokens, interrupted_ids): (Vec<CancellationToken>, Vec<AgentId>) = {
             let sched = self.sched.lock();
             let tokens = sched.running.values().map(|r| r.cancel.clone()).collect();
             (tokens, sched.running.keys().copied().collect())
         };
+        let interrupted = self.process_runs(&interrupted_ids).into_iter().collect();
         // Taken first: a stopped engine's record goes with it.
         let mut engines = Self::recorded_engines();
         for token in tokens {
@@ -885,6 +932,33 @@ impl Runtime {
             surviving_agent_processes: reaped.survived,
         }
     }
+}
+
+fn pending_process_reaps(commit: &Commit) -> Vec<aether_core::agent::ProcessOwner> {
+    let ended: HashSet<_> = commit
+        .events
+        .iter()
+        .filter_map(|event| match event.kind {
+            EventKind::AgentCompleted { .. }
+            | EventKind::AgentFailed { .. }
+            | EventKind::AgentCancelled { .. } => event.agent_id,
+            _ => None,
+        })
+        .collect();
+    if ended.is_empty() {
+        return Vec::new();
+    }
+    commit
+        .mutations
+        .iter()
+        .filter_map(|mutation| match mutation {
+            aether_store::Mutation::UpsertAgent(agent) if ended.contains(&agent.id) => {
+                assert!(agent.status.is_terminal());
+                Some(agent.process_owner())
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 #[cfg(test)]
