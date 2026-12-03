@@ -191,7 +191,18 @@ message from the agent owning a task the recipient waits on; the interrupted
 wait is restored after its turn. Any other message from a child waits until the
 parent's condition is met. This holds for a parked wait and for one an engine
 holds inside its turn for live background jobs; a held wait that ends before
-the answer says so.
+the answer says so. Such a held wait's reply also says that the turn's end
+returns the agent to it unless it settles its task or waits for something
+else, so a parent that only acknowledges a child's report goes back to
+waiting on the child. The same holds for an engine-held `wait_for` that an
+urgent message ends, but not for one its job or its deadline ended. Any new
+wait the agent starts replaces the one kept for the turn's end. Only the look
+that ended the wait decides whether it is kept: a wait an urgent item cut
+short stays kept even if the item stops being urgent before the reply, as a
+question does once its asker stops waiting, and an urgent item arriving after
+an ordinary message ended the wait keeps nothing. The turn's end parks again
+only on the part still unmet, so an answer the turn took in is not awaited
+again. A store read that fails while deciding is an error, never "not yet".
 
 `wait_for` refuses at once a wait on the caller's own task or on an ancestor's
 task, which cannot finish while the caller waits. A child may wait for a
@@ -201,7 +212,20 @@ a notice naming who waits on whom, so the parent can answer or cancel; the
 child keeps waiting. A cycle of message waits alone ends every wait in it. A
 wait that would close a cycle with an agent below the caller, such as the
 parent waiting on that task again before answering, is refused. A wait a cycle
-ends is not restored after the turn, which would rebuild the cycle. No
+ends is not restored after the turn, which would rebuild the cycle. A cycle
+is judged over every wait at once: a parent waiting on any one of several
+children (`any` or `at_least`) is as stuck as one waiting on all of them when
+each child waits for its message, and its notice names every link of the
+cycles it ends. A part of a wait already met, such as a passed deadline or a
+finished task, never makes it stuck; a deadline still to come is a timeout a
+cycle ends early, except inside `all`, where it only delays the wait. A
+`wait_for` an engine holds while a background job of its turn runs is in no
+cycle, since the job's end ends it. The cycle check for `wait_for` follows only
+unmet dependencies. It skips tasks named only by branches already met by inbox
+items or deadlines, and uses only tasks in the remaining condition to classify
+urgent messages. An unreadable wait elsewhere never fails the check. A scheduler
+pass that cannot read a wait reports the problem, leaves that wait out as if
+its agent could act, and still ends every cycle that does not run through it. No
 count caps questions; only an exhausted budget or a cancel stops an agent from
 asking. Each `ask_user` is its own question under its own sequence, never
 refused for being a second: one asked while an engine holds a native wait for

@@ -310,7 +310,7 @@ pub(super) async fn hold(h: &Harness, turn: &TurnStarted, name: &str, input: Val
 }
 
 /// The child's id once `parent`'s delegate created it.
-fn only_child(h: &Harness, parent: AgentId) -> AgentId {
+pub(super) fn only_child(h: &Harness, parent: AgentId) -> AgentId {
     let mut children = h
         .store
         .agents(&AgentFilter {
@@ -508,7 +508,7 @@ async fn a_held_wait_parks_once_its_last_native_job_finishes() {
     h.runtime.shutdown().await;
 }
 
-fn one_turn_slot(config: &mut RuntimeConfig) {
+pub(super) fn one_turn_slot(config: &mut RuntimeConfig) {
     config.max_concurrent_turns = 1;
     config.max_concurrent_engine_turns = Some(1);
 }

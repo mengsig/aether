@@ -113,6 +113,31 @@ struct Held {
     finished: Vec<String>,
 }
 
+/// Why a native wait ended, and whether an urgent inbox item cut it short.
+pub(super) struct Woken {
+    why: String,
+    urgent: bool,
+}
+
+impl Woken {
+    fn by(why: String) -> Self {
+        Self { why, urgent: false }
+    }
+
+    /// What holds after queuing for a slot: the `later` look's reason, cut
+    /// short only if the look that ended the wait found an urgent item.
+    pub(super) fn updated(self, later: Option<Woken>) -> Woken {
+        let Some(later) = later else {
+            return self;
+        };
+        debug_assert!(!self.why.is_empty() && !later.why.is_empty());
+        Woken {
+            why: later.why,
+            urgent: self.urgent,
+        }
+    }
+}
+
 /// What a released wait answered: the tool, its input and the reply.
 pub(super) type Released = (String, Value, (String, bool));
 
@@ -151,6 +176,14 @@ impl Published {
     fn cycle_notice(&self, runtime: &Runtime) -> Option<String> {
         runtime.native_waits.lock().notice(self.agent, self.serial)
     }
+
+    /// Let the cycle check read the same urgent items as the latest look.
+    fn hears_after(&self, runtime: &Runtime, cursor: u64) {
+        runtime
+            .native_waits
+            .lock()
+            .hears_after(self.agent, self.serial, cursor);
+    }
 }
 
 impl Drop for Published {
@@ -162,27 +195,38 @@ impl Drop for Published {
 }
 
 impl NativeWait {
+    /// A `wait_for` held while native jobs run: the end of any of them ends
+    /// it too, so no wait cycle ever holds it.
     pub(super) fn new(
         runtime: &Arc<Runtime>,
         condition: WaitCondition,
-        ctx: &TurnCtx,
+        ctx: &mut TurnCtx,
         reply: oneshot::Sender<(String, bool)>,
         input: Value,
     ) -> Self {
-        Self::published(runtime, condition, ctx, (reply, input), Wakes::OnAnyItem)
+        let wakes = (Wakes::OnAnyItem, true);
+        Self::published(runtime, condition, ctx, (reply, input), wakes)
     }
 
+    /// Register a new wait. It replaces any wait an interruption kept for the
+    /// turn's end: the agent chose to wait for something else.
     fn published(
         runtime: &Arc<Runtime>,
         condition: WaitCondition,
-        ctx: &TurnCtx,
+        ctx: &mut TurnCtx,
         (reply, input): (oneshot::Sender<(String, bool)>, Value),
-        wakes: Wakes,
+        (wakes, jobs_running): (Wakes, bool),
     ) -> Self {
+        debug_assert!(
+            !jobs_running || wakes == Wakes::OnAnyItem,
+            "a held wait outlives its jobs"
+        );
+        ctx.agent.resume_wait = None;
         let entry = NativeEntry {
             condition: condition.clone(),
             inbox_cursor: ctx.agent.inbox_cursor,
             wakes,
+            jobs_running,
         };
         Self {
             published: Published::register(runtime, ctx.agent.id, entry),
@@ -200,7 +244,7 @@ impl NativeWait {
     pub(super) fn held(
         runtime: &Arc<Runtime>,
         condition: WaitCondition,
-        ctx: &TurnCtx,
+        ctx: &mut TurnCtx,
         reply: oneshot::Sender<(String, bool)>,
         input: Value,
         question: Option<u64>,
@@ -222,7 +266,8 @@ impl NativeWait {
             asked_at_inbox >= ctx.agent.inbox_cursor,
             "the inbox only grows"
         );
-        let mut wait = Self::published(runtime, condition, ctx, (reply, input), Wakes::Urgently);
+        let wakes = (Wakes::Urgently, false);
+        let mut wait = Self::published(runtime, condition, ctx, (reply, input), wakes);
         wait.held = Some(Held {
             tool: tool.to_owned(),
             content,
@@ -270,32 +315,57 @@ impl NativeWait {
         runtime: &Runtime,
         ctx: &TurnCtx,
         handed_up_to: u64,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<Woken>> {
         if self.reply.is_closed() {
-            return Ok(Some("the client went away".into()));
+            return Ok(Some(Woken::by("the client went away".into())));
         }
         if let Some(why) = &self.ended {
-            return Ok(Some(why.clone()));
+            return Ok(Some(Woken::by(why.clone())));
         }
         if let Some(notice) = self.published.cycle_notice(runtime) {
-            return Ok(Some(notice));
+            return Ok(Some(Woken::by(notice)));
         }
-        let Some(held) = &self.held else {
-            let oracle = crate::wait::RuntimeOracle {
-                runtime,
-                agent: ctx.agent.id,
-                inbox_cursor: self.inbox_cursor,
-            };
-            let woken = oracle.has_unconsumed_inbox() || self.condition.is_satisfied(&oracle);
-            return Ok(woken.then(|| UNHELD_WAKE.to_owned()));
+        match &self.held {
+            Some(held) => self.held_ready(runtime, ctx, held, handed_up_to),
+            None => self.unheld_ready(runtime, ctx, handed_up_to),
+        }
+    }
+
+    /// A `wait_for` ends on its condition or on any inbox item.
+    fn unheld_ready(
+        &self,
+        runtime: &Runtime,
+        ctx: &TurnCtx,
+        handed_up_to: u64,
+    ) -> Result<Option<Woken>> {
+        debug_assert!(self.held.is_none(), "a wait_for holds no reply");
+        let oracle = crate::wait::RuntimeOracle {
+            runtime,
+            agent: ctx.agent.id,
+            inbox_cursor: self.inbox_cursor,
         };
-        if let Some(seq) = held.question
-            && !crate::commands::question_is_open(runtime.store.as_ref(), ctx.agent.id, seq)?
-        {
-            return Ok(Some(format!("the operator answered question {seq}")));
+        if self.condition.is_satisfied(&oracle) {
+            return Ok(Some(Woken::by(UNHELD_WAKE.to_owned())));
         }
-        // A held wait ends as its parked turn would wake: on its condition,
-        // or on what reaches a waiting agent at once (a person, its parent).
+        if !oracle.has_unconsumed_inbox() {
+            return Ok(None);
+        }
+        let urgent = self.interruption(runtime, ctx, handed_up_to)?.is_some();
+        Ok(Some(Woken {
+            why: UNHELD_WAKE.to_owned(),
+            urgent,
+        }))
+    }
+
+    /// A held wait ends as its parked turn would wake: on its condition, or
+    /// on what reaches a waiting agent at once (a person, its parent).
+    fn held_ready(
+        &self,
+        runtime: &Runtime,
+        ctx: &TurnCtx,
+        held: &Held,
+        handed_up_to: u64,
+    ) -> Result<Option<Woken>> {
         // A question's wait hears only what came after it was asked.
         let since = self.inbox_cursor.max(held.asked_at_inbox);
         if let Some(seq) = held.question {
@@ -304,7 +374,11 @@ impl NativeWait {
                 WaitCondition::Inbox,
                 "a held ask waits on Inbox"
             );
-            return question_heard(runtime, ctx, seq, since);
+            if !crate::commands::question_is_open(runtime.store.as_ref(), ctx.agent.id, seq)? {
+                let answered = format!("the operator answered question {seq}");
+                return Ok(Some(Woken::by(answered)));
+            }
+            return Ok(question_heard(runtime, ctx, seq, since)?.map(Woken::by));
         }
         let oracle = crate::wait::RuntimeOracle {
             runtime,
@@ -312,11 +386,39 @@ impl NativeWait {
             inbox_cursor: since,
         };
         if self.condition.is_satisfied(&oracle) {
-            return Ok(Some(held_wake(&self.condition, &oracle)));
+            return Ok(Some(Woken::by(held_wake(&self.condition, &oracle))));
         }
+        let urgent = self.interruption(runtime, ctx, handed_up_to)?;
+        Ok(urgent.map(|why| Woken { why, urgent: true }))
+    }
+
+    /// The urgent item that cuts this wait short: news only, after what the
+    /// engine was handed. A held wait's cycle check reads the same items.
+    fn interruption(
+        &self,
+        runtime: &Runtime,
+        ctx: &TurnCtx,
+        handed_up_to: u64,
+    ) -> Result<Option<String>> {
         let mut unheard = ctx.agent.clone();
-        unheard.inbox_cursor = since.max(handed_up_to);
+        unheard.inbox_cursor = self.news_after(handed_up_to);
+        debug_assert!(
+            unheard.inbox_cursor >= self.inbox_cursor,
+            "news comes after the wait began"
+        );
+        if self.held.is_some() {
+            self.published.hears_after(runtime, unheard.inbox_cursor);
+        }
         crate::scheduler::urgent_inbox(runtime, &unheard, Some(&self.condition))
+    }
+
+    /// The inbox seq after which items are news to this wait. A held wait
+    /// skips what was handed to the engine; a `wait_for` hears every item.
+    fn news_after(&self, handed_up_to: u64) -> u64 {
+        match &self.held {
+            Some(held) => self.inbox_cursor.max(held.asked_at_inbox).max(handed_up_to),
+            None => self.inbox_cursor,
+        }
     }
 
     /// A tracked job finished. A `wait_for` ends on it; a held wait only
@@ -340,24 +442,24 @@ impl NativeWait {
             .get_or_insert_with(|| "the requested deadline was reached".into());
     }
 
-    /// Answer a wait whose condition was met. A held wait hands over the
-    /// inbox items that met it, which the engine may have no other way to see.
-    /// `what` is why it ended, as [`Self::ready`] said. An engine that takes
-    /// no input mid-turn (`steerable` false) gets what arrived in the reply.
+    /// Answer a wait that `woken` ended, handing over what arrived; an engine
+    /// taking no input mid-turn (`steerable` false) gets it in the reply.
     pub(super) fn release(
         mut self,
-        what: &str,
+        woken: &Woken,
         steerable: bool,
         runtime: &Runtime,
         ctx: &mut TurnCtx,
         steering: &mut Steering,
         effects: &mut ToolEffects,
     ) -> Result<Option<Released>> {
+        let what = woken.why.as_str();
         debug_assert!(!what.is_empty(), "a released wait says what ended it");
         // A closed MCP client needs no reply; what arrived stays in the inbox.
         if self.reply.is_closed() {
             return Ok(None);
         }
+        let resumes = self.keep_if_interrupted(runtime, ctx, woken.urgent)?;
         // Consuming past a steered item the engine may still refuse would skip
         // it, so while one is unacknowledged what arrived is steered after it.
         let follows = !steering.outstanding.is_empty();
@@ -368,8 +470,10 @@ impl NativeWait {
         };
         let delivered = pending.as_ref().map(|p| p.message.text());
         let Some(held) = self.held.take() else {
-            let unanswered = self.unanswered(runtime, ctx.agent.id);
-            let finished = self.finish(what, delivered.as_deref(), unanswered.as_deref());
+            let unanswered = self.unanswered(runtime, ctx.agent.id, resumes.is_some())?;
+            let notes = [unanswered, resumes];
+            let notes = notes.into_iter().flatten().collect::<Vec<_>>().join(" ");
+            let finished = self.finish(what, delivered.as_deref(), &notes);
             if finished.is_some()
                 && let Some(pending) = pending
             {
@@ -383,8 +487,9 @@ impl NativeWait {
             .into_iter()
             .filter(|seq| open.contains(seq))
             .collect();
+        let delivered = (delivered.as_deref(), follows);
         let result = (
-            held_reply(what, &held, delivered.as_deref(), follows, &still_open),
+            held_reply(what, &held, delivered, &still_open, resumes.as_deref()),
             false,
         );
         if self.reply.send(result.clone()).is_err() {
@@ -396,6 +501,46 @@ impl NativeWait {
             record_consumed(runtime, ctx, pending)?;
         }
         Ok(Some((held.tool, self.input, result)))
+    }
+
+    /// Keep this wait for the turn's end when an urgent item ended it early
+    /// (`urgent`, as the look said), as the scheduler does for a parked wait.
+    fn keep_if_interrupted(
+        &self,
+        runtime: &Runtime,
+        ctx: &mut TurnCtx,
+        urgent: bool,
+    ) -> Result<Option<String>> {
+        let asks = self
+            .held
+            .as_ref()
+            .is_some_and(|held| held.question.is_some());
+        // Its job, its deadline or a cycle's notice ended it; a question's
+        // wait is over once anything arrives.
+        let over = self.ended.is_some() || self.published.cycle_notice(runtime).is_some();
+        if !urgent || asks || over || self.condition.involves_approval() {
+            return Ok(None);
+        }
+        debug_assert!(
+            self.held.is_none() || !self.condition.task_ids().is_empty(),
+            "a held delegate waits on its child: {:?}",
+            self.condition
+        );
+        let reads = (ctx.agent.id, self.inbox_cursor);
+        if crate::wait::unmet_part(runtime, reads, &self.condition)?.is_none() {
+            return Ok(None);
+        }
+        debug_assert!(
+            ctx.agent.resume_wait.is_none(),
+            "this wait replaced a kept one"
+        );
+        ctx.agent.resume_wait = Some(self.condition.clone());
+        ctx.resume_since = self.inbox_cursor;
+        Ok(Some(format!(
+            "Unless you settle your task or wait for something else, this turn's end returns \
+             you to your wait for {}.",
+            self.condition.describe()
+        )))
     }
 
     /// The last job finished before the condition: nothing is left to keep
@@ -417,38 +562,40 @@ impl NativeWait {
         Some((held.tool, self.input, result))
     }
 
-    /// Answer a `wait_for`, handing over `delivered` when the engine cannot
-    /// be steered and would otherwise never see what woke it. `None` when
-    /// the reply could not be sent.
-    /// Says which awaited senders have not written yet, so a wait that ended
-    /// on something else is never read as the answer having arrived.
-    fn unanswered(&self, runtime: &Runtime, agent: AgentId) -> Option<String> {
-        let oracle = crate::wait::RuntimeOracle {
-            runtime,
-            agent,
-            inbox_cursor: self.inbox_cursor,
-        };
-        let missing: Vec<String> = self
-            .condition
-            .message_senders()
-            .into_iter()
-            .filter(|sender| !oracle.has_unconsumed_message_from(*sender))
+    /// Report the awaited senders whose messages have yet to arrive.
+    /// A failed inbox read is an error.
+    fn unanswered(&self, runtime: &Runtime, agent: AgentId, kept: bool) -> Result<Option<String>> {
+        let awaited = self.condition.message_senders();
+        if awaited.is_empty() {
+            return Ok(None);
+        }
+        let heard = crate::wait::senders_after(runtime, agent, self.inbox_cursor)?;
+        let missing: Vec<String> = awaited
+            .difference(&heard)
             .map(|sender| sender.to_string())
             .collect();
-        (!missing.is_empty()).then(|| {
-            format!(
-                "No message from {} has arrived yet: call wait_for with message_from again \
-                 to keep waiting for it.",
-                missing.join(", ")
-            )
-        })
+        debug_assert!(missing.len() <= awaited.len());
+        if missing.is_empty() {
+            return Ok(None);
+        }
+        let missing = missing.join(", ");
+        // A kept wait goes on by itself: calling wait_for again would replace it.
+        if kept {
+            return Ok(Some(format!("No message from {missing} has arrived yet.")));
+        }
+        Ok(Some(format!(
+            "No message from {missing} has arrived yet: call wait_for with message_from again \
+             to keep waiting for it."
+        )))
     }
 
+    /// Answer a `wait_for` with `delivered`, for an engine that cannot be
+    /// steered, then `notes`; `None` when the reply could not be sent.
     fn finish(
         self,
         reason: &str,
         delivered: Option<&str>,
-        unanswered: Option<&str>,
+        notes: &str,
     ) -> Option<(Value, (String, bool))> {
         debug_assert!(!self.is_held(), "a held wait is released, never finished");
         // A closed MCP client needs no reply; the engine still owns its jobs.
@@ -458,8 +605,8 @@ impl NativeWait {
         let mut text = format!(
             "Wait ended: {reason}. Handle this event now: if a job finished, collect its result using the native tools. The native session and any remaining background jobs are still alive. Do not wait again for the job that just finished."
         );
-        if let Some(unanswered) = unanswered {
-            text.push_str(&format!(" {unanswered}"));
+        if !notes.is_empty() {
+            text.push_str(&format!(" {notes}"));
         }
         if let Some(delivered) = delivered {
             text.push_str(&format!("\n\nDelivered with this reply:\n{delivered}"));
@@ -517,15 +664,14 @@ fn latest_inbox_seq(runtime: &Runtime, ctx: &TurnCtx) -> Result<u64> {
     Ok(items.last().map_or(cursor, |item| item.seq))
 }
 
-/// A held action's reply once its wait ended inside the turn: what ended it,
-/// the jobs that finished meanwhile, what arrived, the questions still open,
-/// then the action's own reply.
+/// A held action's reply once its wait ended: why, the jobs finished meanwhile,
+/// what arrived, the wait it `resumes`, open questions, then its own reply.
 fn held_reply(
     what: &str,
     held: &Held,
-    delivered: Option<&str>,
-    follows: bool,
+    (delivered, follows): (Option<&str>, bool),
     still_open: &[u64],
+    resumes: Option<&str>,
 ) -> String {
     debug_assert!(!(follows && delivered.is_some()), "delivered twice");
     let mut note = format!("Wait ended: {what}.");
@@ -543,6 +689,9 @@ fn held_reply(
     }
     if follows {
         note.push_str(" What arrived follows as your next input.");
+    }
+    if let Some(resumes) = resumes {
+        note.push_str(&format!("\n\n{resumes}"));
     }
     if !still_open.is_empty() {
         let seqs: Vec<String> = still_open.iter().map(u64::to_string).collect();

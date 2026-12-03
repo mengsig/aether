@@ -639,6 +639,82 @@ fn wait_for_all_tasks() {
 }
 
 #[test]
+fn what_remains_of_a_wait_drops_only_met_parts() {
+    let [a, b, c, d] = std::array::from_fn(|_| TaskId::new());
+    let task = |id| WaitCondition::Task { id };
+    let met = Oracle {
+        terminal: BTreeSet::from([a, c]),
+    };
+    let all = WaitCondition::all_tasks([a, b]);
+    assert_eq!(all.remaining(&met), Some(WaitCondition::all_tasks([b])));
+    let two_of = WaitCondition::AtLeast {
+        n: 2,
+        of: vec![task(a), task(b), task(d)],
+    };
+    let one_of = WaitCondition::AtLeast {
+        n: 1,
+        of: vec![task(b), task(d)],
+    };
+    assert_eq!(two_of.remaining(&met), Some(one_of));
+    let nested = WaitCondition::Any {
+        of: vec![WaitCondition::all_tasks([a, b]), task(d)],
+    };
+    let rest = WaitCondition::Any {
+        of: vec![WaitCondition::all_tasks([b]), task(d)],
+    };
+    assert_eq!(nested.remaining(&met), Some(rest));
+    assert_eq!(WaitCondition::any_task([b, c]).remaining(&met), None);
+}
+
+struct CrossingDeadline {
+    at: Timestamp,
+    checked: std::cell::Cell<bool>,
+}
+
+impl WaitOracle for CrossingDeadline {
+    fn task_is_terminal(&self, _: TaskId) -> bool {
+        false
+    }
+    fn approval_is_resolved(&self, _: ApprovalId) -> bool {
+        false
+    }
+    fn has_unconsumed_inbox(&self) -> bool {
+        false
+    }
+    fn has_unconsumed_message_from(&self, _: AgentId) -> bool {
+        false
+    }
+    fn now(&self) -> Timestamp {
+        if self.checked.replace(true) {
+            self.at
+        } else {
+            self.at - chrono::Duration::milliseconds(1)
+        }
+    }
+}
+
+#[test]
+fn a_deadline_crossing_during_reduction_still_wakes_the_restored_wait() {
+    let at = now();
+    let of = vec![
+        WaitCondition::Task { id: TaskId::new() },
+        WaitCondition::Deadline { at },
+    ];
+    for wait in [
+        WaitCondition::Any { of: of.clone() },
+        WaitCondition::AtLeast { n: 1, of },
+    ] {
+        let oracle = CrossingDeadline {
+            at,
+            checked: std::cell::Cell::new(false),
+        };
+        let restored = wait.remaining(&oracle).expect("unmet at the first look");
+        assert_eq!(restored.earliest_deadline(), Some(at));
+        assert!(restored.is_satisfied(&oracle), "the next look wakes it");
+    }
+}
+
+#[test]
 fn at_least_and_nested_conditions() {
     let ids: Vec<TaskId> = (0..5).map(|_| TaskId::new()).collect();
     let two_of_five = WaitCondition::AtLeast {

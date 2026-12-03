@@ -239,11 +239,7 @@ fn pass(runtime: &Arc<Runtime>, faults: &mut Faults) -> Result<()> {
     let mut ready: Vec<Runnable> = Vec::new();
     let at = now();
     let canaries = due_canaries(runtime, &live, at);
-    let mut cycles = HashMap::new();
-    isolated(runtime, faults, "detect wait cycles", || {
-        cycles = crate::wait::detect_cycles(runtime, &live)?;
-        Ok(())
-    });
+    let cycles = wait_cycles(runtime, faults, &live);
     for agent in live {
         // VISION §3.8: a paused agent receives no turns; its inbox fills.
         if agent.paused
@@ -275,6 +271,18 @@ fn pass(runtime: &Arc<Runtime>, faults: &mut Faults) -> Result<()> {
     }
     reserve.finish(runtime);
     Ok(())
+}
+
+/// The notice ending each parked wait a wait cycle holds. A wait that could
+/// not be read fails the step visibly; every cycle not through it still ends.
+fn wait_cycles(runtime: &Runtime, faults: &mut Faults, live: &[Agent]) -> HashMap<AgentId, String> {
+    let mut cycles = HashMap::new();
+    isolated(runtime, faults, "detect wait cycles", || {
+        let found = crate::wait::detect_cycles(runtime, live);
+        cycles = found.notices;
+        found.failed.map_or(Ok(()), Err)
+    });
+    cycles
 }
 
 /// An agent's problems end with it: a cancelled agent's stall or a failed

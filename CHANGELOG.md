@@ -43,6 +43,33 @@ release is also the text of its GitHub release.
 
 ### Fixed
 
+- **Wait cycles are found over every wait at once (#507).** A parent waiting
+  on any one of several children (`any`, `at_least`) that each wait for its
+  message is now woken and refused like one waiting on all of them, with a
+  notice naming every child. A native `wait_for` beside a running background
+  job is no longer ended as a cycle, since the job's end ends it. Checking a
+  `wait_for` reads only the waits it depends on, never through a branch
+  already met, so an unreadable inbox row elsewhere no longer fails it; a
+  scheduler pass reports such a row as a problem and still ends every cycle
+  not through it, and a failed notice commit in the same pass no longer
+  hides that problem or the parked notices.
+  A branch already met (a passed deadline, a finished task) no longer makes a
+  wait look stuck or names its agents, and a notice names every link of the
+  cycles it ends. A held `delegate`, or a native `wait_for`, that an urgent
+  message ends early now returns the agent to its wait after a reply that only
+  acknowledges it, and the reply says so without also asking for a new wait; a
+  wait its job or deadline ended is not kept, and a new wait replaces the kept
+  one. Only the look that ended the wait decides: it stays kept if the urgent
+  item stops being urgent while the turn queues for a slot, and an urgent item
+  arriving only then keeps no wait an ordinary message ended. The kept wait,
+  native or parked, parks again only on its unmet part, so an answer the turn
+  took in counts. The restored wait still honors a deadline that comes due
+  during reduction. A failed read while deciding, or while naming who has not
+  written, is an error, never "not yet"; a task read fails a wait only when its
+  unmet part needs that task. The cycle check uses only tasks in the unmet part
+  to classify messages as urgent. A native wait's cycle notice ends
+  the wait, not the turn; its event still queued when the daemon stops is lost,
+  as the wait is, since a restart does not resume the engine's turn.
 - **Local CI can use one host-wide slot count.** Aether reads the shared
   `${XDG_RUNTIME_DIR:-/tmp}/heavy-ci/slots` policy before joining the queue.
   A valid policy overrides `CI_HOST_SLOTS`, so jobs can use any free slot

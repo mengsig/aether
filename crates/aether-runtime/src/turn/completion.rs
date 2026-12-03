@@ -48,13 +48,11 @@ pub(crate) fn prose_only_next(
 ) -> Result<Next> {
     // Woken early from a wait and merely replied: go back to waiting.
     if let Some(interrupted) = ctx.agent.resume_wait.clone() {
-        let oracle = crate::wait::RuntimeOracle {
-            runtime,
-            agent: ctx.agent.id,
-            inbox_cursor: ctx.agent.inbox_cursor,
-        };
-        if !interrupted.is_satisfied(&oracle) {
-            return Ok(Next::Waiting(interrupted));
+        debug_assert!(ctx.resume_since <= ctx.agent.inbox_cursor);
+        let reads = (ctx.agent.id, ctx.resume_since);
+        // Parts met since it began stay met, though the turn moved the cursor past them.
+        if let Some(rest) = crate::wait::unmet_part(runtime, reads, &interrupted)? {
+            return Ok(Next::Waiting(rest));
         }
     }
     let Some(task) = ctx.task.as_ref().filter(|t| !t.status.is_terminal()) else {
