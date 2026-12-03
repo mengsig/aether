@@ -1003,18 +1003,27 @@ fn a_find_step_reveals_the_current_match() {
 
 /// `ls` with 20 files: the compact preview shows only the first 2 and last 3.
 fn push_listing(app: &mut App, id: AgentId) -> crate::app::transcript::CellId {
-    use crate::app::transcript::{CallStatus, CellModel};
     let output = (1..=20)
         .map(|i| format!("ux-file-{i:02}.txt"))
         .collect::<Vec<_>>()
         .join("\n");
+    push_exec(app, id, "ls", &output)
+}
+
+fn push_exec(
+    app: &mut App,
+    id: AgentId,
+    command: &str,
+    output: &str,
+) -> crate::app::transcript::CellId {
+    use crate::app::transcript::{CallStatus, CellModel};
     app.transcripts.get_mut(&id).unwrap().push_for_test(
         aether_core::time::now(),
         CellModel::Exec {
             call: None,
-            command: "ls".into(),
+            command: command.into(),
             status: CallStatus::Succeeded,
-            output,
+            output: output.into(),
             exit: Some(0),
             duration_ms: Some(10),
             is_search: false,
@@ -1051,6 +1060,58 @@ fn find_reaches_tool_output_the_preview_hides_and_opens_only_that_row() {
     assert!(!flash.contains("details"), "{flash}");
     let last = app.scroll_log.since(0).last().copied().unwrap();
     assert_eq!(last.intent, ScrollIntent::Reveal(cell));
+}
+
+fn type_in_find(app: &mut App, query: &str) {
+    app.open_find();
+    for c in query.chars() {
+        app.popup_key(key(KeyCode::Char(c)));
+    }
+}
+
+/// Details draw the command whole, quotes and all; the summary draws what it runs.
+#[test]
+fn find_counts_a_command_once_though_details_quote_it() {
+    for details in [false, true] {
+        let (mut app, id) = app_with(AgentStatus::Ready);
+        let cell = push_exec(&mut app, id, "bash -lc 'cargo test'", "ok");
+        app.details = details;
+        type_in_find(&mut app, "cargo test");
+        let bar = app.bottom.find.as_ref().unwrap();
+        assert_eq!(bar.matches, [cell], "details {details}");
+        assert_eq!(bar.reveal, None, "both forms show the command");
+        assert_eq!(
+            app.details, details,
+            "find leaves the details setting alone"
+        );
+    }
+}
+
+/// Of seven output lines the preview hides the third and fourth: the hidden
+/// `repeat` is the first hit and opens the row, the tail's is the second.
+#[test]
+fn find_tells_a_hidden_line_from_an_equal_line_the_preview_shows() {
+    let (mut app, id) = app_with(AgentStatus::Ready);
+    let output = "head\nstart\nrepeat\nmiddle\nrepeat\nlastA\nlastB";
+    let cell = push_exec(&mut app, id, "ls", output);
+    let closed = crate::testing::render_to(&app, 100, 30);
+    assert_eq!(closed.matches("repeat").count(), 1, "{closed}");
+    assert!(!closed.contains("middle"), "{closed}");
+
+    type_in_find(&mut app, "repeat");
+    let bar = app.bottom.find.as_ref().unwrap();
+    assert_eq!(bar.matches, [cell, cell]);
+    assert_eq!(bar.reveal, Some(cell), "the first is the hidden line");
+    let open = crate::testing::render_to(&app, 100, 30);
+    assert!(open.contains("middle"), "the row is open: {open}");
+
+    app.popup_key(key(KeyCode::Down));
+    let bar = app.bottom.find.as_ref().unwrap();
+    assert_eq!(bar.current, Some(1));
+    assert_eq!(bar.reveal, None, "the preview shows the second");
+    let closed = crate::testing::render_to(&app, 100, 30);
+    assert!(!closed.contains("middle"), "the row is closed: {closed}");
+    assert!(!app.details, "find leaves the details setting alone");
 }
 
 /// The sweep's repro: a reply finishing while find is open joins its matches unasked.

@@ -447,16 +447,23 @@ fn find_on_a_phrase_that_begins_where_details_add_the_id_opens_nothing() {
 }
 
 /// The closed header and the payload details add hold the phrase once each:
-/// two hits, and only the second opens the row.
+/// two hits, and only the second opens the row. The long summary is cut in
+/// the closed row, so no line the two forms share parts header from payload.
 #[test]
 fn find_counts_a_header_phrase_and_the_same_phrase_in_the_payload_apart() {
     let phrase = "nightly / build-42";
-    let payload = serde_json::json!({
-        "summary": "Outcome (build-42): shipped",
-        "memo": phrase,
-    });
-    for details in [false, true] {
-        let (mut app, _) = nightly_delivery_of(payload.clone());
+    let long = format!("Outcome (build-42): {}done", "shipped ".repeat(24));
+    for (summary, details) in [
+        ("Outcome (build-42): shipped", false),
+        ("Outcome (build-42): shipped", true),
+        (long.as_str(), false),
+        (long.as_str(), true),
+    ] {
+        let payload = serde_json::json!({
+            "summary": summary,
+            "memo": format!("see {phrase} today"),
+        });
+        let (mut app, _) = nightly_delivery_of(payload);
         if details {
             app.reduce(ctrl_key(KeyCode::Char('t')));
         }
