@@ -1,6 +1,6 @@
 //! Native engine events.
 use super::{
-    Arc, BTreeMap, BTreeSet, Commit, ContentBlock, DeltaKind, DeltaStream, EngineEvent, EngineKind,
+    Arc, BTreeMap, Commit, ContentBlock, DeltaKind, DeltaStream, EngineEvent, EngineKind,
     EventKind, IdempotencyKey, Instant, Invocation, InvocationId, InvocationSnapshot,
     MAX_ENGINE_ERROR, MessageRole, Mutation, PendingAccounting, ResolvedModel, Result, Runtime,
     StreamEvent, ToolCall, ToolCallId, ToolOutcome, TurnCtx, TurnPricing, Usage, clamp,
@@ -56,8 +56,8 @@ pub(super) struct StreamState {
     pub(super) interruption: Option<String>,
     /// Bridge replies can precede native announcements or outlive missing echoes.
     bridge_replies: Vec<BridgeReply>,
-    /// Content-block index → tool name for input deltas.
-    /// Each streaming tool block's name and call id, by block index.
+    /// Each streamed tool block's name and call id, by block index: names
+    /// its input deltas and keeps the call open until its message commits it.
     pub(super) tool_names: BTreeMap<usize, (String, String)>,
     /// The engine reported per-message usage at least once this turn.
     pub(super) usage_seen: bool,
@@ -143,28 +143,48 @@ impl StreamState {
             .map(|reply| &reply.result)
     }
 
-    /// The tools of this turn's calls still open beside a `wait_for`: started
-    /// by the engine, with no result yet, not a background job and not served
-    /// by the bridge already. Every `wait_for` itself is left out.
-    pub(super) fn open_beside_wait(&self, background: &BTreeSet<String>) -> Vec<&str> {
-        // One reply serves one call: identical calls each need their own.
-        let mut served = vec![false; self.bridge_replies.len()];
+    /// The tools of this turn's calls a parking `request` would end the turn
+    /// under: announced by a streamed start or a committed message, and not
+    /// settled by a result carrying their own id. One open call of the
+    /// request's own tool is taken to be the request; any further one counts.
+    pub(super) fn open_beside(&self, request: &str) -> Vec<&str> {
+        let committed = self.calls.values().map(|call| {
+            let parks = super::native_wait::parks_turn(request, &call.input);
+            (call.tool.as_str(), parks)
+        });
+        let streamed = self
+            .tool_names
+            .values()
+            .filter(|(_, id)| !self.calls.contains_key(id))
+            .map(|(tool, _)| (tool.as_str(), true));
+        let announced = self.calls.len() + self.tool_names.len();
+        let mut own_seen = false;
         let mut open = Vec::new();
-        for (id, call) in &self.calls {
-            if background.contains(id) || super::bridge::bridge_tool_name(&call.tool) == "wait_for"
-            {
-                continue;
-            }
-            let reply =
-                (0..served.len()).find(|&at| !served[at] && self.bridge_replies[at].matches(call));
-            match reply {
-                Some(at) => served[at] = true,
-                None => open.push(call.tool.as_str()),
+        for (tool, may_park) in committed.chain(streamed) {
+            let own = !own_seen && may_park && super::bridge::bridge_tool_name(tool) == request;
+            if own {
+                own_seen = true;
+            } else {
+                open.push(tool);
             }
         }
-        debug_assert!(open.len() <= self.calls.len());
-        debug_assert!(served.iter().filter(|s| **s).count() + open.len() <= self.calls.len());
+        debug_assert!(open.len() <= announced);
+        debug_assert!(open.len() + usize::from(own_seen) >= self.calls.len());
         open
+    }
+
+    /// A content block starts at `index`. Indexes only grow within a message,
+    /// so streamed starts at or past it belong to a message the engine gave
+    /// up before committing them: those calls never ran.
+    fn block_started(&mut self, index: usize) {
+        self.tool_names.retain(|known, _| *known < index);
+        debug_assert!(self.tool_names.keys().all(|known| *known < index));
+    }
+
+    /// The call `id` is no longer only a streamed start: its message
+    /// committed it, or its own result settled it.
+    fn forget_streamed(&mut self, id: &str) {
+        self.tool_names.retain(|_, (_, streamed)| streamed != id);
     }
 
     pub(super) fn is_bridge_reply(&self, id: &str, name: &str, input: &serde_json::Value) -> bool {
@@ -388,6 +408,9 @@ pub(super) fn handle_event(
             }
         }
         EngineEvent::Delta(se) => {
+            if let StreamEvent::BlockStart { index, .. } = &se {
+                state.block_started(*index);
+            }
             let delta = match se {
                 StreamEvent::TextDelta { text, .. } => {
                     if !text.trim().is_empty() {
@@ -475,7 +498,6 @@ pub(super) fn handle_event(
             if has_text {
                 crate::turn::reply_obligation::answer(ctx);
             }
-            state.tool_names.clear();
             state.invoked = true;
             // A message carrying no usage is not a free message: leave its
             // cost unset rather than claim $0, so the turn total can stand in.
@@ -544,6 +566,7 @@ pub(super) fn handle_event(
             }
             for block in &content {
                 if let ContentBlock::ToolUse { id, name, input } = block {
+                    state.forget_streamed(id);
                     let class = engine_call_class(runtime, ctx.agent.id, name, input)?;
                     // The engine ran this itself, so Aether has no outcome to
                     // replay; the key still says which calls are one effect.
@@ -648,6 +671,7 @@ pub(super) fn handle_event(
             content,
             is_error,
         } => {
+            state.forget_streamed(&tool_use_id);
             let Some(call) = state.calls.remove(&tool_use_id) else {
                 tracing::debug!(agent = %ctx.agent.id, %tool_use_id, "tool result for an unknown call");
                 return Ok(());
@@ -1050,49 +1074,4 @@ mod live_accounting_tests {
 }
 
 #[cfg(test)]
-mod open_beside_wait_tests {
-    use super::*;
-
-    fn pending(tool: &str, input: serde_json::Value) -> PendingCall {
-        PendingCall {
-            id: ToolCallId::new(),
-            tool: tool.into(),
-            input,
-            started: Instant::now(),
-        }
-    }
-
-    #[tokio::test]
-    async fn one_bridge_reply_serves_only_one_of_two_identical_calls() {
-        let (runtime, _dir) = crate::test_runtime(|_| {}).await;
-        let configured = runtime
-            .models
-            .registry()
-            .resolve(&aether_core::model::ModelRef::new("claude-code", "haiku"))
-            .unwrap();
-        let mut state = StreamState::new(TurnPricing::default(), configured);
-        let input = json!({"agent": "agt_x", "content": "hi"});
-        for id in ["call-1", "call-2"] {
-            state.calls.insert(
-                id.into(),
-                pending("mcp__aether__send_message", input.clone()),
-            );
-        }
-        state.calls.insert(
-            "wait".into(),
-            pending("mcp__aether__wait_for", json!({"timeout_seconds": 60})),
-        );
-        let none = BTreeSet::new();
-        assert_eq!(state.open_beside_wait(&none).len(), 2);
-        state.remember_bridge_reply("send_message".into(), input.clone(), ("sent".into(), false));
-        assert_eq!(
-            state.open_beside_wait(&none),
-            vec!["mcp__aether__send_message"],
-            "the second identical call is still open"
-        );
-        state.remember_bridge_reply("send_message".into(), input, ("sent".into(), false));
-        assert!(state.open_beside_wait(&none).is_empty());
-        let jobs = BTreeSet::from(["call-1".to_owned(), "call-2".to_owned()]);
-        assert!(state.open_beside_wait(&jobs).is_empty());
-    }
-}
+mod open_calls_tests;

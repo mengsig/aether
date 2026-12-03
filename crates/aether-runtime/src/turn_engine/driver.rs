@@ -350,7 +350,9 @@ pub(super) async fn drive(
     // a command its batch started reports in or the settle bound passes;
     // then released to be served.
     let mut deferred: Option<(EngineRequest, tokio::time::Instant)> = None;
-    let mut released: Option<EngineRequest> = None;
+    // A parking request due to be decided, and whether its deferral is spent:
+    // released from `deferred`, or put back behind engine events still buffered.
+    let mut released: Option<(EngineRequest, bool)> = None;
     // Events that arrived while an approval wait watched for the engine leaving.
     let mut kept: VecDeque<EngineEvent> = VecDeque::new();
     // The park's stop runs on its own timer (`Park::arm_stop`); this is only
@@ -446,6 +448,8 @@ pub(super) async fn drive(
             reap_grace = Some(ReapGrace::start());
             continue;
         }
+        // What the engine emitted before a parking request is handled first.
+        let behind_events = released.is_some() && !(kept.is_empty() && run.events.is_empty());
         tokio::select! {
             // The check above stops the turn on the next pass.
             () = tokio::time::sleep_until(overdue_at.unwrap_or_else(tokio::time::Instant::now)), if overdue_at.is_some() => {}
@@ -477,7 +481,7 @@ pub(super) async fn drive(
                 }
             }
             () = tokio::time::sleep_until(settle_by.unwrap_or_else(tokio::time::Instant::now)), if settle_by.is_some() => {
-                released = deferred.take().map(|(req, _)| req);
+                released = deferred.take().map(|(req, _)| (req, true));
             }
             () = tokio::time::sleep_until(accounting_deadline.unwrap_or_else(tokio::time::Instant::now)), if accounting_deadline.is_some() => {
                 let commits_before = runtime.store.commits();
@@ -586,7 +590,7 @@ pub(super) async fn drive(
                         }
                         // The command its batch started is live: serve the wait now.
                         if let Some((req, _)) = deferred.take() {
-                            released = Some(req);
+                            released = Some((req, true));
                         }
                     } else if background.remove(&id) && background.is_empty() {
                         // The last result a parked turn was waiting for is
@@ -599,7 +603,8 @@ pub(super) async fn drive(
                             park.stop_now(&engine_cancel);
                             reap_grace = Some(ReapGrace::start());
                         } else if park.is_none()
-                            && native_wait.as_ref().is_some_and(|wait| wait.is_held())
+                            // Beside a call with no result yet it stays held in the live session.
+                            && native_wait.as_ref().and_then(|wait| wait.held_tool()).is_some_and(|tool| state.open_beside(tool).is_empty())
                             && let Some(wait) = native_wait.take()
                         {
                             // Nothing is left to keep attached: the held action parks.
@@ -809,10 +814,22 @@ pub(super) async fn drive(
             }
             next = async {
                 match released.take() {
-                    Some(req) => Some((req, true)),
+                    Some(due) => Some(due),
                     None => req_rx.recv().await.map(|req| (req, false)),
                 }
-            }, if deferred.is_none() => {
+            }, if deferred.is_none() && !behind_events => {
+                // The guard below must see every call and result the engine
+                // reported before asking, whichever channel was read first.
+                let next = match next {
+                    Some((req, settled))
+                        if super::native_wait::parks_turn(&req.name, &req.input)
+                            && !(kept.is_empty() && run.events.is_empty()) =>
+                    {
+                        released = Some((req, settled));
+                        continue;
+                    }
+                    next => next,
+                };
                 touch_pending = true;
                 tool_touch_pending = true;
                 // A call after a held result means the engine is still at work.
@@ -840,16 +857,6 @@ pub(super) async fn drive(
                     }
                     if let Some(refusal) = native_wait.as_ref().and_then(|wait| wait.refusal(&req.name, &req.input)) {
                         let _ = req.reply.send((refusal.into(), true));
-                        continue;
-                    }
-                    // Only an idle session's wait parks; beside jobs it is held in the turn.
-                    if req.name == "wait_for"
-                        && park.is_none()
-                        && native_state(&native_wait, &background) == super::bridge::Native::Idle
-                        && let Some(refusal) = super::native_wait::open_calls_refusal(&state.open_beside_wait(&background))
-                    {
-                        tracing::info!(agent = %ctx.agent.id, "wait_for refused beside open calls of its turn");
-                        let _ = req.reply.send((refusal, true));
                         continue;
                     }
                     let name = req.name.clone();
@@ -897,6 +904,9 @@ pub(super) async fn drive(
                         if let Some(park) = park.as_mut() {
                             park.refused(&name);
                         }
+                    } else if let Some(refusal) = parks_under_open_calls(&req, &state, park.is_some(), native_state(&native_wait, &background)) {
+                        tracing::info!(agent = %ctx.agent.id, tool = %name, "parking call refused beside open calls of its turn");
+                        let _ = req.reply.send((refusal, true));
                     } else {
                         let reply = (engine.kind() == super::EngineKind::CLAUDE_CODE && stop.is_some())
                             .then(|| (req.name.clone(), req.input.clone()));
@@ -1169,6 +1179,22 @@ pub(super) async fn drive(
         uncommitted,
         stalled,
     })
+}
+
+/// Why `req` may not be served now: it would park the turn, which ends the
+/// engine's session, under calls of the turn that have no result yet. Only an
+/// idle session's call parks; beside jobs or a pending wait it is held.
+fn parks_under_open_calls(
+    req: &EngineRequest,
+    state: &StreamState,
+    parked: bool,
+    native: super::bridge::Native,
+) -> Option<String> {
+    let parks = super::native_wait::parks_turn(&req.name, &req.input);
+    if !parks || parked || native != super::bridge::Native::Idle {
+        return None;
+    }
+    super::native_wait::open_calls_refusal(&req.name, &state.open_beside(&req.name))
 }
 
 /// What native work a bridge call runs beside: a pending wait, jobs, or none.

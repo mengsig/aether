@@ -26,9 +26,17 @@ release is also the text of its GitHub release.
   completes immediately. The task result carries `"implicit": true` and the
   creator's inbox prompt labels the completion. The worker ends in the
   terminal `Completed` state.
-- **`wait_for` no longer parks under open calls.** A native `wait_for` sent
-  while other calls of its turn have no result yet is refused with an error
-  naming them, rather than ending the turn and dropping them.
+- **A call that parks the turn no longer parks under open calls.** A native
+  `wait_for`, `ask_user` or waiting `delegate` sent while other calls of its
+  turn have no result yet is refused with an error naming them, rather than
+  ending the turn and dropping them. A call counts from the engine's first
+  report of it (Claude's streamed tool start, Codex's start of an MCP tool
+  call) until its own result.
+- **Codex MCP tool calls are recorded when they start.** `codex exec` MCP
+  calls used to appear only once complete; they are now open calls while
+  they run, as they already were under Claude Code and the Codex app server,
+  so the tool-call time bound applies to them and the stall watchdog does
+  not count them as silence.
 
 ### Fixed
 
