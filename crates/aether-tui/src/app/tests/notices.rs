@@ -6,7 +6,6 @@ use aether_core::inbox::{InboxItem, InboxKind};
 use aether_core::note::{NOTE_EVENT, Note, NoteContext, NoteLevel};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use ratatui::style::Modifier;
 
 fn deliver(app: &mut App, seq: u64, id: AgentId, kind: EventKind) {
     app.reduce(AppEvent::Frame(SubscriptionFrame::Event(Box::new(event(
@@ -133,15 +132,10 @@ fn frame(app: &App, w: u16, h: u16) -> (String, Vec<Vec<bool>>) {
         .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
         .collect::<Vec<_>>()
         .join("\n");
+    let hit = app.theme.find_hit(true).add_modifier;
+    assert!(!hit.is_empty(), "the current hit has a weight of its own");
     let current = rows
-        .map(|row| {
-            row.iter()
-                .map(|c| {
-                    c.modifier
-                        .contains(Modifier::REVERSED | Modifier::UNDERLINED)
-                })
-                .collect()
-        })
+        .map(|row| row.iter().map(|c| c.modifier.contains(hit)).collect())
         .collect();
     (text, current)
 }
