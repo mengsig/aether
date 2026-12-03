@@ -192,13 +192,15 @@ fn names_a_process_by_its_command_line_or_its_name() {
 #[test]
 fn a_process_without_a_readable_stat_or_environment_is_not_selected() {
     let root = tempfile::tempdir().unwrap();
-    let tag = "AETHER_ENGINE_AGENT=agt_A";
+    let owner = first_run();
+    let tag = agent_tag(owner.agent);
+    let tag = tag.as_str();
     fake_process(root.path(), 10, "S", &[tag]);
     std::fs::remove_file(root.path().join("10/stat")).unwrap();
     fake_process(root.path(), 11, "S", &[tag]);
     std::fs::remove_file(root.path().join("11/environ")).unwrap();
     assert!(!is_live(root.path(), 10));
-    assert!(tagged(root.path(), &tags(&[tag]), 0, own_uid()).is_empty());
+    assert!(tagged(root.path(), &[owner], 0, own_uid()).is_empty());
 }
 
 #[test]

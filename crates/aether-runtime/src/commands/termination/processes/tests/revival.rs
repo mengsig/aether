@@ -3,6 +3,7 @@
 //! end and through a daemon restart.
 
 use super::*;
+use aether_core::model::ContentBlock;
 use aether_core::task::{TaskResult, TaskStatus, TaskStatusKind};
 
 /// End `agent` as the runtime does: the terminal commit, then its reap.
@@ -67,6 +68,10 @@ fn create_task_child_for(
                 role: "worker".into(),
                 parent: Some(parent),
                 objective: Some("serve the fixtures".into()),
+                config: Some(aether_core::agent::AgentConfig {
+                    effort: Some(aether_core::model::Effort::Low),
+                    ..Default::default()
+                }),
                 start: false,
                 ..Default::default()
             },

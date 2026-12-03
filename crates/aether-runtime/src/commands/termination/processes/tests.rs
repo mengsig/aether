@@ -2,6 +2,8 @@ use super::*;
 use aether_core::time::now;
 use aether_store::Mutation;
 
+mod revival;
+
 async fn idle_agent(runtime: &Runtime, parent: Option<AgentId>) -> AgentId {
     let (agent, _) = runtime
         .create_agent(

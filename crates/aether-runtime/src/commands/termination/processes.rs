@@ -12,7 +12,6 @@ use crate::{CommitHold, Result, Runtime, RuntimeError};
 use aether_core::agent::{Agent, AgentStatus, ProcessOwner};
 use aether_core::event::{Actor, EventDraft, EventKind};
 use aether_core::id::AgentId;
-use aether_core::model::ContentBlock;
 use aether_core::time::Timestamp;
 use aether_engine::reap::AgentProcess;
 use aether_store::Commit;

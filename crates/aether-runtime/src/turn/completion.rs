@@ -8,8 +8,8 @@ use aether_core::id::AgentId;
 use aether_core::inbox::InboxKind;
 use aether_core::model::ModelResponse;
 use aether_core::task::{Task, TaskResult, TaskStatus, TaskStatusKind};
-use aether_core::time::{Timestamp, now};
-use aether_store::{Commit, Mutation};
+use aether_core::time::Timestamp;
+use aether_store::Commit;
 
 use super::{Next, TurnCtx};
 use crate::{Result, Runtime, RuntimeError};
@@ -334,6 +334,7 @@ fn complete_from_prose(task: &Task, summary: String) -> Next {
 mod tests {
     use super::*;
     use aether_core::id::RunId;
+    use aether_core::time::now;
     #[test]
     fn completion_activates_stored_assigned_and_blocked_tasks() {
         for status in [
