@@ -249,12 +249,13 @@ impl Post {
             _ => "Notice",
         };
         if let Some((title, id, body)) = titled(rest) {
-            // The header's hue alone would carry the level, which plain text loses.
+            // Hue alone would carry the level, which plain text loses; it leads
+            // so a header cut at a narrow width still names it.
             let kind = match kind {
                 NoticeKind::Note(NoteLevel::Applied | NoteLevel::Refused)
                     if !title.eq_ignore_ascii_case(label) =>
                 {
-                    format!("{title} ({})", label.to_lowercase())
+                    format!("{label}: {title}")
                 }
                 _ => title.to_owned(),
             };

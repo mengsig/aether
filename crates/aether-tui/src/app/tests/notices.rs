@@ -63,8 +63,8 @@ fn a_titled_external_trigger_keeps_its_source_in_both_display_modes() {
 #[test]
 fn titled_applied_and_refused_notes_name_their_level_without_colour() {
     for (level, header) in [
-        (NoteLevel::Applied, "Outcome (applied) · qi_01EXAMPLE"),
-        (NoteLevel::Refused, "Outcome (refused) · qi_01EXAMPLE"),
+        (NoteLevel::Applied, "Applied: Outcome · qi_01EXAMPLE"),
+        (NoteLevel::Refused, "Refused: Outcome · qi_01EXAMPLE"),
         (NoteLevel::Info, "Outcome · qi_01EXAMPLE"),
     ] {
         let (mut app, id) = app_with_agent();
@@ -89,9 +89,34 @@ fn titled_applied_and_refused_notes_name_their_level_without_colour() {
     let shown = crate::testing::render_to(&app, 120, 30);
     assert!(shown.contains("Refused · qi_01EXAMPLE"), "{shown}");
     assert!(
-        !shown.contains("(refused)"),
+        !shown.contains("Refused: "),
         "the title already names it: {shown}"
     );
+}
+
+#[test]
+fn a_header_cut_at_a_narrow_width_still_names_the_note_level() {
+    let text = "Deployment Authorization (i): merged";
+    for (level, word) in [
+        (NoteLevel::Applied, "Applied"),
+        (NoteLevel::Refused, "Refused"),
+    ] {
+        let (mut app, id) = app_with_agent();
+        app.board.open = false;
+        app.reduce(AppEvent::Resize(28, 30));
+        deliver(&mut app, 1, id, note(level, text));
+        let shown = crate::testing::render_to(&app, 28, 30);
+        let header = shown
+            .lines()
+            .find(|row| row.contains("Deploy"))
+            .unwrap_or_else(|| panic!("the header is drawn:\n{shown}"));
+        assert!(header.contains(&format!("{word}: Deploy")), "{header}");
+        assert!(
+            header.trim_end().ends_with('…'),
+            "the title is cut: {header}"
+        );
+        assert!(shown.contains("│ merged"), "{shown}");
+    }
 }
 
 /// The rendered rows, and whether each cell is drawn as the current find hit.

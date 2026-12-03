@@ -30,7 +30,7 @@ From the top:
 - **Transcript.** What the *viewed* agent said and did: your messages (`›`),
   its replies and tool calls (`•`), and their children (`└`). Posted notices
   and triggers have dashed headers that identify their kind and source. An
-  applied or refused note names its level (`Outcome (refused)`). A subject too
+  applied or refused note names its level (`Refused: Outcome`). A subject too
   long for the header is cut; Ctrl+T shows it whole, and Ctrl+F turns details
   on for a match in the cut part.
   A trigger has one body row. Ctrl+T shows the sanitized preview, capped at
