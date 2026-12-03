@@ -448,5 +448,11 @@ sockets, directories, and devices return a clear error before being opened.
 `write_file` still creates missing files and parent directories. Symlinks are
 resolved within the agent's permitted workspace and paths before these checks.
 `grep` accepts a regular file or a directory, skipping special entries during
-recursive search. `list_dir` requires a directory and lists entries without
-opening their contents. Native engines keep their own filesystem tools.
+recursive search. Each displayed match keeps its path, line, and column.
+`[...]` marks elided line text. `grep` and `glob` collect at most 30,000 bytes
+of result rows and report when the preview is capped. The `grep` match count
+is the number of matches shown. `glob` keeps the newest paths and counts all
+matches found by the traversal.
+
+`list_dir` requires a directory and lists entries without opening their
+contents. Native engines keep their own filesystem tools.

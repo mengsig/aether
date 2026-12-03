@@ -12,6 +12,7 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use nix::dir::{Dir, Type};
 use nix::fcntl::{AtFlags, OFlag, openat};
 use nix::sys::stat::{FileStat, Mode, SFlag, fstatat};
+use tokio_util::sync::CancellationToken;
 
 use crate::fs::{
     directory_search_flags, open_directory, open_parent, open_regular_at, read_regular_file_at,
@@ -183,7 +184,11 @@ impl Walk {
         Some(notices.join("\n"))
     }
 
-    fn descend(&mut self, entry: &Entry) -> Result<(), ToolError> {
+    fn descend(
+        &mut self,
+        entry: &Entry,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<(), ToolError> {
         // Bound daemon-wide descriptor pressure without reopening mutable directory paths.
         if self.frames.len() == MAX_OPEN_DIRECTORIES {
             if self.skipped_directories.len() < MAX_SKIPPED_PATHS {
@@ -208,18 +213,18 @@ impl Walk {
         }
         let dir = Dir::from_fd(directory.try_clone()?.into())
             .map_err(|e| walk_error(entry.path(), e.into()))?;
-        let entries = dir.into_iter().filter_map(|entry| match entry {
-            Ok(entry) => {
-                let name = OsStr::from_bytes(entry.file_name().to_bytes());
-                (name != "." && name != "..")
-                    .then(|| Ok((name.to_os_string().into_boxed_os_str(), entry.file_type())))
-            }
-            Err(error) => Some(Err(error.into())),
-        });
         // Close the stream's duplicate before retaining the single anchored directory handle.
-        let mut entries = entries
-            .collect::<io::Result<Vec<_>>>()
-            .map_err(|e| walk_error(entry.path(), e))?;
+        let mut entries = Vec::new();
+        for child in dir {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(ToolError::Cancelled);
+            }
+            let child = child.map_err(|error| walk_error(entry.path(), error.into()))?;
+            let name = OsStr::from_bytes(child.file_name().to_bytes());
+            if name != "." && name != ".." {
+                entries.push((name.to_os_string().into_boxed_os_str(), child.file_type()));
+            }
+        }
         if self.options.sorted {
             entries.sort_by(|a, b| a.0.cmp(&b.0));
         }
@@ -249,17 +254,19 @@ impl Walk {
         }
         !self.options.include_hidden && entry.file_name().as_bytes().starts_with(b".")
     }
-}
 
-impl Iterator for Walk {
-    type Item = Result<Entry, ToolError>;
-
-    fn next(&mut self) -> Option<Self::Item> {
+    pub fn next_entry(
+        &mut self,
+        cancel: Option<&CancellationToken>,
+    ) -> Option<Result<Entry, ToolError>> {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Some(Err(ToolError::Cancelled));
+        }
         if let Some(entry) = self.pending.take() {
             // Descend on the next call so a result cap never opens an unneeded directory.
             if entry.is_dir()
                 && self.options.max_depth.is_none_or(|max| entry.depth < max)
-                && let Err(error) = self.descend(&entry)
+                && let Err(error) = self.descend(&entry, cancel)
             {
                 return Some(Err(error));
             }
@@ -268,14 +275,14 @@ impl Iterator for Walk {
             }
         }
         loop {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Some(Err(ToolError::Cancelled));
+            }
             let frame = self.frames.last_mut()?;
-            let (name, file_type) = match frame.entries.next() {
-                Some(child) => child,
-                None => {
-                    self.frames.pop();
-                    self.rules.pop();
-                    continue;
-                }
+            let Some((name, file_type)) = frame.entries.next() else {
+                self.frames.pop();
+                self.rules.pop();
+                continue;
             };
             let path = frame.path.join(&*name);
             let kind = match file_type {
@@ -309,6 +316,14 @@ impl Iterator for Walk {
             }
             return Some(Ok(entry));
         }
+    }
+}
+
+impl Iterator for Walk {
+    type Item = Result<Entry, ToolError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_entry(None)
     }
 }
 
@@ -658,6 +673,31 @@ mod tests {
             walk.depth_limit_notice().is_none(),
             "the requested depth was completely walked"
         );
+    }
+
+    #[test]
+    fn cancellation_interrupts_a_directory_descent() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let child = root.join("child");
+        std::fs::create_dir(&child).unwrap();
+        std::fs::write(child.join("leaf"), "").unwrap();
+        let mut walk = Walk::new(&root, Options::default()).unwrap();
+        let cancel = CancellationToken::new();
+        assert_eq!(
+            walk.next_entry(Some(&cancel)).unwrap().unwrap().path(),
+            root
+        );
+        assert_eq!(
+            walk.next_entry(Some(&cancel)).unwrap().unwrap().path(),
+            child
+        );
+        let active_scan = cancel.clone();
+        walk.after_open = Some(Box::new(move |_| active_scan.cancel()));
+        assert!(matches!(
+            walk.next_entry(Some(&cancel)),
+            Some(Err(ToolError::Cancelled))
+        ));
     }
 
     #[test]
