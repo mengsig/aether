@@ -10,8 +10,15 @@ INCONCLUSIVE verdict.
 
 ```sh
 make build                                                        # the candidate: target/release/aether
-make bench-release OLD=path/to/aether-1.1.0 ALLOW_OFF_TARGET=1    # v2 is off target (below)
+make bench-release OLD=path/to/aether-1.1.0 ARMS=luna ALLOW_OFF_TARGET=1    # v2 is off target (below)
 ```
+
+The example selects Luna so its trials fit the default `BUDGET=40`. A
+five-agent Luna delegation trial reserves at most $1.50 for the guard plus
+10 calls × (272,000 input tokens × $0.125/M + 128,000 output tokens ×
+$0.50/M), or $2.48. The input uses the higher cache-write price. The default
+all-tier selection includes Sol, whose five-agent delegation reservation
+exceeds $40 even before input: $30 + 10 × 128,000 × $10/M = $42.80.
 
 The run needs the `claude` and `codex` CLIs logged in, `git`, and Python 3.11
 or newer. Nothing is installed or written outside `target/release-bench/` and
@@ -49,7 +56,8 @@ The release bench is a release-time regression check, not a calibrated gate.
 
 ## What runs
 
-Every task in the set runs once (by default) on nine arms, three per model tier:
+Every task in the set runs twice (by default) on nine arms, three per model
+tier: 18 trials per task. The Makefile sets `REPEATS=2` by default.
 
 | Arm | Harness | Model, effort |
 | --- | --- | --- |
