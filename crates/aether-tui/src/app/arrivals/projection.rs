@@ -84,10 +84,7 @@ impl Projection {
         mark: &Mark,
     ) {
         let source = (agent, live.epoch, live.id_floor);
-        let categories = view
-            .policy
-            .definition
-            .map(|definition| definition.show.as_slice());
+        let categories = view.categories();
         let active = live.active.as_ref().map(|cell| (cell.id, cell.revision));
         if self.source == Some(source)
             && self.categories.as_deref() == categories

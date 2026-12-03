@@ -397,3 +397,46 @@ fn a_held_key_clears_arrivals_when_it_is_dispatched_on_a_tick() {
     assert!(app.terminal_replies.deadline().is_none());
     assert_eq!(count(&app, id), 0);
 }
+
+#[test]
+fn typing_on_an_unchanged_transcript_keeps_the_pending_watermark() {
+    let (mut app, id) = app_with_agent();
+    deliver(&mut app, 1, id, answer("working"));
+    let item = message(id, 1, "status from a peer");
+    deliver(
+        &mut app,
+        2,
+        id,
+        EventKind::InboxDelivered { item: item.clone() },
+    );
+    app.reduce(key(KeyCode::Char('a')));
+    let rebases = app.arrivals.rebases;
+    for c in "bcdef".chars() {
+        app.reduce(key(KeyCode::Char(c)));
+        assert!(!screen(&app).contains(" new ──"), "{}", screen(&app));
+    }
+    assert_eq!(app.input.text, "abcdef");
+    assert_eq!(
+        app.arrivals.rebases, rebases,
+        "nothing changed under the input"
+    );
+
+    // The watermark kept still holds the message the view hid.
+    deliver(&mut app, 3, id, consumed(&item));
+    assert_eq!(count(&app, id), 1);
+    assert_eq!(below_divider(&app).as_deref(), Some("status from a peer"));
+    app.reduce(key(KeyCode::Char('g')));
+    assert_eq!(
+        app.arrivals.rebases,
+        rebases + 1,
+        "a new cell moves the mark"
+    );
+    assert_eq!(count(&app, id), 0);
+    assert!(!screen(&app).contains(" new ──"), "{}", screen(&app));
+
+    // A view that filters pending messages differently takes a fresh mark.
+    app.view_mode = "focus".into();
+    app.details = true;
+    app.reduce(key(KeyCode::Char('h')));
+    assert_eq!(app.arrivals.rebases, rebases + 2);
+}

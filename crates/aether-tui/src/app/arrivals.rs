@@ -16,7 +16,7 @@ use aether_core::id::AgentId;
 
 use super::App;
 use super::transcript::{AgentTranscript, Cell, CellId, CellModel, TranscriptEpoch, UserFrom};
-use crate::view_modes::Policy;
+use crate::view_modes::{Category, Policy};
 use projection::Projection;
 
 /// The unseen cells the selected transcript shows.
@@ -38,11 +38,26 @@ struct Mark {
     seen: CellId,
     /// Pending messages at or below `seen` the view hid.
     hidden: HashSet<CellId>,
+    /// The committed revision and pending filter `hidden` was taken under.
+    revision: u64,
+    named: bool,
+    categories: Option<Vec<Category>>,
 }
 
 impl Mark {
     fn is_new(&self, id: CellId) -> bool {
         id > self.seen || self.hidden.contains(&id)
+    }
+
+    /// A rebase would rebuild this mark unchanged: nothing was minted,
+    /// committed or refiltered since it was taken.
+    fn is_current(&self, live: &AgentTranscript, view: View<'_>) -> bool {
+        self.epoch == live.epoch
+            && self.floor == live.id_floor
+            && self.seen == live.last_cell_id()
+            && self.revision == live.committed_revision()
+            && self.named == view.named
+            && self.categories.as_deref() == view.categories()
     }
 }
 
@@ -51,6 +66,9 @@ pub struct Arrivals {
     marks: HashMap<AgentId, Mark>,
     projection: Projection,
     current: Option<(AgentId, Unseen)>,
+    /// Marks rebuilt so far.
+    #[cfg(test)]
+    pub(in crate::app) rebases: usize,
 }
 
 /// Which cells a transcript's view shows.
@@ -71,6 +89,12 @@ impl View<'_> {
             named,
             details: app.details,
         }
+    }
+
+    fn categories(&self) -> Option<&[Category]> {
+        self.policy
+            .definition
+            .map(|definition| definition.show.as_slice())
     }
 
     fn shows_pending(&self, cell: &Cell) -> bool {
@@ -118,9 +142,17 @@ impl Arrivals {
             floor: live.id_floor,
             seen: live.last_cell_id(),
             hidden,
+            revision: live.committed_revision(),
+            named: view.named,
+            categories: view.categories().map(<[Category]>::to_vec),
         };
+        debug_assert!(mark.is_current(live, view));
         self.marks.insert(agent, mark);
         self.projection.clear_unseen();
+        #[cfg(test)]
+        {
+            self.rebases += 1;
+        }
     }
 
     fn compute(
@@ -132,17 +164,20 @@ impl Arrivals {
     ) -> Option<Unseen> {
         let live = transcript.live_state();
         // A transcript seen for the first time or rebuilt from a replay holds
-        // nothing that arrived since the operator last looked.
-        if interacted
-            || self
-                .marks
-                .get(&agent)
-                .is_none_or(|mark| mark.epoch != live.epoch || mark.floor != live.id_floor)
-        {
+        // nothing that arrived since the operator last looked; input on an
+        // unchanged one leaves its mark as it was.
+        let mark = self.marks.get(&agent);
+        let replaced =
+            mark.is_none_or(|mark| mark.epoch != live.epoch || mark.floor != live.id_floor);
+        if replaced || interacted && mark.is_some_and(|mark| !mark.is_current(live, view)) {
             self.rebase(agent, live, view);
         }
         let mark = self.marks.get(&agent)?;
         self.projection.refresh(agent, live, view, mark);
+        debug_assert!(
+            !interacted || self.projection.unseen().is_none(),
+            "input has seen everything the transcript shows"
+        );
         let mut unseen = self.projection.unseen()?;
         // An older window shows other cells, under ids of its own.
         if transcript.live.is_some() {
