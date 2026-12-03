@@ -7,6 +7,18 @@ require_whole() {
         '' | *[!0-9]*) echo "ci-slot: $1 must be a whole number, not '$2'" >&2; exit 2 ;;
     esac
 }
+policy_path_searchable() (
+    ancestor=$1
+    while [ ! -d "$ancestor" ]; do
+        [ ! -e "$ancestor" ] && [ ! -L "$ancestor" ] || return 1
+        case "$ancestor" in
+            */*) ancestor=${ancestor%/*}; ancestor=${ancestor:-/} ;;
+            *) [ -x . ]; return ;;
+        esac
+    done
+    [ -x "$ancestor" ]
+)
+
 dir="${XDG_RUNTIME_DIR:-/tmp}/heavy-ci"
 policy="$dir/slots"
 if [ -e "$policy" ] || [ -L "$policy" ]; then
@@ -18,9 +30,13 @@ if [ -e "$policy" ] || [ -L "$policy" ]; then
         exit 2
     fi
     if [ "${CI_HOST_SLOTS+x}" ] && [ "$CI_HOST_SLOTS" != "$slots" ]; then
-        echo "ci-slot: host policy is $slots slots; ignoring CI_HOST_SLOTS=$CI_HOST_SLOTS" >&2
+        printf 'ci-slot: host policy is %s slots; ignoring CI_HOST_SLOTS=%s\n' "$slots" "$CI_HOST_SLOTS" >&2
     fi
 else
+    if ! policy_path_searchable "$dir"; then
+        printf 'ci-slot: cannot access host slot policy in %s\n' "$policy" >&2
+        exit 2
+    fi
     slots=${CI_HOST_SLOTS:-1}
     require_whole CI_HOST_SLOTS "$slots"
 fi
