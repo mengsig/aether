@@ -199,6 +199,18 @@ fn post(
     rows
 }
 
+/// Cells that open with [`dashed_header`], whose subject it may cut.
+pub fn has_dashed_header(cell: &CellModel) -> bool {
+    matches!(
+        cell,
+        CellModel::Post { .. }
+            | CellModel::Notice {
+                kind: NoticeKind::Trigger { .. } | NoticeKind::Note(_) | NoticeKind::Echo,
+                ..
+            }
+    )
+}
+
 /// What a posted notice says it is, who it is about, and what it says.
 struct Post {
     kind: String,
@@ -227,19 +239,7 @@ impl Post {
             }
             _ => (None, text),
         };
-        if let Some((title, id, body)) = titled(rest) {
-            let subject = match (source, kind) {
-                (Some(source), NoticeKind::Trigger { schedule: Some(_) }) => {
-                    format!("{source} / {id}")
-                }
-                _ => id.to_owned(),
-            };
-            return Self {
-                kind: title.to_owned(),
-                id: Some(subject),
-                body: body.to_owned(),
-            };
-        }
+        let source = source.filter(|s| !s.is_empty());
         let label = match kind {
             NoticeKind::Trigger { .. } => "Trigger",
             NoticeKind::Echo => "Command",
@@ -248,9 +248,30 @@ impl Post {
             NoticeKind::Note(NoteLevel::Refused) => "Refused",
             _ => "Notice",
         };
+        if let Some((title, id, body)) = titled(rest) {
+            // The header's hue alone would carry the level, which plain text loses.
+            let kind = match kind {
+                NoticeKind::Note(NoteLevel::Applied | NoteLevel::Refused)
+                    if !title.eq_ignore_ascii_case(label) =>
+                {
+                    format!("{title} ({})", label.to_lowercase())
+                }
+                _ => title.to_owned(),
+            };
+            let subject = match source {
+                Some(source) => format!("{source} / {id}"),
+                None => id.to_owned(),
+            };
+            debug_assert!(!kind.is_empty() && !subject.is_empty());
+            return Self {
+                kind,
+                id: Some(subject),
+                body: body.to_owned(),
+            };
+        }
         Self {
             kind: label.to_owned(),
-            id: source.filter(|s| !s.is_empty()).map(str::to_owned),
+            id: source.map(str::to_owned),
             body: rest.to_owned(),
         }
     }

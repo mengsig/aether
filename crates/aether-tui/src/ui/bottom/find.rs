@@ -10,7 +10,7 @@ use ratatui::widgets::Paragraph;
 use aether_core::id::AgentId;
 
 use crate::app::App;
-use crate::app::transcript::{CellId, CellRevision, TranscriptEpoch};
+use crate::app::transcript::{CellId, CellModel, CellRevision, TranscriptEpoch};
 use crate::ui::cells::{ChatCell, plain_theme};
 use crate::ui::theme::tokens::Theme;
 
@@ -35,7 +35,7 @@ pub struct PlainIndex {
     cells: HashMap<CellId, Searchable>,
     /// The transcript `matches` were last computed from; unchanged means nothing to rescan.
     scanned: Option<(TranscriptEpoch, u64)>,
-    presentation: Option<(u32, u64, bool, u16)>,
+    presentation: Option<(u32, u64, bool, u16, u16)>,
     #[cfg(test)]
     scans: usize,
 }
@@ -56,9 +56,10 @@ struct Searchable {
 
 impl Searchable {
     /// `theme` is `plain_theme()`, resolved once per refresh rather than per cell.
-    fn of(cell: &impl ChatCell, revision: CellRevision, theme: &Theme) -> Self {
-        let compact = cell.layout(FIND_WIDTH, false, theme).rejoined().join("\n");
-        let detail = cell.layout(FIND_WIDTH, true, theme).rejoined().join("\n");
+    fn of(cell: &impl ChatCell, revision: CellRevision, width: u16, theme: &Theme) -> Self {
+        debug_assert!(width > 0, "a zero width lays out nothing to search");
+        let compact = cell.layout(width, false, theme).rejoined().join("\n");
+        let detail = cell.layout(width, true, theme).rejoined().join("\n");
         Searchable {
             revision,
             detail: (detail != compact).then_some(detail),
@@ -115,11 +116,12 @@ pub fn refresh(bar: &mut FindBar, app: &App) {
     let cells = transcript.map(|t| t.cells.as_slice()).unwrap_or_default();
     let source = transcript.map(|t| (t.epoch, t.committed_revision()));
     let policy = app.policy(app.selected);
+    let screen = crate::ui::bottom_width(app.size.0, app.board_mode());
     let width = if policy
         .definition
         .is_some_and(|d| d.density == crate::view_modes::Density::Compact)
     {
-        crate::ui::bottom_width(app.size.0, app.board_mode())
+        screen
     } else {
         FIND_WIDTH
     };
@@ -129,6 +131,7 @@ pub fn refresh(bar: &mut FindBar, app: &App) {
         app.names_version,
         app.details,
         width,
+        screen,
     );
     if index.agent != app.selected || index.presentation != Some(presentation) {
         index.presentation = Some(presentation);
@@ -178,12 +181,13 @@ pub fn refresh(bar: &mut FindBar, app: &App) {
         if folded {
             continue;
         }
+        let layout_width = index_width(&cell.model, screen);
         let entry = index
             .cells
             .entry(cell.id)
-            .or_insert_with(|| Searchable::of(&cell.model, cell.revision, &theme));
+            .or_insert_with(|| Searchable::of(&cell.model, cell.revision, layout_width, &theme));
         if entry.revision != cell.revision {
-            *entry = Searchable::of(&cell.model, cell.revision, &theme);
+            *entry = Searchable::of(&cell.model, cell.revision, layout_width, &theme);
         }
         // These rows are already expanded; finding them must not reveal hidden categories.
         if policy.expands(&cell.model)
@@ -215,6 +219,16 @@ pub fn refresh(bar: &mut FindBar, app: &App) {
         matches.extend(std::iter::repeat_n(cell.id, hit));
     }
     set_matches(bar, matches);
+}
+
+/// A dashed header cuts its subject to the transcript's width, and only at
+/// that width does the index see which part details alone show.
+fn index_width(model: &CellModel, screen: u16) -> u16 {
+    if screen > 0 && crate::ui::cells::notice::has_dashed_header(model) {
+        screen
+    } else {
+        FIND_WIDTH
+    }
 }
 
 /// Full walks of the viewed transcript so far.
@@ -255,7 +269,7 @@ pub(crate) fn matching_cells<'a, C: ChatCell + 'a>(
     let theme = plain_theme();
     cells
         .filter(|(_, cell)| {
-            Searchable::of(*cell, CellRevision::default(), &theme).matches(&needle) > 0
+            Searchable::of(*cell, CellRevision::default(), FIND_WIDTH, &theme).matches(&needle) > 0
         })
         .map(|(id, _)| id)
         .collect()

@@ -1,0 +1,170 @@
+//! Posted notices through the renderer: a titled trigger keeps its source,
+//! a note's level reads without colour, and find reveals a clipped subject.
+use super::*;
+use aether_core::id::InboxItemId;
+use aether_core::inbox::{InboxItem, InboxKind};
+use aether_core::note::{NOTE_EVENT, Note, NoteContext, NoteLevel};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use ratatui::style::Modifier;
+
+fn deliver(app: &mut App, seq: u64, id: AgentId, kind: EventKind) {
+    app.reduce(AppEvent::Frame(SubscriptionFrame::Event(Box::new(event(
+        seq, id, kind,
+    )))));
+}
+
+fn trigger(id: AgentId, seq: u64, source: &str, payload: serde_json::Value) -> EventKind {
+    EventKind::InboxDelivered {
+        item: InboxItem {
+            id: InboxItemId::new(),
+            agent_id: id,
+            seq,
+            kind: InboxKind::ExternalTrigger {
+                source: source.into(),
+                payload,
+                operator: false,
+            },
+            delivered_at: now(),
+        },
+    }
+}
+
+fn note(level: NoteLevel, text: &str) -> EventKind {
+    let note = Note {
+        text: text.into(),
+        links: Vec::new(),
+        context: NoteContext::None,
+        level,
+        important: false,
+    };
+    EventKind::Custom {
+        name: NOTE_EVENT.into(),
+        payload: serde_json::to_value(note).expect("a note serializes"),
+    }
+}
+
+#[test]
+fn a_titled_external_trigger_keeps_its_source_in_both_display_modes() {
+    let (mut app, id) = app_with_agent();
+    let payload = serde_json::json!("Outcome (build-42): shipped");
+    deliver(&mut app, 1, id, trigger(id, 1, "github", payload));
+    let compact = crate::testing::render_to(&app, 120, 30);
+    assert!(compact.contains("Outcome · github / build-42"), "{compact}");
+    assert!(compact.contains("│ shipped"), "{compact}");
+
+    app.reduce(ctrl_key(KeyCode::Char('t')));
+    assert!(app.details);
+    let details = crate::testing::render_to(&app, 120, 30);
+    assert!(details.contains("Outcome · github / build-42"), "{details}");
+    assert!(details.contains("│ shipped"), "{details}");
+}
+
+#[test]
+fn titled_applied_and_refused_notes_name_their_level_without_colour() {
+    for (level, header) in [
+        (NoteLevel::Applied, "Outcome (applied) · qi_01EXAMPLE"),
+        (NoteLevel::Refused, "Outcome (refused) · qi_01EXAMPLE"),
+        (NoteLevel::Info, "Outcome · qi_01EXAMPLE"),
+    ] {
+        let (mut app, id) = app_with_agent();
+        deliver(
+            &mut app,
+            1,
+            id,
+            note(level, "Outcome (qi_01EXAMPLE): Done: merged"),
+        );
+        // The rendered symbols alone: no hue tells the levels apart.
+        let shown = crate::testing::render_to(&app, 120, 30);
+        assert!(shown.contains(header), "{level:?}: {shown}");
+        assert!(shown.contains("│ Done: merged"), "{level:?}: {shown}");
+    }
+    let (mut app, id) = app_with_agent();
+    deliver(
+        &mut app,
+        1,
+        id,
+        note(NoteLevel::Refused, "Refused (qi_01EXAMPLE): stale"),
+    );
+    let shown = crate::testing::render_to(&app, 120, 30);
+    assert!(shown.contains("Refused · qi_01EXAMPLE"), "{shown}");
+    assert!(
+        !shown.contains("(refused)"),
+        "the title already names it: {shown}"
+    );
+}
+
+/// The rendered rows, and whether each cell is drawn as the current find hit.
+fn frame(app: &App, w: u16, h: u16) -> (String, Vec<Vec<bool>>) {
+    let mut terminal = Terminal::new(TestBackend::new(w, h)).expect("a test terminal");
+    let mut cache = crate::ui::transcript::ViewCache::default();
+    terminal
+        .draw(|frame| crate::ui::render(frame, app, &mut cache))
+        .expect("draw");
+    let buffer = terminal.backend().buffer();
+    let rows = buffer.content().chunks(usize::from(w));
+    let text = rows
+        .clone()
+        .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let current = rows
+        .map(|row| {
+            row.iter()
+                .map(|c| {
+                    c.modifier
+                        .contains(Modifier::REVERSED | Modifier::UNDERLINED)
+                })
+                .collect()
+        })
+        .collect();
+    (text, current)
+}
+
+#[test]
+fn find_reveals_a_match_in_a_clipped_notice_subject() {
+    let (mut app, id) = app_with_agent();
+    app.board.open = false;
+    app.reduce(AppEvent::Resize(60, 30));
+    let subject = "qi_01M8VW48B1WG7E9RNGNSQCVPNB-release-candidate-tail";
+    deliver(
+        &mut app,
+        1,
+        id,
+        note(NoteLevel::Info, &format!("Outcome ({subject}): Done")),
+    );
+    let (compact, _) = frame(&app, 60, 30);
+    assert!(compact.contains("Outcome · qi_01M8"), "{compact}");
+    assert!(
+        !compact.contains("candidate-tail"),
+        "the header cuts it: {compact}"
+    );
+
+    app.reduce(ctrl_key(KeyCode::Char('f')));
+    app.reduce(AppEvent::Paste("candidate-tail".into()));
+    assert_eq!(
+        app.bottom.find.as_ref().map(|bar| bar.matches.len()),
+        Some(1)
+    );
+    app.reduce(key(KeyCode::Enter));
+    assert!(app.details, "only details show the whole subject");
+
+    let (shown, current) = frame(&app, 60, 30);
+    let (row, text) = shown
+        .lines()
+        .enumerate()
+        .find(|(_, row)| row.contains("candidate-tail"))
+        .unwrap_or_else(|| panic!("the match is on screen:\n{shown}"));
+    assert!(
+        text.starts_with("│ "),
+        "details give the subject whole: {shown}"
+    );
+    let col = text[..text.find("candidate-tail").expect("the match")]
+        .chars()
+        .count();
+    let hit = &current[row][col..col + "candidate-tail".len()];
+    assert!(
+        hit.iter().all(|&on| on),
+        "the current hit is drawn: {shown}"
+    );
+}
