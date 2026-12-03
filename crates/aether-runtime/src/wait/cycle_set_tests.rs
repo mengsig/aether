@@ -10,7 +10,7 @@ use super::cycle_tests::{
     agent_with_task, cycle_events, family, live, message, park, pass, resumed, runtime, status,
     wake_notes,
 };
-use super::cycles::{closed_by, detect, detect_with, publish_native_for_test};
+use super::cycles::{closed_by, condition_met, detect, detect_with, publish_native_for_test};
 use super::{NativeEntry, Wakes};
 use crate::{Runtime, RuntimeError, scheduler};
 
@@ -155,9 +155,8 @@ async fn a_wait_for_a_running_job_ends_is_no_cycle() {
         child.id,
         WaitCondition::MessageFrom { agent: parent.id },
     );
-    let building = hold_wait_for(&runtime, parent.id, awaiting.clone(), false);
-    // A build the turn started while it waits: its end ends the wait.
-    runtime.native_waits.lock().job_started(parent.id, building);
+    // A build of its turn runs: its end ends the wait.
+    let building = hold_wait_for(&runtime, parent.id, awaiting.clone(), true);
 
     let found = pass(&runtime);
     assert!(found.is_empty(), "{found:?}");
@@ -218,6 +217,38 @@ fn corrupt_inbox(path: &Path, agent: AgentId) {
     let sql = "UPDATE inbox SET body = '{\"truncated\":' WHERE agent_id = ?1";
     let rows = conn.execute(sql, [agent.to_string()]).expect("corrupt");
     assert_eq!(rows, 1, "one row corrupted");
+}
+
+/// Make `task`'s row unreadable, as a torn write would.
+fn corrupt_task(path: &Path, task: TaskId) {
+    let conn = rusqlite::Connection::open(path).expect("raw store");
+    let sql = "UPDATE tasks SET body = '{\"truncated\":' WHERE id = ?1";
+    let rows = conn.execute(sql, [task.to_string()]).expect("corrupt");
+    assert_eq!(rows, 1, "one row corrupted");
+}
+
+/// Whether a wait is met, asked to rearm it, fails on a row it cannot read
+/// where the oracle would answer "not yet".
+#[tokio::test]
+async fn a_wait_whose_task_cannot_be_read_is_never_judged_unmet() {
+    let (runtime, path, _dirs) = runtime_on_file().await;
+    let (parent, _, child_task) = family(&runtime);
+    let awaiting = WaitCondition::Task { id: child_task };
+    let reads = (parent.id, parent.inbox_cursor);
+    assert!(!condition_met(&runtime, reads, &awaiting).expect("readable"));
+
+    corrupt_task(&path, child_task);
+    let oracle = super::RuntimeOracle {
+        runtime: &runtime,
+        agent: parent.id,
+        inbox_cursor: parent.inbox_cursor,
+    };
+    assert!(
+        !awaiting.is_satisfied(&oracle),
+        "the oracle guesses not yet"
+    );
+    let failed = condition_met(&runtime, reads, &awaiting).expect_err("the read fails");
+    assert!(!failed.to_string().is_empty());
 }
 
 /// Queue a cycle notice event for `agent` whose first commit failed.
@@ -314,6 +345,49 @@ async fn a_failed_commit_hides_neither_the_unreadable_wait_nor_the_parked_notice
         1,
         "committed by the next pass"
     );
+}
+
+/// A child's wait needs its parent's message, and a grandchild's task only
+/// beside a passed deadline: checking the parent never reads the grandchild.
+#[tokio::test]
+async fn a_wait_for_check_never_reads_an_agent_of_a_branch_already_met() {
+    let (runtime, path, _dirs) = runtime_on_file().await;
+    let (parent, child, child_task) = family(&runtime);
+    let (grandchild, grandchild_task) = agent_with_task(&runtime, Some(child.id));
+    let passed = WaitCondition::Deadline {
+        at: aether_core::time::now() - chrono::Duration::seconds(1),
+    };
+    let met = WaitCondition::Any {
+        of: vec![
+            passed,
+            WaitCondition::Task {
+                id: grandchild_task,
+            },
+        ],
+    };
+    let asks = WaitCondition::MessageFrom { agent: parent.id };
+    park(
+        &runtime,
+        child.id,
+        WaitCondition::All {
+            of: vec![met, asks],
+        },
+    );
+    let grandchild_waits = WaitCondition::MessageFrom { agent: child.id };
+    park(&runtime, grandchild.id, grandchild_waits.clone());
+    message(&runtime, grandchild.id, parent.id, "an aside");
+    corrupt_inbox(&path, grandchild.id);
+    assert!(matches!(
+        status(&runtime, grandchild.id),
+        AgentStatus::Waiting { .. }
+    ));
+
+    let awaiting = WaitCondition::Task { id: child_task };
+    let check = closed_by(&runtime, &parent, &awaiting, false).expect("never read");
+    let refused = check.expect("the cycle with the child");
+    assert!(refused.contains(&child.id.to_string()), "{refused}");
+    closed_by(&runtime, &grandchild, &grandchild_waits, false)
+        .expect_err("the grandchild's row is unreadable");
 }
 
 /// Register a held `delegate` of `agent` on `condition` that reads its inbox

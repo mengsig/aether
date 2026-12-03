@@ -54,6 +54,12 @@ fn a_branch_met_by_a_passed_deadline_holds_nothing() {
         asks(asking, parent, at),
     ];
 
+    let partners = nodes[0].partners();
+    assert_eq!(
+        partners,
+        BTreeSet::from([runnable]),
+        "the met branch's child"
+    );
     let stuck = stuck(&nodes);
     assert!(
         stuck.is_empty(),

@@ -45,18 +45,23 @@ release is also the text of its GitHub release.
   message is now woken and refused like one waiting on all of them, with a
   notice naming every child. A native `wait_for` beside a running background
   job is no longer ended as a cycle, since the job's end ends it. Checking a
-  `wait_for` reads only the waits it depends on, so an unreadable inbox row in
-  another run no longer fails it; a scheduler pass reports such a row as a
-  problem and still ends every cycle not through it, and a failed notice
-  commit in the same pass no longer hides that problem or the parked notices.
+  `wait_for` reads only the waits it depends on, never through a branch
+  already met, so an unreadable inbox row elsewhere no longer fails it; a
+  scheduler pass reports such a row as a problem and still ends every cycle
+  not through it, and a failed notice commit in the same pass no longer
+  hides that problem or the parked notices.
   A branch already met (a passed deadline, a finished task) no longer makes a
   wait look stuck or names its agents, and a notice names every link of the
   cycles it ends. A held `delegate`, or a native `wait_for`, that an urgent
   message ends early now returns the agent to its wait after a reply that only
-  acknowledges it, and the reply says so; a wait its job or deadline ended is
-  not kept, and a new wait replaces the kept one. A cycle notice event still
-  queued when the daemon stops is lost with the turn it ended, which a restart
-  does not resume.
+  acknowledges it, and the reply says so without also asking for a new wait; a
+  wait its job or deadline ended is not kept, and a new wait replaces the kept
+  one. It stays kept if the urgent item stops being urgent while the turn
+  queues for a slot, and an answer the turn takes in meanwhile meets it, as it
+  now does for a parked wait an urgent item ended; a failed read while
+  deciding is an error, never "not yet". A native wait's cycle notice ends
+  the wait, not the turn; its event still queued when the daemon stops is lost,
+  as the wait is, since a restart does not resume the engine's turn.
 - **Daemon restart failures keep the connected daemon's identity.** Startup
   reports a failed restart even if its socket alias has disappeared. Update
   JSON distinguishes an unsent shutdown, an unconfirmed exit and a confirmed

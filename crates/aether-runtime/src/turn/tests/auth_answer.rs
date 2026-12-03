@@ -16,6 +16,7 @@ fn ctx_for(agent: Agent) -> TurnCtx {
         reply_given_unrecorded: false,
         start_handoff: None,
         unanswered_tool_error: None,
+        resume_since: 0,
     }
 }
 

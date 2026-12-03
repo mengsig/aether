@@ -196,7 +196,12 @@ returns the agent to it unless it settles its task or waits for something
 else, so a parent that only acknowledges a child's report goes back to
 waiting on the child. The same holds for an engine-held `wait_for` that an
 urgent message ends, but not for one its job or its deadline ended. Any new
-wait the agent starts replaces the one kept for the turn's end.
+wait the agent starts replaces the one kept for the turn's end. A wait an
+urgent item cut short stays kept even if the item stops being urgent before
+the reply, as a question does once its asker stops waiting. An answer the
+turn takes in meanwhile still meets the kept wait, so the turn's end does not
+wait for it again, and a store read that fails while deciding is an error,
+never taken as "not yet".
 
 `wait_for` refuses at once a wait on the caller's own task or on an ancestor's
 task, which cannot finish while the caller waits. A child may wait for a
@@ -215,9 +220,10 @@ finished task, never makes it stuck; a deadline still to come is a timeout a
 cycle ends early, except inside `all`, where it only delays the wait. A
 `wait_for` an engine holds while a background job of its turn runs is in no
 cycle, since the job's end ends it. Checking a `wait_for` reads only the waits
-it depends on, so an unreadable wait elsewhere never fails it. A scheduler
-pass that cannot read a wait reports it as a problem, leaves it out as if it
-could act, and still ends every cycle that does not run through it. No
+it depends on, never those of agents named only by a part already met, so an
+unreadable wait elsewhere never fails it. A scheduler pass that cannot read a
+wait reports it as a problem, leaves it out as if it could act, and still
+ends every cycle that does not run through it. No
 count caps questions; only an exhausted budget or a cancel stops an agent from
 asking. Each `ask_user` is its own question under its own sequence, never
 refused for being a second: one asked while an engine holds a native wait for

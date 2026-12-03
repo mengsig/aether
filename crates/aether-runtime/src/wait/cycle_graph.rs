@@ -27,13 +27,20 @@ pub(super) struct Node {
 type Hold = (AgentId, Option<TaskId>);
 
 impl Node {
-    /// The agents this wait may need to act first: the owners of its open
-    /// tasks and the senders it has not heard from yet.
+    /// The agents this wait may need to act first: those holding it were every
+    /// other agent it names stuck. A part met anyway names nobody.
     pub(super) fn partners(&self) -> BTreeSet<AgentId> {
-        let mut out: BTreeSet<AgentId> = self.owned.keys().copied().collect();
-        let unheard = self.condition.message_senders();
-        out.extend(unheard.into_iter().filter(|s| !self.heard.contains(s)));
-        out.remove(&self.id);
+        let mut named: BTreeSet<AgentId> = self.owned.keys().copied().collect();
+        named.extend(self.condition.message_senders());
+        named.remove(&self.id);
+        let holds = self.held_by(&self.condition, &named).unwrap_or_default();
+        let out: BTreeSet<AgentId> = holds.into_iter().map(|(on, _)| on).collect();
+        debug_assert!(out.is_subset(&named), "a partner is named by the wait");
+        debug_assert!(
+            out.iter()
+                .all(|on| !self.heard.contains(on) || self.owned.contains_key(on)),
+            "a sender already heard holds only through a task"
+        );
         out
     }
 
@@ -209,6 +216,7 @@ fn rings(edges: &Edges) -> Vec<BTreeSet<AgentId>> {
         let mut stack = vec![root];
         while let Some(at) = stack.pop() {
             for &from in reversed.get(&at).into_iter().flatten() {
+                debug_assert!(edges.contains_key(&from), "a link's waiter is stuck");
                 if placed.insert(from) {
                     ring.insert(from);
                     stack.push(from);
@@ -236,6 +244,7 @@ fn finish_order(edges: &Edges) -> Vec<AgentId> {
             let (at, step) = (*at, next.next().map(|link| link.on));
             match step {
                 Some(on) if seen.insert(on) => {
+                    debug_assert!(edges.contains_key(&on), "a link ends at a stuck wait");
                     stack.push((on, edges.get(&on).map(|l| l.iter()).unwrap_or_default()));
                 }
                 Some(_) => {}

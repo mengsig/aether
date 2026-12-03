@@ -243,6 +243,9 @@ pub(crate) struct TurnCtx {
     /// The turn's latest tool result, when it was an error and no tool call
     /// came after it. Recorded at the turn's end as unanswered.
     pub(crate) unanswered_tool_error: Option<FailedToolCall>,
+    /// The inbox seq `agent.resume_wait` hears answers after: where that wait
+    /// began, so an answer this turn took in still ends it.
+    pub(crate) resume_since: u64,
 }
 
 /// A failed tool call: which tool, and what it said.
@@ -447,6 +450,8 @@ fn begin_turn(
         reply_given_unrecorded: false,
         start_handoff,
         unanswered_tool_error: None,
+        // A wait the scheduler kept began where the agent parked, its cursor since.
+        resume_since: agent.inbox_cursor,
     };
     let mut commit = start_commit(&ctx, &lease, task.as_mut(), at)?;
     commit.push_mutation(Mutation::UpsertAgent(agent.clone()));

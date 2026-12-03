@@ -50,8 +50,8 @@ async fn acking_job_harness(configure: fn(&mut RuntimeConfig)) -> Harness {
     harness_configured(Duration::from_millis(100), script, configure).await
 }
 
-/// The open task of a child of `parent` that has not started.
-fn unstarted_child_task(h: &Harness, parent: AgentId) -> TaskId {
+/// A child of `parent` that has not started, and its open task.
+fn unstarted_child(h: &Harness, parent: AgentId) -> (AgentId, TaskId) {
     let spec = CreateAgentSpec {
         parent: Some(parent),
         role: "worker".into(),
@@ -63,18 +63,18 @@ fn unstarted_child_task(h: &Harness, parent: AgentId) -> TaskId {
         start: false,
         ..Default::default()
     };
-    let (_, task) = h
+    let (child, task) = h
         .runtime
         .create_agent(spec, Actor::agent(parent))
         .expect("child");
-    task.expect("the child's task").id
+    (child.id, task.expect("the child's task").id)
 }
 
 /// A coordinator's `wait_for` on its child's task beside its running build.
 async fn waiting_on_a_child(h: &mut Harness) -> (TurnStarted, TaskId, Pending) {
     let parent = start_coordinator(h);
     let turn = turn_of(h, parent).await;
-    let child_task = unstarted_child_task(h, parent);
+    let (_, child_task) = unstarted_child(h, parent);
     let input = json!({"tasks": [child_task.to_string()]});
     let pending = hold(h, &turn, "wait_for", input).await;
     (turn, child_task, pending)
@@ -98,7 +98,7 @@ async fn acknowledge(turn: &TurnStarted, reply: String) {
     events.send(result).await.expect("the result");
 }
 
-async fn finish_build(turn: &TurnStarted) {
+pub(super) async fn finish_build(turn: &TurnStarted) {
     let built = EngineEvent::BackgroundTask {
         id: "build".into(),
         running: false,
@@ -206,5 +206,91 @@ async fn a_wait_its_job_ended_is_not_kept_for_a_later_message() {
     let _ = turn.end.send(());
 
     assert_waits_on(&h, parent, child_task, false).await;
+    h.runtime.shutdown().await;
+}
+
+/// An answer the turn took in while handling the interruption ends the kept
+/// wait: the turn's end does not wait for that answer again.
+#[tokio::test]
+async fn an_answer_taken_in_after_an_interruption_ends_the_kept_wait() {
+    let mut h = acking_job_harness(|_| {}).await;
+    let parent = start_coordinator(&h);
+    let turn = turn_of(&mut h, parent).await;
+    let sender = idle_agent(&h);
+    let pending = hold(&h, &turn, "wait_for", json!({"message_from": sender})).await;
+    let payload = json!({"status": "red"});
+    h.runtime
+        .trigger_agent(parent, "ci".into(), payload, Actor::user())
+        .expect("trigger");
+    let woken = reply_of(pending).await;
+    assert!(woken.contains(RESUMES), "{woken}");
+    let unanswered = format!("No message from {sender} has arrived yet.");
+    assert!(woken.contains(&unanswered), "{woken}");
+    assert!(!woken.contains("call wait_for"), "one instruction: {woken}");
+    all_taken_in(&h, parent).await;
+    acknowledge(&turn, woken).await;
+
+    let answer = vec![ContentBlock::text("left half done")];
+    h.runtime
+        .send_message(parent, answer, Actor::agent(sender))
+        .expect("the answer");
+    all_taken_in(&h, parent).await;
+    finish_build(&turn).await;
+    let _ = turn.end.send(());
+
+    let parked = wait_for_park(&h, parent).await;
+    let condition = condition_of(&parked.status);
+    let answered = WaitCondition::MessageFrom { agent: sender };
+    assert!(!condition_contains(condition, &answered), "{condition:?}");
+    h.runtime.shutdown().await;
+}
+
+/// Write `agent`'s status as its own turn would; returns the one it had.
+fn set_status(h: &Harness, agent: AgentId, status: AgentStatus) -> AgentStatus {
+    let mut row = h.store.agent(agent).expect("read").expect("agent");
+    let before = std::mem::replace(&mut row.status, status);
+    h.store
+        .commit(Commit::new().mutate(Mutation::UpsertAgent(row)))
+        .expect("status");
+    before
+}
+
+/// A child waiting on its parent's answer asks it, cutting the parent's held
+/// delegate short. The asker stops waiting while the parent queues for the
+/// only slot: the wait was still interrupted, so it is kept.
+#[tokio::test]
+async fn a_delegate_a_question_cut_short_is_kept_once_the_asker_stops_waiting() {
+    let h = acking_job_harness(one_turn_slot).await;
+    let request = json!({"model": "claude-code/haiku", "effort": "low", "role": "worker",
+                         "objective": "first half", "wait": true});
+    let (mut h, turn, pending) = held_call(h, "delegate", request).await;
+    let parent = turn.agent;
+    let child = only_child(&h, parent);
+    let child_turn = turn_of(&mut h, child).await;
+    let (asker, _) = unstarted_child(&h, parent);
+    let asks = WaitCondition::MessageFrom { agent: parent };
+    let idle = set_status(&h, asker, AgentStatus::Waiting { condition: asks });
+    let question = vec![ContentBlock::text("which half is mine?")];
+    h.runtime
+        .send_message(parent, question, Actor::agent(asker))
+        .expect("the question");
+    // The question ends the wait; the reply waits for the child's slot.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!pending.is_finished(), "{:?}", pending.await);
+    set_status(&h, asker, idle);
+    let _frees_its_slot = hold(&h, &child_turn, "wait_for", json!({"timeout_seconds": 60})).await;
+
+    let woken = reply_of(pending).await;
+    let why = format!("Wait ended: question from {asker}");
+    assert!(
+        woken.starts_with(&why) && woken.contains(RESUMES),
+        "{woken}"
+    );
+    let child_task = task_of(&woken);
+    all_taken_in(&h, parent).await;
+    acknowledge(&turn, woken).await;
+    finish_build(&turn).await;
+    let _ = turn.end.send(());
+    assert_waits_on(&h, parent, child_task, true).await;
     h.runtime.shutdown().await;
 }

@@ -26,6 +26,7 @@ struct Waiter {
 #[derive(Debug, Default)]
 struct Facts {
     terminal: BTreeSet<TaskId>,
+    resolved: BTreeSet<ApprovalId>,
     /// Open awaited tasks, by owner.
     owned: BTreeMap<AgentId, BTreeSet<TaskId>>,
     any_item: bool,
@@ -37,9 +38,8 @@ impl WaitOracle for Facts {
         self.terminal.contains(&task)
     }
 
-    /// Approval waits are never cycle members; met, so no cycle is inferred.
-    fn approval_is_resolved(&self, _: ApprovalId) -> bool {
-        true
+    fn approval_is_resolved(&self, approval: ApprovalId) -> bool {
+        self.resolved.contains(&approval)
     }
 
     fn has_unconsumed_inbox(&self) -> bool {
@@ -296,7 +296,11 @@ fn names_others(condition: &WaitCondition) -> bool {
 
 /// The graph's view of `waiter`'s wait, read from the store.
 fn node(runtime: &Runtime, waiter: &Waiter) -> Result<Node> {
-    let facts = read_facts(runtime, waiter)?;
+    let facts = read_facts(
+        runtime,
+        (waiter.agent.id, waiter.agent.inbox_cursor),
+        &waiter.condition,
+    )?;
     let free = wakes_now(runtime, waiter, &facts)?;
     Ok(Node {
         id: waiter.agent.id,
@@ -308,10 +312,29 @@ fn node(runtime: &Runtime, waiter: &Waiter) -> Result<Node> {
     })
 }
 
-/// The awaited tasks' states and the inbox the wait reads, from the store.
-fn read_facts(runtime: &Runtime, waiter: &Waiter) -> Result<Facts> {
+/// Whether `condition` is met for `agent` reading its inbox after `cursor`.
+/// Unlike [`RuntimeOracle`], a failed read is an error, never "not yet".
+pub(crate) fn condition_met(
+    runtime: &Runtime,
+    (agent, cursor): (AgentId, u64),
+    condition: &WaitCondition,
+) -> Result<bool> {
+    let facts = read_facts(runtime, (agent, cursor), condition)?;
+    debug_assert!(
+        facts.resolved.is_empty() || condition.involves_approval(),
+        "only awaited approvals are read"
+    );
+    Ok(condition.is_satisfied(&facts))
+}
+
+/// The awaited tasks' states and the inbox read after `cursor`, from the store.
+fn read_facts(
+    runtime: &Runtime,
+    (agent, cursor): (AgentId, u64),
+    condition: &WaitCondition,
+) -> Result<Facts> {
     let mut facts = Facts::default();
-    for id in waiter.condition.task_ids() {
+    for id in condition.task_ids() {
         // A missing task can never complete: as for the scheduler, it is met.
         let Some(task) = runtime.store.task(id)? else {
             facts.terminal.insert(id);
@@ -327,9 +350,14 @@ fn read_facts(runtime: &Runtime, waiter: &Waiter) -> Result<Facts> {
             facts.owned.entry(owner).or_default().insert(id);
         }
     }
-    let items = runtime
-        .store
-        .inbox(waiter.agent.id, waiter.agent.inbox_cursor)?;
+    facts.resolved = resolved_approvals(runtime, condition)?;
+    let items = runtime.store.inbox(agent, cursor)?;
+    debug_assert!(
+        items
+            .iter()
+            .all(|item| item.agent_id == agent && item.seq > cursor),
+        "only this agent's items after the cursor"
+    );
     facts.any_item = items
         .iter()
         .any(|item| !settlement_in_flight(runtime, &item.kind));
@@ -351,6 +379,39 @@ fn read_facts(runtime: &Runtime, waiter: &Waiter) -> Result<Facts> {
             .all(|t| !facts.terminal.contains(t))
     );
     Ok(facts)
+}
+
+/// The approvals `condition` waits on that are resolved, or gone and so
+/// never pending again, as the scheduler reads them.
+fn resolved_approvals(
+    runtime: &Runtime,
+    condition: &WaitCondition,
+) -> Result<BTreeSet<ApprovalId>> {
+    let mut awaited = BTreeSet::new();
+    approvals_in(condition, &mut awaited);
+    debug_assert_eq!(awaited.is_empty(), !condition.involves_approval());
+    let mut resolved = BTreeSet::new();
+    for id in awaited {
+        let approval = runtime.store.approval(id)?;
+        if approval.is_none_or(|a| matches!(a.status, ApprovalStatus::Resolved { .. })) {
+            resolved.insert(id);
+        }
+    }
+    Ok(resolved)
+}
+
+fn approvals_in(condition: &WaitCondition, out: &mut BTreeSet<ApprovalId>) {
+    match condition {
+        WaitCondition::Approval { id } => {
+            out.insert(*id);
+        }
+        WaitCondition::Any { of }
+        | WaitCondition::All { of }
+        | WaitCondition::AtLeast { of, .. } => {
+            of.iter().for_each(|part| approvals_in(part, out));
+        }
+        _ => {}
+    }
 }
 
 /// Whether the wait ends at the next look anyway: met, or reached by its inbox.

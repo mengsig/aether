@@ -575,6 +575,8 @@ mod approvals;
 
 #[path = "engine_wait/background.rs"]
 mod background;
+#[path = "engine_wait/held_cycles.rs"]
+mod held_cycles;
 #[path = "engine_wait/held_interrupts.rs"]
 mod held_interrupts;
 #[path = "engine_wait/held_questions.rs"]

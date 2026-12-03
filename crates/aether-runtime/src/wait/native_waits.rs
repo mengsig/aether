@@ -65,21 +65,6 @@ impl NativeWaits {
         debug_assert!(self.waits.get(&agent).is_none_or(|(s, _)| *s != serial));
     }
 
-    /// Record that a job whose end ends the wait registered as `serial` runs.
-    pub(crate) fn job_started(&mut self, agent: AgentId, serial: u64) {
-        let Some((current, entry)) = self.waits.get_mut(&agent) else {
-            return;
-        };
-        if *current == serial {
-            debug_assert_eq!(
-                entry.wakes,
-                Wakes::OnAnyItem,
-                "only a wait_for ends on a job"
-            );
-            entry.jobs_running = true;
-        }
-    }
-
     /// Set the cursor after which the held wait registered as `serial` hears
     /// urgent items, as its engine loop's latest look read them.
     pub(crate) fn hears_after(&mut self, agent: AgentId, serial: u64, cursor: u64) {

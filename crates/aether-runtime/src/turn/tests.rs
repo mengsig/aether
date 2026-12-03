@@ -50,6 +50,7 @@ impl ComposeHarness {
             reply_given_unrecorded: false,
             start_handoff: None,
             unanswered_tool_error: None,
+            resume_since: 0,
         };
         (Self { runtime, ctx }, dir)
     }

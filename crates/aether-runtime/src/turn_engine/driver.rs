@@ -392,7 +392,7 @@ pub(super) async fn drive(
             Some(wait) => wait.ready(runtime, ctx, steering.sent_up_to)?,
             None => None,
         };
-        if let Some(what) = woken
+        if let Some(first) = woken
             && let Some(wait) = native_wait.take()
         {
             // Back on a slot before the reply lets the engine call its model.
@@ -400,14 +400,12 @@ pub(super) async fn drive(
             super::native_wait::follow_slot(runtime, ctx.agent.id, cancel, slot, &mut off_slot)
                 .await;
             // Queuing for the slot took time: say what holds now.
-            let what = wait
-                .ready(runtime, ctx, steering.sent_up_to)?
-                .unwrap_or(what);
+            let woken = first.updated(wait.ready(runtime, ctx, steering.sent_up_to)?);
             let steerable = input.is_some();
             // Held past its last job, beside a call still open.
             let outlived_jobs = wait.is_held() && background.is_empty();
             if let Some((tool, call, reply)) =
-                wait.release(&what, steerable, runtime, ctx, &mut steering, effects)?
+                wait.release(&woken, steerable, runtime, ctx, &mut steering, effects)?
             {
                 state.remember_bridge_reply(tool, call, reply);
                 // Its answer lets the engine go on: an earlier result is stale.
@@ -654,10 +652,6 @@ pub(super) async fn drive(
                     if running {
                         if background.len() < MAX_BACKGROUND_IDS {
                             background.insert(id);
-                            // Its end would end a pending `wait_for`: no wait cycle holds it.
-                            if let Some(wait) = native_wait.as_ref() {
-                                wait.job_started(runtime);
-                            }
                         } else {
                             tracing::warn!(agent = %ctx.agent.id, %id, "engine reported more background tasks than the turn tracks; not waiting on this one");
                         }

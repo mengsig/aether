@@ -171,11 +171,7 @@ pub(super) async fn handle_request(
                             // already sees whom this wait is listening for.
                             let payload = json!({"condition": condition});
                             let wait = super::native_wait::NativeWait::new(
-                                runtime,
-                                condition,
-                                ctx,
-                                (req.reply, req.input),
-                                native_jobs,
+                                runtime, condition, ctx, req.reply, req.input,
                             );
                             runtime.apply(Commit::new().event(ctx.draft(EventKind::Custom {
                                 name: "engine.native_wait_started".into(),
