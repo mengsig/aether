@@ -795,7 +795,7 @@ listed. A few take an argument directly: `/theme nord`, `/mouse scroll`,
 | `/cancel` | end the viewed agent for good (asks first) |  |
 | `/pause [subtree]` | pause the viewed agent, or everything under it, after its turn |  |
 | `/resume [subtree]` | resume a paused agent, or everything paused under it |  |
-| `/wake` | wake a failed agent in place, keeping its history |  |
+| `/wake` | wake a failed or completed agent in place, keeping its history |  |
 | `/restart` | recreate a failed agent from its last checkpoint |  |
 | `/rename <new name>` | rename the viewed agent |  |
 | `/instructions <text>` | replace the viewed agent's standing instructions |  |

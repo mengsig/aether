@@ -216,6 +216,13 @@
           },
           "type": "array"
         },
+        "generation": {
+          "default": 0,
+          "description": "How many completions this agent was woken past. Each wake after a\ncompletion starts a new run: what the completed run left running stays\nwith whoever its end handed it to.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
         "id": {
           "$ref": "#/$defs/AgentId"
         },

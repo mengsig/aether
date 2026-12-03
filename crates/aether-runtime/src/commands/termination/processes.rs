@@ -2,10 +2,14 @@
 //! ancestor hands it to the nearest one; any other end stops it, together
 //! with what reaped agents handed up to it. A daemon stop or start stops
 //! what no live agent holds at start, and all its own agents at stop.
+//!
+//! The owner of a process is one run of an agent ([`ProcessOwner`]): an agent
+//! woken after it completed is a new run, which neither takes back nor stops
+//! what the completed run handed up.
 
 use crate::commands::PendingReap;
 use crate::{CommitHold, Runtime};
-use aether_core::agent::{Agent, AgentStatus};
+use aether_core::agent::{Agent, AgentStatus, ProcessOwner};
 use aether_core::event::{Actor, EventDraft, EventKind};
 use aether_core::id::AgentId;
 use aether_core::model::ContentBlock;
@@ -14,6 +18,9 @@ use aether_engine::reap::AgentProcess;
 use aether_store::Commit;
 use aether_tools::background::{BackgroundProcesses, ProcessStatus};
 use std::collections::{HashMap, HashSet};
+
+mod hand_ups;
+pub(crate) use hand_ups::{Disposition, disposition_change};
 
 /// The custom event naming what an ended agent's engines left running.
 pub(crate) const PROCESSES_REAPED_EVENT: &str = "agent.processes_reaped";
@@ -32,11 +39,11 @@ const HANDED_UP_LISTED: usize = 50;
 /// The deepest ancestry walked for an owner; a parent cycle must not spin.
 const MAX_ANCESTRY: usize = 10_000;
 
-/// Who holds what an ended agent left running, as the store says now.
+/// Who holds what an ended run left running, as the store says now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Holder {
-    /// The nearest ancestor of a completed agent that holds processes.
-    Live(AgentId),
+    /// The nearest ancestor of a completed run that holds processes.
+    Live(ProcessOwner),
     /// It ended otherwise, or no ancestor holds processes.
     Nobody,
     /// It or one of its ancestors could not be read, or is gone from the store.
@@ -50,8 +57,10 @@ impl Runtime {
     /// its engines and shell commands left running. Every terminal transition
     /// goes through `terminate_agent`, so this runs however the agent ended.
     pub(crate) fn reap_ended_agent(&self, pending: PendingReap) {
-        let agent = pending.0;
-        self.resources.release_quarantine(agent);
+        let Some(run) = pending.0 else {
+            return;
+        };
+        let agent = run.agent;
         // A turn cancelled as its agent ended may be starting a process now.
         // Past these fences it has started or never will, so the sweep sees it.
         self.engine_spawns.fence();
@@ -61,40 +70,76 @@ impl Runtime {
         // No wake or other reap commits under the hold, so what the agent holds
         // now is what its end leaves, and a job its next turn starts is never among it.
         let hold = self.hold();
-        self.awaiting_reap.lock().remove(&agent);
+        if !self.awaiting_reap.lock().remove(&run) {
+            return;
+        }
+        self.resources.release_quarantine(agent);
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            tracing::warn!(%agent, "no runtime to stop the agent's processes on");
+            self.report_problem(
+                format!("process cleanup for {run}"),
+                "No async runtime to stop processes.".into(),
+            );
             return;
         };
-        if !self.has_ended(agent) {
-            tracing::info!(%agent, "restarted before its reap; its processes stay its own");
+        if !self.run_ended(run) {
+            tracing::info!(%run, "restarted before its reap; its processes stay its own");
             return;
         }
-        match self.handed_up_to(&hold, agent) {
-            Some(owner) => self.hand_up_processes(&hold, &handle, agent, owner),
-            None => self.stop_owned_processes(&hold, &handle, agent),
+        let result = match self.current_holder(run) {
+            Holder::Live(holder) if holder != run => {
+                self.hand_up_processes(&hold, &handle, run, holder);
+                Ok(())
+            }
+            Holder::Live(_) | Holder::Unknown
+                if self.disposition(run) != Some(Disposition::Stopped) =>
+            {
+                Err(crate::RuntimeError::Invalid(format!(
+                    "cannot determine the holder of {run}'s processes"
+                )))
+            }
+            _ => self.stop_owned_processes(&hold, &handle, run),
+        };
+        if let Err(error) = result {
+            self.awaiting_reap.lock().insert(run);
+            self.report_problem(format!("process cleanup for {run}"), error.to_string());
         }
+    }
+
+    /// Record the completed run's destination with its terminal transition.
+    pub(super) fn prepare_process_completion(
+        &self,
+        _hold: &CommitHold<'_>,
+        commit: &mut Commit,
+        agent: &Agent,
+    ) {
+        assert!(matches!(agent.status, AgentStatus::Completed { .. }));
+        let run = agent.process_owner();
+        assert!(self.disposition(run).is_none(), "a run completes once");
+        let disposition = match self.nearest_holder(agent.parent) {
+            Holder::Live(holder) => Disposition::HandedTo(holder),
+            Holder::Nobody | Holder::Unknown => Disposition::Stopped,
+        };
+        commit.push_mutation(disposition.mutation(run));
     }
 
     /// Whether `row` still holds what is handed to it: it is live, or it
-    /// ended and its own reap, which passes that on or stops it, is to come.
+    /// ended and awaits the reap that passes it on or stops it.
     fn holds_processes(&self, row: &Agent) -> bool {
-        !row.status.is_terminal() || self.awaiting_reap.lock().contains(&row.id)
+        !row.status.is_terminal() || self.awaiting_reap.lock().contains(&row.process_owner())
     }
 
-    /// The ancestor a completed agent hands its processes to. None when it
-    /// ended otherwise, or no ancestor holds processes: then they are stopped.
-    fn handed_up_to(&self, _hold: &CommitHold<'_>, agent: AgentId) -> Option<AgentId> {
-        match self.holder(agent) {
-            Holder::Live(owner) => Some(owner),
-            // An end with an unreadable or broken ancestry stops what it left, as one with no owner does.
+    #[cfg(test)]
+    fn handed_up_to(&self, _hold: &CommitHold<'_>, run: ProcessOwner) -> Option<ProcessOwner> {
+        match self.holder(run) {
+            Holder::Live(holder) => Some(holder),
             Holder::Nobody | Holder::Unknown => None,
         }
     }
 
-    /// Who holds what ended `agent` left, read from the store now: the nearest
-    /// ancestor that holds processes, if it completed.
-    fn holder(&self, agent: AgentId) -> Holder {
+    /// Who the ended `run` hands what it left to, read from the store now:
+    /// the nearest ancestor that holds processes, if the run completed.
+    fn holder(&self, run: ProcessOwner) -> Holder {
+        let agent = run.agent;
         let row = match self.store.agent(agent) {
             Ok(Some(row)) => row,
             // History retention removed it since; its ancestry is not known.
@@ -104,27 +149,35 @@ impl Runtime {
                 return Holder::Unknown;
             }
         };
-        // Restarted since: its processes are its next engine's, and no reap signals them.
-        if !matches!(row.status, AgentStatus::Completed { .. }) {
+        // Only a completion is woken past, so an earlier run completed. The
+        // current one restarted in place keeps its processes: no reap signals them.
+        let completed = match row.generation.cmp(&run.generation) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Equal => matches!(row.status, AgentStatus::Completed { .. }),
+            std::cmp::Ordering::Less => return Holder::Unknown,
+        };
+        if !completed {
             return Holder::Nobody;
         }
         let holder = self.nearest_holder(row.parent);
-        assert_ne!(
-            holder,
-            Holder::Live(agent),
+        assert!(
+            !matches!(holder, Holder::Live(holder) if holder.agent == agent),
             "an ended agent is not its own owner"
         );
         holder
     }
 
-    /// The first agent from `next` up the parent chain that holds processes.
+    /// The first agent from `next` up the parent chain that holds processes,
+    /// as the run it is in now.
     fn nearest_holder(&self, mut next: Option<AgentId>) -> Holder {
         for _ in 0..MAX_ANCESTRY {
             let Some(id) = next else {
                 return Holder::Nobody;
             };
             match self.store.agent(id) {
-                Ok(Some(row)) if self.holds_processes(&row) => return Holder::Live(id),
+                Ok(Some(row)) if self.holds_processes(&row) => {
+                    return Holder::Live(row.process_owner());
+                }
                 Ok(Some(row)) => next = row.parent,
                 // Its own parent, which may be live, is not known.
                 Ok(None) => {
@@ -141,156 +194,220 @@ impl Runtime {
         Holder::Unknown
     }
 
-    /// Whether `agent` still holds what is handed to it: it is live, or it
-    /// ended and its own reap, which passes that on or stops it, is to come.
-    fn holds(&self, _hold: &CommitHold<'_>, agent: AgentId) -> bool {
-        !self.has_ended(agent) || self.awaiting_reap.lock().contains(&agent)
+    /// Whether `run` still holds what is handed to it: its agent is in that
+    /// run, and is live or awaits the reap that passes it on or stops it. A
+    /// run the agent was woken past holds nothing. Unreadable, it is spared.
+    fn holds(&self, run: ProcessOwner) -> bool {
+        match self.store.agent(run.agent) {
+            Ok(Some(row)) => row.generation == run.generation && self.holds_processes(&row),
+            Ok(None) => false,
+            Err(error) => {
+                tracing::warn!(%run, %error, "cannot tell whether the run still holds processes; sparing them");
+                true
+            }
+        }
     }
 
-    /// `agent` and each reaped agent whose processes were handed to it, or on
-    /// to it through other reaped agents. One woken since holds its own again.
-    fn owned_agents(&self, hold: &CommitHold<'_>, agent: AgentId) -> Vec<AgentId> {
-        let mut handed_by: HashMap<AgentId, Vec<AgentId>> = HashMap::new();
+    /// `run` and each reaped run whose processes were handed to it, or on to
+    /// it through other reaped runs.
+    fn owned_runs(&self, run: ProcessOwner) -> Vec<ProcessOwner> {
+        self.handed_runs(run).0
+    }
+
+    /// Returns the runs that have already reaped and the pending runs at their boundary.
+    fn handed_runs(&self, run: ProcessOwner) -> (Vec<ProcessOwner>, Vec<ProcessOwner>) {
+        let mut handed_by: HashMap<ProcessOwner, Vec<ProcessOwner>> = HashMap::new();
         let recorded = {
-            let handed_to = self.handed_to.lock();
-            for (from, to) in handed_to.iter() {
-                handed_by.entry(*to).or_default().push(*from);
+            let dispositions = self.process_dispositions.lock();
+            for (from, disposition) in dispositions.iter() {
+                if let Disposition::HandedTo(to) = disposition {
+                    handed_by.entry(*to).or_default().push(*from);
+                }
             }
-            handed_to.len()
+            dispositions.len()
         };
-        let mut owned = vec![agent];
+        let mut owned = vec![run];
+        let mut pending = Vec::new();
         let mut next = 0;
         while let Some(holder) = owned.get(next).copied() {
             next += 1;
-            let reaped = handed_by.remove(&holder).unwrap_or_default();
-            owned.extend(reaped.into_iter().filter(|from| !self.holds(hold, *from)));
-            assert!(owned.len() <= recorded + 1, "a cycle among the hand-ups");
+            let children = handed_by.remove(&holder).unwrap_or_default();
+            for from in children {
+                if self.holds(from) {
+                    pending.push(from);
+                } else {
+                    owned.push(from);
+                }
+            }
+            assert!(
+                owned.len() + pending.len() <= recorded + 1,
+                "a cycle among the hand-ups"
+            );
         }
         debug_assert!(
-            owned.iter().skip(1).all(|id| *id != agent),
-            "a hand-up cycle reached the ending agent"
+            owned.iter().skip(1).all(|owned| *owned != run),
+            "a hand-up cycle reached the ending run"
         );
-        owned
+        (owned, pending)
     }
 
-    /// Stop what `agent` and the ended agents it owns left running, their
+    pub(super) fn holds_handed_processes(&self, run: ProcessOwner) -> bool {
+        self.process_dispositions
+            .lock()
+            .values()
+            .any(|disposition| *disposition == Disposition::HandedTo(run))
+    }
+
+    /// The agents whose background jobs the `owned` runs still hold. Jobs are
+    /// filed by agent: a run the agent was woken past handed its jobs on at
+    /// its end, so those under its agent now are the later run's.
+    fn job_agents(&self, owned: &[ProcessOwner]) -> Vec<AgentId> {
+        let agents: Vec<AgentId> = owned
+            .iter()
+            .filter(|run| self.is_current_run(**run))
+            .map(|run| run.agent)
+            .collect();
+        assert!(
+            agents.len() <= owned.len(),
+            "an agent per owned run at most"
+        );
+        agents
+    }
+
+    /// Whether `run` is the run its agent is in now; a missing row has no
+    /// later run. Unreadable, its jobs are spared.
+    fn is_current_run(&self, run: ProcessOwner) -> bool {
+        match self.store.agent(run.agent) {
+            Ok(Some(row)) => row.generation == run.generation,
+            Ok(None) => true,
+            Err(error) => {
+                tracing::warn!(%run, %error, "cannot tell which run the agent is in; sparing its background jobs");
+                false
+            }
+        }
+    }
+
+    /// Stop what `run` and the ended runs it owns left running, their
     /// background jobs included, and record what the reap took.
     fn stop_owned_processes(
         &self,
         hold: &CommitHold<'_>,
         handle: &tokio::runtime::Handle,
-        agent: AgentId,
-    ) {
-        let owned = self.owned_agents(hold, agent);
-        assert_eq!(owned.first(), Some(&agent), "an end stops its own first");
-        {
-            let mut handed_to = self.handed_to.lock();
-            for id in &owned {
-                handed_to.remove(id);
-            }
-        }
-        self.reap_engine_processes(hold, handle, agent, owned.clone());
+        run: ProcessOwner,
+    ) -> crate::Result<()> {
+        let (owned, pending) = self.handed_runs(run);
+        assert_eq!(owned.first(), Some(&run), "an end stops its own first");
+        // A pending child stops its own subtree when it reaps.
+        self.mark_stopped(hold, owned.iter().chain(&pending).copied())?;
+        let job_agents = self.job_agents(&owned);
+        self.reap_engine_processes(hold, handle, run, owned);
         let Some(processes) = self.tools.background() else {
-            return;
+            return Ok(());
         };
         // Taken now: a job an agent woken meanwhile starts is not stopped with these.
-        let stopping = processes.stop_agents(&owned);
+        let stopping = processes.stop_agents(&job_agents);
+        let agent = run.agent;
         handle.spawn(async move {
             let stopped = stopping.await;
             if stopped > 0 {
                 tracing::info!(%agent, stopped, "stopped background processes with the agent");
             }
         });
+        Ok(())
     }
 
     /// Stop what `owned`'s engines and shell commands left running - a
-    /// server, a detached job - and record it on `agent` as `agent.processes_reaped`.
+    /// server, a detached job - and record it on `run`'s agent as `agent.processes_reaped`.
     fn reap_engine_processes(
         &self,
         _hold: &CommitHold<'_>,
         handle: &tokio::runtime::Handle,
-        agent: AgentId,
-        owned: Vec<AgentId>,
+        run: ProcessOwner,
+        owned: Vec<ProcessOwner>,
     ) {
         let grace = self.models.config().agents.reap_grace();
         let me = self.me.clone();
         let gates = self.spawn_gates();
         let ends = self.current_ends(&owned);
+        let agent = run.agent;
         handle.spawn(async move {
             // An agent restarted since, even one that has ended again, is spared:
             // its tag is its new engine's, or what that end handed up.
-            let ended = |id| {
+            let ended = |run| {
                 me.upgrade()
-                    .is_some_and(|runtime| runtime.still_in_end(id, ends.get(&id)))
+                    .is_some_and(|runtime| runtime.still_in_end(run, ends.get(&run)))
             };
             let report = aether_engine::reap::reap_agents(&owned, grace, ended, &gates).await;
-            if report.is_empty() {
-                return;
-            }
             let Some(runtime) = me.upgrade() else {
                 tracing::warn!(%agent, ?report, "runtime gone before the reaped processes were recorded");
                 return;
             };
-            if let Err(error) = runtime.record_processes_reaped(agent, &report) {
+            let recovered = runtime.recovered_background_runs();
+            let stopping = owned.into_iter().filter(|run| recovered.contains(run)).collect();
+            runtime.sweep_recovered_background(stopping).await;
+            if report.is_empty() {
+                return;
+            }
+            if let Err(error) = runtime.record_processes_reaped(run, &report) {
                 tracing::error!(%agent, %error, "could not record the agent's reaped processes");
             }
         });
     }
 
-    /// Give `owner` what completed `agent` and the ended agents it owns left
-    /// running, background jobs included, and tell `owner` what that is.
+    /// Give `holder` what the completed `run` and the ended runs it owns left
+    /// running, background jobs included, and tell `holder` what that is.
     fn hand_up_processes(
         &self,
-        hold: &CommitHold<'_>,
+        _hold: &CommitHold<'_>,
         handle: &tokio::runtime::Handle,
-        agent: AgentId,
-        owner: AgentId,
+        run: ProcessOwner,
+        holder: ProcessOwner,
     ) {
-        assert_ne!(agent, owner, "an agent hands nothing to itself");
-        let owned = self.owned_agents(hold, agent);
+        assert_ne!(run.agent, holder.agent, "an agent hands nothing to itself");
+        let owned = self.owned_runs(run);
         assert!(
-            !owned.contains(&owner),
-            "the owner is an ancestor, so not among what it owns"
+            !owned.contains(&holder),
+            "the holder is an ancestor, so not among what the run owns"
         );
-        let previous = self.handed_to.lock().insert(agent, owner);
-        debug_assert!(previous != Some(agent), "an agent hands nothing to itself");
         let me = self.me.clone();
         // Moved now: a job an agent woken meanwhile starts stays its own.
         let handed_jobs = match self.tools.background() {
-            Some(jobs) => hand_up_jobs(jobs, &owned, owner),
+            Some(jobs) => hand_up_jobs(jobs, &self.job_agents(&owned), holder.agent),
             None => Vec::new(),
         };
         handle.spawn(async move {
             let processes = aether_engine::reap::live_processes(&owned).await;
             let Some(runtime) = me.upgrade() else {
-                tracing::warn!(%agent, %owner, "runtime gone before the hand-up was recorded");
+                tracing::warn!(%run, %holder, "runtime gone before the hand-up was recorded");
                 return;
             };
             // With no live owner left, the ends that stopped it stopped all of this.
-            let Some(owner) = runtime.settle_owner(owner) else {
+            let Some(holder) = runtime.settle_owner(holder) else {
                 return;
             };
             if processes.is_empty() && handed_jobs.is_empty() {
                 return;
             }
-            runtime.report_hand_up(agent, owner, &processes, &handed_jobs);
+            runtime.report_hand_up(run, holder, &processes, &handed_jobs);
         });
     }
 
-    /// The live agent that holds what was handed to `owner`, to be told of it:
+    /// The live run that holds what was handed to `owner`, to be told of it:
     /// `owner`'s own reap took it along, so follow its hand-ups. `None` when
     /// a stop took it, or a reap still to come reports it itself.
-    fn settle_owner(&self, mut owner: AgentId) -> Option<AgentId> {
+    fn settle_owner(&self, mut owner: ProcessOwner) -> Option<ProcessOwner> {
         // Held so no reap moves what `owner` holds while it is followed.
-        let hold = self.hold();
+        let _hold = self.hold();
         for _ in 0..MAX_ANCESTRY {
-            if !self.has_ended(owner) {
+            if !self.run_ended(owner) {
                 return Some(owner);
             }
-            if self.holds(&hold, owner) {
+            if self.holds(owner) {
                 return None;
             }
-            let next = self.handed_to.lock().get(&owner).copied()?;
+            let Disposition::HandedTo(next) = self.disposition(owner)? else {
+                return None;
+            };
             assert_ne!(next, owner, "an ended owner hands nothing to itself");
             owner = next;
         }
@@ -298,11 +415,11 @@ impl Runtime {
         None
     }
 
-    /// Record the hand-up on `agent` and tell `owner` what now runs for it.
+    /// Record the hand-up on `run`'s agent and tell `owner` what now runs for it.
     fn report_hand_up(
         &self,
-        agent: AgentId,
-        owner: AgentId,
+        run: ProcessOwner,
+        owner: ProcessOwner,
         processes: &[AgentProcess],
         jobs: &[ProcessStatus],
     ) {
@@ -329,24 +446,24 @@ impl Runtime {
             })
             .collect();
         let (processes, jobs) = (processes.as_slice(), jobs.as_slice());
-        if let Err(error) = self.record_hand_up(agent, owner, processes, jobs) {
-            tracing::error!(%agent, %owner, %error, "could not record the handed-up processes");
+        if let Err(error) = self.record_hand_up(run, owner, processes, jobs) {
+            tracing::error!(%run, %owner, %error, "could not record the handed-up processes");
         }
-        let text = hand_up_message(agent, processes, jobs);
-        if let Err(error) =
-            self.send_message(owner, vec![ContentBlock::Text { text }], Actor::System)
-        {
-            tracing::warn!(%agent, %owner, %error, "could not tell the owner of the handed-up processes");
+        let text = hand_up_message(run.agent, processes, jobs);
+        let told = self.send_process_handoff(owner, text);
+        if let Err(error) = told {
+            tracing::warn!(%run, %owner, %error, "could not tell the owner of the handed-up processes");
         }
     }
 
     fn record_hand_up(
         &self,
-        agent: AgentId,
-        owner: AgentId,
+        run: ProcessOwner,
+        owner: ProcessOwner,
         processes: &[AgentProcess],
         jobs: &[(String, String)],
     ) -> crate::Result<()> {
+        let agent = run.agent;
         let Some(row) = self.store.agent(agent)? else {
             return Ok(());
         };
@@ -355,7 +472,9 @@ impl Runtime {
             .map(|(id, command)| serde_json::json!({ "id": id, "command": command }))
             .collect();
         let payload = serde_json::json!({
-            "to": owner,
+            "to": owner.agent,
+            "generation": run.generation,
+            "to_generation": owner.generation,
             "pids": processes.iter().map(|process| process.pid).collect::<Vec<_>>(),
             "processes": processes,
             "jobs": jobs,
@@ -393,7 +512,7 @@ impl Runtime {
     /// and what runs for any other agent are spared.
     pub(crate) async fn stop_interrupted_engine_commands(
         mut tokens: Vec<String>,
-        interrupted: HashSet<AgentId>,
+        interrupted: HashSet<ProcessOwner>,
     ) {
         tokens.sort_unstable();
         tokens.dedup();
@@ -415,43 +534,99 @@ impl Runtime {
         }
     }
 
+    fn recovered_background_runs(&self) -> Vec<ProcessOwner> {
+        let Some(jobs) = self.tools.background() else {
+            return Vec::new();
+        };
+        match jobs.recovered_runs() {
+            Ok(runs) => runs,
+            Err(error) => {
+                self.report_problem("background recovery".into(), error.to_string());
+                Vec::new()
+            }
+        }
+    }
+
+    async fn sweep_recovered_background(&self, runs: Vec<ProcessOwner>) {
+        let Some(jobs) = self.tools.background().cloned() else {
+            return;
+        };
+        if runs.is_empty() {
+            return;
+        }
+        match tokio::task::spawn_blocking(move || jobs.stop_recovered_runs(&runs)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => self.report_problem("background recovery".into(), error.to_string()),
+            Err(error) => self.report_problem("background recovery".into(), error.to_string()),
+        }
+    }
+
     /// Stop what this daemon's agents left running that no live agent holds
-    /// after a daemon died. A live agent keeps its own, and a completed one's stay
-    /// with its nearest live ancestor, so agents a restart resumes find their
-    /// servers up. Returns how many processes were signalled.
+    /// after a daemon died. A live agent keeps its own, and a completed run's
+    /// stay with the run the recorded hand-ups lead to, so agents a restart
+    /// resumes find their servers up. Returns how many processes were signalled.
     pub(crate) async fn reap_unheld_agent_processes(&self) -> usize {
-        let mut found = aether_engine::reap::agents_with_processes().await;
+        let mut found = aether_engine::reap::owners_with_processes().await;
         // An ended agent whose turn outlived the wait for it may still fork.
-        found.extend(self.sched.lock().running.keys().copied());
+        found.extend(self.running_runs());
+        let mut recovered = self.recovered_background_runs();
+        found.extend_from_slice(&recovered);
         found.sort_unstable();
         found.dedup();
-        let mut unheld = self.unheld_agents(&found);
+        let mut unheld = self.unheld_runs(&found);
         let mut signalled = 0;
         for _ in 0..SWEEP_PASSES {
             if unheld.is_empty() {
-                return signalled;
+                break;
             }
             let (stopped, spared) = self.sweep_unheld(&unheld).await;
             signalled += stopped;
             // An ancestor woken meanwhile holds what the sweep spared for it,
             // unless it ended again before this records the hand-up.
-            unheld = self.unheld_agents(&spared);
+            unheld = self.unheld_runs(&spared);
         }
         if !unheld.is_empty() {
-            tracing::warn!(agents = ?unheld, "agents kept waking through the daemon sweep; leaving their processes");
+            tracing::warn!(runs = ?unheld, "agents kept waking through the daemon sweep; leaving their processes");
         }
+        recovered.sort_unstable();
+        let unheld_recovered = self.unheld_runs(&recovered);
+        self.sweep_recovered_background(unheld_recovered).await;
+        self.mark_dead_hand_ups();
         signalled
+    }
+
+    /// The run each agent with a turn in flight is in now.
+    fn running_runs(&self) -> Vec<ProcessOwner> {
+        let running: Vec<AgentId> = self.sched.lock().running.keys().copied().collect();
+        self.process_runs(&running)
+    }
+
+    pub(crate) fn process_runs(&self, agents: &[AgentId]) -> Vec<ProcessOwner> {
+        let mut runs = Vec::with_capacity(agents.len());
+        for agent in agents {
+            match self.store.agent(*agent) {
+                Ok(Some(row)) => runs.push(row.process_owner()),
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(%agent, %error, "cannot read a running agent; sparing its processes");
+                }
+            }
+        }
+        debug_assert!(runs.len() <= agents.len(), "a run per running agent");
+        runs
     }
 
     /// Stop processes belonging to this store's agents before the daemon exits.
     pub(crate) async fn reap_shutdown_agent_processes(&self) -> aether_engine::reap::ReapReport {
-        let found = aether_engine::reap::agents_with_processes().await;
-        debug_assert!(found.is_sorted(), "the process scan returns sorted agents");
+        self.sweep_recovered_background(self.recovered_background_runs())
+            .await;
+        let found = aether_engine::reap::owners_with_processes().await;
+        debug_assert!(found.is_sorted(), "the process scan returns sorted runs");
         let owned: Vec<_> = found
             .into_iter()
-            .filter(|id| self.agent_ran_here(*id))
+            .filter(|run| self.agent_ran_here(run.agent))
             .collect();
-        assert!(owned.is_sorted(), "filtering preserves agent order");
+        assert!(owned.is_sorted(), "filtering preserves run order");
         let grace = self
             .models
             .config()
@@ -461,7 +636,7 @@ impl Runtime {
         aether_engine::reap::reap_agents(
             &owned,
             grace,
-            |id| self.agent_ran_here(id),
+            |run| self.agent_ran_here(run.agent),
             &self.spawn_gates(),
         )
         .await
@@ -480,9 +655,9 @@ impl Runtime {
 
     /// Stop what the ended `unheld` left running, sparing each one that a
     /// live agent holds by the time a round signals it. Returns how many were
-    /// signalled, and the sorted agents spared.
-    async fn sweep_unheld(&self, unheld: &[AgentId]) -> (usize, Vec<AgentId>) {
-        assert!(!unheld.is_empty(), "a sweep needs an agent to stop");
+    /// signalled, and the sorted runs spared.
+    async fn sweep_unheld(&self, unheld: &[ProcessOwner]) -> (usize, Vec<ProcessOwner>) {
+        assert!(!unheld.is_empty(), "a sweep needs a run to stop");
         let grace = self
             .models
             .config()
@@ -493,10 +668,11 @@ impl Runtime {
         // An agent woken meanwhile, or one whose ancestor was, is spared; each
         // round holds the gates a wake commits outside of, so none lands mid-round.
         let spared = parking_lot::Mutex::new(Vec::new());
-        let ended = |id| {
-            let unheld = self.still_in_end(id, ends.get(&id)) && self.holder(id) == Holder::Nobody;
+        let ended = |run| {
+            let unheld = self.still_in_end(run, ends.get(&run))
+                && self.current_holder(run) == Holder::Nobody;
             if !unheld {
-                spared.lock().push(id);
+                spared.lock().push(run);
             }
             unheld
         };
@@ -506,47 +682,48 @@ impl Runtime {
         spared.sort_unstable();
         spared.dedup();
         debug_assert!(
-            spared.iter().all(|id| unheld.binary_search(id).is_ok()),
-            "only swept agents are spared"
+            spared.iter().all(|run| unheld.binary_search(run).is_ok()),
+            "only swept runs are spared"
         );
         (report.terminated.len(), spared)
     }
 
-    /// The ended agents among the sorted `found` that this store ran and whose
-    /// processes no live agent holds. A completed one with a live ancestor is
-    /// recorded as handed up to it, as a start after a crash lost that record;
-    /// one whose ancestry cannot be read is spared.
-    fn unheld_agents(&self, found: &[AgentId]) -> Vec<AgentId> {
-        debug_assert!(found.is_sorted(), "found agents are sorted");
-        let _hold = self.hold();
+    /// The ended runs among the sorted `found` that this store ran and whose
+    /// processes no live agent holds. One whose recorded hand-ups stop short
+    /// of a holder, as a crash before a reap leaves them, is settled by its
+    /// ancestry and that recorded; one that cannot be read is spared.
+    fn unheld_runs(&self, found: &[ProcessOwner]) -> Vec<ProcessOwner> {
+        debug_assert!(found.is_sorted(), "found runs are sorted");
+        let hold = self.hold();
         let mut unheld = Vec::new();
-        for agent in found.iter().copied().filter(|id| self.ended_here(*id)) {
-            match self.holder(agent) {
-                Holder::Nobody => unheld.push(agent),
-                Holder::Live(owner) => {
-                    let recorded = *self.handed_to.lock().entry(agent).or_insert(owner);
-                    tracing::info!(%agent, owner = %recorded, "a completed agent's processes stay with its live ancestor");
+        for run in found.iter().copied().filter(|run| self.ended_here(*run)) {
+            match self.settle_holder(&hold, run) {
+                Holder::Nobody => unheld.push(run),
+                Holder::Live(holder) => {
+                    tracing::info!(%run, %holder, "a completed run's processes stay with the live agent that holds them");
                 }
                 Holder::Unknown => {
-                    tracing::warn!(%agent, "cannot tell who holds the agent's processes; sparing them");
+                    tracing::warn!(%run, "cannot tell who holds the run's processes; sparing them");
                 }
             }
         }
-        assert!(unheld.len() <= found.len(), "only found agents are swept");
+        assert!(unheld.len() <= found.len(), "only found runs are swept");
         unheld
     }
 
-    /// Whether `agent` is one this store ran and has ended. Another daemon's
-    /// agents carry tags too, and an imported agent ran elsewhere; neither is
-    /// ours to stop, and a live agent's processes are its own.
-    fn ended_here(&self, agent: AgentId) -> bool {
-        match self.store.agent(agent) {
+    /// Whether `run` is of an agent this store ran and is over. Another
+    /// daemon's agents carry tags too, and an imported agent ran elsewhere;
+    /// neither is ours to stop, and a live run's processes are its own.
+    fn ended_here(&self, run: ProcessOwner) -> bool {
+        match self.store.agent(run.agent) {
+            Ok(Some(row)) if matches!(row.status, AgentStatus::Imported { .. }) => false,
             Ok(Some(row)) => {
-                row.status.is_terminal() && !matches!(row.status, AgentStatus::Imported { .. })
+                row.generation > run.generation
+                    || (row.generation == run.generation && row.status.is_terminal())
             }
-            Ok(None) => false,
+            Ok(None) => self.disposition(run).is_some(),
             Err(error) => {
-                tracing::warn!(%agent, %error, "cannot tell whether the agent is ours and ended; sparing its processes");
+                tracing::warn!(%run, %error, "cannot tell whether the run is ours and over; sparing its processes");
                 false
             }
         }
@@ -560,47 +737,55 @@ impl Runtime {
         gates
     }
 
-    /// When each of `agents` entered its current status: that names its end,
-    /// which a later wake and end would replace. An unreadable one is left out.
-    fn current_ends(&self, agents: &[AgentId]) -> HashMap<AgentId, Option<Timestamp>> {
-        let mut ends = HashMap::with_capacity(agents.len());
-        for agent in agents {
-            match self.store.agent(*agent) {
+    /// When the agent of each of `runs` entered its current status: that
+    /// names its end, which a later wake and end would replace. An unreadable
+    /// one is left out.
+    fn current_ends(&self, runs: &[ProcessOwner]) -> HashMap<ProcessOwner, Option<Timestamp>> {
+        let mut ends = HashMap::with_capacity(runs.len());
+        for run in runs {
+            match self.store.agent(run.agent) {
                 Ok(row) => {
-                    ends.insert(*agent, row.and_then(|row| row.status_since));
+                    ends.insert(*run, row.and_then(|row| row.status_since));
                 }
                 Err(error) => {
-                    tracing::warn!(%agent, %error, "cannot read the ended agent; sparing its processes");
+                    tracing::warn!(%run, %error, "cannot read the ended agent; sparing its processes");
                 }
             }
         }
-        debug_assert!(ends.len() <= agents.len(), "an end per agent at most");
+        debug_assert!(ends.len() <= runs.len(), "an end per run at most");
         ends
     }
 
-    /// Whether `agent` is still in the end `since` names; a missing row has
-    /// ended for good. `None` for `since` was unreadable, so it is spared.
-    fn still_in_end(&self, agent: AgentId, since: Option<&Option<Timestamp>>) -> bool {
+    /// Whether `run` is still over as it was when `since` was read: its agent
+    /// was woken past it, which is for good, or is still in the end `since`
+    /// names. A missing row has ended for good; an unreadable `since` spares it.
+    fn still_in_end(&self, run: ProcessOwner, since: Option<&Option<Timestamp>>) -> bool {
         let Some(since) = since else {
             return false;
         };
-        match self.store.agent(agent) {
-            Ok(Some(row)) => row.status.is_terminal() && row.status_since == *since,
+        match self.store.agent(run.agent) {
+            Ok(Some(row)) if row.generation > run.generation => true,
+            Ok(Some(row)) => {
+                row.generation == run.generation
+                    && row.status.is_terminal()
+                    && row.status_since == *since
+            }
             Ok(None) => true,
             Err(error) => {
-                tracing::warn!(%agent, %error, "cannot tell whether the agent is still ended; sparing its processes");
+                tracing::warn!(%run, %error, "cannot tell whether the run is still over; sparing its processes");
                 false
             }
         }
     }
 
-    /// Whether `agent` is still ended; a restart means its processes are its new engine's.
-    fn has_ended(&self, agent: AgentId) -> bool {
-        match self.store.agent(agent) {
-            Ok(Some(row)) => row.status.is_terminal(),
+    /// Whether `run` is over: its agent ended in it, or was woken past it. A
+    /// restart in place means its processes are its new engine's.
+    fn run_ended(&self, run: ProcessOwner) -> bool {
+        match self.store.agent(run.agent) {
+            Ok(Some(row)) => row.generation != run.generation || row.status.is_terminal(),
             Ok(None) => true,
             Err(error) => {
-                tracing::warn!(%agent, %error, "cannot tell whether the agent is still ended; sparing its processes");
+                tracing::warn!(%run, %error, "cannot tell whether the run is over; sparing its processes");
                 false
             }
         }
@@ -608,14 +793,16 @@ impl Runtime {
 
     fn record_processes_reaped(
         &self,
-        agent: AgentId,
+        run: ProcessOwner,
         report: &aether_engine::reap::ReapReport,
     ) -> crate::Result<()> {
         assert!(!report.is_empty(), "nothing reaped is not recorded");
+        let agent = run.agent;
         let Some(row) = self.store.agent(agent)? else {
             return Ok(());
         };
         let payload = serde_json::json!({
+            "generation": run.generation,
             "terminated": report.terminated.len(),
             "killed": report.killed.len(),
             "pids": report.terminated,

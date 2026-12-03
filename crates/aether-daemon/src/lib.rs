@@ -130,20 +130,24 @@ fn storage_artifact_policy(
 /// relative default would resolve inside each agent's workspace, so none.
 /// Agents whose turn the previous daemon left in flight: marked running, or
 /// holding its lease. What their engines still run is stopped at the start.
-fn interrupted_agents(
+fn interrupted_runs(
     store: &dyn aether_store::Store,
-) -> anyhow::Result<std::collections::HashSet<aether_core::id::AgentId>> {
+) -> anyhow::Result<std::collections::HashSet<aether_core::agent::ProcessOwner>> {
     let running = aether_store::AgentFilter {
         statuses: vec![aether_core::agent::AgentStatusKind::Running],
         ..Default::default()
     };
-    let mut agents: std::collections::HashSet<_> = store
-        .leases()?
+    let mut runs: std::collections::HashSet<_> = store
+        .agents(&running)?
         .into_iter()
-        .map(|lease| lease.agent_id)
+        .map(|agent| agent.process_owner())
         .collect();
-    agents.extend(store.agents(&running)?.into_iter().map(|agent| agent.id));
-    Ok(agents)
+    for lease in store.leases()? {
+        if let Some(agent) = store.agent(lease.agent_id)? {
+            runs.insert(agent.process_owner());
+        }
+    }
+    Ok(runs)
 }
 
 fn build_cache_root(configured: Option<&Path>, store_path: &Path) -> Option<PathBuf> {
@@ -383,7 +387,10 @@ pub async fn run(config: DaemonConfig, shutdown: CancellationToken) -> anyhow::R
     let (mcp_tx, mcp_rx) = tokio::sync::mpsc::unbounded_channel();
     let builtins = tool_registry(models.config(), models.registry(), tcp.as_ref());
     let mut unstopped_calls = match builtins.background() {
-        Some(background) => background.recover_host_jobs(&store_path)?,
+        Some(background) => {
+            let handed_up = Runtime::handed_up_process_origins(store.as_ref())?;
+            background.recover_host_jobs_preserving(&store_path, |run| handed_up.contains(&run))?
+        }
         None => Default::default(),
     };
     let mcp = McpManager::with_background(
@@ -398,7 +405,7 @@ pub async fn run(config: DaemonConfig, shutdown: CancellationToken) -> anyhow::R
     let mut engine_registry = store_path.clone().into_os_string();
     engine_registry.push(".engines");
     let engine_registry = std::path::PathBuf::from(engine_registry);
-    let interrupted = interrupted_agents(store.as_ref())?;
+    let interrupted = interrupted_runs(store.as_ref())?;
     let reaped = aether_engine::orphans::init(&engine_registry, &interrupted)
         .map_err(|error| anyhow::anyhow!("preparing {}: {error}", engine_registry.display()))?;
     if !reaped.is_empty() {
@@ -415,7 +422,7 @@ pub async fn run(config: DaemonConfig, shutdown: CancellationToken) -> anyhow::R
     // turn can race one its interrupted call left running.
     if !aether_tools::exec::sweep_orphan_containers(&instance_id).await {
         // Any of them may have run its call in a container still running.
-        unstopped_calls.extend(interrupted.iter().copied());
+        unstopped_calls.extend(interrupted.iter().map(|run| run.agent));
     }
     clock.finished("containers");
     progress.phase("runtime", None);

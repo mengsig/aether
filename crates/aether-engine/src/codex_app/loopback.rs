@@ -272,7 +272,7 @@ pub(super) async fn start(
     let digest = hex::encode(Sha256::digest(token.as_bytes()));
 
     // Tagged, gated and scoped as an engine, so its agent's reap finds it.
-    let mut command = crate::scope::command("bwrap", launch.map(|launch| launch.agent_id));
+    let mut command = crate::scope::command("bwrap", launch.map(crate::EngineLaunchContext::owner));
     command
         .args(bwrap_args(&socket, program, &digest, &seccomp))
         .current_dir(cwd)

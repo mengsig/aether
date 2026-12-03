@@ -34,6 +34,7 @@ async fn the_gate_keeps_a_wait_the_owner_chose() {
             resume_wait: None,
             restarted_from: None,
             restarted_as: None,
+            generation: 0,
             engine_alive: false,
             last_event_at: None,
             config: AgentConfig::default(),
@@ -231,6 +232,7 @@ async fn answering_a_person_keeps_the_wait_a_blocked_agent_chose() {
                 resume_wait: None,
                 restarted_from: None,
                 restarted_as: None,
+                generation: 0,
                 engine_alive: false,
                 last_event_at: None,
                 config: AgentConfig {

@@ -460,6 +460,9 @@ impl Store for CountingStore {
     fn meta(&self, key: &str) -> StoreResult<Option<String>> {
         self.inner.meta(key)
     }
+    fn metas_with_prefix(&self, prefix: &str) -> StoreResult<Vec<(String, String)>> {
+        self.inner.metas_with_prefix(prefix)
+    }
     fn instance_id(&self) -> StoreResult<String> {
         self.inner.instance_id()
     }
@@ -492,6 +495,7 @@ async fn the_quarantine_walk_reads_only_lease_events_and_only_once_per_agent() {
             resume_wait: None,
             restarted_from: None,
             restarted_as: None,
+            generation: 0,
             engine_alive: false,
             last_event_at: None,
             config: interactive_config(),

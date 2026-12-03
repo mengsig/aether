@@ -27,7 +27,12 @@ the last allowed turn is used immediately because there is no turn left for
 a reminder. In either case, Aether records the final answer as the result
 with `"implicit": true` and labels the completion as implicit in the
 creator's inbox prompt. The worker then reaches its terminal `Completed`
-state. Delegate a new task to continue the work.
+state. Its parent or task creator can send a follow-up to resume the same
+conversation. The operator can use `aether wake AGENT_ID`, including after
+an explicit completion. The completed task keeps its result. The worker
+takes its next turn in a new process generation and reports follow-up
+results with `send_message`. Processes it already handed to an ancestor
+stay with the ancestor.
 
 Both native and API agents follow this rule. Aether uses the task's state
 without interpreting the prose. An outstanding wait takes precedence, and

@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use aether_core::agent::ProcessOwner;
 use aether_core::id::{AgentId, ProcessId};
 use aether_core::time::{Timestamp, now};
 use nix::sys::signal::{Signal, killpg};
@@ -118,6 +119,15 @@ impl BackgroundProcesses {
         &self,
         store_path: &std::path::Path,
     ) -> Result<std::collections::HashSet<aether_core::id::AgentId>, ToolError> {
+        self.recover_host_jobs_preserving(store_path, |_| false)
+    }
+
+    /// Defer handed-up host jobs to the runtime that owns their process generations.
+    pub fn recover_host_jobs_preserving(
+        &self,
+        store_path: &std::path::Path,
+        preserve: impl Fn(ProcessOwner) -> bool,
+    ) -> Result<std::collections::HashSet<AgentId>, ToolError> {
         #[cfg(target_os = "linux")]
         {
             let processes = self.lock()?;
@@ -132,15 +142,44 @@ impl BackgroundProcesses {
                 .map_err(|_| ToolError::Internal("background journal poisoned".into()))?;
             let mut directory = store_path.as_os_str().to_owned();
             directory.push(".background-processes");
-            let (recovered, unstopped) = journal::Journal::recover(directory.into())?;
+            let (recovered, unstopped) = journal::Journal::recover(directory.into(), preserve)?;
             *journal = Some(recovered);
             Ok(unstopped)
         }
         #[cfg(not(target_os = "linux"))]
         {
+            let _ = preserve;
             tracing::warn!(store = %store_path.display(), "host background crash recovery requires Linux");
             Ok(Default::default())
         }
+    }
+
+    pub fn recovered_runs(&self) -> Result<Vec<ProcessOwner>, ToolError> {
+        #[cfg(target_os = "linux")]
+        if let Some(journal) = self
+            .journal
+            .lock()
+            .map_err(|_| ToolError::Internal("background journal poisoned".into()))?
+            .as_ref()
+        {
+            return Ok(journal.recovered_runs().collect());
+        }
+        Ok(Vec::new())
+    }
+
+    pub fn stop_recovered_runs(&self, runs: &[ProcessOwner]) -> Result<(), ToolError> {
+        #[cfg(target_os = "linux")]
+        if let Some(journal) = self
+            .journal
+            .lock()
+            .map_err(|_| ToolError::Internal("background journal poisoned".into()))?
+            .as_mut()
+        {
+            journal.stop_recovered_runs(runs)?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = runs;
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
@@ -156,7 +195,7 @@ impl BackgroundProcesses {
         let Some(journal) = journal.as_ref() else {
             return Ok(None);
         };
-        let (registration, durability) = journal.register(job, pid)?;
+        let (registration, durability) = journal.register(job, pid, None)?;
         durability.sync()?;
         Ok(Some(registration))
     }
@@ -246,6 +285,7 @@ impl BackgroundProcesses {
                                 child.id().ok_or_else(|| {
                                     std::io::Error::other("background child has no PID")
                                 })?,
+                                Some(ProcessOwner::new(ctx.agent_id, ctx.generation)),
                             )
                         })
                         .transpose()
@@ -548,20 +588,22 @@ impl BackgroundProcesses {
     /// what it started to its nearest live ancestor. Returns those still running.
     pub fn hand_up(&self, from: AgentId, to: AgentId) -> Result<Vec<ProcessStatus>, ToolError> {
         assert_ne!(from, to, "an agent hands nothing to itself");
-        let mut handed = Vec::new();
-        {
+        let statuses = {
             let mut processes = self.lock()?;
+            let mut statuses = Vec::new();
             for process in processes.values_mut().filter(|p| p.agent == from) {
                 process.agent = to;
-                handed.push(self.status_of(process)?);
+                statuses.push(self.status_of(process));
             }
-        }
+            statuses
+        };
         match self.stopped_output.lock() {
             Ok(mut stopped) => {
                 stopped.remove(&from);
             }
             Err(error) => tracing::error!(%error, "cannot remove stopped shell output"),
         }
+        let mut handed = statuses.into_iter().collect::<Result<Vec<_>, _>>()?;
         handed.retain(|status| status.running);
         handed.sort_by_key(|status| status.started_at);
         Ok(handed)

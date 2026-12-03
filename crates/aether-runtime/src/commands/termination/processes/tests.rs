@@ -38,6 +38,32 @@ fn completed() -> AgentStatus {
     AgentStatus::Completed { summary: None }
 }
 
+/// The first run of `agent`: the only one of an agent never woken past a completion.
+fn first(agent: AgentId) -> ProcessOwner {
+    ProcessOwner::first(agent)
+}
+
+fn firsts<const N: usize>(agents: [AgentId; N]) -> Vec<ProcessOwner> {
+    agents.into_iter().map(first).collect()
+}
+
+/// Record that the first run of each `from` handed up to the first run of its `to`.
+fn hand_up<const N: usize>(runtime: &Runtime, hand_ups: [(AgentId, AgentId); N]) {
+    let mut dispositions = runtime.process_dispositions.lock();
+    for (from, to) in hand_ups {
+        dispositions.insert(first(from), Disposition::HandedTo(first(to)));
+    }
+}
+
+fn handed<const N: usize>(
+    hand_ups: [(AgentId, AgentId); N],
+) -> HashMap<ProcessOwner, ProcessOwner> {
+    hand_ups
+        .into_iter()
+        .map(|(from, to)| (first(from), first(to)))
+        .collect()
+}
+
 /// An end owns the reaped agents that handed up to it, directly or through
 /// other reaped ones; not a live one, nor what a live one holds.
 #[tokio::test]
@@ -56,19 +82,19 @@ async fn an_end_owns_what_reaped_agents_handed_to_it() {
     end(&runtime, under_done, completed());
     end(&runtime, stopped, AgentStatus::Failed { error: "x".into() });
     end(&runtime, child, AgentStatus::Failed { error: "x".into() });
-    runtime
-        .handed_to
-        .lock()
-        .extend([(done, child), (under_live, live), (under_done, done)]);
+    hand_up(
+        &runtime,
+        [(done, child), (under_live, live), (under_done, done)],
+    );
 
-    let hold = runtime.hold();
-    let owned = runtime.owned_agents(&hold, child);
+    let _hold = runtime.hold();
+    let owned = runtime.owned_runs(first(child));
     assert_eq!(
         owned,
-        vec![child, done, under_done],
+        firsts([child, done, under_done]),
         "a stopped agent handed nothing"
     );
-    assert_eq!(runtime.owned_agents(&hold, live), vec![live, under_live]);
+    assert_eq!(runtime.owned_runs(first(live)), firsts([live, under_live]));
 }
 
 /// A failed agent woken after a child handed up past it does not take that
@@ -83,16 +109,19 @@ async fn a_hand_up_stays_with_its_owner_when_a_skipped_agent_wakes() {
     end(&runtime, parent, AgentStatus::Failed { error: "x".into() });
     end(&runtime, child, completed());
     let hold = runtime.hold();
-    assert_eq!(runtime.handed_up_to(&hold, child), Some(grandparent));
-    runtime.handed_to.lock().insert(child, grandparent);
+    assert_eq!(
+        runtime.handed_up_to(&hold, first(child)),
+        Some(first(grandparent))
+    );
+    hand_up(&runtime, [(child, grandparent)]);
     drop(hold);
 
     end(&runtime, parent, AgentStatus::Ready);
-    let hold = runtime.hold();
-    assert_eq!(runtime.owned_agents(&hold, parent), vec![parent]);
+    let _hold = runtime.hold();
+    assert_eq!(runtime.owned_runs(first(parent)), firsts([parent]));
     assert_eq!(
-        runtime.owned_agents(&hold, grandparent),
-        vec![grandparent, child],
+        runtime.owned_runs(first(grandparent)),
+        firsts([grandparent, child]),
         "past the live parent"
     );
 }
@@ -113,13 +142,16 @@ async fn only_a_completed_agent_with_a_live_ancestor_hands_up() {
     let hold = runtime.hold();
 
     assert_eq!(
-        runtime.handed_up_to(&hold, leaf),
-        Some(root),
+        runtime.handed_up_to(&hold, first(leaf)),
+        Some(first(root)),
         "past the ended parent"
     );
-    assert_eq!(runtime.handed_up_to(&hold, middle), Some(root));
     assert_eq!(
-        runtime.handed_up_to(&hold, failed),
+        runtime.handed_up_to(&hold, first(middle)),
+        Some(first(root))
+    );
+    assert_eq!(
+        runtime.handed_up_to(&hold, first(failed)),
         None,
         "a failure stops its own"
     );
@@ -128,12 +160,12 @@ async fn only_a_completed_agent_with_a_live_ancestor_hands_up() {
     end(&runtime, root, completed());
     let hold = runtime.hold();
     assert_eq!(
-        runtime.handed_up_to(&hold, leaf),
+        runtime.handed_up_to(&hold, first(leaf)),
         None,
         "no live ancestor is left"
     );
     assert_eq!(
-        runtime.handed_up_to(&hold, root),
+        runtime.handed_up_to(&hold, first(root)),
         None,
         "a root has no one to hand to"
     );
@@ -152,31 +184,34 @@ async fn an_ancestor_awaiting_its_reap_still_owns_what_is_handed_up() {
     end(&runtime, child, completed());
 
     let hold = runtime.hold();
-    runtime.awaiting_reap.lock().extend([parent, child]);
+    runtime
+        .awaiting_reap
+        .lock()
+        .extend([first(parent), first(child)]);
     assert_eq!(
-        runtime.handed_up_to(&hold, child),
-        Some(parent),
+        runtime.handed_up_to(&hold, first(child)),
+        Some(first(parent)),
         "the failed parent's reap is to come"
     );
-    runtime.handed_to.lock().insert(child, parent);
+    hand_up(&runtime, [(child, parent)]);
     assert_eq!(
-        runtime.owned_agents(&hold, parent),
-        vec![parent],
+        runtime.owned_runs(first(parent)),
+        firsts([parent]),
         "a child whose reap is to come is not swept"
     );
 
-    runtime.awaiting_reap.lock().remove(&child);
-    assert_eq!(runtime.owned_agents(&hold, parent), vec![parent, child]);
-    runtime.awaiting_reap.lock().remove(&parent);
+    runtime.awaiting_reap.lock().remove(&first(child));
+    assert_eq!(runtime.owned_runs(first(parent)), firsts([parent, child]));
+    runtime.awaiting_reap.lock().remove(&first(parent));
     assert_eq!(
-        runtime.handed_up_to(&hold, child),
-        Some(grandparent),
+        runtime.handed_up_to(&hold, first(child)),
+        Some(first(grandparent)),
         "past the parent once it is reaped"
     );
-    runtime.awaiting_reap.lock().insert(parent);
+    runtime.awaiting_reap.lock().insert(first(parent));
     drop(hold);
     assert_eq!(
-        runtime.settle_owner(parent),
+        runtime.settle_owner(first(parent)),
         None,
         "the owner's own reap reports it"
     );
@@ -191,24 +226,25 @@ async fn a_late_hand_up_settles_with_the_live_owner_it_would_have_reached() {
     let root = idle_agent(&runtime, None).await;
     let upper = idle_agent(&runtime, Some(root)).await;
     let middle = idle_agent(&runtime, Some(upper)).await;
-    assert_eq!(runtime.settle_owner(middle), Some(middle));
+    assert_eq!(runtime.settle_owner(first(middle)), Some(first(middle)));
 
     end(&runtime, middle, completed());
     end(&runtime, upper, completed());
-    runtime
-        .handed_to
-        .lock()
-        .extend([(middle, upper), (upper, root)]);
+    hand_up(&runtime, [(middle, upper), (upper, root)]);
     assert_eq!(
-        runtime.settle_owner(middle),
-        Some(root),
+        runtime.settle_owner(first(middle)),
+        Some(first(root)),
         "past two reaped owners"
     );
 
     end(&runtime, root, AgentStatus::Cancelled { reason: None });
-    assert_eq!(runtime.settle_owner(middle), None, "the root holds nothing");
-    runtime.handed_to.lock().remove(&upper);
-    assert_eq!(runtime.settle_owner(middle), None, "a stop took it");
+    assert_eq!(
+        runtime.settle_owner(first(middle)),
+        None,
+        "the root holds nothing"
+    );
+    runtime.process_dispositions.lock().remove(&first(upper));
+    assert_eq!(runtime.settle_owner(first(middle)), None, "a stop took it");
 }
 
 /// A start after a crash sweeps an ended agent no live agent holds; a live
@@ -238,14 +274,15 @@ async fn a_daemon_sweep_takes_only_what_no_live_agent_holds() {
         AgentId::new(),
     ];
     found.sort_unstable();
+    let found: Vec<ProcessOwner> = found.into_iter().map(first).collect();
 
-    let mut expected = vec![failed, done_root, under_done];
+    let mut expected = firsts([failed, done_root, under_done]);
     expected.sort_unstable();
-    assert_eq!(runtime.unheld_agents(&found), expected);
-    let handed = runtime.handed_to.lock().clone();
+    assert_eq!(runtime.unheld_runs(&found), expected);
+    let recorded = runtime.recorded_hand_ups();
     assert_eq!(
-        handed,
-        HashMap::from([(middle, root), (leaf, root)]),
+        recorded,
+        handed([(middle, root), (leaf, root)]),
         "past the completed middle"
     );
 }
@@ -267,13 +304,13 @@ async fn a_daemon_sweep_spares_what_a_failed_parent_may_not_have_held() {
     end(&runtime, parent, AgentStatus::Failed { error: "x".into() });
     pause();
     end(&runtime, after, completed());
-    let mut found = vec![parent, before, after];
+    let mut found = firsts([parent, before, after]);
     found.sort_unstable();
 
-    assert_eq!(runtime.unheld_agents(&found), vec![parent]);
+    assert_eq!(runtime.unheld_runs(&found), firsts([parent]));
     assert_eq!(
-        runtime.handed_to.lock().clone(),
-        HashMap::from([(before, grandparent), (after, grandparent)]),
+        runtime.recorded_hand_ups(),
+        handed([(before, grandparent), (after, grandparent)]),
         "past the failed parent, whenever it failed"
     );
 }
@@ -290,9 +327,9 @@ fn tagged_leftover(agent: AgentId) -> std::process::Child {
 }
 
 #[cfg(target_os = "linux")]
-async fn processes_visible(agents: &[AgentId], processes: &[std::process::Child]) -> bool {
+async fn processes_visible(runs: &[ProcessOwner], processes: &[std::process::Child]) -> bool {
     for _ in 0..100 {
-        let found = aether_engine::reap::live_processes(agents).await;
+        let found = aether_engine::reap::live_processes(runs).await;
         if processes
             .iter()
             .all(|child| found.iter().any(|p| p.pid == child.id()))
@@ -349,7 +386,7 @@ async fn shutdown_reaps_live_and_handed_up_processes_but_spares_foreign_and_kept
             .spawn()
             .unwrap(),
     ];
-    let ready = processes_visible(&[live, child, imported, foreign], &processes[..4]).await;
+    let ready = processes_visible(&firsts([live, child, imported, foreign]), &processes[..4]).await;
     let outcome =
         tokio::time::timeout(std::time::Duration::from_secs(10), runtime.shutdown()).await;
     let alive = collect_alive(&mut processes);
@@ -433,7 +470,10 @@ async fn a_daemon_sweep_spares_a_child_whose_ancestor_wakes_before_its_round() {
         still_running(leftover),
         "the woken parent holds its child's server"
     );
-    assert_eq!(runtime.handed_to.lock().get(&child), Some(&parent));
+    assert_eq!(
+        runtime.disposition(first(child)),
+        Some(Disposition::HandedTo(first(parent)))
+    );
 }
 
 /// A parent woken before the round spares its child, but if it fails again
@@ -492,14 +532,16 @@ async fn a_daemon_sweep_takes_a_childs_server_back_from_an_ancestor_that_ended_a
     }
     assert!(stopped, "no live agent holds the child's server any more");
     assert!(
-        runtime.handed_to.lock().is_empty(),
+        runtime.recorded_hand_ups().is_empty(),
         "no hand-up outlived its holder"
     );
 }
 
 /// What a daemon sweep makes of a completed child under a root, once `sql`
 /// has changed its completed parent's row: the unheld agents and hand-ups.
-async fn sweep_after_parent_row(sql: &str) -> (Vec<AgentId>, HashMap<AgentId, AgentId>) {
+async fn sweep_after_parent_row(
+    sql: &str,
+) -> (Vec<ProcessOwner>, HashMap<ProcessOwner, ProcessOwner>) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.db");
     let runtime = Runtime::start_with_engines(
@@ -530,8 +572,8 @@ async fn sweep_after_parent_row(sql: &str) -> (Vec<AgentId>, HashMap<AgentId, Ag
     let changed = conn.execute(sql, [parent.to_string()]).unwrap();
     assert_eq!(changed, 1, "the parent's row changed");
 
-    let unheld = runtime.unheld_agents(&[child]);
-    let handed = runtime.handed_to.lock().clone();
+    let unheld = runtime.unheld_runs(&[first(child)]);
+    let handed = runtime.recorded_hand_ups();
     (unheld, handed)
 }
 
@@ -549,10 +591,10 @@ async fn a_daemon_sweep_spares_a_child_whose_ancestry_is_unreadable() {
 async fn an_agent_gone_from_the_store_has_no_known_holder() {
     let (runtime, _config) = crate::test_runtime(|_| {}).await;
     runtime.shutdown.cancel();
-    assert_eq!(runtime.holder(AgentId::new()), Holder::Unknown);
+    assert_eq!(runtime.holder(first(AgentId::new())), Holder::Unknown);
     let hold = runtime.hold();
     assert_eq!(
-        runtime.handed_up_to(&hold, AgentId::new()),
+        runtime.handed_up_to(&hold, first(AgentId::new())),
         None,
         "an end with no known owner stops what it left"
     );
@@ -576,13 +618,19 @@ async fn a_sweep_spares_an_agent_that_ended_again_since() {
     let parent = idle_agent(&runtime, None).await;
     let agent = idle_agent(&runtime, Some(parent)).await;
     end(&runtime, agent, AgentStatus::Failed { error: "x".into() });
+    let agent_id = agent;
+    let agent = first(agent_id);
     let ends = runtime.current_ends(&[agent]);
     assert!(runtime.still_in_end(agent, ends.get(&agent)));
 
-    end(&runtime, agent, AgentStatus::Ready);
+    end(&runtime, agent_id, AgentStatus::Ready);
     assert!(!runtime.still_in_end(agent, ends.get(&agent)), "woken");
-    end(&runtime, agent, AgentStatus::Running);
-    end(&runtime, agent, AgentStatus::Failed { error: "y".into() });
+    end(&runtime, agent_id, AgentStatus::Running);
+    end(
+        &runtime,
+        agent_id,
+        AgentStatus::Failed { error: "y".into() },
+    );
     assert!(
         !runtime.still_in_end(agent, ends.get(&agent)),
         "ended again"
@@ -614,6 +662,7 @@ impl aether_tools::ArtifactSink for NoSink {
 fn tool_context(agent: AgentId, cwd: &std::path::Path) -> aether_tools::ToolContext {
     aether_tools::ToolContext {
         agent_id: agent,
+        generation: 0,
         task_id: None,
         instance_id: "test-instance".into(),
         scope: aether_core::agent::Scope::default(),
@@ -641,7 +690,8 @@ async fn an_agent_woken_before_its_reap_keeps_its_jobs() {
     end(&runtime, agent, AgentStatus::Failed { error: "x".into() });
     end(&runtime, agent, AgentStatus::Ready);
 
-    runtime.reap_ended_agent(PendingReap(agent));
+    runtime.awaiting_reap.lock().insert(first(agent));
+    runtime.reap_ended_agent(PendingReap(Some(first(agent))));
 
     let held = jobs.list(agent).unwrap();
     assert!(

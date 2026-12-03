@@ -1136,6 +1136,9 @@ pub trait Store: Send + Sync {
     fn metas(&self, keys: &[String]) -> Result<Vec<Option<String>>> {
         keys.iter().map(|key| self.meta(key)).collect()
     }
+    /// Each meta key that starts with `prefix`, with its value, in key order
+    /// and from one snapshot.
+    fn metas_with_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>>;
     /// Stable id of this store, minted on first open.
     fn instance_id(&self) -> Result<String>;
 }

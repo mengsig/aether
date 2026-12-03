@@ -10,6 +10,7 @@ pub(crate) fn tool_context(runtime: &Arc<Runtime>, ctx: &TurnCtx) -> ToolContext
         .unwrap_or_else(|| std::path::PathBuf::from("."));
     ToolContext {
         agent_id: ctx.agent.id,
+        generation: ctx.agent.generation,
         task_id: ctx.task.as_ref().map(|t| t.id),
         instance_id: runtime.config.instance_id.clone(),
         scope: ctx.agent.scope.clone(),
