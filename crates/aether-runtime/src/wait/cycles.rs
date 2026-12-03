@@ -74,7 +74,7 @@ pub(crate) struct Detected {
 pub(crate) fn detect(runtime: &Runtime, live: &[Agent]) -> Result<Detected> {
     let mut waiters: Vec<Waiter> = live.iter().filter_map(parked_waiter).collect();
     waiters.extend(native_waiters(runtime, live));
-    // A held wait outlives its turn's parked status only in a race; keep one.
+    // A held wait outlives its turn's parked status only in a race: the parked one counts.
     let mut seen = BTreeSet::new();
     waiters.retain(|waiter| seen.insert(waiter.agent.id));
     let (found, unreadable) = if waiters.len() < 2 {
@@ -222,17 +222,18 @@ fn reachable(runtime: &Runtime, start: Waiter) -> Result<Vec<Node>> {
     Ok(nodes)
 }
 
-/// `id`'s wait as a cycle sees it: the one its engine holds, else its parked one.
+/// `id`'s wait as a cycle sees it: its parked one, else the one its engine
+/// holds, the same choice [`detect`] makes.
 fn waiter_of(runtime: &Runtime, id: AgentId) -> Result<Option<Waiter>> {
     let held = runtime.native_waits.lock().of(id);
     let Some(agent) = runtime.store.agent(id)?.filter(Agent::is_live) else {
         return Ok(None);
     };
     debug_assert_eq!(agent.id, id);
-    Ok(match held {
-        Some((serial, entry)) => native_waiter(agent, serial, entry),
-        None => parked_waiter(&agent),
-    })
+    if let Some(parked) = parked_waiter(&agent) {
+        return Ok(Some(parked));
+    }
+    Ok(held.and_then(|(serial, entry)| native_waiter(agent, serial, entry)))
 }
 
 fn parked_waiter(agent: &Agent) -> Option<Waiter> {
