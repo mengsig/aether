@@ -424,6 +424,146 @@ fn update_as_json_reports_an_unverified_socket_without_a_restart_command() {
 }
 
 #[tokio::test]
+async fn a_fatal_restart_exits_one_and_writes_a_single_json_report() {
+    let fixture = Fixture::installed();
+    fixture.publish_binary(
+        "v0.0.1",
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'aether 0.0.1'; else echo --foreground; fi\n",
+    );
+    let mut daemon = start_restart_fixture(&fixture).await;
+    let pid = daemon.id().expect("daemon PID");
+    let args = ["--version", "v0.0.1", "--json"];
+    let mut update =
+        tokio::process::Command::from(fixture.update_command(&fixture.server.base, &args))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("aether update");
+    let output = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        let stderr = confirm_fixture_restart(&mut update, pid, &fixture.socket()).await;
+        let (output, tail) = tokio::join!(update.wait_with_output(), read_diagnostic_tail(stderr));
+        let mut output = output.expect("update exits");
+        output.stderr = tail;
+        output
+    })
+    .await
+    .expect("bounded update");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(fixture.installed_version(), "aether 0.0.1");
+    let outcome = json(&output);
+    let row = daemon_row(&outcome, pid);
+    assert_eq!(outcome["action"], "downgraded");
+    assert_eq!(row["action"], "failed", "{outcome}");
+    assert_eq!(row["shutdown"], "unconfirmed", "{outcome}");
+    assert!(row.get("stopped").is_some_and(serde_json::Value::is_null));
+    assert!(
+        outcome["error"]["message"]
+            .as_str()
+            .expect("error")
+            .contains("exit was not confirmed")
+    );
+    assert!(
+        daemon.try_wait().expect("status").is_none(),
+        "fixture stayed up"
+    );
+    daemon.kill().await.expect("reap test daemon");
+}
+
+async fn start_restart_fixture(fixture: &Fixture) -> tokio::process::Child {
+    use std::time::Duration;
+
+    let binary = fixture.socket_dir.path().join("old-aether");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/update_daemon.rs");
+    let compiled = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio::process::Command::new(option_env!("RUSTC").unwrap_or("rustc"))
+            .arg("--edition=2024")
+            .arg(source)
+            .arg("-o")
+            .arg(&binary)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("bounded fixture build")
+    .expect("rustc");
+    assert!(compiled.status.success(), "{}", stderr(&compiled));
+    let socket = fixture.socket();
+    let mut child = tokio::process::Command::new(&binary)
+        .arg("--socket")
+        .arg(&socket)
+        .args(["daemon", "--foreground"])
+        .env_remove("AETHER_MANAGED_BY")
+        .env("AETHER_FIXTURE_ZERO_VERSION", "1")
+        .env("AETHER_FIXTURE_STOP_BEHAVIOR", "disconnect_on_shutdown")
+        .kill_on_drop(true)
+        .spawn()
+        .expect("fixture");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !socket.exists() {
+            assert!(
+                child.try_wait().expect("status").is_none(),
+                "fixture exited"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("fixture bound its socket");
+    child
+}
+
+async fn confirm_fixture_restart(
+    child: &mut tokio::process::Child,
+    pid: u32,
+    socket: &Path,
+) -> tokio::io::BufReader<tokio::process::ChildStderr> {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    let mut stderr = BufReader::new(child.stderr.take().expect("update stderr"));
+    let mut prompt = Vec::new();
+    while !prompt.ends_with(b"[y/N] ") {
+        let read = stderr
+            .read_until(b' ', &mut prompt)
+            .await
+            .expect("restart prompt");
+        assert!(
+            read != 0,
+            "update exited without prompting: {}",
+            String::from_utf8_lossy(&prompt)
+        );
+    }
+    let prompt = String::from_utf8(prompt).expect("prompt is UTF-8");
+    let expected = format!(
+        "aetherd pid {pid} · socket {} · version 0.0.0",
+        socket.display()
+    );
+    assert!(prompt.contains("Restart 1 older unmanaged"), "{prompt}");
+    assert!(prompt.contains(&expected), "{prompt}");
+    let mut stdin = child.stdin.take().expect("update stdin");
+    stdin
+        .write_all(b"y\n")
+        .await
+        .expect("confirm only the fixture restart");
+    stderr
+}
+
+async fn read_diagnostic_tail(
+    mut stderr: tokio::io::BufReader<tokio::process::ChildStderr>,
+) -> Vec<u8> {
+    use tokio::io::AsyncReadExt as _;
+
+    let mut tail = Vec::new();
+    stderr
+        .read_to_end(&mut tail)
+        .await
+        .expect("update diagnostics");
+    tail
+}
+
+#[tokio::test]
 async fn update_yes_hands_off_a_managed_daemon_on_another_socket() {
     let fixture = Fixture::installed();
     let managed = Fixture::installed();

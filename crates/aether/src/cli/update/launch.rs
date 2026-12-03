@@ -7,12 +7,17 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use aether_client::{Client, ClientError, Endpoint};
 use anyhow::{Context as _, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 
+use super::inventory::Selection;
 use super::processes::MANAGED_BY;
 use super::release::ReleaseSource;
-use super::{Installation, UPDATE_COMMAND, UpdateOptions, Version, fetch, latest_version, restart};
+use super::{
+    Installation, UPDATE_COMMAND, UpdateOptions, UpdateOutcome, Version, fetch, latest_version,
+    restart,
+};
 
 /// The state file's name, kept in the data directory.
 pub const STATE_FILE: &str = "update-check.json";
@@ -22,6 +27,11 @@ const FRESH_FOR_SECS: u64 = 6 * 60 * 60;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(2);
 /// Set on the restart after an update so a stale answer cannot offer it twice.
 const RESTARTED_VARIABLE: &str = "AETHER_UPDATE_RESTARTED";
+const RECONNECT: &str = "reconnect";
+
+pub(in crate::cli) fn launch_requires_existing_daemon() -> bool {
+    std::env::var_os(RESTARTED_VARIABLE).is_some_and(|value| value == RECONNECT)
+}
 
 /// What the last check learned and what the person turned down.
 #[derive(Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -199,15 +209,17 @@ fn skip(state_path: &Path, version: Version) -> anyhow::Result<()> {
 
 /// Offer the newer release and reconnect with the installed client after an update.
 /// Without a newer release (or a check), daemons older than this client are still reconciled.
-/// Returns true when a daemon was restarted, so the caller's connection to it is stale.
+/// Returns true when the selected daemon was restarted and needs a new connection.
 pub async fn offer(
     check: Option<LaunchCheck>,
-    endpoint: aether_client::Endpoint,
+    endpoint: &Endpoint,
     explicit_socket: bool,
+    initial: &anyhow::Result<Client>,
 ) -> anyhow::Result<bool> {
-    let Some(socket) = endpoint.local_path().map(Path::to_path_buf) else {
+    let Some(socket) = endpoint.local_path() else {
         return Ok(false);
     };
+    let selection = Selection::new(socket, initial.as_ref().ok());
     let (latest, state_path) = match check {
         Some(check) => {
             let state_path = check.state_path.clone();
@@ -216,9 +228,9 @@ pub async fn offer(
         None => (None, PathBuf::new()),
     };
     let Some(latest) = latest else {
-        return reconcile_installed(&socket).await;
+        return reconcile_installed(selection).await;
     };
-    restart::preview(&socket, latest).await;
+    let selection = restart::preview(selection, latest).await;
     if let Some(manager) = std::env::var_os(MANAGED_BY).filter(|name| !name.is_empty()) {
         let command = if manager == "archon" {
             "Run `archon update` to install it.".to_owned()
@@ -246,33 +258,43 @@ pub async fn offer(
             }
             Ok(false)
         }
-        Answer::Yes => update_and_restart(socket, explicit_socket, latest)
-            .await
-            .map(|()| false),
+        Answer::Yes => {
+            let had_daemon = selection.verified_pid.is_some() || daemon_answered(initial);
+            update_and_restart(selection, explicit_socket, latest, had_daemon)
+                .await
+                .map(|()| false)
+        }
+    }
+}
+
+fn daemon_answered(initial: &anyhow::Result<Client>) -> bool {
+    match initial {
+        Ok(_) => true,
+        Err(error) => matches!(
+            error.downcast_ref::<ClientError>(),
+            Some(ClientError::Incompatible(_))
+        ),
     }
 }
 
 /// Offer to restart daemons older than this client, with no release check involved.
-async fn reconcile_installed(socket: &Path) -> anyhow::Result<bool> {
+async fn reconcile_installed(selection: Selection<'_>) -> anyhow::Result<bool> {
     if env_set(RESTARTED_VARIABLE) {
         return Ok(false);
     }
     let running = Version::parse(env!("CARGO_PKG_VERSION"))
         .context("could not read this client's version")?;
     let binary = std::env::current_exe().context("could not find this binary")?;
-    let report = restart::reconcile(socket, &binary, running, false, false).await;
-    restart::ensure_selected_running(&report, socket)?;
-    let daemons = report["daemons"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    Ok(daemons.iter().any(|daemon| daemon["action"] == "restarted"))
+    let report = restart::reconcile(selection, &binary, running, false, false).await;
+    restart::ensure_restart_safe(&report)?;
+    Ok(restart::selected_was_restarted(&report))
 }
 
 async fn update_and_restart(
-    socket: PathBuf,
+    selection: Selection<'_>,
     explicit_socket: bool,
     latest: Version,
+    had_daemon: bool,
 ) -> anyhow::Result<()> {
     let binary = Installation::of_running_binary()?.binary().to_path_buf();
     let options = UpdateOptions {
@@ -281,18 +303,29 @@ async fn update_and_restart(
         json: false,
         yes: false,
     };
-    let updated = super::update(socket, explicit_socket, options).await;
-    if updated_cleanly(updated)? {
-        restart_as(&binary)?;
+    let updated = super::update_selected(selection, explicit_socket, options).await;
+    if let Some(reconnect) = reconnect_after_install(updated, had_daemon)? {
+        restart_as(&binary, reconnect)?;
     }
     Ok(())
 }
 
-/// Whether to restart into the installed client. A selected daemon that was stopped
-/// and not relaunched fails startup; another update failure keeps this client.
-fn updated_cleanly(updated: anyhow::Result<i32>) -> anyhow::Result<bool> {
-    let Err(error) = updated else {
-        return Ok(true);
+/// Keep this client on ordinary update failures. Propagate unsafe restart
+/// outcomes, which can leave a stale connection or a shutdown in flight.
+pub(super) fn reconnect_after_install(
+    updated: anyhow::Result<UpdateOutcome>,
+    had_daemon: bool,
+) -> anyhow::Result<Option<bool>> {
+    let error = match updated {
+        Ok(UpdateOutcome::Finished { selected_restarted }) => {
+            return Ok(Some(had_daemon || selected_restarted));
+        }
+        Ok(outcome) => {
+            return Err(anyhow!(
+                "unexpected interactive update outcome: {outcome:?}"
+            ));
+        }
+        Err(error) => error,
     };
     if error
         .downcast_ref::<restart::DaemonNotRelaunched>()
@@ -304,11 +337,11 @@ fn updated_cleanly(updated: anyhow::Result<i32>) -> anyhow::Result<bool> {
         "Update could not finish: {}",
         super::super::sane(&format!("{error:#}"))
     );
-    Ok(false)
+    Ok(None)
 }
 
 /// Replace this process with `binary` run with the arguments this one got.
-fn restart_as(binary: &Path) -> anyhow::Result<()> {
+fn restart_as(binary: &Path, reconnect: bool) -> anyhow::Result<()> {
     use std::os::unix::process::CommandExt as _;
 
     ensure!(
@@ -318,7 +351,7 @@ fn restart_as(binary: &Path) -> anyhow::Result<()> {
     );
     let error = std::process::Command::new(binary)
         .args(std::env::args_os().skip(1))
-        .env(RESTARTED_VARIABLE, "1")
+        .env(RESTARTED_VARIABLE, if reconnect { RECONNECT } else { "1" })
         .exec();
     Err(anyhow!(error).context(format!("could not restart {}", binary.display())))
 }
@@ -336,20 +369,19 @@ mod tests {
     fn an_accepted_update_fails_when_the_stopped_daemon_did_not_relaunch() {
         let report = serde_json::json!({
             "selected_pid": 7,
-            "daemons": [{"pid": 7, "action": "failed", "hint": "exit status: 42", "stopped": true}],
+            "daemons": [{"pid": 7, "action": "failed", "hint": "exit status: 42", "shutdown": "exited"}],
         });
-        let socket = Path::new("/run/aether.sock");
-        let stopped = restart::ensure_selected_running(&report, socket).expect_err("stopped");
-        let error = updated_cleanly(Err(stopped.into())).expect_err("startup must fail");
+        let stopped = restart::ensure_restart_safe(&report).expect_err("stopped");
+        let error =
+            reconnect_after_install(Err(stopped.into()), true).expect_err("startup must fail");
         let message = error.to_string();
         assert!(message.contains("exit status: 42"), "{message}");
-        assert!(message.contains("`aether --socket '/run/aether.sock' daemon`"));
-        let wrapped = restart::ensure_selected_running(&report, socket).expect_err("stopped");
+        let wrapped = restart::ensure_restart_safe(&report).expect_err("stopped");
         let wrapped = anyhow::Error::from(wrapped).context("finishing the update");
-        updated_cleanly(Err(wrapped)).expect_err("context does not hide the stopped daemon");
-        let other = updated_cleanly(Err(anyhow!("download failed")));
-        assert!(!other.expect("another failure keeps this client"));
-        assert!(updated_cleanly(Ok(0)).expect("a finished update restarts the client"));
+        reconnect_after_install(Err(wrapped), true)
+            .expect_err("context does not hide the stopped daemon");
+        let other = reconnect_after_install(Err(anyhow!("download failed")), true);
+        assert_eq!(other.expect("another failure keeps this client"), None);
     }
 
     fn state_path() -> (tempfile::TempDir, PathBuf) {
@@ -493,9 +525,33 @@ mod tests {
     async fn without_a_release_check_daemons_are_still_reconciled_against_this_client() {
         let dir = tempfile::tempdir().expect("tempdir");
         let endpoint = aether_client::Endpoint::from(dir.path().join("aether.sock"));
-        let outcome = tokio::time::timeout(Duration::from_secs(30), offer(None, endpoint, true))
-            .await
-            .expect("bounded reconcile");
+        let initial = Err(anyhow!("no initial connection"));
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(30),
+            offer(None, &endpoint, true, &initial),
+        )
+        .await
+        .expect("bounded reconcile");
         assert!(!outcome.expect("no daemon to restart"));
+    }
+
+    #[test]
+    fn a_refused_hello_disables_autostart_even_if_discovery_cannot_find_the_daemon() {
+        let error = anyhow::Error::from(ClientError::Incompatible("old protocol".into()))
+            .context("the daemon refused the UI handshake");
+        let outcome = || {
+            Ok(UpdateOutcome::Finished {
+                selected_restarted: false,
+            })
+        };
+        assert_eq!(
+            reconnect_after_install(outcome(), daemon_answered(&Err(error))).expect("updated"),
+            Some(true)
+        );
+        let absent = anyhow::Error::from(ClientError::Io(std::io::ErrorKind::NotFound.into()));
+        assert_eq!(
+            reconnect_after_install(outcome(), daemon_answered(&Err(absent))).expect("updated"),
+            Some(false)
+        );
     }
 }

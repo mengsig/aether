@@ -147,10 +147,17 @@ release, or `null` when there is none). An update prints `current`, `version`
 and `action` (`none`, `upgraded` or `downgraded`), plus `binary` when it
 replaced the binary. `daemon_running`, `selected_pid` and `restart` describe the
 selected socket. The `daemons` array records each older or unverified daemon and
-its outcome; a `failed` restart adds `stopped`, true once the daemon was asked to
-stop. When the selected daemon was stopped and did not come back, the command
-fails with the command that starts it. `discovery_warning` describes any
-incomplete scan.
+its outcome. A `failed` restart includes `shutdown` and `stopped`:
+
+- `not_sent` and `false` mean the shutdown request was never queued.
+- `unconfirmed` and `null` mean the request may have reached the daemon and
+  its exit was not confirmed.
+- `exited` and `true` mean the daemon's exit was confirmed.
+
+An unconfirmed shutdown or a selected daemon that exited without a verified
+replacement makes the update fail. The same JSON object includes an `error`
+for the command failure. The daemon's `hint` gives the reason and recovery
+guidance. `discovery_warning` describes any incomplete scan.
 An upgrade adds `release_notes`: `published`, then either `url`, the release
 page, or `summary`, `before_updating` (`version` and `text` per release, oldest
 first) and `one_way_migration`.
@@ -199,6 +206,14 @@ and daemon flags. `--yes` skips this confirmation. Agents resume when the
 daemon starts again. A daemon that declares `AETHER_MANAGED_BY=archon` is
 handed to `archon daemon restart`. Other managers handle their own restarts.
 Launchers should set `AETHER_MANAGED_BY` in the daemon's environment.
+
+If the restart fails after shutdown, fix the reported cause and use the
+daemon's original launcher. Preserve its working directory, environment
+(including data and config directory overrides), socket and daemon flags
+(including the workspace) so it opens the same database. If shutdown is
+unconfirmed, check whether the daemon is still running before restarting it.
+Interactive startup reports a failed restart of its connected daemon even
+if the socket alias used to connect has disappeared.
 
 `aether daemons` (or `aether daemons --json`) reads the same user's process
 table on Linux and macOS. Starting from the process finds custom sockets

@@ -1,7 +1,12 @@
 //! Fail-closed signalling for a daemon that refuses the shutdown protocol.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use anyhow::Context as _;
+#[cfg(target_os = "macos")]
+use nix::sys::{
+    event::{EvFlags, EventFilter, FilterFlag, KEvent, Kqueue},
+    time::TimeSpec,
+};
 
 pub struct Peer {
     #[cfg(target_os = "linux")]
@@ -63,16 +68,18 @@ impl Peer {
 
 /// The daemon process a stop waits for, pinned by its pid while it still
 /// answered, so a replacement that takes its lock is never mistaken for it.
-/// Linux pins it with a pidfd; elsewhere its pid is probed, which a reuse of
-/// that pid within the stop could fool.
+/// Linux uses a pidfd and macOS uses a process exit event. Other platforms
+/// probe the numeric PID, which can be reused.
 pub struct Exit {
     #[cfg(target_os = "linux")]
     pidfd: tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    event_queue: Kqueue,
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     pid: rustix::process::Pid,
 }
 
-/// How often a probed pid is checked where no pidfd exists.
+/// How often to check for an exit where no pidfd exists.
 #[cfg(not(target_os = "linux"))]
 const EXIT_PROBE: std::time::Duration = std::time::Duration::from_millis(25);
 
@@ -101,7 +108,36 @@ impl Exit {
         }
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    pub fn pin(pid: u32) -> anyhow::Result<Option<Self>> {
+        let pid = usize::try_from(daemon_pid(pid)?.as_raw_pid()).context("invalid daemon PID")?;
+        debug_assert!(pid > 1);
+        let event = KEvent::new(
+            pid,
+            EventFilter::EVFILT_PROC,
+            EvFlags::EV_ADD | EvFlags::EV_ONESHOT,
+            FilterFlag::NOTE_EXIT,
+            0,
+            0,
+        );
+        let event_queue = Kqueue::new().context("creating an exit watch for the daemon")?;
+        let immediate = *TimeSpec::new(0, 0).as_ref();
+        match event_queue.kevent(&[event], &mut [], Some(immediate)) {
+            Ok(count) => {
+                assert_eq!(
+                    count, 0,
+                    "registering without an output buffer returns no events"
+                );
+                Ok(Some(Self { event_queue }))
+            }
+            Err(nix::errno::Errno::ESRCH) => Ok(None),
+            Err(error) => {
+                Err(anyhow::Error::new(error).context("registering the daemon exit watch"))
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     pub fn pin(pid: u32) -> anyhow::Result<Option<Self>> {
         let pid = daemon_pid(pid)?;
         match rustix::process::test_kill_process(pid) {
@@ -122,8 +158,41 @@ impl Exit {
         Ok(())
     }
 
+    /// NOTE_EXIT is delivered even if the process's parent has yet to reap it.
+    #[cfg(target_os = "macos")]
+    pub async fn exited(&self) -> anyhow::Result<()> {
+        let mut events = [KEvent::new(
+            0,
+            EventFilter::EVFILT_PROC,
+            EvFlags::empty(),
+            FilterFlag::empty(),
+            0,
+            0,
+        )];
+        let immediate = *TimeSpec::new(0, 0).as_ref();
+        loop {
+            let count = self
+                .event_queue
+                .kevent(&[], &mut events, Some(immediate))
+                .context("waiting for the daemon exit event")?;
+            assert!(count <= events.len());
+            if count == 0 {
+                tokio::time::sleep(EXIT_PROBE).await;
+                continue;
+            }
+            let event = events[0];
+            anyhow::ensure!(
+                !event.flags().contains(EvFlags::EV_ERROR)
+                    && event.filter()? == EventFilter::EVFILT_PROC
+                    && event.fflags().contains(FilterFlag::NOTE_EXIT),
+                "unexpected daemon exit event: {event:?}"
+            );
+            return Ok(());
+        }
+    }
+
     /// Resolves once the probed pid is gone.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     pub async fn exited(&self) -> anyhow::Result<()> {
         loop {
             match rustix::process::test_kill_process(self.pid) {
