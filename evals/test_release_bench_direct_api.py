@@ -143,6 +143,16 @@ class DirectApiAccountingTests(unittest.TestCase):
         self.assertEqual(row["usage_report"]["usage"]["api_equivalent_cost_usd"], 0.00022)
         self.assertFalse(row["usage_report"]["coverage"]["api_equivalent_cost_usd"]["complete"])
 
+    def test_committed_cost_counts_even_when_tokens_and_basis_are_missing(self):
+        self.write_agent("root", "completed", {**self.RECEIPT, "cost_usd": 0.25})
+        self.write_agent("child", "completed", {**self.EMPTY, "cost_usd": 0.75})
+        self.assertEqual(self.probe(), 1.0)
+        row, cost, tokens = self.price()
+        self.assertEqual((cost, tokens), (1.0, 170))
+        child = next(unit for unit in row["usage_report"]["units"] if unit["agent_id"] == "child")
+        self.assertIsNone(child["usage"]["total_tokens"])
+        self.assertEqual(child["cost_basis"], "unknown")
+
     def test_live_guard_times_out_incomplete_spend_and_trips_at_its_floor(self):
         for floor in (0.0, 0.2, 0.5):
             with self.subTest(floor=floor):

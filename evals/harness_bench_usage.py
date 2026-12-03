@@ -176,10 +176,11 @@ def aether_agent_usage(totals, unsettled):
         basis = raw.get("cost_basis")
         has_receipt = bool(usage["total_tokens"]) or (complete and basis in ("list_price", "provider_reported", "mixed"))
         terminal = agent not in unsettled
-        if not has_receipt and complete and terminal:
-            continue
         if not has_receipt:
-            usage = {**_empty_usage(), "api_equivalent_cost_usd": usage["api_equivalent_cost_usd"] if not complete else None}
+            known_cost = usage["api_equivalent_cost_usd"] or None
+            if complete and terminal and known_cost is None:
+                continue
+            usage = {**_empty_usage(), "api_equivalent_cost_usd": known_cost}
         cost_basis = {"list_price": "estimated (list price)" if complete else "list-price floor",
                       "provider_reported": "billed", "mixed": "mixed"}.get(basis, "unknown")
         units.append({"agent_id": agent, "terminal": terminal, "usage": usage,
