@@ -581,6 +581,8 @@ mod held_cycles;
 mod held_interrupts;
 #[path = "engine_wait/held_questions.rs"]
 mod held_questions;
+#[path = "engine_wait/kept_waits.rs"]
+mod kept_waits;
 
 #[path = "engine_wait/budgets.rs"]
 mod budgets;

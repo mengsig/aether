@@ -1,16 +1,19 @@
 //! Wait cycles judged over every wait at once: a wait on any of several stuck
 //! agents, a `wait_for` a running job ends, and waits that cannot be read.
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use aether_core::agent::{Agent, AgentStatus, WaitCondition};
+use aether_core::agent::{Agent, AgentStatus, WaitCondition, WaitOracle};
 use aether_core::id::{AgentId, TaskId};
 
 use super::cycle_tests::{
     agent_with_task, cycle_events, family, live, message, park, pass, resumed, runtime, status,
     wake_notes,
 };
-use super::cycles::{closed_by, detect, detect_with, publish_native_for_test, unmet_part};
+use super::cycles::{
+    closed_by, detect, detect_with, publish_native_for_test, senders_after, unmet_part,
+};
 use super::{NativeEntry, Wakes};
 use crate::{Runtime, RuntimeError, scheduler};
 
@@ -255,6 +258,29 @@ async fn a_wait_whose_task_cannot_be_read_is_never_judged_unmet() {
     assert!(!failed.to_string().is_empty());
 }
 
+/// Which awaited senders wrote, read for a wait's reply, fails on a row it
+/// cannot read where the oracle would answer "nobody".
+#[tokio::test]
+async fn who_wrote_is_never_read_as_nobody_from_an_unreadable_row() {
+    let (runtime, path, _dirs) = runtime_on_file().await;
+    let (parent, child, _) = family(&runtime);
+    message(&runtime, parent.id, child.id, "done");
+    let heard = senders_after(&runtime, parent.id, parent.inbox_cursor).expect("readable");
+    assert_eq!(heard, BTreeSet::from([child.id]));
+
+    corrupt_inbox(&path, parent.id);
+    let oracle = super::RuntimeOracle {
+        runtime: &runtime,
+        agent: parent.id,
+        inbox_cursor: parent.inbox_cursor,
+    };
+    assert!(
+        !oracle.has_unconsumed_message_from(child.id),
+        "the oracle guesses"
+    );
+    senders_after(&runtime, parent.id, parent.inbox_cursor).expect_err("the read fails");
+}
+
 /// Queue a cycle notice event for `agent` whose first commit failed.
 fn queue_failed_event(runtime: &Runtime, agent: AgentId) {
     let serial = hold_wait_for(runtime, agent, WaitCondition::Inbox, false);
@@ -351,6 +377,33 @@ async fn a_failed_commit_hides_neither_the_unreadable_wait_nor_the_parked_notice
     );
 }
 
+/// Over a daemon restart a parked wait's notice survives, committed with its
+/// wake, while a native notice event still queued is lost, as its turn is.
+#[tokio::test]
+async fn a_restart_keeps_a_parked_notice_and_loses_a_queued_native_event() {
+    let (runtime, path, _dirs) = runtime_on_file().await;
+    let (parent, _) = parked_cycle(&runtime);
+    let (holder, _) = agent_with_task(&runtime, None);
+    scheduler::tick(&runtime).expect("tick");
+    assert_eq!(resumed(&runtime, parent.id), ["wait cycle"]);
+    queue_failed_event(&runtime, holder.id);
+    runtime.shutdown().await;
+    drop(runtime);
+
+    let store = Arc::new(aether_store::SqliteStore::open(&path).expect("reopen"));
+    let config = tempfile::tempdir().expect("config dir");
+    let (restarted, _config) = crate::test_runtime_on(store, config, |_| {}).await;
+    restarted.shutdown.cancel();
+    assert_eq!(resumed(&restarted, parent.id), ["wait cycle"], "committed");
+    let found = detect(&restarted, &live(&restarted));
+    assert!(found.failed.is_none(), "{:?}", found.failed);
+    assert_eq!(
+        cycle_events(&restarted, holder.id),
+        0,
+        "the queued event is lost"
+    );
+}
+
 /// A child's wait needs its parent's message, and a grandchild's task only
 /// beside a passed deadline: checking the parent never reads the grandchild.
 #[tokio::test]
@@ -381,6 +434,7 @@ async fn a_wait_for_check_never_reads_an_agent_of_a_branch_already_met() {
     park(&runtime, grandchild.id, grandchild_waits.clone());
     message(&runtime, grandchild.id, parent.id, "an aside");
     corrupt_inbox(&path, grandchild.id);
+    corrupt_task(&path, grandchild_task);
     assert!(matches!(
         status(&runtime, grandchild.id),
         AgentStatus::Waiting { .. }

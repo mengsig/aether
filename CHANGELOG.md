@@ -56,10 +56,13 @@ release is also the text of its GitHub release.
   message ends early now returns the agent to its wait after a reply that only
   acknowledges it, and the reply says so without also asking for a new wait; a
   wait its job or deadline ended is not kept, and a new wait replaces the kept
-  one. It stays kept if the urgent item stops being urgent while the turn
-  queues for a slot, and an answer the turn takes in meanwhile meets it, as it
-  now does for a parked wait an urgent item ended; a failed read while
-  deciding is an error, never "not yet". A native wait's cycle notice ends
+  one. Only the look that ended the wait decides: it stays kept if the urgent
+  item stops being urgent while the turn queues for a slot, and an urgent item
+  arriving only then keeps no wait an ordinary message ended. The kept wait,
+  native or parked, parks again only on its unmet part, so an answer the turn
+  took in counts. A failed read while deciding, or while naming who has not
+  written, is an error, never "not yet"; a task read fails a wait only when
+  its unmet part needs that task. A native wait's cycle notice ends
   the wait, not the turn; its event still queued when the daemon stops is lost,
   as the wait is, since a restart does not resume the engine's turn.
 - **Daemon restart failures keep the connected daemon's identity.** Startup

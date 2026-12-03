@@ -637,6 +637,34 @@ fn wait_for_all_tasks() {
 }
 
 #[test]
+fn what_remains_of_a_wait_drops_only_met_parts() {
+    let [a, b, c, d] = std::array::from_fn(|_| TaskId::new());
+    let task = |id| WaitCondition::Task { id };
+    let met = Oracle {
+        terminal: BTreeSet::from([a, c]),
+    };
+    let all = WaitCondition::all_tasks([a, b]);
+    assert_eq!(all.remaining(&met), Some(WaitCondition::all_tasks([b])));
+    let two_of = WaitCondition::AtLeast {
+        n: 2,
+        of: vec![task(a), task(b), task(d)],
+    };
+    let one_of = WaitCondition::AtLeast {
+        n: 1,
+        of: vec![task(b), task(d)],
+    };
+    assert_eq!(two_of.remaining(&met), Some(one_of));
+    let nested = WaitCondition::Any {
+        of: vec![WaitCondition::all_tasks([a, b]), task(d)],
+    };
+    let rest = WaitCondition::Any {
+        of: vec![WaitCondition::all_tasks([b]), task(d)],
+    };
+    assert_eq!(nested.remaining(&met), Some(rest));
+    assert_eq!(WaitCondition::any_task([b, c]).remaining(&met), None);
+}
+
+#[test]
 fn at_least_and_nested_conditions() {
     let ids: Vec<TaskId> = (0..5).map(|_| TaskId::new()).collect();
     let two_of_five = WaitCondition::AtLeast {
