@@ -220,11 +220,12 @@ cycles it ends. A part of a wait already met, such as a passed deadline or a
 finished task, never makes it stuck; a deadline still to come is a timeout a
 cycle ends early, except inside `all`, where it only delays the wait. A
 `wait_for` an engine holds while a background job of its turn runs is in no
-cycle, since the job's end ends it. Checking a `wait_for` reads only the waits
-it depends on, never an agent or task named only by a part already met, so an
-unreadable wait elsewhere never fails it. A scheduler pass that cannot read a
-wait reports it as a problem, leaves it out as if it could act, and still
-ends every cycle that does not run through it. No
+cycle, since the job's end ends it. The cycle check for `wait_for` follows only
+unmet dependencies. It skips tasks named only by branches already met by inbox
+items or deadlines, and uses only tasks in the remaining condition to classify
+urgent messages. An unreadable wait elsewhere never fails the check. A scheduler
+pass that cannot read a wait reports the problem, leaves that wait out as if
+its agent could act, and still ends every cycle that does not run through it. No
 count caps questions; only an exhausted budget or a cancel stops an agent from
 asking. Each `ask_user` is its own question under its own sequence, never
 refused for being a second: one asked while an engine holds a native wait for

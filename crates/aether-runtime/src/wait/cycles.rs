@@ -27,6 +27,7 @@ struct Waiter {
 /// What one waiter's wait depends on, read once with every failure returned.
 #[derive(Debug, Default)]
 struct Facts {
+    at: Timestamp,
     terminal: BTreeSet<TaskId>,
     resolved: BTreeSet<ApprovalId>,
     /// Open awaited tasks, by owner.
@@ -53,7 +54,7 @@ impl WaitOracle for Facts {
     }
 
     fn now(&self) -> Timestamp {
-        now()
+        self.at
     }
 }
 
@@ -310,7 +311,7 @@ fn node(runtime: &Runtime, waiter: &Waiter) -> Result<Node> {
         owned: facts.owned,
         heard: facts.senders,
         free,
-        now: now(),
+        now: facts.at,
     })
 }
 
@@ -337,9 +338,7 @@ fn read_facts(
     (agent, cursor): (AgentId, u64),
     condition: &WaitCondition,
 ) -> Result<Facts> {
-    let mut facts = Facts::default();
-    let unread = read_tasks(runtime, condition, &mut facts);
-    facts.resolved = resolved_approvals(runtime, condition)?;
+    let resolved = resolved_approvals(runtime, condition)?;
     let items = runtime.store.inbox(agent, cursor)?;
     debug_assert!(
         items
@@ -347,10 +346,20 @@ fn read_facts(
             .all(|item| item.agent_id == agent && item.seq > cursor),
         "only this agent's items after the cursor"
     );
-    facts.any_item = items
+    let any_item = items
         .iter()
         .any(|item| !settlement_in_flight(runtime, &item.kind));
-    facts.senders = senders_of(&items);
+    let mut facts = Facts {
+        at: now(),
+        resolved,
+        any_item,
+        senders: senders_of(&items),
+        ..Facts::default()
+    };
+    let Some(remaining) = condition.remaining(&facts) else {
+        return Ok(facts);
+    };
+    let unread = read_tasks(runtime, &remaining, &mut facts);
     fail_on_needed(condition, &facts, unread)?;
     debug_assert!(
         facts
@@ -490,14 +499,13 @@ fn approvals_in(condition: &WaitCondition, out: &mut BTreeSet<ApprovalId>) {
 
 /// Whether the wait ends at the next look anyway: met, or reached by its inbox.
 fn wakes_now(runtime: &Runtime, waiter: &Waiter, facts: &Facts) -> Result<bool> {
-    if waiter.condition.is_satisfied(facts) {
+    let Some(remaining) = waiter.condition.remaining(facts) else {
         return Ok(true);
-    }
+    };
     Ok(match waiter.wakes {
         Wakes::OnAnyItem => facts.any_item,
         Wakes::Urgently => {
-            crate::scheduler::urgent_inbox(runtime, &waiter.agent, Some(&waiter.condition))?
-                .is_some()
+            crate::scheduler::urgent_inbox(runtime, &waiter.agent, Some(&remaining))?.is_some()
         }
     })
 }

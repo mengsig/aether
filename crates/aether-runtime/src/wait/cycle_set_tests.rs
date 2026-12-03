@@ -404,10 +404,9 @@ async fn a_restart_keeps_a_parked_notice_and_loses_a_queued_native_event() {
     );
 }
 
-/// A child's wait needs its parent's message, and a grandchild's task only
-/// beside a passed deadline: checking the parent never reads the grandchild.
+/// Even with a message to classify, a met branch adds no dependency.
 #[tokio::test]
-async fn a_wait_for_check_never_reads_an_agent_of_a_branch_already_met() {
+async fn urgency_ignores_tasks_in_a_satisfied_alternative() {
     let (runtime, path, _dirs) = runtime_on_file().await;
     let (parent, child, child_task) = family(&runtime);
     let (grandchild, grandchild_task) = agent_with_task(&runtime, Some(child.id));
@@ -432,7 +431,13 @@ async fn a_wait_for_check_never_reads_an_agent_of_a_branch_already_met() {
     );
     let grandchild_waits = WaitCondition::MessageFrom { agent: child.id };
     park(&runtime, grandchild.id, grandchild_waits.clone());
+    let (sibling, sibling_task) = agent_with_task(&runtime, Some(parent.id));
+    message(&runtime, child.id, sibling.id, "an ordinary message");
     message(&runtime, grandchild.id, parent.id, "an aside");
+    let awaiting = WaitCondition::Task { id: child_task };
+    let before = closed_by(&runtime, &parent, &awaiting, false).expect("readable");
+    assert!(before.is_some(), "the sibling's message is not urgent");
+
     corrupt_inbox(&path, grandchild.id);
     corrupt_task(&path, grandchild_task);
     assert!(matches!(
@@ -440,10 +445,13 @@ async fn a_wait_for_check_never_reads_an_agent_of_a_branch_already_met() {
         AgentStatus::Waiting { .. }
     ));
 
-    let awaiting = WaitCondition::Task { id: child_task };
     let check = closed_by(&runtime, &parent, &awaiting, false).expect("never read");
+    assert_eq!(check, before, "the met branch cannot change the cycle");
     let refused = check.expect("the cycle with the child");
     assert!(refused.contains(&child.id.to_string()), "{refused}");
+    let can_finish = WaitCondition::any_task([child_task, sibling_task]);
+    let allowed = closed_by(&runtime, &parent, &can_finish, false).expect("valid wait");
+    assert!(allowed.is_none(), "the sibling can act independently");
     closed_by(&runtime, &grandchild, &grandchild_waits, false)
         .expect_err("the grandchild's row is unreadable");
 }

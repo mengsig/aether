@@ -63,9 +63,11 @@ release is also the text of its GitHub release.
   item stops being urgent while the turn queues for a slot, and an urgent item
   arriving only then keeps no wait an ordinary message ended. The kept wait,
   native or parked, parks again only on its unmet part, so an answer the turn
-  took in counts. A failed read while deciding, or while naming who has not
-  written, is an error, never "not yet"; a task read fails a wait only when
-  its unmet part needs that task. A native wait's cycle notice ends
+  took in counts. The restored wait still honors a deadline that comes due
+  during reduction. A failed read while deciding, or while naming who has not
+  written, is an error, never "not yet"; a task read fails a wait only when its
+  unmet part needs that task. The cycle check uses only tasks in the unmet part
+  to classify messages as urgent. A native wait's cycle notice ends
   the wait, not the turn; its event still queued when the daemon stops is lost,
   as the wait is, since a restart does not resume the engine's turn.
 - **Local CI can use one host-wide slot count.** Aether reads the shared

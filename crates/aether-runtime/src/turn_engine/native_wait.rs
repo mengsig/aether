@@ -562,9 +562,8 @@ impl NativeWait {
         Some((held.tool, self.input, result))
     }
 
-    /// Says which awaited senders have not written yet, so a wait that ended
-    /// on something else is never read as the answer having arrived.
-    /// A failed inbox read is an error, never "no message".
+    /// Report the awaited senders whose messages have yet to arrive.
+    /// A failed inbox read is an error.
     fn unanswered(&self, runtime: &Runtime, agent: AgentId, kept: bool) -> Result<Option<String>> {
         let awaited = self.condition.message_senders();
         if awaited.is_empty() {
