@@ -44,7 +44,7 @@ use crate::{CommitHold, Result, Runtime, RuntimeError};
 
 mod completion;
 mod prose_result;
-use completion::mark_completed;
+pub(crate) use completion::mark_completed;
 pub(crate) use completion::{AnswerJobs, CompletionSource, prose_only_next};
 
 mod state;
@@ -292,6 +292,7 @@ impl TurnCtx {
         aether_engine::EngineLaunchContext {
             run_id: self.agent.run,
             agent_id: self.agent.id,
+            generation: self.agent.generation,
             task_id: self.task.as_ref().map(|task| task.id),
             spawns: spawns.clone(),
         }
@@ -554,6 +555,10 @@ pub(crate) enum Next {
     Ready,
     Waiting(WaitCondition),
     Completed(Option<String>),
+    ImplicitlyCompleted {
+        task: aether_core::id::TaskId,
+        result: aether_core::task::TaskResult,
+    },
     Failed(String),
     Cancelled(Option<String>),
     /// The operator stopped the turn; the agent idles until spoken to.

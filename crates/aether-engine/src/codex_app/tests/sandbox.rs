@@ -549,6 +549,7 @@ async fn no_sandbox_starts_for_a_stopped_turn() {
     let launch = crate::EngineLaunchContext {
         run_id: aether_core::id::RunId::new(),
         agent_id: aether_core::id::AgentId::new(),
+        generation: 0,
         task_id: None,
         spawns: crate::SpawnGate::default(),
     };

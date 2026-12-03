@@ -30,6 +30,7 @@ pub(crate) fn agent(run: RunId, usage: Usage) -> Agent {
         resume_wait: None,
         restarted_from: None,
         restarted_as: None,
+        generation: 0,
         engine_alive: false,
         last_event_at: None,
         config: AgentConfig::default(),

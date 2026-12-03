@@ -11,12 +11,17 @@ use crate::model::{ModelChain, ModelRef, Usage};
 use crate::snapshot::LayerKind;
 use crate::time::Timestamp;
 mod config;
+mod process;
 mod status;
 mod wait;
 
 pub use config::{
     AgentConfig, ApprovalDefault, ApprovalPolicy, DeadlineUpdate, ExecutionBackend, HostContext,
     MAX_CHILD_PREAMBLE_BYTES, NetworkPolicy, Scope,
+};
+pub use process::{
+    PROCESS_AGENT_ENV, PROCESS_GENERATION_ENV, PROCESS_KEEP_ENV, ProcessOwner,
+    ProcessOwnerParseError,
 };
 pub use status::{AgentStatus, AgentStatusKind, BlockReason, ExhaustionClass, PROVIDER_AUTH};
 pub use wait::{WaitCondition, WaitOracle};
@@ -89,6 +94,10 @@ pub struct AgentStats {
     pub last_turn_at: Option<Timestamp>,
 }
 
+fn is_first_generation(generation: &u32) -> bool {
+    *generation == 0
+}
+
 /// A durable agent record. This is authoritative state; the model is never
 /// asked to remember any of it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -155,6 +164,11 @@ pub struct Agent {
     /// cancelled. Set once: a second restart would fork the history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restarted_as: Option<AgentId>,
+    /// How many completions this agent was woken past. Each wake after a
+    /// completion starts a new run: what the completed run left running stays
+    /// with whoever its end handed it to.
+    #[serde(default, skip_serializing_if = "is_first_generation")]
+    pub generation: u32,
     pub config: AgentConfig,
     #[serde(default)]
     pub stats: AgentStats,
@@ -294,6 +308,33 @@ impl Agent {
         Ok(())
     }
 
+    /// Wake a completed agent in place as its next run: `Ready`, one
+    /// generation on. Nothing else leaves `Completed`.
+    pub fn revive(&mut self, at: Timestamp) -> Result<(), TransitionError> {
+        let refused = |from: AgentStatusKind| TransitionError {
+            entity: "agent",
+            id: self.id.to_string(),
+            from: from.to_string(),
+            to: AgentStatusKind::Ready.to_string(),
+        };
+        if self.status.kind() != AgentStatusKind::Completed {
+            return Err(refused(self.status.kind()));
+        }
+        let Some(next) = self.generation.checked_add(1) else {
+            return Err(refused(AgentStatusKind::Completed));
+        };
+        self.generation = next;
+        self.status = AgentStatus::Ready;
+        self.status_since = Some(at);
+        self.updated_at = at;
+        Ok(())
+    }
+
+    /// This agent's current run, as the owner of the processes it starts.
+    pub fn process_owner(&self) -> ProcessOwner {
+        ProcessOwner::new(self.id, self.generation)
+    }
+
     pub fn is_live(&self) -> bool {
         !self.status.is_terminal()
     }
@@ -424,14 +465,6 @@ pub const DEADLINE_WARN_FRACTION: f64 = 0.8;
 
 /// The latest an agent is warned before its deadline, in minutes.
 pub const DEADLINE_WARN_MINUTES: i64 = 10;
-
-/// Environment variable naming the agent a process runs for: set on every
-/// engine and host shell command, and inherited by what they start.
-pub const PROCESS_AGENT_ENV: &str = "AETHER_ENGINE_AGENT";
-
-/// Environment entry that keeps a process past its owner's end: set to `1`, no
-/// agent-end, job-end or daemon-stop sweep signals the process or what inherits it.
-pub const PROCESS_KEEP_ENV: &str = "AETHER_KEEP_PROCESS";
 
 /// `root` and every descendant of it within `agents`, breadth-first, each
 /// exactly once; empty when `root` is not in the set. One walk shared by

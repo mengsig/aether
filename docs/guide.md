@@ -404,7 +404,11 @@ before stopping it and report it.
 `aether wake AGENT_ID` restarts a failed agent. The failure the operator reads
 ends with what to run (`aether doctor`, `aether diagnose`); the agent is told
 only the cause and to retry its work, and its woken turn takes the next turn
-number.
+number. The same command wakes a completed worker in its existing
+conversation. Its task result stands, and what it handed to an ancestor
+stays with that ancestor. A parent or task creator can also resume an
+implicitly completed worker by sending it a message. The operator can
+raise a limit with `aether set` before waking a worker that reached it.
 
 Run exports preserve evidence; imports do not automatically restart work.
 `aether task --owner AGENT_ID` requires a live agent without a current task.

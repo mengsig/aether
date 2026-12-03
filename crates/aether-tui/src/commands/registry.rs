@@ -174,7 +174,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "wake",
         usage: "",
-        about: "wake a failed agent in place, keeping its history",
+        about: "wake a failed or completed agent in place, keeping its history",
         rank: 19,
         hidden_aliases: &[],
         key: "",

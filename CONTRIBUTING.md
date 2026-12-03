@@ -34,11 +34,11 @@ cargo test -p aether-runtime some_test_name   # one crate, one test
 
 Things worth knowing:
 
-- **Host CI slots.** `make ci` first takes one of `CI_HOST_SLOTS` (default 1)
-  host-wide slots that Archon's `make ci` shares, and says once that it waits
-  when all are taken. `CI_HOST_SLOTS=0 make ci` or `make ci-checks` runs
-  without one; see [docs/ci.md](docs/ci.md#host-ci-slots). Once it holds a
-  slot it waits (30 minutes at most, `CI_MEM_WAIT_MAX_MIN`) until
+- **Host CI slots.** `make ci` and Archon's `make ci` share slots configured
+  in `${XDG_RUNTIME_DIR:-/tmp}/heavy-ci/slots`. Without that file,
+  `CI_HOST_SLOTS` sets the count (default 1, 0 skips the slots).
+  `make ci-checks` always runs without a slot. See [docs/ci.md](docs/ci.md#host-ci-slots).
+  Once CI holds a slot it waits (30 minutes at most, `CI_MEM_WAIT_MAX_MIN`) until
   `CI_MIN_FREE_GIB` (default 6, 0 disables) GiB of memory are available, then
   runs at low priority: `systemd-run --user --scope` with `CPUWeight=20`,
   `IOWeight=20` and `MemoryHigh=$CI_MEMORY_HIGH` (default 6G), plus `nice` and

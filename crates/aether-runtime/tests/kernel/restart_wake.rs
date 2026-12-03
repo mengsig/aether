@@ -204,8 +204,11 @@ async fn a_failed_agent_is_woken_in_place_and_answers_again() {
     let err = h
         .runtime
         .wake_agent(agent.id, Actor::user())
-        .expect_err("only a failed agent is woken");
-    assert!(err.to_string().contains("only a failed agent"), "{err}");
+        .expect_err("only a failed or completed agent is woken");
+    assert!(
+        err.to_string().contains("only a failed or completed agent"),
+        "{err}"
+    );
 
     // The wake item gives it a turn, after which it parks like any chat agent.
     h.wait_for("the woken agent took its wake turn", || {
@@ -283,7 +286,10 @@ async fn a_wake_is_refused_where_a_restart_carried_the_agent_on() {
         .runtime
         .wake_agent(fresh.id, Actor::user())
         .expect_err("a live agent is not woken");
-    assert!(err.to_string().contains("only a failed agent"), "{err}");
+    assert!(
+        err.to_string().contains("only a failed or completed agent"),
+        "{err}"
+    );
     // Nor is the row patched: any update belongs to the successor.
     let err = h
         .runtime

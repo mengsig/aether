@@ -25,7 +25,10 @@ release is also the text of its GitHub release.
   completes the task implicitly. A first answer on the last allowed turn
   completes immediately. The task result carries `"implicit": true` and the
   creator's inbox prompt labels the completion. The worker ends in the
-  terminal `Completed` state.
+  terminal `Completed` state. The parent or task creator can resume it with
+  a message, and `aether wake` resumes any wakeable completed worker. The
+  same session continues, with a new process generation. Previous hand-offs
+  stay with their recorded owners through revival and crash recovery.
 - **A call that parks the turn no longer parks under open calls.** A native
   `wait_for`, `ask_user` or waiting `delegate` sent while other calls of its
   turn have no result yet is refused with an error naming them, rather than
@@ -65,6 +68,10 @@ release is also the text of its GitHub release.
   its unmet part needs that task. A native wait's cycle notice ends
   the wait, not the turn; its event still queued when the daemon stops is lost,
   as the wait is, since a restart does not resume the engine's turn.
+- **Local CI can use one host-wide slot count.** Aether reads the shared
+  `${XDG_RUNTIME_DIR:-/tmp}/heavy-ci/slots` policy before joining the queue.
+  A valid policy overrides `CI_HOST_SLOTS`, so jobs can use any free slot
+  even when they start with different environment settings.
 - **Daemon restart failures keep the connected daemon's identity.** Startup
   reports a failed restart even if its socket alias has disappeared. Update
   JSON distinguishes an unsent shutdown, an unconfirmed exit and a confirmed

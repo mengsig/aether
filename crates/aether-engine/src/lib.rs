@@ -399,9 +399,19 @@ pub struct EngineRun {
 pub struct EngineLaunchContext {
     pub run_id: aether_core::id::RunId,
     pub agent_id: aether_core::id::AgentId,
+    /// Which run of the agent the engine is for: how many completions the
+    /// agent was woken past. Tags what the engine starts.
+    pub generation: u32,
     pub task_id: Option<aether_core::id::TaskId>,
     /// Closed when the daemon stops: the engine process then never starts.
     pub spawns: SpawnGate,
+}
+
+impl EngineLaunchContext {
+    /// The run that owns the processes this launch starts.
+    pub fn owner(&self) -> aether_core::agent::ProcessOwner {
+        aether_core::agent::ProcessOwner::new(self.agent_id, self.generation)
+    }
 }
 
 #[async_trait::async_trait]
@@ -635,7 +645,7 @@ pub(crate) fn spawn_gated(
             || cancel.is_cancelled(),
             || {
                 let (child, watch, record) = lifeline::spawn_recorded(command, token)?;
-                let adoption = scope::Adoption::begin(Some(launch.agent_id));
+                let adoption = scope::Adoption::begin(Some(launch.owner()));
                 Ok((child, watch, adoption, record))
             },
         )
@@ -698,8 +708,7 @@ where
     use tokio::io::AsyncWriteExt as _;
 
     ensure_workspace(&cwd)?;
-    let agent = launch.map(|launch| launch.agent_id);
-    let mut command = scope::command(program, agent);
+    let mut command = scope::command(program, launch.map(EngineLaunchContext::owner));
     command
         .args(&args)
         .current_dir(&cwd)

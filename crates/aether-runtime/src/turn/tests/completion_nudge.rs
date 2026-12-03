@@ -63,7 +63,19 @@ async fn a_second_prose_only_end_completes_the_task_marked_implicit() {
     assert!(matches!(first, Next::Ready), "{first:?}");
     assert!(consume_batch(&runtime, &mut ctx).contains(NUDGE));
     let second = end_in_prose(&runtime, &ctx, "Stopped here.");
-    assert!(matches!(second, Next::Completed(_)), "{second:?}");
+    assert!(
+        matches!(second, Next::ImplicitlyCompleted { .. }),
+        "{second:?}"
+    );
+    assert!(!stored_task(&runtime, &ctx).status.is_terminal());
+    assert!(
+        !runtime
+            .store
+            .inbox(creator, 0)
+            .unwrap()
+            .iter()
+            .any(|item| matches!(item.kind, InboxKind::TaskCompleted { .. }))
+    );
     finish(&runtime, &ctx, second).expect("finish turn");
     assert_eq!(nudges(&runtime, ctx.agent.id), 1, "never nudged twice");
     let task = stored_task(&runtime, &ctx);
@@ -130,7 +142,21 @@ async fn an_explicit_complete_task_is_never_nudged() {
         effects.next.expect("explicit completion ends the worker"),
     )
     .unwrap();
-    assert!(runtime.wake_agent(ctx.agent.id, Actor::user()).is_err());
+    let ended = runtime.store.agent(ctx.agent.id).unwrap().unwrap();
+    assert_eq!(
+        ended.status.kind(),
+        aether_core::agent::AgentStatusKind::Completed
+    );
+    assert!(
+        runtime
+            .send_message(
+                ctx.agent.id,
+                vec![ContentBlock::text("Go on.")],
+                Actor::agent(creator)
+            )
+            .is_err()
+    );
+    assert_eq!(runtime.store.agent(ctx.agent.id).unwrap().unwrap(), ended);
 }
 
 #[tokio::test]
@@ -175,21 +201,36 @@ async fn completion_nudge_waits_for_the_inbox_batch_that_contains_it() {
     let second_batch = consume_batch(&runtime, &mut ctx);
     assert!(second_batch.contains("second images") && second_batch.contains(NUDGE));
     let next = end_in_prose(&runtime, &ctx, "Final report.");
-    assert!(matches!(next, Next::Completed(_)), "{next:?}");
+    assert!(matches!(next, Next::ImplicitlyCompleted { .. }), "{next:?}");
+    finish(&runtime, &ctx, next).expect("finish turn");
     assert_eq!(
         stored_task(&runtime, &ctx).result().unwrap().summary,
         "Final report."
     );
 }
 
+/// The reminder v1.5.1 queued, before reminders had a marker event.
+const V1_5_1_REMINDER: &str = "Your task <task> is still active. Call `complete_task` with a summary if it is done, `fail_task` if it cannot be done, or keep working.";
+/// The reminder the release after it queued, still without a marker event.
+const PRE_MARKER_REMINDER: &str = "Your task <task> is still active: you have not completed it. Finish the work and call `complete_task` with a summary, or `fail_task` if you are blocked. Ending another turn without either records your final answer as the result.";
+
 #[tokio::test]
 async fn completion_nudge_recognizes_a_v1_5_1_reminder() {
+    a_legacy_reminder_is_recognized(V1_5_1_REMINDER).await;
+}
+
+#[tokio::test]
+async fn completion_nudge_recognizes_a_pre_marker_reminder() {
+    a_legacy_reminder_is_recognized(PRE_MARKER_REMINDER).await;
+}
+
+/// A reminder an older release left in the inbox, with no marker event, is
+/// the task's one reminder: the answer after it completes the task.
+async fn a_legacy_reminder_is_recognized(wording: &str) {
     let (runtime, mut ctx, _creator, _dir) = worker_turn().await;
     let task = stored_task(&runtime, &ctx);
-    let reason = format!(
-        "Your task {} is still active. Call `complete_task` with a summary if it is done, `fail_task` if it cannot be done, or keep working.",
-        task.id
-    );
+    let reason = wording.replace("<task>", &task.id.to_string());
+    assert!(reason.contains(&task.id.to_string()), "{reason}");
     let hold = runtime.hold();
     let mut commit = Commit::new();
     let item = runtime
@@ -212,6 +253,19 @@ async fn completion_nudge_recognizes_a_v1_5_1_reminder() {
     );
     assert!(consume_batch(&runtime, &mut ctx).contains(&reason));
     let next = end_in_prose(&runtime, &ctx, "Final report.");
-    assert!(matches!(next, Next::Completed(_)), "{next:?}");
-    assert_eq!(nudges(&runtime, ctx.agent.id), 0);
+    assert!(matches!(next, Next::ImplicitlyCompleted { .. }), "{next:?}");
+    finish(&runtime, &ctx, next).expect("finish turn");
+    // No second reminder was queued beside the upgraded one.
+    assert_eq!(
+        runtime.store.inbox_last_seq(ctx.agent.id).unwrap(),
+        item.seq
+    );
+    assert!(
+        runtime
+            .store
+            .latest_agent_custom_event(ctx.agent.id, "task.completion_reminder")
+            .unwrap()
+            .is_none(),
+        "the legacy reminder has no marker"
+    );
 }

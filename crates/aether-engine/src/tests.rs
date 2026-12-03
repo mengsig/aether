@@ -456,6 +456,7 @@ async fn no_engine_starts_once_its_turn_or_daemon_stopped() {
         let launch = EngineLaunchContext {
             run_id: aether_core::id::RunId::new(),
             agent_id: aether_core::id::AgentId::new(),
+            generation: 0,
             task_id: None,
             spawns: SpawnGate::default(),
         };

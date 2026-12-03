@@ -478,8 +478,8 @@ impl CodexAppEngine {
         let environment = sandbox.as_ref().map(|s| s.environment.clone());
         let args = self.args(&turn);
         let cwd: PathBuf = turn.cwd.clone();
-        let agent = context.as_ref().map(|context| context.agent_id);
-        let mut command = crate::scope::command(&self.program, agent);
+        let owner = context.as_ref().map(crate::EngineLaunchContext::owner);
+        let mut command = crate::scope::command(&self.program, owner);
         command
             .args(&args)
             .current_dir(&cwd)

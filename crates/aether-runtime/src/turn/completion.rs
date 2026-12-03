@@ -8,8 +8,8 @@ use aether_core::id::AgentId;
 use aether_core::inbox::InboxKind;
 use aether_core::model::ModelResponse;
 use aether_core::task::{Task, TaskResult, TaskStatus, TaskStatusKind};
-use aether_core::time::{Timestamp, now};
-use aether_store::{Commit, Mutation};
+use aether_core::time::Timestamp;
+use aether_store::Commit;
 
 use super::{Next, TurnCtx};
 use crate::{Result, Runtime, RuntimeError};
@@ -75,7 +75,7 @@ pub(crate) fn prose_only_next(
     if remind_before_completing(runtime, ctx, task)? {
         return Ok(Next::Ready);
     }
-    complete_from_prose(runtime, ctx, task, summary)
+    Ok(complete_from_prose(task, summary))
 }
 
 /// Queue a reminder if a turn is available. Return true while delivery is pending.
@@ -140,20 +140,31 @@ fn completion_reminder_seq(runtime: &Runtime, ctx: &TurnCtx, task: &Task) -> Res
         });
     }
 
-    // Keep both pre-marker phrases recognizable if the reminder text changes.
-    let current = completion_nudge(task);
-    let v1_5_1 = format!(
-        "Your task {} is still active. Call `complete_task` with a summary if it is done, `fail_task` if it cannot be done, or keep working.",
-        task.id
-    );
+    // A reminder queued before the marker existed is known by its wording alone.
+    let legacy = legacy_completion_nudges(task);
     Ok(runtime
         .store
         .inbox(ctx.agent.id, 0)?
         .into_iter()
         .find_map(|item| match item.kind {
-            InboxKind::Wake { reason } if reason == current || reason == v1_5_1 => Some(item.seq),
+            InboxKind::Wake { reason } if legacy.contains(&reason) => Some(item.seq),
             _ => None,
         }))
+}
+
+/// The reminders releases sent before each one had a marker event, word for
+/// word: v1.5.1's, then the one after it. Never derived from
+/// [`completion_nudge`], whose wording is free to change.
+fn legacy_completion_nudges(task: &Task) -> [String; 2] {
+    let v1_5_1 = format!(
+        "Your task {} is still active. Call `complete_task` with a summary if it is done, `fail_task` if it cannot be done, or keep working.",
+        task.id
+    );
+    let pre_marker = format!(
+        "Your task {} is still active: you have not completed it. Finish the work and call `complete_task` with a summary, or `fail_task` if you are blocked. Ending another turn without either records your final answer as the result.",
+        task.id
+    );
+    [v1_5_1, pre_marker]
 }
 
 /// Names its task, so a nudge sent while working on an earlier one never
@@ -290,7 +301,7 @@ fn push_wake(runtime: &Runtime, ctx: &TurnCtx, reason: String) -> Result<()> {
 
 /// Completes the stored copy of the turn's task. Still Assigned or Blocked
 /// there, it is the task this turn works, so it is activated first.
-pub(super) fn mark_completed(task: &mut Task, result: TaskResult, at: Timestamp) -> Result<()> {
+pub(crate) fn mark_completed(task: &mut Task, result: TaskResult, at: Timestamp) -> Result<()> {
     if matches!(
         task.status.kind(),
         TaskStatusKind::Assigned | TaskStatusKind::Blocked
@@ -301,57 +312,27 @@ pub(super) fn mark_completed(task: &mut Task, result: TaskResult, at: Timestamp)
     Ok(())
 }
 
-/// Records the final prose answer as an implicit task result.
-fn complete_from_prose(
-    runtime: &Runtime,
-    ctx: &TurnCtx,
-    task: &Task,
-    summary: String,
-) -> Result<Next> {
+/// Prepare the task result for the same commit that ends the worker.
+fn complete_from_prose(task: &Task, summary: String) -> Next {
     debug_assert!(
         !summary.trim().is_empty(),
         "a blank reply is never a result"
     );
-    let hold = runtime.hold();
-    let mut task = runtime
-        .store
-        .task(task.id)?
-        .ok_or_else(|| RuntimeError::NotFound(task.id.to_string()))?;
-    if task.status.is_terminal() {
-        tracing::info!(task = %task.id, status = %task.status.kind(), "ignoring prose completion of a terminal task");
-        return Ok(Next::Waiting(WaitCondition::Inbox));
-    }
-    let mut commit = Commit::new();
-    let result = TaskResult {
-        implicit: true,
-        ..super::prose_result::prose_result(summary)
-    };
-    if result.structured.is_some() {
-        tracing::info!(task = %task.id, "the prose answer is a JSON object; kept as the structured result");
-    }
-    mark_completed(&mut task, result.clone(), now())?;
-    commit.push_event(ctx.draft(EventKind::TaskCompleted {
-        result: result.clone(),
-    }));
-    commit.push_mutation(Mutation::UpsertTask(task.clone()));
-    runtime.notify_task_creator(
-        &hold,
-        &mut commit,
-        &task,
-        InboxKind::TaskCompleted {
-            task: task.id,
-            result: result.clone(),
+    debug_assert!(!task.status.is_terminal(), "only an open task can complete");
+    Next::ImplicitlyCompleted {
+        task: task.id,
+        result: TaskResult {
+            implicit: true,
+            ..super::prose_result::prose_result(summary)
         },
-        ctx.base_actor.clone(),
-    )?;
-    runtime.apply_held(hold, commit)?;
-    Ok(Next::Completed(Some(result.summary)))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use aether_core::id::RunId;
+    use aether_core::time::now;
     #[test]
     fn completion_activates_stored_assigned_and_blocked_tasks() {
         for status in [

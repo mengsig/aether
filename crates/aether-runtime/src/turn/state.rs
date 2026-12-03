@@ -97,7 +97,7 @@ pub(super) fn record_end(runtime: &Runtime, ctx: &TurnCtx, next: Next) -> Result
         .ok_or_else(|| RuntimeError::NotFound(ctx.agent.id.to_string()))?;
     // Something else ended it while the turn ran (a budget, a cancel): that
     // decision stands.
-    if agent.status.is_terminal() {
+    if agent.status.is_terminal() || agent.generation != ctx.agent.generation {
         return Ok(None);
     }
     let at = now();
@@ -108,6 +108,7 @@ pub(super) fn record_end(runtime: &Runtime, ctx: &TurnCtx, next: Next) -> Result
     let mut commit = Commit::new();
     let mut reap = None;
     let mut bench = None;
+    let (next, implicit) = prepare_implicit_completion(runtime, &agent, next)?;
     let cancelled = matches!(next, Next::Cancelled(_));
     // Asked for while the turn ran: fold now rather than at the next message.
     let owed_by = match compaction_pending(runtime, ctx.agent.id)? {
@@ -144,14 +145,16 @@ pub(super) fn record_end(runtime: &Runtime, ctx: &TurnCtx, next: Next) -> Result
         }
         Next::Completed(summary) => {
             push_turn_completed(&mut commit, ctx, invocation, AgentStatusKind::Completed, at);
-            reap = Some(runtime.terminate_agent(
+            reap = Some(runtime.terminate_agent_with_result(
                 &hold,
                 &mut commit,
                 agent,
                 AgentStatus::Completed { summary },
                 ctx.base_actor.clone(),
+                implicit,
             )?);
         }
+        Next::ImplicitlyCompleted { .. } => unreachable!("implicit completion was prepared"),
         Next::Failed(error) => {
             push_turn_completed(&mut commit, ctx, invocation, AgentStatusKind::Failed, at);
             reap = Some(runtime.terminate_agent(
@@ -242,6 +245,26 @@ pub(super) fn record_end(runtime: &Runtime, ctx: &TurnCtx, next: Next) -> Result
         bench,
         cancelled,
     }))
+}
+
+fn prepare_implicit_completion(
+    runtime: &Runtime,
+    agent: &Agent,
+    next: Next,
+) -> Result<(Next, Option<aether_core::task::TaskResult>)> {
+    let Next::ImplicitlyCompleted { task, result } = next else {
+        return Ok((next, None));
+    };
+    assert!(result.implicit, "a prose result is marked implicit");
+    if agent.current_task != Some(task)
+        || !runtime
+            .store
+            .task(task)?
+            .is_some_and(|task| !task.status.is_terminal())
+    {
+        return Ok((Next::Waiting(WaitCondition::Inbox), None));
+    }
+    Ok((Next::Completed(Some(result.summary.clone())), Some(result)))
 }
 
 /// The turn's `agent.turn_completed`, then at once the event that says it
