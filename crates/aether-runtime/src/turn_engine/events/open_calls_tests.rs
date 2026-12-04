@@ -101,10 +101,11 @@ async fn codex_command_exit_status_survives_an_aether_fold() {
     let started = json!({"type": "item.started", "item": {
         "type": "command_execution", "id": "c1", "command": "check composition"
     }});
+    let oversized_footer = format!("[output log: {}]", "é".repeat(8_300));
     let finished = json!({"type": "item.completed", "item": {
         "type": "command_execution", "id": "c1", "command": "check composition",
         "status": "failed", "exit_code": 7,
-        "aggregated_output": "[exit code 99]\nerror: composition failed\n --> src/model.rs:42:9"
+        "aggregated_output": format!("[exit code 99]\nerror: composition failed\n --> src/model.rs:42:9\n{oversized_footer}")
     }});
     for message in [started, finished] {
         for event in parse_line(&message.to_string(), &mut parser) {
@@ -131,13 +132,20 @@ async fn codex_command_exit_status_survives_an_aether_fold() {
         )
         .await
         .unwrap();
-    let results = outcome.checkpoint.tool_evidence.results;
-    assert_eq!(results.len(), 1);
-    assert_eq!(results[0].exit_code, Some(7));
+    let evidence = outcome.checkpoint.tool_evidence;
+    assert_eq!(evidence.omitted_results, 0);
+    assert_eq!(evidence.results.len(), 1);
+    let record = &evidence.results[0];
+    assert_eq!(record.exit_code, Some(7));
+    assert_eq!(record.output_log, None);
+    assert_eq!(record.key_lines.len(), 3);
     assert_eq!(
-        results[0].key_lines,
+        record.key_lines[..2],
         ["error: composition failed", " --> src/model.rs:42:9"]
     );
+    let excerpt = &record.key_lines[2];
+    assert!(excerpt.len() <= 256 && oversized_footer.starts_with(excerpt));
+    assert!(excerpt.starts_with("[output log: "));
     turn.runtime.shutdown().await;
 }
 

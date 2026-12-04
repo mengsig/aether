@@ -332,7 +332,7 @@ impl FooterLines {
         } else {
             return false;
         };
-        *slot = Some((position, line.to_owned()));
+        *slot = Some((position, prefix(trimmed, LINE_BYTES).to_owned()));
         true
     }
 
