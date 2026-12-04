@@ -21,9 +21,9 @@ impl TokenEstimator {
     }
 
     pub fn message(&self, message: &Message) -> u32 {
-        let mut total = 4; // role and framing overhead
+        let mut total: u32 = 4; // role and framing overhead
         for block in &message.content {
-            total += match block {
+            let tokens = match block {
                 ContentBlock::Text { text } => self.text(text),
                 // No request builder replays unsigned reasoning (e.g. Codex's).
                 ContentBlock::Thinking {
@@ -35,7 +35,9 @@ impl TokenEstimator {
                 // the size, which a missing count leaves as the only signal.
                 ContentBlock::ResponsesReasoning(item) => {
                     let sized = self.text_bytes(item.wire_text_len());
-                    8 + sized.max(item.reported_tokens().unwrap_or(0))
+                    sized
+                        .max(item.reported_tokens().unwrap_or(0))
+                        .saturating_add(8)
                 }
                 ContentBlock::Thinking {
                     text, signature, ..
@@ -56,12 +58,16 @@ impl TokenEstimator {
                 ContentBlock::ImageRef(_) => STORED_IMAGE_TOKENS,
                 ContentBlock::Compaction { content, .. } => self.text(content),
             };
+            // A provider-reported count can be huge; saturate instead of wrapping.
+            total = total.saturating_add(tokens);
         }
         total
     }
 
     pub fn messages(&self, messages: &[Message]) -> u32 {
-        messages.iter().map(|m| self.message(m)).sum()
+        messages
+            .iter()
+            .fold(0, |sum, m| sum.saturating_add(self.message(m)))
     }
 
     /// The Anthropic API drops everything before its newest compaction block,
@@ -131,6 +137,11 @@ mod tests {
         assert!(e.message(&message(&item)) >= 5_000);
         item.set_reported_tokens(10);
         assert_eq!(e.message(&message(&item)), sized);
+        item.set_reported_tokens(u32::MAX);
+        assert_eq!(e.message(&message(&item)), u32::MAX);
+        let mut half = item.clone();
+        half.set_reported_tokens(u32::MAX / 2 + 1);
+        assert_eq!(e.messages(&[message(&half), message(&half)]), u32::MAX);
     }
 
     #[test]

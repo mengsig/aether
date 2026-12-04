@@ -118,7 +118,9 @@ pub(super) fn put_invocation(
 const READ_SQL: &str = "
         WITH reasoning AS MATERIALIZED (
             SELECT i.id, json_extract(i.body, '$.responses_reasoning') AS body,
-                json_extract(i.body, '$.usage.reasoning_tokens') AS reported
+                -- SQLite reads a count above i64::MAX as REAL; clamp to the u32 hint range.
+                CAST(MAX(0, MIN(json_extract(i.body, '$.usage.reasoning_tokens'), 4294967295))
+                    AS INTEGER) AS reported
             -- CROSS JOIN keeps the wanted IDs outermost: one primary-key lookup each.
             FROM json_each(?1) AS wanted CROSS JOIN invocations AS i ON i.id = wanted.value
             WHERE i.agent_id = ?2 AND json_type(i.body, '$.responses_reasoning') = 'object'

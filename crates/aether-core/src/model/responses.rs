@@ -29,10 +29,11 @@ impl ResponsesReasoningItem {
         })
     }
 
-    /// Any explicit status but `completed`, including one this build does not
-    /// know, marks the item unusable for replay.
+    /// Any present status but `completed`, including null or one this build
+    /// does not know, marks the item unusable for replay.
     pub fn has_unfinished_status(item: &Value) -> bool {
-        !matches!(item["status"], Value::Null) && item["status"].as_str() != Some("completed")
+        item.get("status")
+            .is_some_and(|status| status.as_str() != Some("completed"))
     }
 
     pub fn wire_item(&self) -> &Value {
@@ -114,8 +115,10 @@ mod tests {
             (Some(9), None)
         );
         assert_eq!(sized, unreported);
-        item["status"] = json!(7);
-        assert!(ResponsesReasoningItem::new(item.clone()).is_none());
+        for status in [json!(7), Value::Null] {
+            item["status"] = status;
+            assert!(ResponsesReasoningItem::new(item.clone()).is_none());
+        }
         item["status"] = json!("completed");
         assert_eq!(
             ResponsesReasoningItem::new(item.clone())

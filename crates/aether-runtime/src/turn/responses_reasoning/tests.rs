@@ -537,3 +537,81 @@ async fn restored_reasoning_carries_its_reported_tokens_into_the_estimate() {
     );
     fixture.runtime.shutdown().await;
 }
+
+fn two_item_reply(reasoning_tokens: u64) -> ScriptedResponse {
+    let mut events = ScriptedClient::text("Two-part answer").unwrap();
+    let stop = events
+        .iter()
+        .position(|event| matches!(event, StreamEvent::Stop { .. }))
+        .unwrap();
+    let item = |id| ResponsesReasoningItem::new(reasoning_item(id)).unwrap();
+    let usage = aether_core::model::Usage {
+        reasoning_tokens: Some(reasoning_tokens),
+        ..Default::default()
+    };
+    events.insert(stop, StreamEvent::Usage { usage });
+    events.insert(
+        stop,
+        StreamEvent::ResponsesOutputOrder {
+            blocks: vec![
+                ResponsesOutputBlock::Reasoning(item("first")),
+                ResponsesOutputBlock::Streamed(0),
+                ResponsesOutputBlock::Reasoning(item("second")),
+            ],
+        },
+    );
+    Ok(events)
+}
+
+fn stored_hints(fixture: &Fixture) -> Vec<Option<u32>> {
+    let store = fixture.runtime.store();
+    let invocations = store.invocations_for_agent(fixture.agent).unwrap();
+    let link = ModelRef::new("openai-responses", "gpt-6-luna");
+    let ids = [invocations[0].id];
+    let restored = store
+        .invocation_reasoning(fixture.agent, &link, "gpt-6-luna", ADAPTER, &ids)
+        .unwrap();
+    assert_eq!(restored.len(), 1);
+    restored[0]
+        .1
+        .items
+        .iter()
+        .map(|(_, item)| item.reported_tokens())
+        .collect()
+}
+
+#[tokio::test]
+async fn reported_reasoning_tokens_are_shared_across_items_and_clamped() {
+    let fixture = Fixture::new([two_item_reply(5)]).await;
+    fixture.say("Question").await;
+    assert_eq!(stored_hints(&fixture), vec![Some(3), Some(3)]);
+
+    let store = fixture.runtime.store();
+    let mut invocation = store
+        .invocations_for_agent(fixture.agent)
+        .unwrap()
+        .remove(0);
+    let link = ModelRef::new("openai-responses", "gpt-6-luna");
+    let (_, reasoning) = store
+        .invocation_reasoning(
+            fixture.agent,
+            &link,
+            "gpt-6-luna",
+            ADAPTER,
+            &[invocation.id],
+        )
+        .unwrap()
+        .remove(0);
+    invocation.usage.reasoning_tokens = Some(u64::MAX);
+    fixture
+        .runtime
+        .apply(Commit::new().mutate(Mutation::PutInvocationWithReasoning {
+            invocation,
+            reasoning,
+        }))
+        .unwrap();
+    // A count past i64::MAX reaches SQLite as REAL; it is clamped, then shared.
+    let share = Some(u32::MAX.div_ceil(2));
+    assert_eq!(stored_hints(&fixture), vec![share, share]);
+    fixture.runtime.shutdown().await;
+}
