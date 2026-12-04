@@ -274,6 +274,7 @@ async fn a_resumed_turn_carries_only_what_changed() {
                 state: "four of five tables are migrated".into(),
                 ..Default::default()
             },
+            tool_evidence: Default::default(),
             provenance: CheckpointProvenance {
                 from_seq: 0,
                 to_seq: 0,

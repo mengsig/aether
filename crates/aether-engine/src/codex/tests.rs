@@ -628,7 +628,8 @@ fn parses_thread_items_and_usage() {
             EngineEvent::ToolResult {
                 tool_use_id: "i1".into(),
                 content: "a\nb\n\n[exit code 0]".into(),
-                is_error: false
+                is_error: false,
+                exit_code: Some(0),
             },
             EngineEvent::BackgroundTask {
                 id: "i1".into(),
@@ -1215,7 +1216,7 @@ fn an_mcp_tool_call_is_announced_at_its_start_and_settled_by_its_result() {
     let completed = r#"{"type":"item.completed","item":{"id":"m7","type":"mcp_tool_call","server":"docs","tool":"search","arguments":{"query":"park"},"result":{"content":[{"type":"text","text":"found"}]},"status":"completed"}}"#;
     let events = parse_line(completed, &mut st);
     assert!(
-        matches!(&events[..], [EngineEvent::ToolResult { tool_use_id, content, is_error: false }]
+        matches!(&events[..], [EngineEvent::ToolResult { tool_use_id, content, is_error: false, .. }]
             if tool_use_id == "m7" && content.contains("found")),
         "{events:?}"
     );

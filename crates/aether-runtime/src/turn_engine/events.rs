@@ -682,6 +682,7 @@ pub(super) fn handle_event(
             tool_use_id,
             content,
             is_error,
+            exit_code,
         } => {
             state.forget_streamed(&tool_use_id);
             let Some(call) = state.calls.remove(&tool_use_id) else {
@@ -690,7 +691,7 @@ pub(super) fn handle_event(
             };
             // The bridge's actual reply wins over a killed engine's synthetic
             // rejection, and consumes one receipt even for identical calls.
-            let (content, is_error) = match state
+            let (content, is_error, exit_code) = match state
                 .bridge_replies
                 .iter()
                 .position(|reply| reply.matches(&call))
@@ -701,12 +702,12 @@ pub(super) fn handle_event(
                         && (content.contains("The user doesn't want to proceed with this tool use")
                             || content.trim() == "cancelled")
                     {
-                        reply
+                        (reply.0, reply.1, None)
                     } else {
-                        (content, is_error)
+                        (content, is_error, exit_code)
                     }
                 }
-                None => (content, is_error),
+                None => (content, is_error, exit_code),
             };
             // Engine tools print whatever the shell holds, and bridge replies
             // skip the tool runtime's masking: mask the final content here.
@@ -749,6 +750,7 @@ pub(super) fn handle_event(
             let outcome = ToolOutcome {
                 content: content.clone(),
                 is_error,
+                structured: exit_code.map(|code| json!({"exit_code": code})),
                 duration_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
                 side_effect_occurred: Some(true),
                 ..Default::default()

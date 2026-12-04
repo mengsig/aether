@@ -146,6 +146,7 @@ impl Runtime {
             agent_id: new_id,
             version: c.version,
             draft: c.draft,
+            tool_evidence: c.tool_evidence,
             provenance: CheckpointProvenance {
                 from_seq: c.provenance.from_seq,
                 // The copy stands for everything up to the restart: the new

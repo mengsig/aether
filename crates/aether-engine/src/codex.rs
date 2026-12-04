@@ -660,6 +660,7 @@ fn mcp_call_events(
                 .map(|r| r.to_string())
                 .unwrap_or_default(),
             is_error: mcp_call_failed(item),
+            exit_code: None,
         });
     }
     debug_assert!(events.len() <= 2);
@@ -744,6 +745,7 @@ fn item_events(kind: &str, item: &Value) -> Vec<EngineEvent> {
                         exit.map(|c| c.to_string()).unwrap_or_else(|| "?".into())
                     ),
                     is_error: exit.is_some_and(|c| c != 0) || status == Some("failed"),
+                    exit_code: exit,
                 }];
                 // The turn's end closes still-running items with their status
                 // unchanged: those processes did not exit, the run is ending.
@@ -784,6 +786,7 @@ fn item_events(kind: &str, item: &Value) -> Vec<EngineEvent> {
                     tool_use_id: id,
                     content: changes.join("\n"),
                     is_error: item.get("status").and_then(Value::as_str) == Some("failed"),
+                    exit_code: None,
                 },
             ]
         }

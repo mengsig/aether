@@ -471,6 +471,7 @@ async fn call(h: &Harness, turn: &TurnStarted, name: &str, input: Value) -> (Str
             tool_use_id: id,
             content: reply.0.clone(),
             is_error: reply.1,
+            exit_code: None,
         };
         // A zero-grace park, or a refusal that ended the turn, may already
         // have closed the stream.

@@ -1148,6 +1148,7 @@ pub(super) async fn drive(
                     tool_use_id,
                     content,
                     is_error,
+                    exit_code: None,
                 },
                 &mut state,
             )?;
