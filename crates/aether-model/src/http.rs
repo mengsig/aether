@@ -141,13 +141,10 @@ pub fn safe_provider_text(text: &str, max: usize) -> String {
 /// Map an HTTP error status plus its body to a normalized error.
 pub fn map_http_error(status: u16, headers: &HeaderMap, body: &str) -> ModelError {
     let parsed = parse_error_body(body);
-    let message = safe_provider_text(
-        &parsed.message.clone().unwrap_or_else(|| body.to_owned()),
-        2000,
-    );
+    let raw = parsed.message.as_deref().unwrap_or(body);
     let lower = format!(
         "{} {} {}",
-        message.to_lowercase(),
+        raw.to_lowercase(),
         parsed.code.as_deref().unwrap_or("").to_lowercase(),
         parsed.kind.as_deref().unwrap_or("").to_lowercase()
     );
@@ -176,6 +173,7 @@ pub fn map_http_error(status: u16, headers: &HeaderMap, body: &str) -> ModelErro
             _ => ModelErrorClass::Unknown,
         }
     };
+    let message = safe_provider_text(raw, 2000);
     let mut err = ModelError::new(class, format!("HTTP {status}: {message}")).with_status(status);
     if let Some(after) = retry_after(headers) {
         err = err.with_retry_after(after);

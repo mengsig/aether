@@ -3,8 +3,13 @@ use std::time::Duration;
 use aether_core::agent::AgentConfig;
 use aether_core::checkpoint::{Checkpoint, CheckpointDraft, CheckpointProvenance};
 use aether_core::id::CheckpointId;
-use aether_core::model::{ModelError, ModelRequest, ResponsesOutputBlock};
+use aether_core::model::{
+    CapabilityProfile, ModelError, ModelRequest, ResponsesOutputBlock, StopReason,
+};
+use aether_model::adapters::openai_responses::{Dialect, request, stream::OpenAiResponsesMapper};
+use aether_model::adapters::streaming::EventMapper;
 use aether_model::client::{ModelClient, ModelStream};
+use aether_model::sse::SseEvent;
 use aether_model::testing::{ScriptedClient, ScriptedResponse};
 use aether_store::{SqliteStore, Store};
 use aether_tools::ToolRegistry;
@@ -217,13 +222,17 @@ fn rewrite_as_legacy_snapshot(fixture: &Fixture) {
         .unwrap();
 }
 
-fn reply(visible: &str, id: &str) -> (ScriptedResponse, Value) {
-    let item = json!({
+fn reasoning_item(id: &str) -> Value {
+    json!({
         "type": "reasoning",
         "id": format!("rs_private_{id}"),
         "encrypted_content": format!("opaque_fixture_{id}"),
         "summary": [],
-    });
+    })
+}
+
+fn reply(visible: &str, id: &str) -> (ScriptedResponse, Value) {
+    let item = reasoning_item(id);
     let mut events = ScriptedClient::text(visible).unwrap();
     let end = events
         .iter()
@@ -250,6 +259,136 @@ fn replay(req: &ModelRequest) -> Vec<&Value> {
             _ => None,
         })
         .collect()
+}
+
+fn ev(name: &str, value: Value) -> SseEvent {
+    SseEvent {
+        event: Some(name.to_owned()),
+        data: value.to_string(),
+        id: None,
+    }
+}
+
+fn mixed_status_response() -> (ScriptedResponse, [Value; 3]) {
+    let mut completed = reasoning_item("completed");
+    completed["status"] = json!("completed");
+    let mut incomplete = reasoning_item("incomplete");
+    incomplete["status"] = json!("incomplete");
+    let mut in_progress = reasoning_item("in_progress");
+    in_progress["status"] = json!("in_progress");
+    let statusless = reasoning_item("done_without_status");
+    let mut done = statusless.clone();
+    done.as_object_mut().unwrap().remove("encrypted_content");
+    let unconfirmed = reasoning_item("unconfirmed");
+    let only_done = reasoning_item("only_in_item_done");
+    let events = [
+        ev(
+            "response.output_item.done",
+            json!({"output_index": 1, "item": incomplete}),
+        ),
+        ev(
+            "response.output_item.done",
+            json!({"output_index": 2, "item": {
+                "type": "reasoning", "id": "rs_private_in_progress", "encrypted_content": "opaque_stale"
+            }}),
+        ),
+        ev(
+            "response.output_item.done",
+            json!({"output_index": 3, "item": done}),
+        ),
+        ev(
+            "response.output_item.done",
+            json!({"output_index": 5, "item": only_done}),
+        ),
+        ev(
+            "response.output_text.delta",
+            json!({"output_index": 6, "delta": "Part of the answer."}),
+        ),
+        ev(
+            "response.incomplete",
+            json!({"response": {
+                "incomplete_details": {"reason": "max_output_tokens"},
+                "output": [completed, incomplete, in_progress, statusless, unconfirmed]
+            }}),
+        ),
+    ];
+    let mut mapper = OpenAiResponsesMapper::new();
+    let mut mapped = Vec::new();
+    for event in &events {
+        mapped.extend(mapper.map(event).unwrap());
+    }
+    mapped.extend(mapper.finish().unwrap());
+    (Ok(mapped), [completed, statusless, only_done])
+}
+
+#[tokio::test]
+async fn next_request_replays_only_finished_reasoning_after_max_tokens() {
+    let (response, finished) = mixed_status_response();
+    let fixture = Fixture::new([response, ScriptedClient::text("The rest.")]).await;
+    assert!(replay(&fixture.say("Tell me.").await).is_empty());
+    let invocations = fixture
+        .runtime
+        .store()
+        .invocations_for_agent(fixture.agent)
+        .unwrap();
+    assert_eq!(invocations[0].stop_reason, Some(StopReason::MaxTokens));
+
+    let next = fixture.say("Continue.").await;
+    assert!(
+        next.messages
+            .iter()
+            .any(|m| m.text() == "Part of the answer.")
+    );
+    for dialect in [Dialect::OpenAi, Dialect::Codex] {
+        let body = request::build(&next, &CapabilityProfile::default(), dialect);
+        let input = body["input"].as_array().unwrap();
+        let reasoning: Vec<_> = input
+            .iter()
+            .filter(|item| item["type"] == "reasoning")
+            .collect();
+        assert_eq!(reasoning, finished.iter().collect::<Vec<_>>());
+    }
+    fixture.runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn switching_from_alias_to_canonical_clears_all_retained_reasoning() {
+    for retained in [1, 2] {
+        let dir = tempfile::tempdir().unwrap();
+        write_alias(dir.path(), "fixture-a");
+        let alias = ModelRef::new("openai-responses", "fixture-fast");
+        let canonical = ModelRef::new("openai-responses", "fixture-a");
+        let (one, first_item) = reply("First answer", "one");
+        let (two, _) = reply("Second answer", "two");
+        let (after_switch, new_item) = reply("Answer after switch", "new");
+        let mut answers = vec![one];
+        if retained == 2 {
+            answers.push(two);
+        }
+        answers.extend([after_switch, ScriptedClient::text("Last answer")]);
+        let fixture = Fixture::create(dir, alias, answers).await;
+        let first = fixture.say("First question").await;
+        assert_eq!(first.model, canonical);
+        assert!(replay(&first).is_empty());
+        if retained == 2 {
+            assert_eq!(
+                replay(&fixture.say("Second question").await),
+                vec![&first_item]
+            );
+        }
+
+        fixture.change_model(canonical.clone());
+        let switched = fixture.say("Question after switch").await;
+        assert_eq!(switched.model, canonical);
+        assert!(switched.messages.iter().any(|m| m.text() == "First answer"));
+        assert_eq!(
+            replay(&switched).len(),
+            0,
+            "retained invocations: {retained}"
+        );
+        assert_eq!(replay(&fixture.say("Last question").await), vec![&new_item]);
+        fixture.runtime.shutdown().await;
+    }
 }
 
 #[tokio::test]

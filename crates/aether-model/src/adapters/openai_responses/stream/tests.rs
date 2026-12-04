@@ -233,13 +233,107 @@ fn opaque_item(id: &str) -> Value {
     })
 }
 
+#[test]
+fn nested_sse_error_keeps_its_class_with_replay_redaction() {
+    let mut mapper = OpenAiResponsesMapper::replaying(true);
+    let error = mapper
+        .map(&ev(
+            "error",
+            json!({"type": "error", "error": {
+                "code": "rate_limit_exceeded", "message": "rejected rs_private"
+            }}),
+        ))
+        .unwrap_err();
+    assert_eq!(error.class, ModelErrorClass::RateLimit);
+    assert!(error.is_retryable());
+    assert!(!error.message.contains("rs_private"));
+    assert_eq!(error.provider_code, None);
+}
+
+#[test]
+fn failed_response_classifies_a_string_error() {
+    let mut mapper = OpenAiResponsesMapper::replaying(true);
+    mapper
+        .map(&ev(
+            "response.failed",
+            json!({"response": {"error": "server_error"}}),
+        ))
+        .unwrap();
+    let error = mapper.finish().unwrap_err();
+    assert_eq!(error.class, ModelErrorClass::Server);
+    assert!(error.is_retryable());
+    assert!(!error.message.contains("server_error"));
+}
+
+#[test]
+fn flat_sse_error_keeps_its_class_and_public_fields() {
+    let mut mapper = OpenAiResponsesMapper::new();
+    let error = mapper
+        .map(&ev(
+            "error",
+            json!({"type": "error", "code": "rate_limit_exceeded", "message": "Try again."}),
+        ))
+        .unwrap_err();
+    assert_eq!(error.class, ModelErrorClass::RateLimit);
+    assert_eq!(error.message, "Try again.");
+    assert_eq!(error.provider_code.as_deref(), Some("rate_limit_exceeded"));
+}
+
+#[test]
+fn named_sse_error_uses_the_payload_type_as_the_error_class() {
+    let mut mapper = OpenAiResponsesMapper::new();
+    let error = mapper
+        .map(&ev(
+            "error",
+            json!({"type": "server_error", "message": "Try again."}),
+        ))
+        .unwrap_err();
+    assert_eq!(error.class, ModelErrorClass::Server);
+    assert_eq!(error.message, "Try again.");
+}
+
+#[test]
+fn an_unnamed_sse_event_can_carry_an_error_envelope() {
+    let mut mapper = OpenAiResponsesMapper::new();
+    let error = mapper
+        .map(&SseEvent {
+            data: json!({"error": "server_error"}).to_string(),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(error.class, ModelErrorClass::Server);
+    assert!(error.is_retryable());
+}
+
+#[test]
+fn sse_classification_sees_fields_beyond_the_public_limits() {
+    for data in [
+        json!({"message": format!("{} server_error", "x ".repeat(1100))}),
+        json!({"code": format!("{}server_error", "x".repeat(210))}),
+    ] {
+        let mut mapper = OpenAiResponsesMapper::new();
+        let error = mapper.map(&ev("error", data)).unwrap_err();
+        assert_eq!(error.class, ModelErrorClass::Server);
+        assert!(error.is_retryable());
+        assert!(!error.message.contains("server_error"));
+        assert!(
+            !error
+                .provider_code
+                .as_deref()
+                .unwrap_or("")
+                .contains("server_error")
+        );
+    }
+}
+
 #[tokio::test]
 async fn reasoning_replay_follows_output_order_and_preserves_the_wire_items() {
     use crate::adapters::openai_responses::{Dialect, request};
     use aether_core::model::{CapabilityProfile, Message, ModelRef, ModelRequest, ThinkingSupport};
 
     let first = opaque_item("rs_fixture_first");
-    let last = opaque_item("rs_fixture_last");
+    let mut last = opaque_item("rs_fixture_last");
+    last.as_object_mut().unwrap().remove("status");
     let events = vec![
         ev(
             "response.output_item.added",

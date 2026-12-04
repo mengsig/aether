@@ -629,7 +629,30 @@ pub struct InvocationReasoning {
     pub model: ModelRef,
     pub adapter: String,
     /// Each position is a count of the visible content blocks before the item.
+    #[serde(deserialize_with = "read_reasoning_items")]
     pub items: Vec<(usize, ResponsesReasoningItem)>,
+}
+
+// Older rows can contain unfinished items that were accepted at write time.
+fn read_reasoning_items<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<(usize, ResponsesReasoningItem)>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    let items = Vec::<(usize, serde_json::Value)>::deserialize(deserializer)?;
+    items
+        .into_iter()
+        .filter(|(_, item)| {
+            item["type"] != "reasoning" || !ResponsesReasoningItem::has_unfinished_status(item)
+        })
+        .map(|(at, item)| {
+            ResponsesReasoningItem::new(item)
+                .map(|item| (at, item))
+                .ok_or_else(|| serde::de::Error::custom("invalid stored Responses reasoning item"))
+        })
+        .collect()
 }
 
 /// One transcript entry rebuilt from the `agent.message` events.

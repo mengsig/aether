@@ -23,7 +23,8 @@ pub struct OpenAiResponsesMapper {
     started: bool,
     next_index: usize,
     blocks: BTreeMap<BlockKey, usize>,
-    reasoning: BTreeMap<u64, ResponsesReasoningItem>,
+    // Some providers send the ciphertext only in the terminal response.
+    reasoning: BTreeMap<u64, Option<ResponsesReasoningItem>>,
     carrying_reasoning: bool,
     open: Vec<usize>,
     usage: Usage,
@@ -117,32 +118,43 @@ impl OpenAiResponsesMapper {
         changed
     }
 
-    fn remember_reasoning(&mut self, index: u64, item: &Value) {
-        if item["type"].as_str() == Some("reasoning")
-            && let Some(item) = ResponsesReasoningItem::new(item.clone())
-        {
-            self.reasoning.insert(index, item);
+    fn remember_reasoning(&mut self, index: u64, item: &Value, completed: bool) {
+        if item["type"] != "reasoning" {
+            return;
+        }
+        if ResponsesReasoningItem::has_unfinished_status(item) {
+            self.reasoning.remove(&index);
+            return;
+        }
+        if completed || item["status"] == "completed" || self.reasoning.contains_key(&index) {
+            let saved = self.reasoning.entry(index).or_default();
+            if let Some(item) = ResponsesReasoningItem::new(item.clone()) {
+                *saved = Some(item);
+            }
         }
     }
 
-    fn emit_reasoning(&mut self, response: &Value, out: &mut Vec<StreamEvent>) {
+    fn emit_reasoning(&mut self, response: &Value, completed: bool, out: &mut Vec<StreamEvent>) {
         if self.done {
             return;
         }
         if let Some(items) = response["output"].as_array() {
             for (index, item) in items.iter().enumerate() {
-                self.remember_reasoning(index as u64, item);
+                self.remember_reasoning(index as u64, item, completed);
             }
         }
-        if self.reasoning.is_empty() {
+        let reasoning = std::mem::take(&mut self.reasoning);
+        if !reasoning.values().any(Option::is_some) {
             return;
         }
         let mut ordered = BTreeMap::new();
         for (&(item, part), &index) in &self.blocks {
             ordered.insert((item, Some(part)), ResponsesOutputBlock::Streamed(index));
         }
-        for (index, item) in std::mem::take(&mut self.reasoning) {
-            ordered.insert((index, None), ResponsesOutputBlock::Reasoning(item));
+        for (index, item) in reasoning {
+            if let Some(item) = item {
+                ordered.insert((index, None), ResponsesOutputBlock::Reasoning(item));
+            }
         }
         debug_assert!(ordered.len() > self.blocks.len());
         debug_assert_eq!(self.blocks.len(), self.next_index);
@@ -244,10 +256,17 @@ impl EventMapper for OpenAiResponsesMapper {
                 format!("malformed Responses SSE data: {e}"),
             )
         })?;
-        let kind = data
-            .get("type")
-            .and_then(Value::as_str)
+        // In a named error event, the payload type can describe the failure.
+        let kind = event
+            .event
+            .as_deref()
+            .filter(|name| *name == "error")
+            .or_else(|| data["type"].as_str())
             .or(event.event.as_deref())
+            .or_else(|| match data["error"] {
+                Value::Object(_) | Value::String(_) => Some("error"),
+                _ => None,
+            })
             .unwrap_or("");
         self.carrying_reasoning |= observes_reasoning(kind, &data);
         let mut out = Vec::new();
@@ -271,7 +290,7 @@ impl EventMapper for OpenAiResponsesMapper {
             "response.output_item.added" => self.start_item(&data, &mut out),
             "response.output_item.done" => {
                 if let Some(index) = data["output_index"].as_u64() {
-                    self.remember_reasoning(index, &data["item"]);
+                    self.remember_reasoning(index, &data["item"], true);
                 }
                 self.close((index_of(&data, "output_index"), 0), &mut out);
             }
@@ -354,7 +373,7 @@ impl EventMapper for OpenAiResponsesMapper {
             "response.completed" | "response.incomplete" => {
                 self.terminal = true;
                 let response = &data["response"];
-                self.emit_reasoning(response, &mut out);
+                self.emit_reasoning(response, kind == "response.completed", &mut out);
                 self.finish_response(response, &mut out);
             }
             "response.failed" => {
@@ -410,25 +429,21 @@ fn delta_str(data: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The Responses error object, shared by `error` events and `response.failed`.
-/// `param` is deliberately not a fallback for `code`: it names the offending
-/// request field, not an error code, and it surfaces to the operator as one.
+/// Decode flat and wrapped Responses errors before sanitizing public diagnostics.
 fn stream_error(error: &Value) -> ModelError {
-    let raw = error
-        .get("message")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .unwrap_or_else(|| "provider reported a Responses stream error".into());
-    let message = safe_provider_text(&raw, 2000);
-    let code = error
-        .get("code")
-        .and_then(Value::as_str)
-        .map(|c| safe_provider_text(c, 200));
-    let kind = error.get("type").and_then(Value::as_str).unwrap_or("");
-    let class = classify_openai_error(kind, &message, code.as_deref());
+    let detail = error.get("error").unwrap_or(error);
+    let field = |name| detail[name].as_str().or_else(|| error[name].as_str());
+    let raw = detail.as_str().or_else(|| field("message"));
+    let code = field("code");
+    let kind = field("type").unwrap_or("");
+    let class = classify_openai_error(kind, raw.unwrap_or(""), code);
+    let message = safe_provider_text(
+        raw.unwrap_or("provider reported a Responses stream error"),
+        2000,
+    );
     let mut err = ModelError::new(class, message);
     if let Some(code) = code {
-        err = err.with_provider_code(code);
+        err = err.with_provider_code(safe_provider_text(code, 200));
     }
     err
 }

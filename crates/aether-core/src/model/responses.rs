@@ -10,7 +10,7 @@ pub struct ResponsesReasoningItem(Arc<Value>);
 
 impl ResponsesReasoningItem {
     pub fn new(item: Value) -> Option<Self> {
-        if item["type"].as_str() != Some("reasoning") {
+        if item["type"].as_str() != Some("reasoning") || Self::has_unfinished_status(&item) {
             return None;
         }
         for field in ["id", "encrypted_content"] {
@@ -19,6 +19,10 @@ impl ResponsesReasoningItem {
             }
         }
         Some(Self(Arc::new(item)))
+    }
+
+    pub fn has_unfinished_status(item: &Value) -> bool {
+        matches!(item["status"].as_str(), Some("incomplete" | "in_progress"))
     }
 
     pub fn wire_item(&self) -> &Value {
@@ -42,5 +46,33 @@ impl<'de> Deserialize<'de> for ResponsesReasoningItem {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         Self::new(Value::deserialize(deserializer)?)
             .ok_or_else(|| serde::de::Error::custom("invalid stored Responses reasoning item"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn responses_reasoning_rejects_explicitly_unfinished_items() {
+        let mut item = json!({
+            "type": "reasoning", "id": "rs_fixture", "encrypted_content": "opaque_fixture"
+        });
+        assert!(ResponsesReasoningItem::new(item.clone()).is_some());
+        for status in ["incomplete", "in_progress"] {
+            item["status"] = json!(status);
+            assert!(
+                ResponsesReasoningItem::new(item.clone()).is_none(),
+                "{status}"
+            );
+        }
+        item["status"] = json!("completed");
+        assert_eq!(
+            ResponsesReasoningItem::new(item.clone())
+                .unwrap()
+                .wire_item(),
+            &item
+        );
     }
 }

@@ -102,8 +102,8 @@ pub(super) fn read(
     if invocations.is_empty() {
         return Ok(Vec::new());
     }
-    // Snapshot sequence excludes turns that finished after a switch.
-    // A snapshot with unknown resolved identity is also a replay boundary.
+    // Start at the oldest origin, which can itself belong to a different link.
+    // Snapshot sequence excludes late completions, and missing identity also fences replay.
     let sql = "
         WITH reasoning AS MATERIALIZED (
             SELECT i.id, json_extract(i.body, '$.responses_reasoning') AS body
@@ -114,7 +114,7 @@ pub(super) fn read(
             LEFT JOIN snapshots AS s ON
                 e.type = 'snapshot.created' AND s.id = json_extract(e.body, '$.kind.snapshot')
             WHERE e.agent_id = ?2 AND e.type IN ('snapshot.created', 'agent.config_updated')
-              AND e.seq > (SELECT MIN(json_extract(body, '$.snapshot_seq')) FROM reasoning)
+              AND e.seq >= (SELECT MIN(json_extract(body, '$.snapshot_seq')) FROM reasoning)
               AND (json_extract(e.body, '$.kind.model.provider') <> ?3
                 OR json_extract(e.body, '$.kind.model.model') <> ?4
                 OR (e.type = 'snapshot.created' AND (
@@ -123,7 +123,7 @@ pub(super) fn read(
         )
         SELECT json_array(id, json(body)) FROM reasoning
         WHERE json_extract(body, '$.snapshot_seq') > COALESCE((SELECT seq FROM switch), 0)";
-    let found: Vec<(InvocationId, InvocationReasoning)> = SqliteStore::read_many(
+    let mut found: Vec<(InvocationId, InvocationReasoning)> = SqliteStore::read_many(
         &*store.read_conn()?,
         sql,
         &[
@@ -137,5 +137,35 @@ pub(super) fn read(
     )?;
     debug_assert!(found.len() <= invocations.len());
     debug_assert!(found.iter().all(|(_, saved)| saved.snapshot_seq > 0));
+    found.retain(|(_, saved)| !saved.items.is_empty());
     Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn reading_legacy_responses_reasoning_skips_only_unfinished_items() {
+        let completed = json!({
+            "type": "reasoning", "id": "rs_done", "encrypted_content": "opaque_done",
+            "status": "completed"
+        });
+        let saved: InvocationReasoning = serde_json::from_value(json!({
+            "snapshot_seq": 1, "model": {"provider": "fixture", "model": "fixture"},
+            "adapter": "openai-responses/1",
+            "items": [
+                [0, {"type": "reasoning", "id": "rs_incomplete", "encrypted_content": "opaque_1",
+                     "status": "incomplete"}],
+                [1, completed],
+                [2, {"type": "reasoning", "id": "rs_in_progress", "encrypted_content": "opaque_2",
+                     "status": "in_progress"}]
+            ]
+        }))
+        .unwrap();
+        assert_eq!(saved.items.len(), 1);
+        assert_eq!(saved.items[0].0, 1);
+        assert_eq!(saved.items[0].1.wire_item(), &completed);
+    }
 }
