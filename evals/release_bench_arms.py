@@ -24,6 +24,8 @@ MODELS = ("haiku", "luna", "sol")
 # Every agent of a tier's arms runs at its effort: the native CLI, the Aether lead and Archon's agents.
 TIER_EFFORT = {"haiku": "low", "luna": "low", "sol": "medium"}
 HARNESSES = ("native", "old", "new")
+DIRECT_API = "direct-api"
+DIRECT_API_PROVIDERS = {"haiku": "anthropic", "luna": "openai-responses", "sol": "openai-responses"}
 # Records of earlier runs name a second native arm this way: it ran without --max-budget-usd, which makes
 # Claude Code tell the model its spend. The native arm now omits the flag too, so this is an alias.
 NATIVE_NO_BUDGET = "native-nobudget"
@@ -79,7 +81,8 @@ def is_native(harness):
 
 
 def known_harness(harness):
-    return is_native(harness) or harness in HARNESSES or is_archon(harness) or is_release_label(harness) or is_ablation(harness)
+    return (harness == DIRECT_API or is_native(harness) or harness in HARNESSES or is_archon(harness)
+            or is_release_label(harness) or is_ablation(harness))
 
 
 def arm_key(model, harness):
@@ -167,6 +170,11 @@ def _harness_arm(key, model, harness, allow_delegation, allowance):
     binary_role = None if is_native(harness) else harness
     if is_ablation(harness):
         condition["ablate"] = list(ABLATIONS[harness])
+        binary_role = "new"
+    if harness == DIRECT_API:
+        engine, model_name = condition["model"].split("/", 1)
+        assert engine in ("claude-code", "codex") and model_name, "the API arm mirrors the tier's engine model"
+        condition.update(model=f"{DIRECT_API_PROVIDERS[model]}/{model_name}", direct_api=True)
         binary_role = "new"
     assert (binary_role is None) == condition["kind"].startswith("native-"), "only Aether arms name a binary"
     return {"key": key, "model": model, "harness": harness, "binary_role": binary_role,

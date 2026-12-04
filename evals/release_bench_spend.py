@@ -2,7 +2,7 @@
 
 No harness under test gets a budget: the bench measures accuracy, not accuracy within a budget.
 While a trial runs, its spend is read from what its harness writes anyway
-(Claude Code's stream-json, Codex's session rollouts, Aether's event store) and
+(Claude Code's stream-json, Codex's session rollouts, Aether's store) and
 priced on the run's pinned table. When it reaches the guard's allowance, the
 tier allowance times one runaway factor and the same for every arm of the tier,
 every process carrying the trial's marker is stopped. The run's budget reserves the
@@ -20,7 +20,8 @@ from contextlib import closing
 from pathlib import Path
 
 from harness_bench_pricing import estimate_cost, resolve_price
-from harness_bench_usage import UsageError, normalize_usage
+from harness_bench_usage import UsageError, aether_agent_usage, normalize_usage
+from harness_bench_wait import TERMINAL_STATES
 
 # A tier's typical trial spend; Sol's is Luna's scaled by their price ratio (USD 2.00 against 0.10 per million
 # input tokens). The guard stops a trial only at RUNAWAY_FACTOR times this, far above what a working trial spends.
@@ -42,6 +43,10 @@ KILL_CONFIRM_SECONDS = 5
 class ProbeError(RuntimeError):
     """A spend source exists but could not be read."""
 
+    def __init__(self, message, *, floor_usd=0.0):
+        super().__init__(message)
+        self.floor_usd = floor_usd
+
 
 def _engine_row(table, model):
     provider, name = PRICED_MODEL[model]
@@ -50,23 +55,24 @@ def _engine_row(table, model):
     return rows[0]
 
 
-def price_of(table, model):
+def price_of(table, model, *, api_model=None):
     """The pinned price entry an arm's usage is priced on."""
-    provider, name = PRICED_MODEL[model]
+    provider, name = api_model.split("/", 1) if api_model else PRICED_MODEL[model]
     price = resolve_price(table, provider, name)
     if price is None:
         raise ValueError(f"the pinned price table has no price for {provider}/{name}")
     return price
 
 
-def max_call_usd(table, model):
+def max_call_usd(table, model, *, api_model=None):
     """The most one model call can cost: a full context at the dearest input rate plus a full output."""
-    cost = price_of(table, model)["capabilities"]["cost"]
+    price = price_of(table, model, api_model=api_model)
+    cost = price["capabilities"]["cost"]
     tiers = [cost] + ([cost["above_threshold"]] if "above_threshold" in cost else [])
     input_rate = max(tier.get(key, 0) for tier in tiers
                      for key in ("input_per_mtok", "cache_write_per_mtok", "cache_write_1h_per_mtok"))
     output_rate = max(tier["output_per_mtok"] for tier in tiers)
-    capabilities = _engine_row(table, model)["capabilities"]
+    capabilities = price["capabilities"] if api_model else _engine_row(table, model)["capabilities"]
     assert capabilities["context_window"] > 0 and capabilities["max_output_tokens"] > 0, "limits are positive"
     return (capabilities["context_window"] * input_rate + capabilities["max_output_tokens"] * output_rate) / 1e6
 
@@ -78,11 +84,11 @@ def guard_allowance_usd(model, runaway_factor=RUNAWAY_FACTOR):
     return round(ALLOWANCE_USD[model] * runaway_factor, 6)
 
 
-def reservation_usd(table, model, agents, allowance_usd):
+def reservation_usd(table, model, agents, allowance_usd, *, api_model=None):
     """What the run's budget holds for one trial: its guard allowance plus the bounded overshoot."""
     assert agents >= 1, "a trial runs at least one agent"
     assert allowance_usd >= ALLOWANCE_USD[model], "no arm reserves less than its tier's allowance"
-    reserve = allowance_usd + OVERSHOOT_CALLS * agents * max_call_usd(table, model)
+    reserve = allowance_usd + OVERSHOOT_CALLS * agents * max_call_usd(table, model, api_model=api_model)
     assert reserve > allowance_usd, "a reservation covers more than the allowance"
     return reserve
 
@@ -283,6 +289,48 @@ class AetherStoreProbe:
         return sum(normalize_usage(total, "aether")["output_tokens"] or 0 for total in self.totals.values())
 
 
+class DirectApiStoreProbe:
+    """Read direct-API usage committed on the agent row after each invocation."""
+
+    def __init__(self, data_dir):
+        self.database = Path(data_dir) / "aether.db"
+
+    def report(self, *, final=False):
+        if not self.database.exists():
+            return None
+        try:
+            uri = self.database.resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=2)) as db:
+                rows = db.execute("SELECT id, status, json_extract(body, '$.stats.usage') FROM agents").fetchall()
+                unsettled = self._unsettled(db, rows) if final else set()
+            return aether_agent_usage({agent: json.loads(raw) for agent, _, raw in rows}, unsettled)
+        except (sqlite3.Error, TypeError, ValueError) as error:
+            raise ProbeError(f"{self.database}: cannot read direct API usage: {error}") from error
+
+    @staticmethod
+    def _unsettled(db, rows):
+        """Find unfinished agents and snapshots without a committed invocation."""
+        unfinished = {agent for agent, status, _ in rows if status not in TERMINAL_STATES}
+        snapshots = db.execute("""
+            SELECT DISTINCT snapshot.agent_id FROM snapshots AS snapshot
+            WHERE NOT EXISTS (
+                SELECT 1 FROM invocations AS invocation
+                WHERE invocation.agent_id = snapshot.agent_id AND invocation.turn = snapshot.turn
+                  AND invocation.snapshot_id = snapshot.id
+            )
+        """)
+        return unfinished | {agent for agent, in snapshots}
+
+    def __call__(self):
+        report = self.report()
+        if report is None:
+            return None
+        cost = report["usage"]["api_equivalent_cost_usd"] or 0.0
+        if report["units"] and not report["coverage"]["api_equivalent_cost_usd"]["complete"]:
+            raise ProbeError("direct API usage has incomplete cost coverage", floor_usd=cost)
+        return cost
+
+
 def marked_pids(value):
     """Processes of this user whose environment carries the trial marker."""
     needle = f"{MARKER}={value}".encode()
@@ -340,7 +388,7 @@ class SpendGuard:
     `probe()` returns the spend so far, or None while no usage source can be read;
     unknown spend, like a ProbeError, is tolerated for `unobservable_seconds`, then
     the trial is stopped and `unobserved` set. `tripped` holds why it stopped them,
-    or None; `peak_usd` the highest spend it saw."""
+    or None; `peak_usd` includes any spend floor supplied with a ProbeError."""
 
     def __init__(self, probe, allowance_usd, marker, poll_seconds=POLL_SECONDS, stop=stop_marked,
                  unobservable_seconds=UNOBSERVABLE_SECONDS):
@@ -364,25 +412,28 @@ class SpendGuard:
     def _watch(self):
         unknown_since, why = None, "no usage source has appeared"
         while not self._done.wait(self.poll_seconds):
+            floor = 0.0
             try:
                 spent = self.probe()
             except ProbeError as caught:
                 spent, why = None, str(caught)
+                floor = caught.floor_usd
             except Exception as caught:  # noqa: BLE001 - an unguarded trial must not keep running
                 self._trip(f"spend guard failed: {type(caught).__name__}: {caught}")
                 return
-            if spent is None:
-                unknown_since = unknown_since or time.monotonic()
-                if time.monotonic() - unknown_since >= self.unobservable_seconds:
-                    self.unobserved = True
-                    self._trip(f"spend could not be observed for {self.unobservable_seconds}s: {why}")
-                    return
-                continue
-            assert spent >= 0, f"a probe reported negative spend {spent}"
-            unknown_since, why = None, "no usage source has appeared"
-            self.peak_usd = max(self.peak_usd, spent)
+            observed = spent if spent is not None else floor
+            assert observed >= 0, f"a probe reported negative spend {observed}"
+            self.peak_usd = max(self.peak_usd, observed)
             if self.peak_usd >= self.allowance_usd:
                 self._trip(f"spend ${self.peak_usd:.3f} reached the runaway allowance ${self.allowance_usd:.2f}")
+                return
+            if spent is not None:
+                unknown_since, why = None, "no usage source has appeared"
+                continue
+            unknown_since = unknown_since or time.monotonic()
+            if time.monotonic() - unknown_since >= self.unobservable_seconds:
+                self.unobserved = True
+                self._trip(f"spend could not be observed for {self.unobservable_seconds}s: {why}")
                 return
 
     def _trip(self, reason):

@@ -164,6 +164,32 @@ def _report(source, units, warnings, **metadata):
             "accounting_scope": "observed counters; missing work is not estimated", **metadata}
 
 
+def aether_agent_usage(totals, unsettled):
+    """Report committed direct-API counters and distinguish open work from receipts."""
+    assert unsettled <= totals.keys(), "each unsettled agent has a durable row"
+    units = []
+    for agent, raw in totals.items():
+        usage = normalize_usage(raw, "aether")
+        if usage["total_tokens"] is None or type(raw.get("cost_complete")) is not bool:
+            raise UsageError("direct API agent totals require token counters and cost coverage")
+        complete = raw["cost_complete"]
+        basis = raw.get("cost_basis")
+        has_receipt = bool(usage["total_tokens"]) or (complete and basis in ("list_price", "provider_reported", "mixed"))
+        terminal = agent not in unsettled
+        if not has_receipt:
+            known_cost = usage["api_equivalent_cost_usd"] or None
+            if complete and terminal and known_cost is None:
+                continue
+            usage = {**_empty_usage(), "api_equivalent_cost_usd": known_cost}
+        cost_basis = {"list_price": "estimated (list price)" if complete else "list-price floor",
+                      "provider_reported": "billed", "mixed": "mixed"}.get(basis, "unknown")
+        units.append({"agent_id": agent, "terminal": terminal, "usage": usage,
+                      "cost_complete": complete, "cost_basis": cost_basis})
+    return _report("aether agent totals", units, [
+        "Counts reflect committed usage. A call in flight at forced shutdown may be missing.",
+    ])
+
+
 def _jsonl(text):
     if not isinstance(text, str):
         raise UsageError("JSONL input must be text")
