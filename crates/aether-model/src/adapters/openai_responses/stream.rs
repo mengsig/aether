@@ -469,10 +469,10 @@ fn stream_error(error: &Value) -> ModelError {
     let outer_message = error["message"].as_str();
     let outer_code = error["code"].as_str();
     let code = detail["code"].as_str().or(outer_code);
-    let kind = detail["type"]
-        .as_str()
-        .or_else(|| error["type"].as_str())
-        .unwrap_or("");
+    // Both levels' types feed one classification, so a decisive outer type
+    // (authentication, quota) is never shadowed by a nested rate limit.
+    let outer_kind = nested.and(error["type"].as_str()).unwrap_or("");
+    let kind = format!("{} {outer_kind}", detail["type"].as_str().unwrap_or(""));
     let combined;
     let evidence = if nested.is_some() {
         let extra_code = outer_code.filter(|outer| Some(*outer) != code);
@@ -486,14 +486,8 @@ fn stream_error(error: &Value) -> ModelError {
     } else {
         raw.unwrap_or("")
     };
-    let mut class = classify_openai_error(kind, evidence, code);
-    if class == ModelErrorClass::Unknown && nested.is_some() {
-        class = classify_openai_error(
-            error["type"].as_str().unwrap_or(""),
-            outer_message.unwrap_or(""),
-            outer_code,
-        );
-    }
+    debug_assert!(nested.is_some() || outer_kind.is_empty());
+    let class = classify_openai_error(kind.trim(), evidence, code);
     let message = safe_provider_text(
         outer_message
             .or(raw)

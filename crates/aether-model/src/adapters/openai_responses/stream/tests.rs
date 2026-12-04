@@ -596,3 +596,34 @@ fn an_unknown_incomplete_reason_cannot_echo_the_opaque_item() {
     )));
     assert!(!format!("{events:?}").contains("rs_fixture_private"));
 }
+
+#[test]
+fn an_outer_auth_type_outranks_a_nested_rate_limit_with_and_without_redaction() {
+    let failed = json!({"response": {"error": {
+        "type": "authentication_error", "message": "Key rejected",
+        "error": {"type": "rate_limit_error", "message": "Try again later"}
+    }}});
+    for replaying in [false, true] {
+        let mut mapper = OpenAiResponsesMapper::replaying(replaying);
+        mapper.map(&ev("response.failed", failed.clone())).unwrap();
+        let error = mapper.finish().unwrap_err();
+        assert_eq!(error.class, ModelErrorClass::Auth, "replaying={replaying}");
+        assert!(!error.is_retryable(), "replaying={replaying}");
+        assert_eq!(error.message.contains("Key rejected"), !replaying);
+    }
+}
+
+#[test]
+fn an_outer_quota_code_outranks_a_nested_rate_limit_on_http_429() {
+    let body = json!({"code": "insufficient_quota", "error": {
+        "type": "rate_limit_error", "message": "Try again later"
+    }});
+    let error =
+        crate::http::map_http_error(429, &reqwest::header::HeaderMap::new(), &body.to_string());
+    assert_eq!(error.class, ModelErrorClass::QuotaExhausted);
+    assert!(!error.is_retryable());
+    let redacted = super::super::redact_replay_error(error);
+    assert_eq!(redacted.class, ModelErrorClass::QuotaExhausted);
+    assert!(!redacted.is_retryable());
+    assert!(!redacted.message.contains("Try again later"));
+}

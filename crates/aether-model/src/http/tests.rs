@@ -409,3 +409,22 @@ fn responses_http_classification_sees_message_text_beyond_the_public_limit() {
         assert!(!error.message.contains("context window"));
     }
 }
+
+#[test]
+fn an_outer_quota_code_outranks_a_nested_rate_limit() {
+    for body in [
+        r#"{"code":"insufficient_quota","error":{"type":"rate_limit_error","message":"Try again later"}}"#,
+        r#"{"type":"insufficient_quota","error":{"type":"rate_limit_error","code":"slow_down"}}"#,
+    ] {
+        let error = map_http_error(429, &HeaderMap::new(), body);
+        assert_eq!(error.class, ModelErrorClass::QuotaExhausted, "{body}");
+        assert!(!error.is_retryable(), "{body}");
+    }
+    let plain = map_http_error(
+        429,
+        &HeaderMap::new(),
+        r#"{"error":{"type":"rate_limit_error","message":"Try again later"}}"#,
+    );
+    assert_eq!(plain.class, ModelErrorClass::RateLimit);
+    assert!(plain.is_retryable());
+}

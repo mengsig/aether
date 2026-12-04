@@ -143,10 +143,11 @@ pub fn map_http_error(status: u16, headers: &HeaderMap, body: &str) -> ModelErro
     let parsed = parse_error_body(body);
     let raw = parsed.message.as_deref().unwrap_or(body);
     let lower = format!(
-        "{} {} {}",
+        "{} {} {} {}",
         raw.to_lowercase(),
         parsed.code.as_deref().unwrap_or("").to_lowercase(),
-        parsed.kind.as_deref().unwrap_or("").to_lowercase()
+        parsed.kind.as_deref().unwrap_or("").to_lowercase(),
+        parsed.outer.to_lowercase()
     );
     let exhaustion = aether_core::model::provider_exhaustion(&lower);
     let class = if matches!(status, 400 | 402 | 422 | 429)
@@ -289,6 +290,9 @@ struct ParsedError {
     message: Option<String>,
     code: Option<String>,
     kind: Option<String>,
+    /// The envelope's own type, code and message around a nested error, kept
+    /// as classification evidence so a nested rate limit cannot hide them.
+    outer: String,
 }
 
 /// Best-effort extraction from `{"error": {...}}`, `{"error": "..."}`, or `{"message": "..."}`.
@@ -326,11 +330,24 @@ fn parse_error_body(body: &str) -> ParsedError {
         .get("type")
         .and_then(|value| value.as_str())
         .map(str::to_owned);
+    let outer = outer_signals(&value);
     ParsedError {
         message,
         code,
         kind,
+        outer,
     }
+}
+
+fn outer_signals(value: &serde_json::Value) -> String {
+    if value.get("error").is_none() {
+        return String::new();
+    }
+    ["type", "code", "message"]
+        .iter()
+        .filter_map(|key| value.get(*key).and_then(serde_json::Value::as_str))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 pub fn truncate(text: &str, max: usize) -> String {
