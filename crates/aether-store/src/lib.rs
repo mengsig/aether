@@ -974,16 +974,15 @@ pub trait Store: Send + Sync {
     fn invocation(&self, id: InvocationId) -> Result<Option<Invocation>>;
     fn invocations_for_agent(&self, agent: AgentId) -> Result<Vec<Invocation>>;
     /// Private reasoning for retained transcript invocations since the last model switch.
+    /// Required, so a wrapping store cannot silently turn replay off.
     fn invocation_reasoning(
         &self,
-        _agent: AgentId,
-        _link: &ModelRef,
-        _resolved_model: &str,
-        _adapter: &str,
-        _invocations: &[InvocationId],
-    ) -> Result<Vec<(InvocationId, InvocationReasoning)>> {
-        Ok(Vec::new())
-    }
+        agent: AgentId,
+        link: &ModelRef,
+        resolved_model: &str,
+        adapter: &str,
+        invocations: &[InvocationId],
+    ) -> Result<Vec<(InvocationId, InvocationReasoning)>>;
 
     fn checkpoint(&self, id: CheckpointId) -> Result<Option<Checkpoint>>;
     fn latest_checkpoint(&self, agent: AgentId) -> Result<Option<Checkpoint>>;

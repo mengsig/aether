@@ -21,8 +21,10 @@ impl ResponsesReasoningItem {
         Some(Self(Arc::new(item)))
     }
 
+    /// Any explicit status but `completed`, including one this build does not
+    /// know, marks the item unusable for replay.
     pub fn has_unfinished_status(item: &Value) -> bool {
-        matches!(item["status"].as_str(), Some("incomplete" | "in_progress"))
+        !matches!(item["status"], Value::Null) && item["status"].as_str() != Some("completed")
     }
 
     pub fn wire_item(&self) -> &Value {
@@ -60,13 +62,15 @@ mod tests {
             "type": "reasoning", "id": "rs_fixture", "encrypted_content": "opaque_fixture"
         });
         assert!(ResponsesReasoningItem::new(item.clone()).is_some());
-        for status in ["incomplete", "in_progress"] {
+        for status in ["incomplete", "in_progress", "failed", "searching"] {
             item["status"] = json!(status);
             assert!(
                 ResponsesReasoningItem::new(item.clone()).is_none(),
                 "{status}"
             );
         }
+        item["status"] = json!(7);
+        assert!(ResponsesReasoningItem::new(item.clone()).is_none());
         item["status"] = json!("completed");
         assert_eq!(
             ResponsesReasoningItem::new(item.clone())
