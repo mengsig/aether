@@ -277,6 +277,7 @@ async fn reasoning_follows_the_retained_transcript_and_stays_out_of_events() {
                 state: "Already answered the first question.".into(),
                 ..Default::default()
             },
+            tool_evidence: Default::default(),
             provenance: CheckpointProvenance {
                 from_seq: 1,
                 to_seq: first_turn.seq,
