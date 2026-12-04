@@ -473,16 +473,17 @@ async fn reasoning_replay_follows_output_order_and_preserves_the_wire_items() {
             ]}}),
         ),
     ];
-    let response = collect(mapped_stream(events, OpenAiResponsesMapper::new()), |_| {})
-        .await
-        .unwrap();
+    let response =
+        crate::client::collect_partial(mapped_stream(events, OpenAiResponsesMapper::new()), |_| {})
+            .await
+            .unwrap();
     assert_eq!(response.text(), "Checking.");
     assert!(!format!("{response:?}").contains("rs_fixture_"));
     let req = ModelRequest::new(
         ModelRef::new("openai-responses", "fixture"),
         vec![
             Message::user_text("Check this"),
-            response.as_message(),
+            Message::assistant_blocks(response.content),
             Message::user_blocks(vec![aether_core::model::ContentBlock::tool_result_text(
                 "call_1", "ok", false,
             )]),
@@ -626,4 +627,59 @@ fn an_outer_quota_code_outranks_a_nested_rate_limit_on_http_429() {
     assert_eq!(redacted.class, ModelErrorClass::QuotaExhausted);
     assert!(!redacted.is_retryable());
     assert!(!redacted.message.contains("Try again later"));
+}
+
+#[tokio::test]
+async fn the_public_collect_flow_cannot_carry_reasoning_to_another_model() {
+    use crate::adapters::openai_responses::{Dialect, request};
+    use aether_core::model::{CapabilityProfile, Message, ModelRef, ModelRequest, ThinkingSupport};
+
+    let item = opaque_item("rs_fixture_private");
+    let events = || {
+        vec![
+            ev(
+                "response.output_text.delta",
+                json!({"output_index": 1, "delta": "Answer."}),
+            ),
+            ev(
+                "response.completed",
+                json!({"response": {"output": [item, {"type": "message"}]}}),
+            ),
+        ]
+    };
+    let collected = collect(
+        mapped_stream(events(), OpenAiResponsesMapper::new()),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    let partial = crate::client::collect_partial(
+        mapped_stream(events(), OpenAiResponsesMapper::new()),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert!(partial.content.iter().any(|block| matches!(
+        block,
+        aether_core::model::ContentBlock::ResponsesReasoning(_)
+    )));
+    assert!(serde_json::to_string(&collected).is_ok());
+    let profile = CapabilityProfile {
+        thinking: ThinkingSupport::Adaptive,
+        ..Default::default()
+    };
+    for message in [collected.as_message(), partial.as_message()] {
+        assert_eq!(message.text(), "Answer.");
+        let req = ModelRequest::new(
+            ModelRef::new("openai-responses", "another-model"),
+            vec![
+                Message::user_text("Hi"),
+                message,
+                Message::user_text("More"),
+            ],
+        );
+        let body = request::build(&req, &profile, Dialect::OpenAi).to_string();
+        assert!(!body.contains("rs_fixture_private"));
+        assert!(!body.contains("opaque_fixture_"));
+    }
 }

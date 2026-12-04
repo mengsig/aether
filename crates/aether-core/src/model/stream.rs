@@ -145,8 +145,18 @@ impl ModelResponse {
     }
 
     /// The response as an assistant message ready to append to a transcript.
+    /// Private Responses replay items stay out: only the runtime, which checks
+    /// their provider and model, carries them into a later request.
     pub fn as_message(&self) -> Message {
-        Message::assistant_blocks(self.content.clone())
+        Message::assistant_blocks(self.clone().without_private_replay().content)
+    }
+
+    /// Drop private Responses replay items, leaving the public response that
+    /// serializes and can be resent to any model.
+    pub fn without_private_replay(mut self) -> Self {
+        self.content
+            .retain(|block| !matches!(block, ContentBlock::ResponsesReasoning(_)));
+        self
     }
 }
 
