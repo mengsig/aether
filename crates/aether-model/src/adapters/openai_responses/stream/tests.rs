@@ -354,6 +354,44 @@ fn uninformative_nested_errors_use_the_outer_error_signals() {
 }
 
 #[test]
+fn mixed_level_error_signals_keep_classifier_precedence() {
+    for (payload, expected) in [
+        (
+            json!({"code": "insufficient_quota", "error": {
+                "type": "rate_limit_error", "message": "Try again later"
+            }}),
+            ModelErrorClass::QuotaExhausted,
+        ),
+        (
+            json!({"code": "invalid_api_key", "error": {"type": "invalid_request_error"}}),
+            ModelErrorClass::Auth,
+        ),
+        (
+            json!({"type": "authentication_error", "error": "insufficient_quota"}),
+            ModelErrorClass::Auth,
+        ),
+        (
+            json!({"code": "insufficient_quota", "error": {
+                "type": "rate_limit_error", "code": "slow_down"
+            }}),
+            ModelErrorClass::QuotaExhausted,
+        ),
+        (
+            json!({"message": "context window exceeded", "error": {
+                "type": "rate_limit_error", "message": "Try again later"
+            }}),
+            ModelErrorClass::ContextLimit,
+        ),
+    ] {
+        let error = OpenAiResponsesMapper::new()
+            .map(&ev("error", payload.clone()))
+            .unwrap_err();
+        assert_eq!(error.class, expected, "{payload}");
+        assert!(!error.is_retryable(), "{payload}");
+    }
+}
+
+#[test]
 fn conflicting_terminal_items_invalidate_completion_receipts() {
     let completed = opaque_item("rs_completed");
     let mut receipt = completed.clone();

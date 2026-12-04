@@ -467,14 +467,31 @@ fn stream_error(error: &Value) -> ModelError {
     let detail = nested.unwrap_or(error);
     let raw = detail.as_str().or_else(|| detail["message"].as_str());
     let outer_message = error["message"].as_str();
-    let code = detail["code"].as_str();
-    let kind = detail["type"].as_str().unwrap_or("");
-    let mut class = classify_openai_error(kind, raw.unwrap_or(""), code);
+    let outer_code = error["code"].as_str();
+    let code = detail["code"].as_str().or(outer_code);
+    let kind = detail["type"]
+        .as_str()
+        .or_else(|| error["type"].as_str())
+        .unwrap_or("");
+    let combined;
+    let evidence = if nested.is_some() {
+        let extra_code = outer_code.filter(|outer| Some(*outer) != code);
+        combined = format!(
+            "{} {} {}",
+            raw.unwrap_or(""),
+            outer_message.unwrap_or(""),
+            extra_code.unwrap_or("")
+        );
+        combined.as_str()
+    } else {
+        raw.unwrap_or("")
+    };
+    let mut class = classify_openai_error(kind, evidence, code);
     if class == ModelErrorClass::Unknown && nested.is_some() {
         class = classify_openai_error(
             error["type"].as_str().unwrap_or(""),
             outer_message.unwrap_or(""),
-            error["code"].as_str(),
+            outer_code,
         );
     }
     let message = safe_provider_text(
@@ -484,7 +501,7 @@ fn stream_error(error: &Value) -> ModelError {
         2000,
     );
     let mut err = ModelError::new(class, message);
-    if let Some(code) = code.or_else(|| error["code"].as_str()) {
+    if let Some(code) = code {
         err = err.with_provider_code(safe_provider_text(code, 200));
     }
     err
