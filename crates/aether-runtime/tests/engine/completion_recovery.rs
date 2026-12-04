@@ -263,6 +263,7 @@ fn worked_then_fell_silent() -> Vec<EngineEvent> {
             tool_use_id: "call-1".into(),
             content: "Finished".into(),
             is_error: false,
+            exit_code: None,
         },
         EngineEvent::Done(EngineOutcome {
             text: Some(String::new()),

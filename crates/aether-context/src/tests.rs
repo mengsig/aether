@@ -390,6 +390,161 @@ fn oversized_tail_is_dropped_from_the_front_and_flags_compaction() {
 }
 
 #[test]
+fn checkpoint_tool_evidence_uses_only_space_left_by_recent_results() {
+    let (baseline, assembled) = fit_checkpoint_evidence(ContextManager::assemble);
+    let stable_prefix = |request: &ModelRequest| {
+        request
+            .system
+            .iter()
+            .position(|block| block.cache)
+            .expect("stable checkpoint breakpoint")
+    };
+    let end = stable_prefix(&assembled.request);
+    assert_eq!(end, stable_prefix(&baseline.request));
+    assert_eq!(
+        assembled.request.system[..=end],
+        baseline.request.system[..=end]
+    );
+    let evidence = assembled.request.system[end + 1..]
+        .iter()
+        .find(|block| block.text.contains("## Tool evidence"))
+        .expect("tool evidence outside the cached prefix");
+    assert_fitted_tool_evidence(&evidence.text);
+}
+
+#[test]
+fn native_tool_evidence_stays_in_checkpoint_layer() {
+    let (_, assembled) = fit_checkpoint_evidence(ContextManager::assemble_for_engine);
+    let layer_text = |kind| {
+        assembled
+            .snapshot
+            .layers
+            .iter()
+            .find(|layer| layer.kind == kind)
+            .and_then(|layer| layer.text.as_deref())
+            .expect("prompt layer text")
+    };
+    assert_fitted_tool_evidence(layer_text(LayerKind::Checkpoint));
+    assert!(!layer_text(LayerKind::RuntimeState).contains("## Tool evidence"));
+}
+
+fn fit_checkpoint_evidence(
+    assemble: fn(&ContextManager, ContextInputs<'_>) -> Assembled,
+) -> (Assembled, Assembled) {
+    let a = agent();
+    let manager = ContextManager::new();
+    let mut capabilities = caps();
+    let result = ContentBlock::tool_result_text("recent", "recent output\n".repeat(400), false);
+    let transcript = recent_tool_exchange(result.clone());
+    let mut checkpoint = tool_evidence_checkpoint(&a);
+    let evidence = std::mem::take(&mut checkpoint.tool_evidence);
+    let baseline = assemble(
+        &manager,
+        ContextInputs {
+            checkpoint: Some(&checkpoint),
+            ..inputs(&a, None, &transcript, &[], &capabilities)
+        },
+    );
+    let slack = 100;
+    capabilities.context_window =
+        baseline.snapshot.token_estimate + capabilities.max_output_tokens + slack;
+    checkpoint.tool_evidence = evidence;
+    assert!(
+        TokenEstimator.text(&render::checkpoint_evidence(
+            &checkpoint.tool_evidence,
+            u32::MAX
+        )) > slack
+    );
+    let assembled = assemble(
+        &manager,
+        ContextInputs {
+            checkpoint: Some(&checkpoint),
+            ..inputs(&a, None, &transcript, &[], &capabilities)
+        },
+    );
+    assert_eq!(assembled.request.messages, baseline.request.messages);
+    assert!(
+        assembled
+            .request
+            .messages
+            .iter()
+            .any(|m| m.content.contains(&result))
+    );
+    assert_eq!(assembled.dropped_messages, 0);
+    assert!(assembled.snapshot.token_estimate <= baseline.snapshot.token_estimate + slack);
+    assert_eq!(checkpoint.tool_evidence.results.len(), 2);
+    (baseline, assembled)
+}
+
+fn assert_fitted_tool_evidence(text: &str) {
+    assert!(text.contains("## Tool evidence"));
+    assert!(text.contains("small old result"));
+    assert!(!text.contains("large old result"));
+    assert!(text.contains(r#""omitted_results":1"#));
+}
+
+fn recent_tool_exchange(result: ContentBlock) -> [TranscriptEntry; 3] {
+    let mut transcript = [
+        entry(MessageRole::User, "inspect", 1),
+        entry(MessageRole::Assistant, "", 2),
+        entry(MessageRole::User, "", 3),
+    ];
+    transcript[1].message.content = vec![ContentBlock::ToolUse {
+        id: "recent".into(),
+        name: "bash".into(),
+        input: serde_json::json!({"command": "check"}),
+    }];
+    transcript[2].message.content = vec![result];
+    transcript
+}
+
+fn tool_evidence_checkpoint(a: &Agent) -> Checkpoint {
+    use aether_core::checkpoint::{
+        CheckpointDraft, CheckpointProvenance, ToolEvidence, ToolEvidenceRecord,
+    };
+    use aether_core::id::CheckpointId;
+
+    let record = |result_seq, key_lines| ToolEvidenceRecord {
+        result_seq,
+        block_index: 0,
+        is_error: true,
+        key_lines,
+        tool: None,
+        arguments_preview: None,
+        exit_code: None,
+        artifact: None,
+        output_log: None,
+    };
+    let results = vec![
+        record(1, vec!["small old result".into()]),
+        record(2, vec!["large old result ".repeat(16); 4]),
+    ];
+    Checkpoint {
+        id: CheckpointId::new(),
+        agent_id: a.id,
+        version: 1,
+        draft: CheckpointDraft {
+            objective: "inspect".into(),
+            state: "in progress".into(),
+            ..Default::default()
+        },
+        tool_evidence: ToolEvidence {
+            results,
+            omitted_results: 0,
+        },
+        provenance: CheckpointProvenance {
+            from_seq: 0,
+            to_seq: 0,
+            source_snapshot: None,
+            compactor_model: None,
+            previous: None,
+            trigger: None,
+        },
+        created_at: now(),
+    }
+}
+
+#[test]
 fn memory_layer_respects_its_budget() {
     let a = agent();
     let c = caps();
@@ -815,6 +970,7 @@ fn cache_test_checkpoint(agent_id: AgentId, at: Timestamp) -> Checkpoint {
             state: "Preserved history".into(),
             ..Default::default()
         },
+        tool_evidence: Default::default(),
         provenance: aether_core::checkpoint::CheckpointProvenance {
             from_seq: 1,
             to_seq: 9,

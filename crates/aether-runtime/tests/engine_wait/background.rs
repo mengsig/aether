@@ -496,6 +496,7 @@ async fn a_held_wait_parks_once_its_last_native_job_finishes() {
         tool_use_id: "held".into(),
         content: reply,
         is_error: false,
+        exit_code: None,
     };
     events.send(result).await.unwrap();
     wait_until_asked_to_stop(&turn.observed, Duration::from_secs(2)).await;

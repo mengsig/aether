@@ -144,6 +144,10 @@ pub struct Glyphs {
     pub tee: &'static str,
     pub bar: &'static str,
     pub rule: &'static str,
+    /// The dashed rule a posted notice opens with.
+    pub dash: &'static str,
+    /// Points at the newest rows, below the view.
+    pub down: &'static str,
     pub running: &'static str,
     pub waiting: &'static str,
     pub idle: &'static str,
@@ -167,6 +171,8 @@ pub const UNICODE_GLYPHS: Glyphs = Glyphs {
     tee: "├",
     bar: "━",
     rule: "─",
+    dash: "╌",
+    down: "↓",
     running: "●",
     waiting: "◌",
     idle: "○",
@@ -190,6 +196,8 @@ pub const ASCII_GLYPHS: Glyphs = Glyphs {
     tee: "|-",
     bar: "=",
     rule: "-",
+    dash: ".",
+    down: "v",
     running: "*",
     waiting: "~",
     idle: "o",
@@ -796,6 +804,21 @@ mod tests {
     }
 
     #[test]
+    fn the_current_find_hit_is_bold_underlined_and_reversed_in_every_theme() {
+        let weight = Modifier::BOLD | Modifier::UNDERLINED | Modifier::REVERSED;
+        for spec in matrix() {
+            let theme = Theme::resolve(spec);
+            let current = theme.find_hit(true);
+            assert!(current.add_modifier.contains(weight), "{spec:?}");
+            assert_ne!(current, theme.find_hit(false), "{spec:?}");
+            assert!(
+                !theme.find_hit(false).add_modifier.contains(weight),
+                "{spec:?}: another hit must not look current"
+            );
+        }
+    }
+
+    #[test]
     fn quantized_bands_remain_distinct_from_probed_backgrounds() {
         for bg in [
             Rgb(0x30, 0x0a, 0x24),
@@ -1292,6 +1315,8 @@ mod tests {
                 g.tee,
                 g.bar,
                 g.rule,
+                g.dash,
+                g.down,
                 g.running,
                 g.waiting,
                 g.idle,

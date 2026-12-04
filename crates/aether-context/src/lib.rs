@@ -172,7 +172,13 @@ impl ContextManager {
         let tool_tokens = self.estimator.tools(&inputs.tools);
         let fixed = layers.iter().map(|layer| layer.tokens).sum::<u32>() + tool_tokens;
         let tail = self.fit_transcript(&inputs, &mut budget, fixed);
-
+        let evidence_tokens = add_checkpoint_evidence(
+            &mut layers,
+            inputs.checkpoint,
+            budget.tail_budget(fixed).saturating_sub(tail.tokens),
+            &self.estimator,
+            native,
+        );
         layers.push(tail.layer());
         layers.push(ContextLayer {
             kind: LayerKind::ToolSchemas,
@@ -182,7 +188,7 @@ impl ContextManager {
             placement: LayerPlacement::System,
             memories: Vec::new(),
         });
-        let used = fixed + tail.tokens;
+        let used = fixed + tail.tokens + evidence_tokens;
         let snapshot = InvocationSnapshot {
             id: SnapshotId::new(),
             agent_id: inputs.agent.id,
@@ -234,7 +240,7 @@ impl ContextManager {
             render::role_task_prefix(inputs.agent, inputs.task)
         };
         let checkpoint = if native {
-            render::checkpoint
+            render::checkpoint_summary
         } else {
             render::checkpoint_prefix
         };
@@ -399,6 +405,40 @@ impl ContextManager {
             ..Default::default()
         }
     }
+}
+
+fn add_checkpoint_evidence(
+    layers: &mut [ContextLayer],
+    checkpoint: Option<&Checkpoint>,
+    tokens: u32,
+    estimator: &TokenEstimator,
+    native: bool,
+) -> u32 {
+    let Some(checkpoint) = checkpoint else {
+        return 0;
+    };
+    // The excerpt budget can change every turn, so keep it outside the API cache prefix.
+    let kind = if native {
+        LayerKind::Checkpoint
+    } else {
+        LayerKind::RuntimeState
+    };
+    let layer = layers.iter_mut().find(|layer| layer.kind == kind);
+    debug_assert!(layer.as_ref().is_some_and(|l| l.text.is_some()));
+    let Some(layer) = layer else {
+        return 0;
+    };
+    let Some(text) = &mut layer.text else {
+        return 0;
+    };
+    text.push_str(&render::checkpoint_evidence(
+        &checkpoint.tool_evidence,
+        tokens,
+    ));
+    let old_tokens = layer.tokens;
+    layer.tokens = estimator.text(text);
+    debug_assert!(layer.tokens >= old_tokens && layer.tokens - old_tokens <= tokens);
+    layer.tokens - old_tokens
 }
 
 struct FittedTail {

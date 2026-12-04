@@ -575,7 +575,8 @@ fn parses_observed_assistant_and_tool_results() {
         vec![EngineEvent::ToolResult {
             tool_use_id: "toolu_1".into(),
             content: "hi\n".into(),
-            is_error: false
+            is_error: false,
+            exit_code: None,
         }]
     );
     let user_list = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t2","content":[{"type":"text","text":"echo: ping"}]}]}}"#;
@@ -584,7 +585,8 @@ fn parses_observed_assistant_and_tool_results() {
         EngineEvent::ToolResult {
             tool_use_id: "t2".into(),
             content: "echo: ping".into(),
-            is_error: false
+            is_error: false,
+            exit_code: None,
         }
     );
 }

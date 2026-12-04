@@ -15,4 +15,5 @@ class Checkpoint(TypedDict, total=False):
     draft: _protocol.CheckpointDraft
     id: _protocol.CheckpointId
     provenance: _protocol.CheckpointProvenance
+    tool_evidence: _protocol.ToolEvidence  # optional
     version: int

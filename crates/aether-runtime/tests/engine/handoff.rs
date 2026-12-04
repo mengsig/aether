@@ -73,6 +73,7 @@ async fn an_engine_taking_over_is_told_the_checkpoint() {
                 constraints: vec!["never drop a table".into()],
                 ..Default::default()
             },
+            tool_evidence: Default::default(),
             provenance: CheckpointProvenance {
                 from_seq: 0,
                 to_seq: 0,
@@ -284,6 +285,7 @@ async fn an_engine_taken_back_gets_a_fresh_session_and_the_checkpoint() {
                 state: "the API model migrated the fourth table".into(),
                 ..Default::default()
             },
+            tool_evidence: Default::default(),
             provenance: CheckpointProvenance {
                 from_seq: 0,
                 to_seq: 0,

@@ -28,15 +28,22 @@ opus-5.5 high · ~/aether · aether                  │
 From the top:
 
 - **Transcript.** What the *viewed* agent said and did: your messages (`›`),
-  its replies and tool calls (`•`), and their children (`└`). Triggers and
-  schedule deliveries show where they arrived (`• Trigger from ci · {…}`, one
-  row; Ctrl+T shows the sanitized preview, capped at 4 KiB with an explicit
-  `[truncated]` marker). A schedule delivery names its schedule
-  (`• Trigger from schedule nightly · …`) once the TUI has listed it; Ctrl+T
-  adds the id, and an unlisted schedule shows its id. Missing names are looked
-  up once per schedule per session; `/schedules` → `r` retries explicitly.
+  its replies and tool calls (`•`), and their children (`└`). Posted notices
+  and triggers have dashed headers that identify their kind and source. An
+  applied or refused note names its level (`Refused: Outcome`). A subject too
+  long for the header is cut; Ctrl+T shows it whole, and Ctrl+F reveals the
+  matching notice when its subject is clipped.
+  A trigger has one body row. Ctrl+T shows the sanitized preview, capped at
+  4 KiB with a `[truncated]` marker. A schedule delivery names its schedule
+  once the TUI has listed it. Ctrl+T shows the id, and an unlisted schedule
+  shows its id. The TUI looks up missing names once per schedule per session.
+  `/schedules` → `r` retries explicitly.
   A command an engine ran through `zsh -lc '…'` shows as the command; Ctrl+T
   shows it as run. It follows the latest output until you scroll up.
+  The `N new` divider marks the first new entry visible in the current view,
+  including waits and explorations that are still in progress. The footer
+  shows `N new ↓` while you are scrolled back or viewing older history.
+  Typing, pasting, or using the mouse wheel clears the count.
 - **Needs-you strip.** One row per agent that is waiting on you (a question,
   or an approval you deferred or opened), at most two, then `+N more`.
 - **Queued and steering previews.** Messages waiting to reach the agent.
@@ -292,7 +299,10 @@ auto-approve toggle.
 - **Ctrl+F** finds text in the viewed transcript, ignoring case. The bar
   replaces the hint row: Enter or ↓ for the next match, ↑ for the previous,
   Esc to close. The counter counts individual occurrences; only the current
-  occurrence is bold, underlined and shown in reverse video.
+  occurrence is bold, underlined and shown in reverse video. For a dashed
+  notice, Find counts each match in its title, subject, body or expanded
+  payload once. Listed schedules can be found by name or id. A hidden match
+  opens the matching notice locally, including the source text of a post.
 - **Ctrl+T** toggles details: full tool outputs and reasoning instead of the
   summaries.
 - **PgUp / PgDn** scroll by a page and **Shift+↑ / Shift+↓** by a line.
@@ -941,8 +951,9 @@ Named modes show inter-agent deliveries immediately, promote the same cell when
 consumed, retain full outbound message bodies, and show deduplicated own-task
 results. Standard keeps consumption-time display and its normal outgoing preview.
 Find searches full retained text of visible cells and enables details when a hit
-needs them. Compact rows prefer shown occurrences and reindex when the pane
-width changes; hidden categories do not create phantom matches. Mouse copy uses the
+needs them. Dashed notices reveal their own matching field. Compact rows prefer shown occurrences
+and reindex when the pane width changes; hidden categories do not create phantom
+matches. Mouse copy uses the
 shown rows; `/copy` retains its last-assistant-reply behavior. ASCII decoration,
 mono/NO_COLOR and reduced motion continue to use the existing accessibility
 preferences; mode files cannot override them.

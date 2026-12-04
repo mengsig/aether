@@ -33,6 +33,7 @@ fn sibling_result() -> EngineEvent {
         tool_use_id: "sibling-1".into(),
         content: "ok".into(),
         is_error: false,
+        exit_code: None,
     }
 }
 

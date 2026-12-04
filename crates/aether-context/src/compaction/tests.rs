@@ -280,6 +280,7 @@ async fn retries_when_previous_open_loop_is_dropped() {
             constraints: vec!["no force push".into()],
             ..Default::default()
         },
+        tool_evidence: Default::default(),
         provenance: CheckpointProvenance {
             from_seq: 1,
             to_seq: 5,
@@ -525,6 +526,8 @@ fn transcript_entries(messages: Vec<Message>) -> Vec<TranscriptEntry> {
         })
         .collect()
 }
+
+mod evidence;
 
 fn assert_tool_results_preserved(entries: &[TranscriptEntry]) {
     let compactor = Compactor::new(

@@ -19,12 +19,15 @@ use aether_core::model::{
     ContentBlock, Message, ModelError, ModelRef, ModelRequest, StreamEvent, SystemBlock,
     ToolResultBlock, Usage,
 };
+use aether_core::redact::Redactor;
 use aether_core::task::{Task, TaskStatus};
 use aether_core::time::now;
 use aether_model::{ModelClient, collect};
-use aether_store::TranscriptEntry;
+use aether_store::{Store, StoreError, TranscriptEntry};
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
+
+mod tool_evidence;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CompactionError {
@@ -38,6 +41,10 @@ pub enum CompactionError {
     Empty,
     #[error("compaction stopped by its attempt observer")]
     Stopped,
+    #[error("could not read tool evidence: {0}")]
+    EvidenceStore(#[from] StoreError),
+    #[error("could not encode tool evidence: {0}")]
+    EvidenceJson(#[from] serde_json::Error),
 }
 
 /// What the compactor reads.
@@ -113,6 +120,8 @@ pub struct CompactionReport {
 pub struct Compactor {
     primary: (Arc<dyn ModelClient>, ModelRef),
     fallback: Option<(Arc<dyn ModelClient>, ModelRef)>,
+    tool_store: Option<Arc<dyn Store>>,
+    redactor: Redactor,
     /// Max characters of any single tool result shown to the compactor.
     tool_result_chars: usize,
     effort: aether_core::model::Effort,
@@ -134,6 +143,8 @@ impl Compactor {
         Self {
             primary: (client, model),
             fallback: None,
+            tool_store: None,
+            redactor: Redactor::default(),
             tool_result_chars: 1_500,
             effort: aether_core::model::Effort::Medium,
             attempt_timeout: ATTEMPT_TIMEOUT,
@@ -152,6 +163,13 @@ impl Compactor {
 
     pub fn with_fallback(mut self, client: Arc<dyn ModelClient>, model: ModelRef) -> Self {
         self.fallback = Some((client, model));
+        self
+    }
+
+    /// Use persisted tool outcomes for exit codes and retrieval pointers.
+    pub fn with_tool_evidence_source(mut self, store: Arc<dyn Store>, redactor: Redactor) -> Self {
+        self.tool_store = Some(store);
+        self.redactor = redactor;
         self
     }
 
@@ -182,9 +200,17 @@ impl Compactor {
         mut on_attempt: impl FnMut(&CompactionAttempt) -> ControlFlow<()> + Send,
     ) -> CompactionReport {
         let mut attempts = Vec::new();
-        let result = self
-            .compact_inner(inputs, cancel, &mut attempts, &mut on_attempt)
-            .await;
+        let result =
+            match tool_evidence::collect(&inputs, self.tool_store.as_deref(), &self.redactor) {
+                Ok(evidence) => self
+                    .compact_inner(inputs, cancel, &mut attempts, &mut on_attempt)
+                    .await
+                    .map(|mut compacted| {
+                        compacted.checkpoint.tool_evidence = evidence;
+                        compacted
+                    }),
+                Err(error) => Err(error),
+            };
         CompactionReport { result, attempts }
     }
 
@@ -300,6 +326,7 @@ impl Compactor {
             agent_id: inputs.agent.id,
             version: inputs.previous.map(|p| p.version + 1).unwrap_or(1),
             draft: output.checkpoint,
+            tool_evidence: Default::default(),
             provenance: CheckpointProvenance {
                 from_seq,
                 to_seq,

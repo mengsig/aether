@@ -278,6 +278,10 @@ mod schedules;
 
 mod connection;
 
+mod arrivals;
+
+mod notices;
+
 mod questions;
 
 mod steering;

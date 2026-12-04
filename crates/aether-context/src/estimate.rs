@@ -13,7 +13,11 @@ pub struct TokenEstimator;
 impl TokenEstimator {
     /// Roughly 3.6 characters per token for mixed prose and code.
     pub fn text(&self, text: &str) -> u32 {
-        (text.len() as f64 / 3.6).ceil() as u32
+        self.text_bytes(text.len())
+    }
+
+    pub(crate) fn text_bytes(&self, bytes: usize) -> u32 {
+        (bytes as f64 / 3.6).ceil() as u32
     }
 
     pub fn message(&self, message: &Message) -> u32 {

@@ -5,7 +5,9 @@ use super::*;
 /// transcript tail, as a new agent linked to the old one in both directions.
 #[tokio::test]
 async fn a_failed_agent_restarts_from_its_checkpoint() {
-    use aether_core::checkpoint::{Checkpoint, CheckpointDraft, CheckpointProvenance};
+    use aether_core::checkpoint::{
+        Checkpoint, CheckpointDraft, CheckpointProvenance, ToolEvidence,
+    };
     use aether_core::id::CheckpointId;
 
     let h = harness(vec![
@@ -30,6 +32,10 @@ async fn a_failed_agent_restarts_from_its_checkpoint() {
             objective: "index the repository".into(),
             state: "half the files are indexed".into(),
             open_loops: vec!["the corrupt shard needs rebuilding".into()],
+            ..Default::default()
+        },
+        tool_evidence: ToolEvidence {
+            omitted_results: 2,
             ..Default::default()
         },
         provenance: CheckpointProvenance {
@@ -82,6 +88,7 @@ async fn a_failed_agent_restarts_from_its_checkpoint() {
     assert_ne!(inherited.id, source.id);
     assert_eq!(inherited.provenance.previous, Some(source.id));
     assert_eq!(inherited.draft, source.draft);
+    assert_eq!(inherited.tool_evidence, source.tool_evidence);
 
     // The transcript tail came across, in order.
     let tail = h.store.transcript(fresh.id, 0).expect("transcript");
