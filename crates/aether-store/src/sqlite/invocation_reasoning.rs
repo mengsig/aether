@@ -113,23 +113,13 @@ pub(super) fn put_invocation(
     Ok(())
 }
 
-pub(super) fn read(
-    store: &SqliteStore,
-    agent: AgentId,
-    link: &ModelRef,
-    resolved_model: &str,
-    adapter: &str,
-    invocations: &[InvocationId],
-) -> Result<Vec<(InvocationId, InvocationReasoning)>> {
-    if invocations.is_empty() {
-        return Ok(Vec::new());
-    }
-    // Start at the oldest origin, which can itself belong to a different link.
-    // Snapshot sequence excludes late completions, and missing identity also fences replay.
-    let sql = "
+// Start at the oldest origin, which can itself belong to a different link.
+// Snapshot sequence excludes late completions, and missing identity also fences replay.
+const READ_SQL: &str = "
         WITH reasoning AS MATERIALIZED (
             SELECT i.id, json_extract(i.body, '$.responses_reasoning') AS body
-            FROM json_each(?1) AS wanted JOIN invocations AS i ON i.id = wanted.value
+            -- CROSS JOIN keeps the wanted IDs outermost: one primary-key lookup each.
+            FROM json_each(?1) AS wanted CROSS JOIN invocations AS i ON i.id = wanted.value
             WHERE i.agent_id = ?2 AND json_type(i.body, '$.responses_reasoning') = 'object'
         ), switch AS (
             SELECT MAX(e.seq) AS seq FROM events AS e
@@ -145,9 +135,21 @@ pub(super) fn read(
         )
         SELECT json_array(id, json(body)) FROM reasoning
         WHERE json_extract(body, '$.snapshot_seq') > COALESCE((SELECT seq FROM switch), 0)";
+
+pub(super) fn read(
+    store: &SqliteStore,
+    agent: AgentId,
+    link: &ModelRef,
+    resolved_model: &str,
+    adapter: &str,
+    invocations: &[InvocationId],
+) -> Result<Vec<(InvocationId, InvocationReasoning)>> {
+    if invocations.is_empty() {
+        return Ok(Vec::new());
+    }
     let found: Vec<(InvocationId, StoredReasoning<InvocationReasoning>)> = SqliteStore::read_many(
         &*store.read_conn()?,
-        sql,
+        READ_SQL,
         &[
             &serde_json::to_string(invocations)?,
             &agent.to_string(),
@@ -173,6 +175,34 @@ pub(super) fn read(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn query_plan(sql: &str) -> Vec<String> {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let conn = store.read_conn().unwrap();
+        let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        statement
+            .query_map(params!["[]", "agent", "p", "m", "r", "a"], |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn the_reasoning_read_looks_up_each_wanted_id_by_primary_key() {
+        let plan = query_plan(READ_SQL);
+        let wanted = plan.iter().position(|step| step.starts_with("SCAN wanted"));
+        let lookup = plan.iter().position(|step| {
+            step.starts_with("SEARCH i USING INDEX sqlite_autoindex_invocations_1 (id=?)")
+        });
+        assert!(wanted.is_some() && lookup.is_some(), "{plan:#?}");
+        assert!(wanted < lookup, "{plan:#?}");
+        assert!(
+            !plan.iter().any(|step| step.starts_with("SCAN i")),
+            "{plan:#?}"
+        );
+    }
 
     #[test]
     fn reading_legacy_responses_reasoning_keeps_only_explicitly_completed_items() {
