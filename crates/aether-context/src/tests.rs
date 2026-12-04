@@ -1290,3 +1290,55 @@ fn an_agents_own_threshold_reaches_the_server_compaction_trigger() {
     let sibling = agent();
     assert_eq!(trigger(&sibling), (256_000, serde_json::json!(256_000)));
 }
+
+/// An older turn, then a tool call whose assistant message carries replayed
+/// Responses reasoning, then its result: the continuation the next request sends.
+fn reasoning_tool_continuation(reasoning: Option<ContentBlock>) -> Vec<TranscriptEntry> {
+    let mut transcript = vec![
+        entry(MessageRole::User, &"old question ".repeat(4_000), 1),
+        entry(MessageRole::Assistant, "old answer", 2),
+    ];
+    let result = ContentBlock::tool_result_text("recent", "ok", false);
+    for (offset, mut next) in recent_tool_exchange(result).into_iter().enumerate() {
+        next.seq = 3 + offset as u64;
+        transcript.push(next);
+    }
+    if let Some(block) = reasoning {
+        transcript[3].message.content.insert(0, block);
+    }
+    transcript
+}
+
+#[test]
+fn replayed_reasoning_counts_when_fitting_a_tool_continuation_near_the_limit() {
+    let a = agent();
+    let mut c = caps();
+    let manager = ContextManager::new();
+    let plain = reasoning_tool_continuation(None);
+    let baseline = manager.assemble(inputs(&a, None, &plain, &[], &c));
+    assert_eq!(baseline.dropped_messages, 0);
+    c.context_window = baseline.snapshot.token_estimate + c.max_output_tokens + 100;
+
+    let mut item = aether_core::model::ResponsesReasoningItem::new(serde_json::json!({
+        "type": "reasoning", "id": "rs_fit", "encrypted_content": "opaque"
+    }))
+    .unwrap();
+    item.set_reported_tokens(8_000);
+    let block = ContentBlock::ResponsesReasoning(item);
+    let transcript = reasoning_tool_continuation(Some(block.clone()));
+    let fitted = manager.assemble(inputs(&a, None, &transcript, &[], &c));
+
+    assert!(fitted.dropped_messages >= 2, "{}", fitted.dropped_messages);
+    assert!(fitted.snapshot.token_estimate <= c.context_window - c.max_output_tokens);
+    assert!(fitted.snapshot.token_estimate >= 8_000);
+    let messages = &fitted.request.messages;
+    assert!(messages.iter().all(|m| !m.text().contains("old question")));
+    let call = messages
+        .iter()
+        .position(|m| m.content.contains(&block))
+        .expect("the reasoning-carrying tool call is kept");
+    assert!(matches!(
+        messages[call + 1].content[0],
+        ContentBlock::ToolResult { .. }
+    ));
+}

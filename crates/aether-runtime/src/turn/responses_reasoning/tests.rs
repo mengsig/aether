@@ -497,3 +497,43 @@ async fn consecutive_requests_keep_the_replayed_prefix_on_the_builtin_profile() 
     assert!(bodies[2]["instructions"].as_str().unwrap().contains("Turn"));
     fixture.runtime.shutdown().await;
 }
+
+#[tokio::test]
+async fn restored_reasoning_carries_its_reported_tokens_into_the_estimate() {
+    let (one, first_item) = reply("First answer", "one");
+    let mut one = one.unwrap();
+    let stop = one
+        .iter()
+        .position(|event| matches!(event, StreamEvent::Stop { .. }))
+        .unwrap();
+    let usage = aether_core::model::Usage {
+        output_tokens: 40_010,
+        reasoning_tokens: Some(40_000),
+        ..Default::default()
+    };
+    one.insert(stop, StreamEvent::Usage { usage });
+    let fixture = Fixture::new([Ok(one), ScriptedClient::text("Second answer")]).await;
+    fixture.say("First question").await;
+    let second = fixture.say("Second question").await;
+    let restored: Vec<_> = second
+        .messages
+        .iter()
+        .flat_map(|m| m.content.iter())
+        .filter_map(|block| match block {
+            ContentBlock::ResponsesReasoning(item) => Some(item),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].wire_item(), &first_item);
+    assert_eq!(restored[0].reported_tokens(), Some(40_000));
+    let store = fixture.runtime.store();
+    let invocations = store.invocations_for_agent(fixture.agent).unwrap();
+    let snapshot = store.snapshot(invocations[1].snapshot_id).unwrap().unwrap();
+    assert!(
+        snapshot.token_estimate >= 40_000,
+        "{}",
+        snapshot.token_estimate
+    );
+    fixture.runtime.shutdown().await;
+}

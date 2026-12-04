@@ -117,7 +117,8 @@ pub(super) fn put_invocation(
 // Snapshot sequence excludes late completions, and missing identity also fences replay.
 const READ_SQL: &str = "
         WITH reasoning AS MATERIALIZED (
-            SELECT i.id, json_extract(i.body, '$.responses_reasoning') AS body
+            SELECT i.id, json_extract(i.body, '$.responses_reasoning') AS body,
+                json_extract(i.body, '$.usage.reasoning_tokens') AS reported
             -- CROSS JOIN keeps the wanted IDs outermost: one primary-key lookup each.
             FROM json_each(?1) AS wanted CROSS JOIN invocations AS i ON i.id = wanted.value
             WHERE i.agent_id = ?2 AND json_type(i.body, '$.responses_reasoning') = 'object'
@@ -133,7 +134,7 @@ const READ_SQL: &str = "
                     json_extract(s.body, '$.responses_model') IS NOT ?5
                     OR json_extract(s.body, '$.adapter') IS NOT ?6)))
         )
-        SELECT json_array(id, json(body)) FROM reasoning
+        SELECT json_array(id, json(body), reported) FROM reasoning
         WHERE json_extract(body, '$.snapshot_seq') > COALESCE((SELECT seq FROM switch), 0)";
 
 pub(super) fn read(
@@ -147,7 +148,11 @@ pub(super) fn read(
     if invocations.is_empty() {
         return Ok(Vec::new());
     }
-    let found: Vec<(InvocationId, StoredReasoning<InvocationReasoning>)> = SqliteStore::read_many(
+    let found: Vec<(
+        InvocationId,
+        StoredReasoning<InvocationReasoning>,
+        Option<u64>,
+    )> = SqliteStore::read_many(
         &*store.read_conn()?,
         READ_SQL,
         &[
@@ -163,12 +168,34 @@ pub(super) fn read(
     debug_assert!(
         found
             .iter()
-            .all(|(_, saved)| saved.reasoning.snapshot_seq > 0)
+            .all(|(_, saved, _)| saved.reasoning.snapshot_seq > 0)
     );
     Ok(found
         .into_iter()
-        .filter_map(|(id, saved)| saved.into_replay().map(|reasoning| (id, reasoning)))
+        .filter_map(|(id, saved, reported)| {
+            let reasoning = saved.into_replay()?;
+            Some((id, share_reported_tokens(reasoning, reported)))
+        })
         .collect())
+}
+
+/// Spread the response's reported reasoning tokens over its replayed items,
+/// rounding up, so context fitting counts what the next request carries.
+fn share_reported_tokens(
+    mut reasoning: InvocationReasoning,
+    reported: Option<u64>,
+) -> InvocationReasoning {
+    let Some(total) = reported else {
+        return reasoning;
+    };
+    let count = reasoning.items.len() as u64;
+    debug_assert!(count > 0, "into_replay keeps only non-empty reasoning");
+    let share = u32::try_from(total.div_ceil(count.max(1))).unwrap_or(u32::MAX);
+    for (_, item) in &mut reasoning.items {
+        item.set_reported_tokens(share);
+    }
+    debug_assert!(u64::from(share) * count >= total || share == u32::MAX);
+    reasoning
 }
 
 #[cfg(test)]

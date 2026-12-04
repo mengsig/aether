@@ -31,7 +31,12 @@ impl TokenEstimator {
                     redacted: false,
                     ..
                 } => 0,
-                ContentBlock::ResponsesReasoning(_) => 0,
+                // Replayed as input: the provider's count if it is larger than
+                // the size, which a missing count leaves as the only signal.
+                ContentBlock::ResponsesReasoning(item) => {
+                    let sized = self.text_bytes(item.wire_text_len());
+                    8 + sized.max(item.reported_tokens().unwrap_or(0))
+                }
                 ContentBlock::Thinking {
                     text, signature, ..
                 } => self.text(text) + signature.as_deref().map(|s| self.text(s)).unwrap_or(0),
@@ -107,6 +112,25 @@ mod tests {
             e.messages_after_compaction(&history[..1]),
             e.messages(&history[..1])
         );
+    }
+
+    #[test]
+    fn replayed_reasoning_counts_its_reported_tokens_or_its_size() {
+        let e = TokenEstimator;
+        let mut item = aether_core::model::ResponsesReasoningItem::new(serde_json::json!({
+            "type": "reasoning", "id": "rs_1", "encrypted_content": "x".repeat(3_600)
+        }))
+        .unwrap();
+        let message = |item: &aether_core::model::ResponsesReasoningItem| Message {
+            role: aether_core::model::MessageRole::Assistant,
+            content: vec![ContentBlock::ResponsesReasoning(item.clone())],
+        };
+        let sized = e.message(&message(&item));
+        assert!(sized >= 1_000, "{sized}");
+        item.set_reported_tokens(5_000);
+        assert!(e.message(&message(&item)) >= 5_000);
+        item.set_reported_tokens(10);
+        assert_eq!(e.message(&message(&item)), sized);
     }
 
     #[test]

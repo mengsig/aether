@@ -5,8 +5,13 @@ use serde_json::Value;
 
 /// A stateless Responses reasoning item. Only the private invocation store
 /// and the Responses wire encoder serialize its contents.
-#[derive(Clone, PartialEq)]
-pub struct ResponsesReasoningItem(Arc<Value>);
+#[derive(Clone)]
+pub struct ResponsesReasoningItem {
+    item: Arc<Value>,
+    /// The provider's reasoning-token count behind this item, when reported:
+    /// an estimation hint, not part of its identity.
+    reported_tokens: Option<u32>,
+}
 
 impl ResponsesReasoningItem {
     pub fn new(item: Value) -> Option<Self> {
@@ -18,7 +23,10 @@ impl ResponsesReasoningItem {
                 return None;
             }
         }
-        Some(Self(Arc::new(item)))
+        Some(Self {
+            item: Arc::new(item),
+            reported_tokens: None,
+        })
     }
 
     /// Any explicit status but `completed`, including one this build does not
@@ -28,7 +36,30 @@ impl ResponsesReasoningItem {
     }
 
     pub fn wire_item(&self) -> &Value {
-        &self.0
+        &self.item
+    }
+
+    pub fn reported_tokens(&self) -> Option<u32> {
+        self.reported_tokens
+    }
+
+    pub fn set_reported_tokens(&mut self, tokens: u32) {
+        self.reported_tokens = Some(tokens);
+    }
+
+    /// Bytes of the strings the item carries back to the provider.
+    pub fn wire_text_len(&self) -> usize {
+        let text = |value: &Value| value.as_str().map_or(0, str::len);
+        let summary: usize = self.item["summary"].as_array().map_or(0, |parts| {
+            parts.iter().map(|part| text(&part["text"])).sum()
+        });
+        text(&self.item["id"]) + text(&self.item["encrypted_content"]) + summary
+    }
+}
+
+impl PartialEq for ResponsesReasoningItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.item == other.item
     }
 }
 
@@ -40,7 +71,7 @@ impl fmt::Debug for ResponsesReasoningItem {
 
 impl Serialize for ResponsesReasoningItem {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.0.serialize(serializer)
+        self.item.serialize(serializer)
     }
 }
 
@@ -69,6 +100,20 @@ mod tests {
                 "{status}"
             );
         }
+        item.as_object_mut().unwrap().remove("status");
+        item["summary"] = json!([{"type": "summary_text", "text": "abc"}]);
+        let mut sized = ResponsesReasoningItem::new(item.clone()).unwrap();
+        assert_eq!(
+            sized.wire_text_len(),
+            "rs_fixture".len() + "opaque_fixture".len() + 3
+        );
+        let unreported = sized.clone();
+        sized.set_reported_tokens(9);
+        assert_eq!(
+            (sized.reported_tokens(), unreported.reported_tokens()),
+            (Some(9), None)
+        );
+        assert_eq!(sized, unreported);
         item["status"] = json!(7);
         assert!(ResponsesReasoningItem::new(item.clone()).is_none());
         item["status"] = json!("completed");
