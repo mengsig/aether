@@ -9,7 +9,7 @@ pub mod streaming;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
-use aether_core::model::{CapabilityProfile, Effort};
+use aether_core::model::{CapabilityProfile, Effort, ModelRequest, Usage};
 use reqwest::header::{HeaderMap, HeaderName};
 use serde_json::{Map, Value};
 
@@ -109,6 +109,84 @@ impl AdapterConfig {
 pub fn shadows_credential(headers: &HeaderMap, name: &HeaderName) -> bool {
     const CREDENTIAL_HEADERS: [&str; 2] = ["authorization", "x-api-key"];
     CREDENTIAL_HEADERS.iter().any(|h| name == h) && headers.contains_key(name)
+}
+
+pub(crate) const OPENAI_EXPLICIT_CACHE: &str = "openai.explicit_prompt_caching";
+
+fn openai_system_prompt(
+    req: &ModelRequest,
+    profile: &CapabilityProfile,
+    openai: bool,
+) -> (String, Option<String>) {
+    let boundary = openai
+        .then_some(&req.system)
+        .filter(|_| profile.prompt_caching)
+        .and_then(|system| {
+            system
+                .iter()
+                .rposition(|block| block.cache && !block.text.is_empty())
+        });
+    let (prefix, suffix) = req
+        .system
+        .split_at(boundary.map_or(req.system.len(), |index| index + 1));
+    let join = |blocks: &[aether_core::model::SystemBlock]| {
+        blocks
+            .iter()
+            .filter(|block| !block.text.is_empty())
+            .map(|block| block.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    };
+    let stable = join(prefix);
+    let volatile = boundary.map(|_| join(suffix));
+    debug_assert!(boundary.is_none() || !stable.is_empty());
+    debug_assert!(volatile.is_some() || suffix.is_empty());
+    (stable, volatile)
+}
+
+fn add_openai_cache(
+    body: &mut Map<String, Value>,
+    stable: &str,
+    profile: &CapabilityProfile,
+) -> bool {
+    use sha2::{Digest, Sha256};
+
+    debug_assert!(profile.prompt_caching);
+    debug_assert!(!stable.is_empty());
+    let key = hex::encode(Sha256::digest(stable.as_bytes()));
+    body.insert("prompt_cache_key".into(), Value::String(key));
+    let explicit = profile.extensions.get(OPENAI_EXPLICIT_CACHE) == Some(&Value::Bool(true));
+    if explicit {
+        body.insert(
+            "prompt_cache_options".into(),
+            serde_json::json!({"mode": "explicit"}),
+        );
+    }
+    explicit
+}
+
+fn set_openai_input_usage(usage: &mut Usage, total: u64, details: Option<&Value>) {
+    let tokens = |key| {
+        details
+            .and_then(|value| value.get(key))
+            .and_then(Value::as_u64)
+    };
+    let reads = tokens("cached_tokens").unwrap_or(0);
+    let writes = tokens("cache_write_tokens").unwrap_or(0);
+    let cached = reads.saturating_add(writes);
+    if cached > total {
+        tracing::warn!(
+            total,
+            reads,
+            writes,
+            "cache tokens exceed total prompt input"
+        );
+    }
+    usage.input_tokens = total.saturating_sub(cached);
+    usage.cache_read_tokens = reads;
+    usage.cache_write_tokens = writes;
+    debug_assert!(usage.input_tokens <= total);
+    debug_assert_eq!(usage.context_tokens(), total.max(cached));
 }
 
 /// Merge a caller's `extra_body` extension into a finished request body,

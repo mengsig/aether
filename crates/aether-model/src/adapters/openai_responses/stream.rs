@@ -8,6 +8,7 @@ use aether_core::model::{
 };
 use serde_json::Value;
 
+use crate::adapters::set_openai_input_usage;
 use crate::adapters::streaming::EventMapper;
 use crate::http::{classify_openai_error, interrupted_stream, safe_provider_text};
 use crate::sse::SseEvent;
@@ -99,12 +100,7 @@ impl OpenAiResponsesMapper {
         let get = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64);
         let mut changed = false;
         if let Some(v) = get(usage, "input_tokens") {
-            let cached = usage
-                .get("input_tokens_details")
-                .and_then(|d| get(d, "cached_tokens"))
-                .unwrap_or(0);
-            self.usage.input_tokens = v.saturating_sub(cached);
-            self.usage.cache_read_tokens = cached;
+            set_openai_input_usage(&mut self.usage, v, usage.get("input_tokens_details"));
             changed = true;
         }
         if let Some(v) = get(usage, "output_tokens") {
