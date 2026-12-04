@@ -6,7 +6,7 @@ use aether_core::model::{
 };
 use serde_json::{Value, json};
 
-use crate::adapters::merge_extra_body;
+use crate::adapters::{merge_extra_body, openai_cache_key, openai_system_prompt};
 use crate::registry::{Protocol, ProviderFlags};
 
 /// Fail before sending an unsupported GPT-6 tool request; never silently drop
@@ -62,10 +62,11 @@ fn gpt6_chat_tools_require_the_documented_endpoint_or_effort() {
 }
 
 pub fn build(req: &ModelRequest, profile: &CapabilityProfile, flags: &ProviderFlags) -> Value {
+    let (stable, volatile) = openai_system_prompt(req, profile, req.model.provider == "openai");
     let mut body = json!({
         "model": req.model.model,
         "stream": true,
-        "messages": build_messages(req),
+        "messages": build_messages(req, &stable, volatile.as_deref()),
     });
     let obj = body
         .as_object_mut()
@@ -75,33 +76,9 @@ pub fn build(req: &ModelRequest, profile: &CapabilityProfile, flags: &ProviderFl
         obj.insert("stream_options".into(), json!({"include_usage": true}));
     }
 
-    if !req.tools.is_empty() {
-        let tools: Vec<Value> = req
-            .tools
-            .iter()
-            .map(|t| {
-                let mut function = json!({
-                    "name": t.name,
-                    "description": t.description,
-                    "parameters": t.input_schema,
-                });
-                if t.strict && profile.strict_tools {
-                    function["strict"] = Value::Bool(true);
-                }
-                json!({"type": "function", "function": function})
-            })
-            .collect();
-        obj.insert("tools".into(), Value::Array(tools));
-        obj.insert(
-            "tool_choice".into(),
-            match req.tool_choice {
-                ToolChoice::Auto => json!("auto"),
-                ToolChoice::None => json!("none"),
-            },
-        );
-        if !profile.parallel_tools {
-            obj.insert("parallel_tool_calls".into(), Value::Bool(false));
-        }
+    add_tools(obj, req, profile);
+    if volatile.is_some() {
+        obj.insert("prompt_cache_key".into(), json!(openai_cache_key(&stable)));
     }
 
     if let Some(max) = req.max_output_tokens {
@@ -142,16 +119,57 @@ pub fn build(req: &ModelRequest, profile: &CapabilityProfile, flags: &ProviderFl
     body
 }
 
-fn build_messages(req: &ModelRequest) -> Vec<Value> {
-    let mut out = Vec::with_capacity(req.messages.len() + 1);
-    let system: String = req
-        .system
+fn add_tools(
+    obj: &mut serde_json::Map<String, Value>,
+    req: &ModelRequest,
+    profile: &CapabilityProfile,
+) {
+    if req.tools.is_empty() {
+        return;
+    }
+    let tools: Vec<Value> = req
+        .tools
         .iter()
-        .filter(|b| !b.text.is_empty())
-        .map(|b| b.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    if !system.is_empty() {
+        .map(|t| {
+            let mut function = json!({
+                "name": t.name,
+                "description": t.description,
+                "parameters": t.input_schema,
+            });
+            if t.strict && profile.strict_tools {
+                function["strict"] = Value::Bool(true);
+            }
+            json!({"type": "function", "function": function})
+        })
+        .collect();
+    obj.insert("tools".into(), Value::Array(tools));
+    obj.insert(
+        "tool_choice".into(),
+        match req.tool_choice {
+            ToolChoice::Auto => json!("auto"),
+            ToolChoice::None => json!("none"),
+        },
+    );
+    if !profile.parallel_tools {
+        obj.insert("parallel_tool_calls".into(), Value::Bool(false));
+    }
+    debug_assert_eq!(
+        obj.get("tools").and_then(Value::as_array).map(Vec::len),
+        Some(req.tools.len())
+    );
+    debug_assert_eq!(
+        obj["tools"][0]["function"]["name"].as_str(),
+        req.tools.first().map(|tool| tool.name.as_str())
+    );
+}
+
+fn build_messages(req: &ModelRequest, stable: &str, volatile: Option<&str>) -> Vec<Value> {
+    let mut out = Vec::with_capacity(req.messages.len() + 2);
+    for system in [Some(stable), volatile]
+        .into_iter()
+        .flatten()
+        .filter(|text| !text.is_empty())
+    {
         out.push(json!({"role": "system", "content": system}));
     }
     for msg in &req.messages {
@@ -348,6 +366,53 @@ mod tests {
             "top_p": 0.9
         });
         assert_eq!(body, expected);
+    }
+
+    #[test]
+    fn chat_cache_key_and_system_prefix_exclude_the_live_system_message() {
+        let mut req = ModelRequest::new(
+            ModelRef::new("openai", "gpt-4o"),
+            vec![Message::user_text("Hello")],
+        );
+        req.system = vec![
+            SystemBlock {
+                text: "Stable assignment".into(),
+                cache: true,
+            },
+            SystemBlock {
+                text: "Turn 1".into(),
+                cache: false,
+            },
+        ];
+        let profile = CapabilityProfile {
+            prompt_caching: true,
+            ..Default::default()
+        };
+        let flags = ProviderFlags::default();
+        let first = build(&req, &profile, &flags);
+        req.system[1].text = "Turn 2".into();
+        let second = build(&req, &profile, &flags);
+        assert_eq!(first["messages"][0], second["messages"][0]);
+        assert_eq!(
+            second["messages"][0],
+            json!({"role":"system", "content":"Stable assignment"})
+        );
+        assert_eq!(
+            second["messages"][1],
+            json!({"role":"system", "content":"Turn 2"})
+        );
+        assert_eq!(second["messages"][2]["role"], "user");
+        assert!(first["prompt_cache_key"].is_string());
+        assert_eq!(first["prompt_cache_key"], second["prompt_cache_key"]);
+
+        req.model.provider = "compatible".into();
+        let compatible = build(&req, &profile, &flags);
+        assert!(compatible.get("prompt_cache_key").is_none());
+        assert_eq!(
+            compatible["messages"][0]["content"],
+            "Stable assignment\n\nTurn 2"
+        );
+        assert_eq!(compatible["messages"][1]["role"], "user");
     }
 
     #[test]

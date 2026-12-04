@@ -15,7 +15,7 @@ pub mod transcript;
 
 use aether_core::agent::Agent;
 use aether_core::checkpoint::Checkpoint;
-use aether_core::id::{InboxItemId, SnapshotId};
+use aether_core::id::{InboxItemId, MemoryId, SnapshotId};
 use aether_core::inbox::InboxItem;
 use aether_core::memory::MemoryRecord;
 use aether_core::model::{
@@ -156,132 +156,24 @@ impl ContextManager {
     }
 
     pub fn assemble(&self, inputs: ContextInputs<'_>) -> Assembled {
+        self.assemble_with_placement(inputs, false)
+    }
+
+    /// Native sessions hoist the original assignment and status into their user turn.
+    pub fn assemble_for_engine(&self, inputs: ContextInputs<'_>) -> Assembled {
+        self.assemble_with_placement(inputs, true)
+    }
+
+    fn assemble_with_placement(&self, mut inputs: ContextInputs<'_>, native: bool) -> Assembled {
         let mut budget =
             ContextBudget::for_profile(inputs.capabilities, inputs.agent.config.max_output_tokens);
-        let est = &self.estimator;
+        inputs.tools.sort_by(|a, b| a.name.cmp(&b.name));
+        let (mut layers, memory_ids) = self.prompt_layers(&inputs, &budget, native);
+        let tool_tokens = self.estimator.tools(&inputs.tools);
+        let fixed = layers.iter().map(|layer| layer.tokens).sum::<u32>() + tool_tokens;
+        let tail = self.fit_transcript(&inputs, &mut budget, fixed);
 
-        let mut layers: Vec<ContextLayer> = Vec::with_capacity(LayerKind::ALL.len());
-        let mut push_text = |kind: LayerKind, text: Option<String>, items: u32| {
-            let tokens = text.as_deref().map(|t| est.text(t)).unwrap_or(0);
-            layers.push(ContextLayer {
-                kind,
-                text,
-                tokens,
-                items,
-                placement: LayerPlacement::System,
-                memories: Vec::new(),
-            });
-        };
-
-        let policy = self.policy_text(inputs.engine_policy);
-        let policy_items = u32::from(policy.is_some());
-        push_text(LayerKind::HarnessPolicy, policy, policy_items);
-        push_text(
-            LayerKind::ModelProfile,
-            inputs
-                .model_profile
-                .filter(|p| !p.trim().is_empty())
-                .map(str::to_owned),
-            u32::from(inputs.model_profile.is_some()),
-        );
-        push_text(
-            LayerKind::RoleTask,
-            Some(render::role_task(inputs.agent, inputs.task, inputs.parent)),
-            1,
-        );
-        let mut runtime_state = render::runtime_state(&inputs);
-        runtime_state.push_str(inputs.interruption_notes);
-        push_text(
-            LayerKind::RuntimeState,
-            Some(runtime_state),
-            (inputs.children.len() + inputs.child_tasks.len()) as u32,
-        );
-        push_text(
-            LayerKind::Checkpoint,
-            inputs.checkpoint.map(render::checkpoint),
-            u32::from(inputs.checkpoint.is_some()),
-        );
-
-        let (memory_text, memory_ids) = memory_layer(inputs.memories, est, budget.memory_max);
-        push_text(
-            LayerKind::RetrievedMemory,
-            memory_text,
-            memory_ids.len() as u32,
-        );
-        if let Some(layer) = layers.last_mut() {
-            debug_assert_eq!(layer.kind, LayerKind::RetrievedMemory);
-            layer.memories.clone_from(&memory_ids);
-        }
-
-        // Recent tail: transcript plus the new user turn from the inbox.
-        let mut messages: Vec<Message> = inputs
-            .transcript
-            .iter()
-            .map(|e| e.message.clone())
-            .collect();
-        let (new_user_message, consumed_inbox, consumed_up_to) =
-            render::inbox_message(inputs.pending_inbox, inputs.attachment_dir);
-        if let Some(m) = &new_user_message {
-            messages.push(m.clone());
-        }
-        let signed = inputs.capabilities.compacts_on_server()
-            && transcript::retain_signed_compaction(&mut messages);
-        if signed {
-            budget.server_compaction = false;
-        }
-        let mut messages = transcript::sanitize(messages);
-        let synthesized_task_message = new_user_message.is_none()
-            && messages.is_empty()
-            && inputs
-                .task
-                .is_some_and(|task| !task.objective.trim().is_empty());
-        let nudged = transcript::ensure_ends_with_user(
-            &mut messages,
-            inputs.task.map(|t| t.objective.as_str()),
-        );
-
-        let tool_tokens = est.tools(&inputs.tools);
-        let fixed: u32 = layers.iter().map(|l| l.tokens).sum::<u32>() + tool_tokens;
-        let tail_budget = budget.tail_budget(fixed);
-        let mut dropped = 0usize;
-        let count = |messages: &[Message]| match inputs.capabilities.compacts_on_server() {
-            true => est.messages_after_compaction(messages),
-            false => est.messages(messages),
-        };
-        let mut tail_tokens = count(&messages);
-        while tail_tokens > tail_budget && messages.len() > 1 && !signed {
-            // Drop whole exchanges: the oldest message plus any leading
-            // assistant turns, so the tail always starts at a user turn and
-            // sanitizing cannot re-grow it.
-            dropped += transcript::drop_oldest_exchange(&mut messages);
-            let before = messages.len();
-            messages = transcript::sanitize(messages);
-            debug_assert!(
-                messages.len() <= before,
-                "sanitize must not grow a user-led tail"
-            );
-            tail_tokens = count(&messages);
-        }
-        // After trimming, so the oldest exchange never takes them with it.
-        let reference_turn = references::attach_reference_images(
-            &mut messages,
-            inputs.task,
-            inputs.capabilities.vision,
-        );
-        if reference_turn.is_some() {
-            tail_tokens = count(&messages);
-        }
-        let used = fixed + tail_tokens;
-        let needs_compaction = dropped > 0 || budget.over_threshold(used);
-
-        layers.push(ContextLayer {
-            kind: LayerKind::RecentTail,
-            text: None,
-            tokens: tail_tokens,
-            items: messages.len() as u32,
-            placement: LayerPlacement::UserTurn,
-            memories: Vec::new(),
-        });
+        layers.push(tail.layer());
         layers.push(ContextLayer {
             kind: LayerKind::ToolSchemas,
             text: None,
@@ -290,8 +182,7 @@ impl ContextManager {
             placement: LayerPlacement::System,
             memories: Vec::new(),
         });
-
-        let params = self.params(&inputs, &budget);
+        let used = fixed + tail.tokens;
         let snapshot = InvocationSnapshot {
             id: SnapshotId::new(),
             agent_id: inputs.agent.id,
@@ -302,31 +193,168 @@ impl ContextManager {
             capabilities: Some(inputs.capabilities.clone()),
             memory_ids,
             layers,
-            messages,
+            messages: tail.messages,
+            params: self.params(&inputs, &budget),
             tools: inputs.tools,
-            params,
             token_estimate: used,
             created_at: inputs.now,
             memory_retrieval: None,
         };
         let request = build_request(&snapshot);
-        debug_assert!(reference_turn.is_none_or(|at| at < request.messages.len()));
-        let new_user_message = if nudged && new_user_message.is_none() {
-            snapshot.messages.last().cloned()
-        } else {
-            new_user_message
-        };
+        debug_assert_eq!(snapshot.layers.len(), LayerKind::ALL.len());
+        debug_assert!(
+            tail.reference_turn
+                .is_none_or(|at| at < request.messages.len())
+        );
         Assembled {
             snapshot,
             request,
+            new_user_message: tail.new_user_message,
+            synthesized_task_message: tail.synthesized_task_message,
+            consumed_inbox: tail.consumed_inbox,
+            consumed_up_to: tail.consumed_up_to,
+            reference_turn: tail.reference_turn,
+            needs_compaction: tail.dropped > 0 || budget.over_threshold(used),
+            threshold_tokens: budget.threshold_tokens(),
+            dropped_messages: tail.dropped,
+        }
+    }
+
+    fn prompt_layers(
+        &self,
+        inputs: &ContextInputs<'_>,
+        budget: &ContextBudget,
+        native: bool,
+    ) -> (Vec<ContextLayer>, Vec<MemoryId>) {
+        let policy = self.policy_text(inputs.engine_policy);
+        let policy_items = u32::from(policy.is_some());
+        let role = if native {
+            render::role_task(inputs.agent, inputs.task, inputs.parent)
+        } else {
+            render::role_task_prefix(inputs.agent, inputs.task)
+        };
+        let checkpoint = if native {
+            render::checkpoint
+        } else {
+            render::checkpoint_prefix
+        };
+        let checkpoint = self.text_layer(
+            LayerKind::Checkpoint,
+            inputs.checkpoint.map(checkpoint),
+            u32::from(inputs.checkpoint.is_some()),
+        );
+        let mut status = if native {
+            render::runtime_state(inputs)
+        } else {
+            render::api_runtime_state(inputs)
+        };
+        status.push_str(inputs.interruption_notes);
+        let status = self.text_layer(
+            LayerKind::RuntimeState,
+            Some(status),
+            (inputs.children.len() + inputs.child_tasks.len()) as u32,
+        );
+
+        let mut layers = Vec::with_capacity(LayerKind::ALL.len());
+        layers.extend([
+            self.text_layer(LayerKind::HarnessPolicy, policy, policy_items),
+            self.text_layer(
+                LayerKind::ModelProfile,
+                inputs
+                    .model_profile
+                    .filter(|p| !p.trim().is_empty())
+                    .map(str::to_owned),
+                u32::from(inputs.model_profile.is_some()),
+            ),
+            self.text_layer(LayerKind::RoleTask, Some(role), 1),
+        ]);
+        layers.extend(if native {
+            [status, checkpoint]
+        } else {
+            [checkpoint, status]
+        });
+
+        // Inbox-based retrieval can change which memories fit on each turn.
+        let (text, memory_ids) = memory_layer(inputs.memories, &self.estimator, budget.memory_max);
+        let mut memory = self.text_layer(LayerKind::RetrievedMemory, text, memory_ids.len() as u32);
+        memory.memories.clone_from(&memory_ids);
+        layers.push(memory);
+        debug_assert_eq!(layers.len(), LayerKind::ALL.len() - 2);
+        debug_assert!(memory_ids.len() <= inputs.memories.len());
+        (layers, memory_ids)
+    }
+
+    fn text_layer(&self, kind: LayerKind, text: Option<String>, items: u32) -> ContextLayer {
+        ContextLayer {
+            kind,
+            tokens: text.as_deref().map_or(0, |text| self.estimator.text(text)),
+            text,
+            items,
+            placement: LayerPlacement::System,
+            memories: Vec::new(),
+        }
+    }
+
+    fn fit_transcript(
+        &self,
+        inputs: &ContextInputs<'_>,
+        budget: &mut ContextBudget,
+        fixed_tokens: u32,
+    ) -> FittedTail {
+        let mut messages: Vec<_> = inputs
+            .transcript
+            .iter()
+            .map(|e| e.message.clone())
+            .collect();
+        let (mut new_user_message, consumed_inbox, consumed_up_to) =
+            render::inbox_message(inputs.pending_inbox, inputs.attachment_dir);
+        if let Some(message) = &new_user_message {
+            messages.push(message.clone());
+        }
+        let signed = inputs.capabilities.compacts_on_server()
+            && transcript::retain_signed_compaction(&mut messages);
+        if signed {
+            budget.server_compaction = false;
+        }
+        let mut messages = transcript::sanitize(messages);
+        let objective = inputs.task.map(|task| task.objective.as_str());
+        let synthesized_task_message = new_user_message.is_none()
+            && messages.is_empty()
+            && objective.is_some_and(|text| !text.trim().is_empty());
+        let nudged = transcript::ensure_ends_with_user(&mut messages, objective);
+
+        let count = |messages: &[Message]| match inputs.capabilities.compacts_on_server() {
+            true => self.estimator.messages_after_compaction(messages),
+            false => self.estimator.messages(messages),
+        };
+        let (dropped, mut tokens) = trim_transcript(
+            &mut messages,
+            count,
+            budget.tail_budget(fixed_tokens),
+            signed,
+        );
+        let reference_turn = references::attach_reference_images(
+            &mut messages,
+            inputs.task,
+            inputs.capabilities.vision,
+        );
+        if reference_turn.is_some() {
+            tokens = count(&messages);
+        }
+        if nudged && new_user_message.is_none() {
+            new_user_message = messages.last().cloned();
+        }
+        debug_assert!(consumed_up_to.is_some() || consumed_inbox.is_empty());
+        debug_assert!(reference_turn.is_none_or(|at| at < messages.len()));
+        FittedTail {
+            messages,
             new_user_message,
             synthesized_task_message,
             consumed_inbox,
             consumed_up_to,
             reference_turn,
-            needs_compaction,
-            threshold_tokens: budget.threshold_tokens(),
-            dropped_messages: dropped,
+            dropped,
+            tokens,
         }
     }
 
@@ -373,19 +401,82 @@ impl ContextManager {
     }
 }
 
+struct FittedTail {
+    messages: Vec<Message>,
+    new_user_message: Option<Message>,
+    synthesized_task_message: bool,
+    consumed_inbox: Vec<InboxItemId>,
+    consumed_up_to: Option<u64>,
+    reference_turn: Option<usize>,
+    dropped: usize,
+    tokens: u32,
+}
+
+impl FittedTail {
+    fn layer(&self) -> ContextLayer {
+        ContextLayer {
+            kind: LayerKind::RecentTail,
+            text: None,
+            tokens: self.tokens,
+            items: self.messages.len() as u32,
+            placement: LayerPlacement::UserTurn,
+            memories: Vec::new(),
+        }
+    }
+}
+
+fn trim_transcript(
+    messages: &mut Vec<Message>,
+    count: impl Fn(&[Message]) -> u32,
+    budget: u32,
+    signed: bool,
+) -> (usize, u32) {
+    let mut dropped = 0;
+    let mut tokens = count(messages);
+    while tokens > budget && messages.len() > 1 && !signed {
+        // Drop whole exchanges so the tail still starts at a user turn.
+        let before = messages.len();
+        dropped += transcript::drop_oldest_exchange(messages);
+        debug_assert!(messages.len() < before);
+        let before_sanitize = messages.len();
+        *messages = transcript::sanitize(std::mem::take(messages));
+        debug_assert!(messages.len() <= before_sanitize);
+        tokens = count(messages);
+    }
+    (dropped, tokens)
+}
+
 /// Build the model request from a snapshot. Stable layers come first and
 /// carry the cache breakpoint; per-turn layers follow.
 pub fn build_request(snapshot: &InvocationSnapshot) -> ModelRequest {
+    let mut stable_blocks = 0;
+    let mut in_prefix = true;
     let mut system = Vec::new();
     for layer in &snapshot.layers {
-        if let Some(text) = &layer.text {
-            let cache = layer.kind == LayerKind::RoleTask;
-            system.push(SystemBlock {
-                text: text.clone(),
-                cache,
-            });
-        }
+        let Some(text) = layer.text.as_ref().filter(|text| !text.is_empty()) else {
+            continue;
+        };
+        in_prefix &= matches!(
+            layer.kind,
+            LayerKind::HarnessPolicy
+                | LayerKind::ModelProfile
+                | LayerKind::RoleTask
+                | LayerKind::Checkpoint
+        );
+        stable_blocks += usize::from(in_prefix);
+        system.push(SystemBlock {
+            text: text.clone(),
+            cache: false,
+        });
     }
+    debug_assert!(stable_blocks <= system.len());
+    if stable_blocks > 0 {
+        system[stable_blocks - 1].cache = true;
+    }
+    debug_assert_eq!(
+        system.iter().filter(|block| block.cache).count(),
+        usize::from(stable_blocks > 0)
+    );
     let mut request = ModelRequest::new(snapshot.model.clone(), snapshot.messages.clone());
     request.system = system;
     request.tools = snapshot.tools.clone();

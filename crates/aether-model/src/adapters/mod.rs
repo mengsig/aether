@@ -9,7 +9,7 @@ pub mod streaming;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
-use aether_core::model::{CapabilityProfile, Effort};
+use aether_core::model::{CapabilityProfile, Effort, ModelRequest};
 use reqwest::header::{HeaderMap, HeaderName};
 use serde_json::{Map, Value};
 
@@ -109,6 +109,42 @@ impl AdapterConfig {
 pub fn shadows_credential(headers: &HeaderMap, name: &HeaderName) -> bool {
     const CREDENTIAL_HEADERS: [&str; 2] = ["authorization", "x-api-key"];
     CREDENTIAL_HEADERS.iter().any(|h| name == h) && headers.contains_key(name)
+}
+
+fn openai_system_prompt(
+    req: &ModelRequest,
+    profile: &CapabilityProfile,
+    openai: bool,
+) -> (String, Option<String>) {
+    let boundary = openai
+        .then_some(&req.system)
+        .filter(|_| profile.prompt_caching)
+        .and_then(|system| {
+            system
+                .iter()
+                .rposition(|block| block.cache && !block.text.is_empty())
+        });
+    let (prefix, suffix) = req
+        .system
+        .split_at(boundary.map_or(req.system.len(), |index| index + 1));
+    let join = |blocks: &[aether_core::model::SystemBlock]| {
+        blocks
+            .iter()
+            .filter(|block| !block.text.is_empty())
+            .map(|block| block.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    };
+    let stable = join(prefix);
+    let volatile = boundary.map(|_| join(suffix));
+    debug_assert!(boundary.is_none() || !stable.is_empty());
+    debug_assert!(volatile.is_some() || suffix.is_empty());
+    (stable, volatile)
+}
+
+fn openai_cache_key(stable: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(stable.as_bytes()))
 }
 
 /// Merge a caller's `extra_body` extension into a finished request body,

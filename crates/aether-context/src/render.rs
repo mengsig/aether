@@ -46,6 +46,31 @@ pub fn tree_position(agent: &Agent) -> String {
 }
 
 pub fn role_task(agent: &Agent, task: Option<&Task>, parent: Option<&Agent>) -> String {
+    let mut out = assignment(agent, task, |task| {
+        format!(
+            "Task {} ({}, priority {:?}):",
+            task.id,
+            task.status.kind(),
+            task.priority
+        )
+    });
+    let _ = write!(out, "\n\n{}", asking_guidance(agent, parent));
+    out
+}
+
+pub(super) fn role_task_prefix(agent: &Agent, task: Option<&Task>) -> String {
+    let mut out = assignment(agent, task, |task| format!("Task {}:", task.id));
+    if agent.parent.is_none() {
+        let _ = write!(out, "\n\n{}", asking_guidance(agent, None));
+    }
+    out
+}
+
+fn assignment(
+    agent: &Agent,
+    task: Option<&Task>,
+    task_heading: impl FnOnce(&Task) -> String,
+) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "{}", tree_position(agent));
     let _ = writeln!(out, "Role: {}", agent.role);
@@ -53,13 +78,7 @@ pub fn role_task(agent: &Agent, task: Option<&Task>, parent: Option<&Agent>) -> 
     let _ = writeln!(out, "Model: {}", agent.model);
     match task {
         Some(t) => {
-            let _ = writeln!(
-                out,
-                "Task {} ({}, priority {:?}):",
-                t.id,
-                t.status.kind(),
-                t.priority
-            );
+            let _ = writeln!(out, "{}", task_heading(t));
             let _ = writeln!(out, "{}", t.objective.trim());
             write_references(&mut out, &t.references);
         }
@@ -107,7 +126,6 @@ pub fn role_task(agent: &Agent, task: Option<&Task>, parent: Option<&Agent>) -> 
         }
     );
     let _ = writeln!(out, "\n{scope_line}");
-    let _ = writeln!(out, "\n{}", asking_guidance(agent, parent));
     out.trim_end().to_owned()
 }
 
@@ -152,6 +170,30 @@ pub fn asking_guidance(agent: &Agent, parent_record: Option<&Agent>) -> String {
 
 pub fn runtime_state(inputs: &ContextInputs<'_>) -> String {
     status_text(inputs, inputs.agent.config.effort)
+}
+
+pub(super) fn api_runtime_state(inputs: &ContextInputs<'_>) -> String {
+    let mut out = runtime_state(inputs);
+    if let Some(task) = inputs.task {
+        let _ = write!(
+            out,
+            "\nTask {} status: {}, priority {:?}.",
+            task.id,
+            task.status.kind(),
+            task.priority
+        );
+    }
+    if let Some(checkpoint) = inputs.checkpoint {
+        let _ = write!(
+            out,
+            "\nCheckpoint v{} compacted history through event {}.",
+            checkpoint.version, checkpoint.provenance.to_seq
+        );
+    }
+    if inputs.agent.parent.is_some() {
+        let _ = write!(out, "\n\n{}", asking_guidance(inputs.agent, inputs.parent));
+    }
+    out
 }
 
 fn status_text(inputs: &ContextInputs<'_>, stated_effort: Option<Effort>) -> String {
@@ -400,13 +442,19 @@ fn describe_wait(condition: &WaitCondition) -> String {
     condition.describe()
 }
 
+const CHECKPOINT_GUIDANCE: &str = "Earlier conversation was summarized here. Use this as working memory, verify uncertain facts, and follow current instructions.";
+
 pub fn checkpoint(cp: &Checkpoint) -> String {
     format!(
-        "Checkpoint v{} (compacted history through event {}). Earlier conversation was summarized here. Use this as working memory, verify uncertain facts, and follow current instructions.\n\n{}",
+        "Checkpoint v{} (compacted history through event {}). {CHECKPOINT_GUIDANCE}\n\n{}",
         cp.version,
         cp.provenance.to_seq,
         cp.draft.render()
     )
+}
+
+pub(super) fn checkpoint_prefix(cp: &Checkpoint) -> String {
+    format!("Checkpoint. {CHECKPOINT_GUIDANCE}\n\n{}", cp.draft.render())
 }
 
 pub fn memory_line(record: &MemoryRecord) -> String {
