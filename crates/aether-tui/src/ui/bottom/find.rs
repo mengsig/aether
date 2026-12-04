@@ -10,7 +10,7 @@ use ratatui::widgets::Paragraph;
 use aether_core::id::AgentId;
 
 use crate::app::App;
-use crate::app::transcript::{CellId, CellRevision, TranscriptEpoch};
+use crate::app::transcript::{Cell, CellId, CellRevision, TranscriptEpoch};
 use crate::ui::cells::notice::{FieldHit, NoticeFields, has_dashed_header};
 use crate::ui::cells::{ChatCell, plain_theme};
 use crate::ui::theme::tokens::Theme;
@@ -48,6 +48,24 @@ struct IndexedNotice {
     revision: CellRevision,
     fields: NoticeFields,
     hits: Option<Vec<FieldHit>>,
+}
+
+impl PlainIndex {
+    fn notice_count(&mut self, cell: &Cell, app: &App, searcher: &Needle) -> usize {
+        let build = || IndexedNotice {
+            revision: cell.revision,
+            fields: NoticeFields::for_find(&cell.model, app),
+            hits: None,
+        };
+        let notice = self.notices.entry(cell.id).or_insert_with(build);
+        if notice.revision != cell.revision {
+            *notice = build();
+        }
+        let hits = notice
+            .hits
+            .get_or_insert_with(|| notice.fields.hits(|s| searcher.ranges(s)));
+        hits.len()
+    }
 }
 
 /// A cell's text in both views: details hold rows the compact preview omits.
@@ -214,19 +232,10 @@ pub fn refresh(bar: &mut FindBar, app: &App) {
         }
         if has_dashed_header(&cell.model) {
             index.cells.remove(&cell.id);
-            let build = || IndexedNotice {
-                revision: cell.revision,
-                fields: NoticeFields::for_find(&cell.model, app),
-                hits: None,
-            };
-            let notice = index.notices.entry(cell.id).or_insert_with(build);
-            if notice.revision != cell.revision {
-                *notice = build();
-            }
-            let hits = notice
-                .hits
-                .get_or_insert_with(|| notice.fields.hits(|s| searcher.ranges(s)));
-            matches.extend(std::iter::repeat_n(cell.id, hits.len()));
+            matches.extend(std::iter::repeat_n(
+                cell.id,
+                index.notice_count(cell, app, &searcher),
+            ));
             continue;
         }
         index.notices.remove(&cell.id);

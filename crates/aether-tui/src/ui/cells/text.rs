@@ -277,6 +277,7 @@ impl Layout {
     pub fn truncate(&mut self, rows: usize) {
         self.lines.truncate(rows);
         self.sources.truncate(rows);
+        self.notice_hit.retain(|&(row, _, _)| row < rows);
     }
 
     /// Source lines rebuilt from rows, soft wraps rejoined over their dropped spaces.
@@ -305,6 +306,8 @@ impl Layout {
     /// Drop the last row.
     pub fn pop(&mut self) -> Option<Line<'static>> {
         self.sources.pop();
+        self.notice_hit
+            .retain(|&(row, _, _)| row < self.sources.len());
         self.lines.pop()
     }
 }
@@ -547,13 +550,14 @@ pub fn cap_rows(
 }
 
 /// [`cap_rows`] over a layout.
-pub fn cap_layout(rows: Layout, max: usize, width: usize, theme: &Theme) -> Layout {
-    let Layout { lines, mut sources } = rows;
-    sources.truncate(max);
-    Layout {
-        lines: cap_rows(lines, max, width, theme),
-        sources,
-    }
+pub fn cap_layout(mut rows: Layout, max: usize, width: usize, theme: &Theme) -> Layout {
+    debug_assert!(
+        rows.notice_hit.is_empty(),
+        "a revealed field must not be capped"
+    );
+    rows.sources.truncate(max);
+    rows.lines = cap_rows(rows.lines, max, width, theme);
+    rows
 }
 
 /// A preview row: a line of output, or the elision marker for `n` lines.
