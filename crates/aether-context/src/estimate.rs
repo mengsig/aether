@@ -27,6 +27,7 @@ impl TokenEstimator {
                     redacted: false,
                     ..
                 } => 0,
+                ContentBlock::ResponsesReasoning(_) => 0,
                 ContentBlock::Thinking {
                     text, signature, ..
                 } => self.text(text) + signature.as_deref().map(|s| self.text(s)).unwrap_or(0),

@@ -2,7 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use aether_core::model::{BlockStart, ModelError, ModelErrorClass, StopReason, StreamEvent, Usage};
+use aether_core::model::{
+    BlockStart, ModelError, ModelErrorClass, ResponsesOutputBlock, ResponsesReasoningItem,
+    StopReason, StreamEvent, Usage,
+};
 use serde_json::Value;
 
 use crate::adapters::streaming::EventMapper;
@@ -19,6 +22,8 @@ pub struct OpenAiResponsesMapper {
     started: bool,
     next_index: usize,
     blocks: BTreeMap<BlockKey, usize>,
+    reasoning: BTreeMap<u64, ResponsesReasoningItem>,
+    carrying_reasoning: bool,
     open: Vec<usize>,
     usage: Usage,
     stop: Option<StopReason>,
@@ -36,6 +41,13 @@ pub struct OpenAiResponsesMapper {
 impl OpenAiResponsesMapper {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(super) fn replaying(carrying_reasoning: bool) -> Self {
+        Self {
+            carrying_reasoning,
+            ..Self::default()
+        }
     }
 
     fn block(&mut self, key: BlockKey, block: BlockStart, out: &mut Vec<StreamEvent>) -> usize {
@@ -109,6 +121,41 @@ impl OpenAiResponsesMapper {
         changed
     }
 
+    fn remember_reasoning(&mut self, index: u64, item: &Value) {
+        if item["type"].as_str() == Some("reasoning")
+            && let Some(item) = ResponsesReasoningItem::new(item.clone())
+        {
+            self.carrying_reasoning = true;
+            self.reasoning.insert(index, item);
+        }
+    }
+
+    fn emit_reasoning(&mut self, response: &Value, out: &mut Vec<StreamEvent>) {
+        if self.done {
+            return;
+        }
+        if let Some(items) = response["output"].as_array() {
+            for (index, item) in items.iter().enumerate() {
+                self.remember_reasoning(index as u64, item);
+            }
+        }
+        if self.reasoning.is_empty() {
+            return;
+        }
+        let mut ordered = BTreeMap::new();
+        for (&(item, part), &index) in &self.blocks {
+            ordered.insert((item, Some(part)), ResponsesOutputBlock::Streamed(index));
+        }
+        for (index, item) in std::mem::take(&mut self.reasoning) {
+            ordered.insert((index, None), ResponsesOutputBlock::Reasoning(item));
+        }
+        debug_assert!(ordered.len() > self.blocks.len());
+        debug_assert_eq!(self.blocks.len(), self.next_index);
+        out.push(StreamEvent::ResponsesOutputOrder {
+            blocks: ordered.into_values().collect(),
+        });
+    }
+
     /// A terminal `response.*` event carrying the finished response object.
     fn finish_response(&mut self, response: &Value, out: &mut Vec<StreamEvent>) {
         if let Some(usage) = response.get("usage").filter(|u| !u.is_null())
@@ -177,6 +224,15 @@ impl OpenAiResponsesMapper {
             _ => {}
         }
     }
+
+    fn provider_error(&self, data: &Value) -> ModelError {
+        let error = stream_error(data);
+        if self.carrying_reasoning {
+            super::redact_replay_error(error)
+        } else {
+            error
+        }
+    }
 }
 
 impl EventMapper for OpenAiResponsesMapper {
@@ -187,10 +243,7 @@ impl EventMapper for OpenAiResponsesMapper {
         let data: Value = serde_json::from_str(&event.data).map_err(|e| {
             ModelError::new(
                 ModelErrorClass::Unknown,
-                format!(
-                    "malformed SSE data: {e}: {}",
-                    safe_provider_text(&event.data, 512)
-                ),
+                format!("malformed Responses SSE data: {e}"),
             )
         })?;
         let kind = data
@@ -218,8 +271,10 @@ impl EventMapper for OpenAiResponsesMapper {
             }
             "response.output_item.added" => self.start_item(&data, &mut out),
             "response.output_item.done" => {
-                let key = (index_of(&data, "output_index"), 0);
-                self.close(key, &mut out);
+                if let Some(index) = data["output_index"].as_u64() {
+                    self.remember_reasoning(index, &data["item"]);
+                }
+                self.close((index_of(&data, "output_index"), 0), &mut out);
             }
             "response.content_part.added" => {
                 let key = (
@@ -299,8 +354,9 @@ impl EventMapper for OpenAiResponsesMapper {
             }
             "response.completed" | "response.incomplete" => {
                 self.terminal = true;
-                let response = data.get("response").cloned().unwrap_or(Value::Null);
-                self.finish_response(&response, &mut out);
+                let response = &data["response"];
+                self.emit_reasoning(response, &mut out);
+                self.finish_response(response, &mut out);
             }
             "response.failed" => {
                 self.terminal = true;
@@ -312,10 +368,10 @@ impl EventMapper for OpenAiResponsesMapper {
                 {
                     out.push(StreamEvent::Usage { usage: self.usage });
                 }
-                self.deferred_error = Some(stream_error(&response["error"]));
+                self.deferred_error = Some(self.provider_error(&response["error"]));
                 return Ok(out);
             }
-            "error" => return Err(stream_error(&data)),
+            "error" => return Err(self.provider_error(&data)),
             _ => {}
         }
         Ok(out)
@@ -355,7 +411,7 @@ fn stream_error(error: &Value) -> ModelError {
         .get("message")
         .and_then(Value::as_str)
         .map(str::to_owned)
-        .unwrap_or_else(|| error.to_string());
+        .unwrap_or_else(|| "provider reported a Responses stream error".into());
     let message = safe_provider_text(&raw, 2000);
     let code = error
         .get("code")

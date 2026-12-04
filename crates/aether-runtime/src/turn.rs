@@ -51,6 +51,7 @@ mod state;
 use state::*;
 pub(crate) use state::{agent_row, agent_row_with_session, close_exhaustion_episode};
 mod execution;
+mod responses_reasoning;
 use execution::*;
 mod compaction;
 pub(crate) use compaction::{

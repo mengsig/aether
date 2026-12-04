@@ -665,6 +665,15 @@ impl Store for SqliteStore {
         )
     }
 
+    fn invocation_reasoning(
+        &self,
+        agent: AgentId,
+        link: &aether_core::model::ModelRef,
+        invocations: &[InvocationId],
+    ) -> Result<Vec<(InvocationId, crate::InvocationReasoning)>> {
+        super::invocation_reasoning::read(self, agent, link, invocations)
+    }
+
     fn checkpoint(&self, id: CheckpointId) -> Result<Option<Checkpoint>> {
         self.read_one(
             "SELECT body FROM checkpoints WHERE id = ?1",

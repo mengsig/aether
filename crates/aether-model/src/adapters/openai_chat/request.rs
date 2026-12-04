@@ -205,6 +205,7 @@ fn push_user(out: &mut Vec<Value>, msg: &Message) {
                 parts.push(json!({"type": "text", "text": image.label()}));
             }
             ContentBlock::Thinking { .. }
+            | ContentBlock::ResponsesReasoning(_)
             | ContentBlock::ToolUse { .. }
             | ContentBlock::Compaction { .. } => {}
         }
@@ -238,6 +239,7 @@ fn push_assistant(out: &mut Vec<Value>, msg: &Message) {
             })),
             // Reasoning cannot be replayed portably across OpenAI-compatible servers.
             ContentBlock::Thinking { .. }
+            | ContentBlock::ResponsesReasoning(_)
             | ContentBlock::ToolResult { .. }
             | ContentBlock::Image { .. }
             | ContentBlock::ImageRef(_)

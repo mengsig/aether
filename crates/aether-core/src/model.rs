@@ -13,6 +13,7 @@ mod capabilities;
 mod error;
 mod messages;
 mod request;
+mod responses;
 mod stream;
 mod usage;
 
@@ -24,8 +25,10 @@ pub use messages::{ContentBlock, Message, MessageRole, ToolResultBlock, text_of}
 pub use request::{
     Effort, ModelRequest, PromptCacheTtl, SystemBlock, ThinkingMode, ToolChoice, ToolSpec,
 };
+pub use responses::ResponsesReasoningItem;
 pub use stream::{
-    AccumulateError, BlockStart, ModelResponse, StopReason, StreamAccumulator, StreamEvent,
+    AccumulateError, BlockStart, ModelResponse, ResponsesOutputBlock, StopReason,
+    StreamAccumulator, StreamEvent,
 };
 pub use usage::{Billing, CostBasis, CostGap, ModelCost, ModelCostTier, Usage};
 

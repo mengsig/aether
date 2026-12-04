@@ -220,3 +220,109 @@ async fn a_stream_cut_at_an_event_boundary_is_interrupted_not_a_finished_turn() 
     assert_eq!(failure.partial.text(), "half");
     assert_eq!(failure.partial.stop_reason, None);
 }
+
+fn opaque_item(id: &str) -> Value {
+    json!({
+        "type": "reasoning",
+        "id": id,
+        "encrypted_content": format!("opaque_fixture_{id}"),
+        "summary": [{"type": "summary_text", "text": "fixture reasoning"}],
+        "status": "completed"
+    })
+}
+
+#[tokio::test]
+async fn reasoning_replay_follows_output_order_and_preserves_the_wire_items() {
+    use crate::adapters::openai_responses::{Dialect, request};
+    use aether_core::model::{CapabilityProfile, Message, ModelRef, ModelRequest, ThinkingSupport};
+
+    let first = opaque_item("rs_fixture_first");
+    let last = opaque_item("rs_fixture_last");
+    let events = vec![
+        ev(
+            "response.output_item.added",
+            json!({
+                "output_index": 2, "item": {"type": "function_call", "call_id": "call_1", "name": "echo"}
+            }),
+        ),
+        ev(
+            "response.output_text.delta",
+            json!({"output_index": 1, "delta": "Checking."}),
+        ),
+        ev(
+            "response.output_item.done",
+            json!({"output_index": 0, "item": first}),
+        ),
+        ev(
+            "response.completed",
+            json!({"response": {"output": [
+                first, {"type": "message"}, {"type": "function_call"}, last,
+                {"type": "reasoning", "id": "rs_unusable"}
+            ]}}),
+        ),
+    ];
+    let response = collect(mapped_stream(events, OpenAiResponsesMapper::new()), |_| {})
+        .await
+        .unwrap();
+    assert_eq!(response.text(), "Checking.");
+    assert!(!format!("{response:?}").contains("rs_fixture_"));
+    let req = ModelRequest::new(
+        ModelRef::new("openai-responses", "fixture"),
+        vec![
+            Message::user_text("Check this"),
+            response.as_message(),
+            Message::user_blocks(vec![aether_core::model::ContentBlock::tool_result_text(
+                "call_1", "ok", false,
+            )]),
+        ],
+    );
+    let profile = CapabilityProfile {
+        thinking: ThinkingSupport::Adaptive,
+        ..Default::default()
+    };
+    for dialect in [Dialect::OpenAi, Dialect::Codex] {
+        let body = request::build(&req, &profile, dialect);
+        assert_eq!(body["store"], false);
+        assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+        assert_eq!(
+            body["input"],
+            json!([
+                {"role": "user", "content": [{"type": "input_text", "text": "Check this"}]},
+                first,
+                {"role": "assistant", "content": [{"type": "output_text", "text": "Checking."}]},
+                {"type": "function_call", "call_id": "call_1", "name": "echo", "arguments": "{}"},
+                last,
+                {"type": "function_call_output", "call_id": "call_1", "output": "ok"}
+            ])
+        );
+    }
+}
+
+#[test]
+fn malformed_and_failed_stream_diagnostics_exclude_opaque_items() {
+    let mut mapper = OpenAiResponsesMapper::new();
+    let item = opaque_item("rs_fixture_private");
+    mapper
+        .map(&ev(
+            "response.output_item.done",
+            json!({"output_index": 0, "item": item}),
+        ))
+        .unwrap();
+    let malformed = SseEvent {
+        data: format!("{} malformed", item),
+        ..Default::default()
+    };
+    let malformed = mapper.map(&malformed).unwrap_err();
+    assert!(!malformed.message.contains("rs_fixture_private"));
+    let failure = mapper
+        .map(&ev(
+            "error",
+            json!({
+                "message": format!("rejected: {}", item),
+                "code": "rate_limit_exceeded"
+            }),
+        ))
+        .unwrap_err();
+    assert_eq!(failure.class, ModelErrorClass::RateLimit);
+    assert!(!format!("{failure:?}").contains("rs_fixture_private"));
+}

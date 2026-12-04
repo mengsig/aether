@@ -358,7 +358,16 @@ pub(super) async fn run_link(
         .as_ref()
         .map(|c| c.provenance.to_seq)
         .unwrap_or(0);
-    let transcript = runtime.store.transcript(ctx.agent.id, transcript_after)?;
+    let mut transcript = runtime.store.transcript(ctx.agent.id, transcript_after)?;
+    let canonical = aether_core::model::ModelRef::new(&model.provider, &resolved.model.id);
+    let replaying = super::responses_reasoning::restore(
+        runtime,
+        ctx.agent.id,
+        model,
+        &canonical,
+        client.adapter(),
+        &mut transcript,
+    )?;
     let memories = retrieve_memories(runtime, ctx, pending_inbox, &resolved.model.capabilities)?;
     let memory_records: Vec<_> = memories.injected.iter().map(|m| m.record.clone()).collect();
     let notes = crate::notes::digest(runtime, ctx.agent.id)?;
@@ -401,6 +410,9 @@ pub(super) async fn run_link(
     });
 
     let mut snapshot = assembled.snapshot;
+    if replaying {
+        super::responses_reasoning::clean_snapshot(&mut snapshot);
+    }
     snapshot.params.effort_requested = ctx.agent.config.effort;
     snapshot.params.effort_effective = client.effective_effort(&resolved, assembled.request.effort);
     snapshot.memory_retrieval = memories.trace.clone();
@@ -447,7 +459,7 @@ pub(super) async fn run_link(
         .await;
     }
     // Scoped: the hold is not `Send`, and this turn awaits the model below.
-    {
+    let snapshot_seq = {
         // `touch` and `agent_row` below both read rows this commit writes back.
         let hold = runtime.hold();
         let mut commit = Commit::new()
@@ -499,8 +511,15 @@ pub(super) async fn run_link(
         commit
             .mutations
             .extend(runtime.memory_holdout_log(&memories, holdout_unit(ctx)));
-        runtime.apply_held(hold, commit)?;
-    }
+        let events = runtime.apply_held(hold, commit)?;
+        let event = events
+            .first()
+            .ok_or_else(|| RuntimeError::Internal("missing committed snapshot event".into()))?;
+        debug_assert!(
+            matches!(event.kind, EventKind::SnapshotCreated { snapshot: id, .. } if id == snapshot.id)
+        );
+        event.seq
+    };
 
     if cancel.is_cancelled() {
         return Ok(LinkOutcome::Done(Next::Cancelled(Some("cancelled".into()))));
@@ -518,7 +537,7 @@ pub(super) async fn run_link(
     // Aliases (`sol`) are Aether's; the provider knows only canonical ids. The
     // snapshot keeps the configured link, as the engine path does.
     let mut request = assembled.request;
-    request.model.model.clone_from(&resolved.model.id);
+    request.model.clone_from(&canonical);
     // The snapshot keeps references; only the request sent carries the bytes.
     runtime.inline_images(
         &mut request.messages,
@@ -599,9 +618,10 @@ pub(super) async fn run_link(
         .bus
         .publish_delta(ctx.agent.id, &mut deltas, DeltaKind::TurnFinished);
 
-    let response = match outcome {
+    let mut response = match outcome {
         Ok(r) => r,
         Err(mut failure) => {
+            super::responses_reasoning::take_items(&mut failure.partial.content);
             account_failed_stream(
                 &mut failure.partial.usage,
                 resolved.model.capabilities.cost,
@@ -624,6 +644,7 @@ pub(super) async fn run_link(
         }
     };
 
+    let reasoning = super::responses_reasoning::take_items(&mut response.content);
     let mut tool_ids = BTreeSet::new();
     let duplicate = response.content.iter().find_map(|block| match block {
         ContentBlock::ToolUse { id, .. } if !tool_ids.insert(id.as_str()) => Some(id.clone()),
@@ -680,6 +701,20 @@ pub(super) async fn run_link(
     count_turn(ctx);
     ctx.agent.stats.last_turn_at = Some(finished_at);
     ctx.agent.updated_at = finished_at;
+    let has_reasoning = !reasoning.is_empty();
+    let invocation_mutation = if has_reasoning {
+        Mutation::PutInvocationWithReasoning {
+            invocation,
+            reasoning: aether_store::InvocationReasoning {
+                snapshot_seq,
+                model: canonical,
+                adapter: client.adapter().to_owned(),
+                items: reasoning,
+            },
+        }
+    } else {
+        Mutation::PutInvocation(invocation)
+    };
     let mut commit = Commit::new()
         .event(ctx.draft(EventKind::InvocationCompleted {
             invocation: invocation_id,
@@ -689,8 +724,8 @@ pub(super) async fn run_link(
             stop_reason: response.stop_reason.clone(),
             duration_ms: (finished_at - started_at).num_milliseconds().max(0) as u64,
         }))
-        .mutate(Mutation::PutInvocation(invocation));
-    if !response.content.is_empty() {
+        .mutate(invocation_mutation);
+    if !response.content.is_empty() || has_reasoning {
         commit.push_event(ctx.draft(EventKind::AgentMessage {
             role: MessageRole::Assistant,
             content: response.content.clone(),

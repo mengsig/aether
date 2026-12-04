@@ -120,18 +120,13 @@ impl SqliteStore {
                 )?;
             }
             Mutation::PutInvocation(inv) => {
-                tx.execute(
-                    "INSERT OR REPLACE INTO invocations(id, snapshot_id, agent_id, turn, started_at, body)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![
-                        inv.id.to_string(),
-                        inv.snapshot_id.to_string(),
-                        inv.agent_id.to_string(),
-                        inv.turn as i64,
-                        inv.started_at.to_rfc3339(),
-                        tally.json("invocations", &inv)?,
-                    ],
-                )?;
+                super::invocation_reasoning::put(tx, &inv, None, tally)?
+            }
+            Mutation::PutInvocationWithReasoning {
+                invocation,
+                reasoning,
+            } => {
+                super::invocation_reasoning::put(tx, &invocation, Some(&reasoning), tally)?;
             }
             Mutation::PutCheckpoint(cp) => {
                 tx.execute(

@@ -34,7 +34,7 @@ use aether_core::inbox::InboxItem;
 use aether_core::lease::Lease;
 use aether_core::memory::{MemoryKind, MemoryRecord, MemoryRecorder, MemoryScope};
 use aether_core::memory_admission::MemoryAdmission;
-use aether_core::model::{Message, ModelRef};
+use aether_core::model::{Message, ModelRef, ResponsesReasoningItem};
 use aether_core::notification::{Notification, NotificationState};
 use aether_core::repository::{RepositoryAlias, RepositoryAliasCounts};
 use aether_core::schedule::{Schedule, ScheduleOccurrence};
@@ -203,6 +203,10 @@ pub enum Mutation {
     ClearLease(AgentId),
     PutSnapshot(InvocationSnapshot),
     PutInvocation(Invocation),
+    PutInvocationWithReasoning {
+        invocation: Invocation,
+        reasoning: InvocationReasoning,
+    },
     PutCheckpoint(Checkpoint),
     PutApproval(ApprovalRequest),
     /// Insert or replace a remembered approval decision. Revoking one is a
@@ -614,6 +618,16 @@ pub struct RepositoryAliasMove {
     pub events: Vec<Event>,
 }
 
+/// Private Responses replay state attached to a successful invocation.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct InvocationReasoning {
+    pub snapshot_seq: u64,
+    pub model: ModelRef,
+    pub adapter: String,
+    /// Each position is a count of the visible content blocks before the item.
+    pub items: Vec<(usize, ResponsesReasoningItem)>,
+}
+
 /// One transcript entry rebuilt from the `agent.message` events.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TranscriptEntry {
@@ -932,6 +946,15 @@ pub trait Store: Send + Sync {
     }
     fn invocation(&self, id: InvocationId) -> Result<Option<Invocation>>;
     fn invocations_for_agent(&self, agent: AgentId) -> Result<Vec<Invocation>>;
+    /// Private reasoning for retained transcript invocations since the last model switch.
+    fn invocation_reasoning(
+        &self,
+        _agent: AgentId,
+        _link: &ModelRef,
+        _invocations: &[InvocationId],
+    ) -> Result<Vec<(InvocationId, InvocationReasoning)>> {
+        Ok(Vec::new())
+    }
 
     fn checkpoint(&self, id: CheckpointId) -> Result<Option<Checkpoint>>;
     fn latest_checkpoint(&self, agent: AgentId) -> Result<Option<Checkpoint>>;
