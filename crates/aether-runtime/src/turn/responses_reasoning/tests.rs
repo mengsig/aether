@@ -468,3 +468,32 @@ async fn a_model_or_provider_switch_discards_old_reasoning_even_after_switching_
         fixture.runtime.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn consecutive_requests_keep_the_replayed_prefix_on_the_builtin_profile() {
+    let model = ModelRef::new("openai-responses", "gpt-6.2-sol");
+    let profile = aether_model::Registry::builtin()
+        .resolve(&model)
+        .unwrap()
+        .model
+        .capabilities;
+    let (one, first_item) = reply("First answer", "one");
+    let (two, _) = reply("Second answer", "two");
+    let responses = [one, two, ScriptedClient::text("Third answer")];
+    let fixture = Fixture::create(tempfile::tempdir().unwrap(), model, responses).await;
+    let mut bodies = Vec::new();
+    for question in ["First question", "Second question", "Third question"] {
+        let req = fixture.say(question).await;
+        bodies.push(request::build(&req, &profile, Dialect::OpenAi));
+    }
+    for pair in bodies.windows(2) {
+        let (earlier, later) = (pair[0]["input"].as_array().unwrap(), &pair[1]["input"]);
+        let later = later.as_array().unwrap();
+        assert!(later.len() > earlier.len());
+        assert_eq!(&later[..earlier.len()], earlier.as_slice());
+        assert_ne!(pair[0]["instructions"], pair[1]["instructions"]);
+    }
+    assert!(bodies[2]["input"].as_array().unwrap().contains(&first_item));
+    assert!(bodies[2]["instructions"].as_str().unwrap().contains("Turn"));
+    fixture.runtime.shutdown().await;
+}

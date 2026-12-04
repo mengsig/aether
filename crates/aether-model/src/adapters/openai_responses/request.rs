@@ -7,7 +7,9 @@ use aether_core::model::{
 use serde_json::{Map, Value, json};
 
 use super::Dialect;
-use crate::adapters::{add_openai_cache, merge_extra_body, openai_system_prompt};
+use crate::adapters::{
+    OPENAI_TURN_SCOPED_INSTRUCTIONS, add_openai_cache, merge_extra_body, openai_system_prompt,
+};
 
 pub fn build(req: &ModelRequest, profile: &CapabilityProfile, dialect: Dialect) -> Value {
     let mut body = Map::new();
@@ -42,10 +44,18 @@ fn add_input(
     } else if !stable.is_empty() {
         body.insert("instructions".into(), json!(stable));
     }
+    let turn_scoped = explicit
+        && profile.extensions.get(OPENAI_TURN_SCOPED_INSTRUCTIONS) == Some(&Value::Bool(true));
     if let Some(volatile) = volatile.filter(|text| !text.is_empty()) {
-        input.push(json!({"role": "developer", "content": volatile}));
+        // Per-turn state before the history would change the prefix of every
+        // replayed reasoning item, and the provider drops such items.
+        if turn_scoped {
+            body.insert("instructions".into(), json!(volatile));
+        } else {
+            input.push(json!({"role": "developer", "content": volatile}));
+        }
     }
-    debug_assert!(!explicit || !body.contains_key("instructions"));
+    debug_assert!(turn_scoped || !explicit || !body.contains_key("instructions"));
     debug_assert!(!explicit || !input.is_empty());
     build_input(req, &mut input);
     body.insert("input".into(), Value::Array(input));

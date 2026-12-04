@@ -112,6 +112,9 @@ pub fn shadows_credential(headers: &HeaderMap, name: &HeaderName) -> bool {
 }
 
 pub(crate) const OPENAI_EXPLICIT_CACHE: &str = "openai.explicit_prompt_caching";
+/// GPT-6.2 and later append top-level `instructions` after `input`, so
+/// turn-scoped text there leaves the replayed history's prefix unchanged.
+pub(crate) const OPENAI_TURN_SCOPED_INSTRUCTIONS: &str = "openai.turn_scoped_instructions";
 
 fn openai_system_prompt(
     req: &ModelRequest,
