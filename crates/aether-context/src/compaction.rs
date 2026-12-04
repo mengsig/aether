@@ -451,7 +451,7 @@ impl Compactor {
                     out.push_str(text.trim());
                     out.push('\n');
                 }
-                ContentBlock::Thinking { .. } => {}
+                ContentBlock::Thinking { .. } | ContentBlock::ResponsesReasoning(_) => {}
                 ContentBlock::ToolUse { name, input, .. } => {
                     out.push_str(&format!(
                         "(tool call {name} {})\n",

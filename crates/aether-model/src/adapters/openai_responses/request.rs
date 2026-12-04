@@ -4,13 +4,15 @@ use aether_core::model::{
     CapabilityProfile, ContentBlock, Message, MessageRole, ModelRequest, ThinkingSupport,
     ToolChoice, ToolResultBlock,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::Dialect;
-use crate::adapters::{add_openai_cache, merge_extra_body, openai_system_prompt};
+use crate::adapters::{
+    OPENAI_TURN_SCOPED_INSTRUCTIONS, add_openai_cache, merge_extra_body, openai_system_prompt,
+};
 
 pub fn build(req: &ModelRequest, profile: &CapabilityProfile, dialect: Dialect) -> Value {
-    let mut body = serde_json::Map::new();
+    let mut body = Map::new();
     body.insert("model".into(), json!(req.model.model));
     body.insert("stream".into(), Value::Bool(true));
     // The transcript stays in Aether instead of being stored on the provider account.
@@ -23,7 +25,7 @@ pub fn build(req: &ModelRequest, profile: &CapabilityProfile, dialect: Dialect) 
 }
 
 fn add_input(
-    body: &mut serde_json::Map<String, Value>,
+    body: &mut Map<String, Value>,
     req: &ModelRequest,
     profile: &CapabilityProfile,
     dialect: Dialect,
@@ -42,20 +44,24 @@ fn add_input(
     } else if !stable.is_empty() {
         body.insert("instructions".into(), json!(stable));
     }
+    let turn_scoped = explicit
+        && profile.extensions.get(OPENAI_TURN_SCOPED_INSTRUCTIONS) == Some(&Value::Bool(true));
     if let Some(volatile) = volatile.filter(|text| !text.is_empty()) {
-        input.push(json!({"role": "developer", "content": volatile}));
+        // Per-turn state before the history would change the prefix of every
+        // replayed reasoning item, and the provider drops such items.
+        if turn_scoped {
+            body.insert("instructions".into(), json!(volatile));
+        } else {
+            input.push(json!({"role": "developer", "content": volatile}));
+        }
     }
-    debug_assert!(!explicit || !body.contains_key("instructions"));
+    debug_assert!(turn_scoped || !explicit || !body.contains_key("instructions"));
     debug_assert!(!explicit || !input.is_empty());
     build_input(req, &mut input);
     body.insert("input".into(), Value::Array(input));
 }
 
-fn add_tools(
-    obj: &mut serde_json::Map<String, Value>,
-    req: &ModelRequest,
-    profile: &CapabilityProfile,
-) {
+fn add_tools(obj: &mut Map<String, Value>, req: &ModelRequest, profile: &CapabilityProfile) {
     if req.tools.is_empty() {
         return;
     }
@@ -97,27 +103,13 @@ fn add_tools(
 }
 
 fn add_parameters(
-    obj: &mut serde_json::Map<String, Value>,
+    obj: &mut Map<String, Value>,
     req: &ModelRequest,
     profile: &CapabilityProfile,
     dialect: Dialect,
 ) {
     if let Some(max) = req.max_output_tokens {
         obj.insert("max_output_tokens".into(), json!(max));
-    }
-    if profile.thinking != ThinkingSupport::None || profile.effort {
-        let mut reasoning = json!({});
-        if let Some(effort) = dialect.protocol().effective_effort(profile, req.effort) {
-            reasoning["effort"] = json!(effort.as_str());
-        }
-        // Without a summary the reasoning item streams no text at all, and the
-        // person sees a silent gap where the model was thinking.
-        if profile.thinking != ThinkingSupport::None {
-            reasoning["summary"] = json!("auto");
-        }
-        if reasoning.as_object().is_some_and(|o| !o.is_empty()) {
-            obj.insert("reasoning".into(), reasoning);
-        }
     }
     // Reasoning models reject an explicit temperature; the profile that carries
     // effort is exactly the one where it is refused.
@@ -135,14 +127,43 @@ fn add_parameters(
     if let Some(user) = req.metadata.get("user_id") {
         obj.insert("safety_identifier".into(), json!(user));
     }
-    if dialect == Dialect::Codex {
-        // The Codex backend answers only for its own account scope and rejects
-        // a stored response; both are already set above except this one.
-        obj.insert("include".into(), json!([]));
-    }
+    insert_reasoning(obj, req, profile, dialect);
 }
 
-fn add_extensions(obj: &mut serde_json::Map<String, Value>, req: &ModelRequest) {
+fn insert_reasoning(
+    obj: &mut Map<String, Value>,
+    req: &ModelRequest,
+    profile: &CapabilityProfile,
+    dialect: Dialect,
+) {
+    let supports_reasoning = profile.thinking != ThinkingSupport::None || profile.effort;
+    if supports_reasoning {
+        let mut reasoning = json!({});
+        if let Some(effort) = dialect.protocol().effective_effort(profile, req.effort) {
+            reasoning["effort"] = json!(effort.as_str());
+        }
+        // Without a summary the reasoning item streams no text at all, and the
+        // person sees a silent gap where the model was thinking.
+        if profile.thinking != ThinkingSupport::None {
+            reasoning["summary"] = json!("auto");
+        }
+        if reasoning.as_object().is_some_and(|o| !o.is_empty()) {
+            obj.insert("reasoning".into(), reasoning);
+        }
+    }
+    if supports_reasoning {
+        obj.insert("include".into(), json!(["reasoning.encrypted_content"]));
+    } else if dialect == Dialect::Codex {
+        obj.insert("include".into(), json!([]));
+    }
+    debug_assert_eq!(
+        obj.contains_key("include"),
+        supports_reasoning || dialect == Dialect::Codex
+    );
+    debug_assert!(!obj.contains_key("reasoning") || supports_reasoning);
+}
+
+fn add_extensions(obj: &mut Map<String, Value>, req: &ModelRequest) {
     for (key, value) in &req.extensions {
         match key.as_str() {
             "openai.extra_body" => {
@@ -167,6 +188,8 @@ fn add_extensions(obj: &mut serde_json::Map<String, Value>, req: &ModelRequest) 
             _ => {}
         }
     }
+    debug_assert_eq!(obj["store"], false);
+    debug_assert!(obj["input"].is_array());
 }
 
 fn build_input(req: &ModelRequest, out: &mut Vec<Value>) {
@@ -203,6 +226,7 @@ fn push_user(out: &mut Vec<Value>, msg: &Message) {
                 parts.push(json!({"type": "input_text", "text": image.label()}));
             }
             ContentBlock::Thinking { .. }
+            | ContentBlock::ResponsesReasoning(_)
             | ContentBlock::ToolUse { .. }
             | ContentBlock::Compaction { .. } => {}
         }
@@ -249,33 +273,47 @@ fn tool_output_item(tool_use_id: &str, content: &[ToolResultBlock], is_error: bo
 }
 
 fn push_assistant(out: &mut Vec<Value>, msg: &Message) {
+    let has_reasoning = msg
+        .content
+        .iter()
+        .any(|block| matches!(block, ContentBlock::ResponsesReasoning(_)));
     let mut text = String::new();
-    let mut calls: Vec<Value> = Vec::new();
+    let mut calls = Vec::new();
     for block in &msg.content {
         match block {
             ContentBlock::Text { text: t } => text.push_str(t),
-            ContentBlock::ToolUse { id, name, input } => calls.push(json!({
-                "type": "function_call",
-                "call_id": id,
-                "name": name,
-                "arguments": input.to_string(),
-            })),
-            // A reasoning item cannot be replayed without its provider-side
-            // encrypted payload, which Aether does not store.
-            ContentBlock::Thinking { .. }
-            | ContentBlock::ToolResult { .. }
-            | ContentBlock::Image { .. }
-            | ContentBlock::ImageRef(_)
-            | ContentBlock::Compaction { .. } => {}
+            ContentBlock::ToolUse { id, name, input } => {
+                let call = json!({
+                    "type": "function_call",
+                    "call_id": id,
+                    "name": name,
+                    "arguments": input.to_string(),
+                });
+                if has_reasoning {
+                    push_assistant_text(out, &mut text);
+                    out.push(call);
+                } else {
+                    calls.push(call);
+                }
+            }
+            ContentBlock::ResponsesReasoning(item) => {
+                push_assistant_text(out, &mut text);
+                out.push(item.wire_item().clone());
+            }
+            _ => {}
         }
     }
+    push_assistant_text(out, &mut text);
+    out.extend(calls);
+}
+
+fn push_assistant_text(out: &mut Vec<Value>, text: &mut String) {
     if !text.is_empty() {
         out.push(json!({
             "role": "assistant",
-            "content": [{"type": "output_text", "text": text}],
+            "content": [{"type": "output_text", "text": std::mem::take(text)}],
         }));
     }
-    out.extend(calls);
 }
 
 #[cfg(test)]
@@ -367,6 +405,7 @@ mod tests {
             "tool_choice": "auto",
             "max_output_tokens": 500,
             "reasoning": {"effort": "high", "summary": "auto"},
+            "include": ["reasoning.encrypted_content"],
             "top_p": 0.9
         });
         assert_eq!(

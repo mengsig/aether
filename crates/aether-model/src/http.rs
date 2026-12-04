@@ -141,15 +141,13 @@ pub fn safe_provider_text(text: &str, max: usize) -> String {
 /// Map an HTTP error status plus its body to a normalized error.
 pub fn map_http_error(status: u16, headers: &HeaderMap, body: &str) -> ModelError {
     let parsed = parse_error_body(body);
-    let message = safe_provider_text(
-        &parsed.message.clone().unwrap_or_else(|| body.to_owned()),
-        2000,
-    );
+    let raw = parsed.message.as_deref().unwrap_or(body);
     let lower = format!(
-        "{} {} {}",
-        message.to_lowercase(),
+        "{} {} {} {}",
+        raw.to_lowercase(),
         parsed.code.as_deref().unwrap_or("").to_lowercase(),
-        parsed.kind.as_deref().unwrap_or("").to_lowercase()
+        parsed.kind.as_deref().unwrap_or("").to_lowercase(),
+        parsed.outer.to_lowercase()
     );
     let exhaustion = aether_core::model::provider_exhaustion(&lower);
     let class = if matches!(status, 400 | 402 | 422 | 429)
@@ -176,6 +174,7 @@ pub fn map_http_error(status: u16, headers: &HeaderMap, body: &str) -> ModelErro
             _ => ModelErrorClass::Unknown,
         }
     };
+    let message = safe_provider_text(raw, 2000);
     let mut err = ModelError::new(class, format!("HTTP {status}: {message}")).with_status(status);
     if let Some(after) = retry_after(headers) {
         err = err.with_retry_after(after);
@@ -206,6 +205,18 @@ pub fn map_http_error(status: u16, headers: &HeaderMap, body: &str) -> ModelErro
 /// another provider would do better, so spending every link of the chain on
 /// it buys nothing. Shared by both OpenAI adapters so they cannot drift apart.
 pub fn classify_openai_error(kind: &str, message: &str, code: Option<&str>) -> ModelErrorClass {
+    classify_openai_error_types(&[kind], message, code)
+}
+
+/// [`classify_openai_error`] over several error types, such as a wrapped
+/// error's outer and nested ones: each predicate holds if any type matches.
+pub fn classify_openai_error_types(
+    kinds: &[&str],
+    message: &str,
+    code: Option<&str>,
+) -> ModelErrorClass {
+    debug_assert!(!kinds.is_empty(), "classification needs at least one type");
+    let has = |needle: &str| kinds.iter().any(|kind| kind.contains(needle));
     let lower = format!(
         "{} {}",
         message.to_lowercase(),
@@ -215,26 +226,28 @@ pub fn classify_openai_error(kind: &str, message: &str, code: Option<&str>) -> M
         return ModelErrorClass::ContextLimit;
     }
     // A typed auth failure outranks quota wording in its explanation.
-    if kind.contains("authentication") {
+    if has("authentication") {
         return ModelErrorClass::Auth;
     }
-    if let Some(class) = aether_core::model::provider_exhaustion(&format!("{kind} {lower}")) {
+    if let Some(class) =
+        aether_core::model::provider_exhaustion(&format!("{} {lower}", kinds.join(" ")))
+    {
         return class;
     }
-    if kind.contains("rate_limit") {
+    if has("rate_limit") {
         return ModelErrorClass::RateLimit;
     }
     // After `rate_limit`: a throttle message naming the API key is no auth failure.
     if is_auth_signal(&lower) {
         return ModelErrorClass::Auth;
     }
-    if kind.contains("overloaded") {
+    if has("overloaded") {
         return ModelErrorClass::Overloaded;
     }
-    if kind.contains("server") || kind == "api_error" {
+    if has("server") || kinds.contains(&"api_error") {
         return ModelErrorClass::Server;
     }
-    if kind.contains("invalid_request") {
+    if has("invalid_request") {
         return ModelErrorClass::InvalidRequest;
     }
     if lower.contains("rate_limit") || lower.contains("rate limit") {
@@ -291,6 +304,9 @@ struct ParsedError {
     message: Option<String>,
     code: Option<String>,
     kind: Option<String>,
+    /// The envelope's own type, code and message around a nested error, kept
+    /// as classification evidence so a nested rate limit cannot hide them.
+    outer: String,
 }
 
 /// Best-effort extraction from `{"error": {...}}`, `{"error": "..."}`, or `{"message": "..."}`.
@@ -328,11 +344,24 @@ fn parse_error_body(body: &str) -> ParsedError {
         .get("type")
         .and_then(|value| value.as_str())
         .map(str::to_owned);
+    let outer = outer_signals(&value);
     ParsedError {
         message,
         code,
         kind,
+        outer,
     }
+}
+
+fn outer_signals(value: &serde_json::Value) -> String {
+    if value.get("error").is_none() {
+        return String::new();
+    }
+    ["type", "code", "message"]
+        .iter()
+        .filter_map(|key| value.get(*key).and_then(serde_json::Value::as_str))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 pub fn truncate(text: &str, max: usize) -> String {

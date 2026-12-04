@@ -108,29 +108,31 @@ impl SqliteStore {
                 )?;
             }
             Mutation::PutSnapshot(snapshot) => {
-                tx.execute(
-                    "INSERT OR REPLACE INTO snapshots(id, agent_id, turn, created_at, body) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![
-                        snapshot.id.to_string(),
-                        snapshot.agent_id.to_string(),
-                        snapshot.turn as i64,
-                        snapshot.created_at.to_rfc3339(),
-                        tally.json("snapshots", &snapshot)?,
-                    ],
+                super::invocation_reasoning::put_snapshot(tx, &snapshot, None, tally)?;
+            }
+            Mutation::PutResponsesSnapshot {
+                snapshot,
+                resolved_model,
+            } => {
+                super::invocation_reasoning::put_snapshot(
+                    tx,
+                    &snapshot,
+                    Some(&resolved_model),
+                    tally,
                 )?;
             }
             Mutation::PutInvocation(inv) => {
-                tx.execute(
-                    "INSERT OR REPLACE INTO invocations(id, snapshot_id, agent_id, turn, started_at, body)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![
-                        inv.id.to_string(),
-                        inv.snapshot_id.to_string(),
-                        inv.agent_id.to_string(),
-                        inv.turn as i64,
-                        inv.started_at.to_rfc3339(),
-                        tally.json("invocations", &inv)?,
-                    ],
+                super::invocation_reasoning::put_invocation(tx, &inv, None, tally)?
+            }
+            Mutation::PutInvocationWithReasoning {
+                invocation,
+                reasoning,
+            } => {
+                super::invocation_reasoning::put_invocation(
+                    tx,
+                    &invocation,
+                    Some(&reasoning),
+                    tally,
                 )?;
             }
             Mutation::PutCheckpoint(cp) => {

@@ -26,6 +26,7 @@ mod event_queries;
 pub(super) mod fleet_reads;
 mod history_retention;
 mod integrity;
+mod invocation_reasoning;
 mod quarantine;
 mod read_pool;
 mod tree_pages;

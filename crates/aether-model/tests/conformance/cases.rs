@@ -656,3 +656,68 @@ async fn the_registry_routes_every_protocol_to_its_adapter() {
         );
     }
 }
+
+#[test]
+fn other_wire_adapters_ignore_private_responses_blocks() {
+    use aether_core::model::ResponsesReasoningItem;
+    use aether_model::adapters::{anthropic, openai_chat};
+
+    let item = ResponsesReasoningItem::new(json!({
+        "type": "reasoning", "id": "rs_private", "encrypted_content": "opaque_fixture"
+    }))
+    .unwrap();
+    let mut plain = request();
+    plain.messages.push(Message::assistant_text("Checking."));
+    let mut opaque = plain.clone();
+    opaque
+        .messages
+        .last_mut()
+        .unwrap()
+        .content
+        .insert(0, ContentBlock::ResponsesReasoning(item));
+    let profile = profile();
+    assert_eq!(
+        anthropic::request::build(&plain, &profile).unwrap(),
+        anthropic::request::build(&opaque, &profile).unwrap()
+    );
+    assert_eq!(
+        openai_chat::request::build(&plain, &profile, &Default::default()),
+        openai_chat::request::build(&opaque, &profile, &Default::default())
+    );
+}
+
+#[tokio::test]
+async fn a_provider_cannot_echo_replayed_reasoning_into_an_http_error() {
+    use aether_core::model::ResponsesReasoningItem;
+
+    let private = "rs_private";
+    let server = FixtureServer::start(Canned::error(
+        400,
+        format!(r#"{{"error":{{"message":"rejected item {private} with opaque_fixture"}}}}"#),
+        None,
+    ))
+    .await;
+    let facts = under_test(Protocol::OpenaiResponses).unwrap();
+    let client = client_for(&facts, &server.base_url());
+    let mut req = request();
+    let item = ResponsesReasoningItem::new(json!({
+        "type": "reasoning", "id": private, "encrypted_content": "opaque_fixture"
+    }))
+    .unwrap();
+    req.messages.push(Message::assistant_blocks(vec![
+        ContentBlock::ResponsesReasoning(item),
+    ]));
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        client.stream(req, CancellationToken::new()),
+    )
+    .await
+    .unwrap();
+    let Err(error) = outcome else {
+        panic!("expected the HTTP request to fail");
+    };
+    assert_eq!(error.status, Some(400));
+    assert_eq!(error.class, ModelErrorClass::InvalidRequest);
+    assert!(!format!("{error:?}").contains(private));
+    assert!(!format!("{error:?}").contains("opaque_fixture"));
+}

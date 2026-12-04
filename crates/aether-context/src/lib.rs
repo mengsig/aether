@@ -188,7 +188,9 @@ impl ContextManager {
             placement: LayerPlacement::System,
             memories: Vec::new(),
         });
-        let used = fixed + tail.tokens + evidence_tokens;
+        let used = fixed
+            .saturating_add(tail.tokens)
+            .saturating_add(evidence_tokens);
         let snapshot = InvocationSnapshot {
             id: SnapshotId::new(),
             agent_id: inputs.agent.id,
