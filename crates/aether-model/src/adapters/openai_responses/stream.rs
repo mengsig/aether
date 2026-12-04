@@ -18,13 +18,24 @@ use crate::sse::SseEvent;
 /// reasoning and tool calls.
 type BlockKey = (u64, u64);
 
+struct CompletedReasoning {
+    id: String,
+    item: Option<ResponsesReasoningItem>,
+}
+
+impl std::fmt::Debug for CompletedReasoning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CompletedReasoning(<redacted>)")
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct OpenAiResponsesMapper {
     started: bool,
     next_index: usize,
     blocks: BTreeMap<BlockKey, usize>,
     // Some providers send the ciphertext only in the terminal response.
-    reasoning: BTreeMap<u64, Option<ResponsesReasoningItem>>,
+    reasoning: BTreeMap<u64, CompletedReasoning>,
     carrying_reasoning: bool,
     open: Vec<usize>,
     usage: Usage,
@@ -119,19 +130,40 @@ impl OpenAiResponsesMapper {
     }
 
     fn remember_reasoning(&mut self, index: u64, item: &Value, completed: bool) {
-        if item["type"] != "reasoning" {
-            return;
-        }
-        if ResponsesReasoningItem::has_unfinished_status(item) {
+        let id = item["id"].as_str().filter(|id| !id.is_empty());
+        let Some(id) = id.filter(|_| {
+            item["type"] == "reasoning" && !ResponsesReasoningItem::has_unfinished_status(item)
+        }) else {
             self.reasoning.remove(&index);
             return;
-        }
-        if completed || item["status"] == "completed" || self.reasoning.contains_key(&index) {
-            let saved = self.reasoning.entry(index).or_default();
-            if let Some(item) = ResponsesReasoningItem::new(item.clone()) {
-                *saved = Some(item);
+        };
+        let same_item = self
+            .reasoning
+            .get(&index)
+            .is_some_and(|saved| saved.id == id);
+        if !same_item {
+            self.reasoning.remove(&index);
+            if !completed && item["status"] != "completed" {
+                return;
             }
         }
+        let saved = self
+            .reasoning
+            .entry(index)
+            .or_insert_with(|| CompletedReasoning {
+                id: id.to_owned(),
+                item: None,
+            });
+        if let Some(item) = ResponsesReasoningItem::new(item.clone()) {
+            saved.item = Some(item);
+        }
+        debug_assert!(saved.id == id);
+        debug_assert!(
+            saved
+                .item
+                .as_ref()
+                .is_none_or(|item| item.wire_item()["id"] == id)
+        );
     }
 
     fn emit_reasoning(&mut self, response: &Value, completed: bool, out: &mut Vec<StreamEvent>) {
@@ -144,15 +176,15 @@ impl OpenAiResponsesMapper {
             }
         }
         let reasoning = std::mem::take(&mut self.reasoning);
-        if !reasoning.values().any(Option::is_some) {
+        if !reasoning.values().any(|saved| saved.item.is_some()) {
             return;
         }
         let mut ordered = BTreeMap::new();
         for (&(item, part), &index) in &self.blocks {
             ordered.insert((item, Some(part)), ResponsesOutputBlock::Streamed(index));
         }
-        for (index, item) in reasoning {
-            if let Some(item) = item {
+        for (index, saved) in reasoning {
+            if let Some(item) = saved.item {
                 ordered.insert((index, None), ResponsesOutputBlock::Reasoning(item));
             }
         }
@@ -431,18 +463,28 @@ fn delta_str(data: &Value) -> Option<String> {
 
 /// Decode flat and wrapped Responses errors before sanitizing public diagnostics.
 fn stream_error(error: &Value) -> ModelError {
-    let detail = error.get("error").unwrap_or(error);
-    let field = |name| detail[name].as_str().or_else(|| error[name].as_str());
-    let raw = detail.as_str().or_else(|| field("message"));
-    let code = field("code");
-    let kind = field("type").unwrap_or("");
-    let class = classify_openai_error(kind, raw.unwrap_or(""), code);
+    let nested = error.get("error");
+    let detail = nested.unwrap_or(error);
+    let raw = detail.as_str().or_else(|| detail["message"].as_str());
+    let outer_message = error["message"].as_str();
+    let code = detail["code"].as_str();
+    let kind = detail["type"].as_str().unwrap_or("");
+    let mut class = classify_openai_error(kind, raw.unwrap_or(""), code);
+    if class == ModelErrorClass::Unknown && nested.is_some() {
+        class = classify_openai_error(
+            error["type"].as_str().unwrap_or(""),
+            outer_message.unwrap_or(""),
+            error["code"].as_str(),
+        );
+    }
     let message = safe_provider_text(
-        raw.unwrap_or("provider reported a Responses stream error"),
+        outer_message
+            .or(raw)
+            .unwrap_or("provider reported a Responses stream error"),
         2000,
     );
     let mut err = ModelError::new(class, message);
-    if let Some(code) = code {
+    if let Some(code) = code.or_else(|| error["code"].as_str()) {
         err = err.with_provider_code(safe_provider_text(code, 200));
     }
     err

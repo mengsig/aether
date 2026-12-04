@@ -326,6 +326,84 @@ fn sse_classification_sees_fields_beyond_the_public_limits() {
     }
 }
 
+#[test]
+fn uninformative_nested_errors_use_the_outer_error_signals() {
+    for (message, expected) in [
+        ("rate limit reached", ModelErrorClass::RateLimit),
+        ("server_error", ModelErrorClass::Server),
+        ("context window exceeded", ModelErrorClass::ContextLimit),
+        ("insufficient_quota", ModelErrorClass::QuotaExhausted),
+    ] {
+        for detail in [json!("failure"), json!({"message": "Something went wrong"})] {
+            let data = json!({"message": message, "error": detail});
+            let error = OpenAiResponsesMapper::new()
+                .map(&ev("error", data.clone()))
+                .unwrap_err();
+            assert_eq!(error.class, expected, "{data}");
+            assert_eq!(error.message, message);
+
+            let mut mapper = OpenAiResponsesMapper::replaying(true);
+            mapper
+                .map(&ev("response.failed", json!({"response": {"error": data}})))
+                .unwrap();
+            let error = mapper.finish().unwrap_err();
+            assert_eq!(error.class, expected, "{data}");
+            assert!(!error.message.contains(message));
+        }
+    }
+}
+
+#[test]
+fn conflicting_terminal_items_invalidate_completion_receipts() {
+    let completed = opaque_item("rs_completed");
+    let mut receipt = completed.clone();
+    receipt.as_object_mut().unwrap().remove("encrypted_content");
+    let mut replacement = opaque_item("rs_replacement");
+    replacement.as_object_mut().unwrap().remove("status");
+    let mut replacement_without_ciphertext = replacement.clone();
+    replacement_without_ciphertext
+        .as_object_mut()
+        .unwrap()
+        .remove("encrypted_content");
+
+    for (done, terminal) in [
+        (receipt, replacement.clone()),
+        (completed.clone(), replacement),
+        (completed.clone(), replacement_without_ciphertext),
+        (completed, json!({"type": "message", "id": "msg_final"})),
+    ] {
+        let mut mapper = OpenAiResponsesMapper::new();
+        mapper
+            .map(&ev(
+                "response.output_item.done",
+                json!({"output_index": 0, "item": done}),
+            ))
+            .unwrap();
+        assert!(!format!("{mapper:?}").contains("rs_completed"));
+        let events = mapper
+            .map(&ev(
+                "response.incomplete",
+                json!({"response": {
+                    "incomplete_details": {"reason": "max_output_tokens"},
+                    "output": [terminal]
+                }}),
+            ))
+            .unwrap();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            StreamEvent::Stop {
+                reason: StopReason::MaxTokens
+            }
+        )));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, StreamEvent::ResponsesOutputOrder { .. })),
+            "{terminal}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn reasoning_replay_follows_output_order_and_preserves_the_wire_items() {
     use crate::adapters::openai_responses::{Dialect, request};

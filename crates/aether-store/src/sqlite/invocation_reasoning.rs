@@ -4,7 +4,7 @@ use aether_core::{
     snapshot::{Invocation, InvocationSnapshot},
 };
 use rusqlite::{Transaction, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::{SqliteStore, write_tally::WriteTally};
 use crate::{InvocationReasoning, Result};
@@ -51,7 +51,26 @@ struct StoredInvocation<'a> {
     #[serde(flatten)]
     invocation: &'a Invocation,
     #[serde(skip_serializing_if = "Option::is_none")]
-    responses_reasoning: Option<&'a InvocationReasoning>,
+    responses_reasoning: Option<StoredReasoning<&'a InvocationReasoning>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredReasoning<T> {
+    #[serde(flatten)]
+    reasoning: T,
+    #[serde(default)]
+    completions_verified: bool,
+}
+
+impl StoredReasoning<InvocationReasoning> {
+    fn into_replay(mut self) -> Option<InvocationReasoning> {
+        if !self.completions_verified {
+            self.reasoning
+                .items
+                .retain(|(_, item)| item.wire_item()["status"] == "completed");
+        }
+        (!self.reasoning.items.is_empty()).then_some(self.reasoning)
+    }
 }
 
 pub(super) fn put_invocation(
@@ -73,7 +92,10 @@ pub(super) fn put_invocation(
         "invocations",
         &StoredInvocation {
             invocation,
-            responses_reasoning: reasoning,
+            responses_reasoning: reasoning.map(|reasoning| StoredReasoning {
+                reasoning,
+                completions_verified: true,
+            }),
         },
     )?;
     tx.execute(
@@ -123,7 +145,7 @@ pub(super) fn read(
         )
         SELECT json_array(id, json(body)) FROM reasoning
         WHERE json_extract(body, '$.snapshot_seq') > COALESCE((SELECT seq FROM switch), 0)";
-    let mut found: Vec<(InvocationId, InvocationReasoning)> = SqliteStore::read_many(
+    let found: Vec<(InvocationId, StoredReasoning<InvocationReasoning>)> = SqliteStore::read_many(
         &*store.read_conn()?,
         sql,
         &[
@@ -136,9 +158,15 @@ pub(super) fn read(
         ],
     )?;
     debug_assert!(found.len() <= invocations.len());
-    debug_assert!(found.iter().all(|(_, saved)| saved.snapshot_seq > 0));
-    found.retain(|(_, saved)| !saved.items.is_empty());
-    Ok(found)
+    debug_assert!(
+        found
+            .iter()
+            .all(|(_, saved)| saved.reasoning.snapshot_seq > 0)
+    );
+    Ok(found
+        .into_iter()
+        .filter_map(|(id, saved)| saved.into_replay().map(|reasoning| (id, reasoning)))
+        .collect())
 }
 
 #[cfg(test)]
@@ -147,12 +175,12 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn reading_legacy_responses_reasoning_skips_only_unfinished_items() {
+    fn reading_legacy_responses_reasoning_keeps_only_explicitly_completed_items() {
         let completed = json!({
             "type": "reasoning", "id": "rs_done", "encrypted_content": "opaque_done",
             "status": "completed"
         });
-        let saved: InvocationReasoning = serde_json::from_value(json!({
+        let mut row = json!({
             "snapshot_seq": 1, "model": {"provider": "fixture", "model": "fixture"},
             "adapter": "openai-responses/1",
             "items": [
@@ -160,12 +188,19 @@ mod tests {
                      "status": "incomplete"}],
                 [1, completed],
                 [2, {"type": "reasoning", "id": "rs_in_progress", "encrypted_content": "opaque_2",
-                     "status": "in_progress"}]
+                     "status": "in_progress"}],
+                [3, {"type": "reasoning", "id": "rs_unknown", "encrypted_content": "opaque_3"}]
             ]
-        }))
-        .unwrap();
+        });
+        let saved: StoredReasoning<InvocationReasoning> =
+            serde_json::from_value(row.clone()).unwrap();
+        let saved = saved.into_replay().unwrap();
         assert_eq!(saved.items.len(), 1);
         assert_eq!(saved.items[0].0, 1);
         assert_eq!(saved.items[0].1.wire_item(), &completed);
+
+        row["items"].as_array_mut().unwrap().remove(1);
+        let saved: StoredReasoning<InvocationReasoning> = serde_json::from_value(row).unwrap();
+        assert!(saved.into_replay().is_none());
     }
 }
