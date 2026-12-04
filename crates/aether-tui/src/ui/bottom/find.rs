@@ -10,7 +10,8 @@ use ratatui::widgets::Paragraph;
 use aether_core::id::AgentId;
 
 use crate::app::App;
-use crate::app::transcript::{CellId, CellRevision, TranscriptEpoch};
+use crate::app::transcript::{Cell, CellId, CellRevision, TranscriptEpoch};
+use crate::ui::cells::notice::{FieldHit, NoticeFields, has_dashed_header};
 use crate::ui::cells::{ChatCell, plain_theme};
 use crate::ui::theme::tokens::Theme;
 
@@ -33,11 +34,38 @@ pub struct PlainIndex {
     /// The lowercased query every cached `hit` answers.
     needle: String,
     cells: HashMap<CellId, Searchable>,
+    notices: HashMap<CellId, IndexedNotice>,
+    notice_context: Option<(TranscriptEpoch, u32)>,
     /// The transcript `matches` were last computed from; unchanged means nothing to rescan.
     scanned: Option<(TranscriptEpoch, u64)>,
     presentation: Option<(u32, u64, bool, u16)>,
     #[cfg(test)]
     scans: usize,
+}
+
+#[derive(Debug, Clone)]
+struct IndexedNotice {
+    revision: CellRevision,
+    fields: NoticeFields,
+    hits: Option<Vec<FieldHit>>,
+}
+
+impl PlainIndex {
+    fn notice_count(&mut self, cell: &Cell, app: &App, searcher: &Needle) -> usize {
+        let build = || IndexedNotice {
+            revision: cell.revision,
+            fields: NoticeFields::for_find(&cell.model, app),
+            hits: None,
+        };
+        let notice = self.notices.entry(cell.id).or_insert_with(build);
+        if notice.revision != cell.revision {
+            *notice = build();
+        }
+        let hits = notice
+            .hits
+            .get_or_insert_with(|| notice.fields.hits(|s| searcher.ranges(s)));
+        hits.len()
+    }
 }
 
 /// A cell's text in both views: details hold rows the compact preview omits.
@@ -93,6 +121,19 @@ fn occurrence_at<'a>(
 }
 
 impl FindBar {
+    pub(crate) fn current_notice(
+        &self,
+        agent: AgentId,
+    ) -> Option<(CellId, &NoticeFields, FieldHit)> {
+        if self.plain.agent != Some(agent) {
+            return None;
+        }
+        let cell = *self.matches.get(self.current?)?;
+        let notice = self.plain.notices.get(&cell)?;
+        let hit = *notice.hits.as_ref()?.get(self.occurrence_in(cell)?)?;
+        Some((cell, &notice.fields, hit))
+    }
+
     pub(crate) fn occurrence_in(&self, cell: CellId) -> Option<usize> {
         let current = self.current?;
         if self.matches.get(current) != Some(&cell) {
@@ -134,6 +175,13 @@ pub fn refresh(bar: &mut FindBar, app: &App) {
         index.presentation = Some(presentation);
         index.agent = app.selected;
         index.cells.clear();
+        index.notices.clear();
+        index.scanned = None;
+    }
+    let notice_context = transcript.map(|t| (t.epoch, app.theme_epoch));
+    if index.notice_context != notice_context {
+        index.notice_context = notice_context;
+        index.notices.clear();
         index.scanned = None;
     }
     if bar.query.is_empty() {
@@ -144,6 +192,10 @@ pub fn refresh(bar: &mut FindBar, app: &App) {
     let needle = fold(&bar.query);
     if index.needle != needle {
         index.cells.values_mut().for_each(|entry| entry.hit = None);
+        index
+            .notices
+            .values_mut()
+            .for_each(|entry| entry.hits = None);
         index.needle.clone_from(&needle);
         index.scanned = None;
     }
@@ -178,6 +230,15 @@ pub fn refresh(bar: &mut FindBar, app: &App) {
         if folded {
             continue;
         }
+        if has_dashed_header(&cell.model) {
+            index.cells.remove(&cell.id);
+            matches.extend(std::iter::repeat_n(
+                cell.id,
+                index.notice_count(cell, app, &searcher),
+            ));
+            continue;
+        }
+        index.notices.remove(&cell.id);
         let entry = index
             .cells
             .entry(cell.id)

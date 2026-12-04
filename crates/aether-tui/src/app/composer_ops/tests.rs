@@ -1046,6 +1046,57 @@ fn find_reaches_tool_output_the_preview_hides_and_turns_details_on() {
     assert_eq!(last.intent, ScrollIntent::Reveal(cell));
 }
 
+#[test]
+fn find_in_shell_output_and_an_edit_keeps_the_standard_details_behavior() {
+    use crate::app::transcript::{CallStatus, CellModel, FileChange, FileEdit};
+    let (mut app, id) = app_with(AgentStatus::Ready);
+    app.board.open = false;
+    let transcript = app.transcripts.get_mut(&id).unwrap();
+    let shell = transcript.push_for_test(
+        aether_core::time::now(),
+        CellModel::Exec {
+            call: None,
+            command: "zsh -lc 'cat matches.txt'".into(),
+            status: CallStatus::Succeeded,
+            output: "head\nsecond\nburied matches\nfourth\nfifth\nsixth\nlast".into(),
+            exit: Some(0),
+            duration_ms: Some(1),
+            is_search: false,
+            artifacts: vec![],
+        },
+    );
+    let edit = transcript.push_for_test(
+        aether_core::time::now(),
+        CellModel::Edited {
+            files: vec![FileEdit {
+                path: "matches.rs".into(),
+                change: FileChange::Edited,
+                added: 1,
+                removed: 0,
+                diff: vec![],
+            }],
+            status: CallStatus::Succeeded,
+        },
+    );
+    assert!(!crate::testing::render_to(&app, 100, 35).contains("buried matches"));
+    app.open_find();
+    for c in "matches".chars() {
+        app.popup_key(key(KeyCode::Char(c)));
+    }
+    assert_eq!(
+        app.bottom.find.as_ref().unwrap().matches,
+        [shell, shell, edit]
+    );
+    app.popup_key(key(KeyCode::Down));
+    assert!(app.details, "the standard Find opens global details");
+    let screen = crate::testing::render_to(&app, 100, 35);
+    for phrase in ["zsh -lc", "buried matches", "matches.rs"] {
+        assert!(screen.contains(phrase), "{screen}");
+    }
+    app.popup_key(key(KeyCode::Esc));
+    assert!(app.details, "closing Find keeps details on");
+}
+
 /// The sweep's repro: a reply finishing while find is open joins its matches unasked.
 #[test]
 fn an_open_find_picks_up_new_replies_and_keeps_its_place() {

@@ -30,6 +30,7 @@ impl App {
             Vec::new()
         };
         effects.extend(self.reduce_inner(event));
+        self.track_arrivals(pasted);
         self.end_orphaned_theme_preview();
         if track_find {
             self.track_find();

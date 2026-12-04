@@ -903,6 +903,33 @@ fn the_current_hit_is_mapped_once_not_per_frame() {
 }
 
 #[test]
+fn the_current_find_hit_highlights_the_reply_and_skips_its_divider() {
+    let mut view = View::new();
+    view.app = crate::testing::app_with_transcript(&[]);
+    view.agent = view.app.selected.unwrap();
+    crate::testing::push_message(
+        &mut view.app,
+        view.agent,
+        aether_core::model::MessageRole::Assistant,
+        "new build",
+    );
+    let reply = view.transcript().cells.last().unwrap().id;
+    assert_eq!(
+        view.app.arrivals.unseen(view.agent).unwrap().first,
+        Some(reply)
+    );
+    view.find("new", reply);
+    let shown = view.frame();
+    let divider = shown
+        .iter()
+        .position(|row| row.contains("── 1 new ──"))
+        .unwrap() as u16;
+    let body = shown.iter().position(|row| row == "• new build").unwrap() as u16;
+    assert!((5..8).all(|x| !view.marked(x, divider)));
+    assert!((2..5).all(|x| view.marked(x, body)));
+}
+
+#[test]
 fn upward_scroll_requests_older_history_only_when_already_at_the_top() {
     for intent in [
         ScrollIntent::Top,
