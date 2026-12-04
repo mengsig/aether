@@ -164,7 +164,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, cache: &mut ViewCache, t
             .and_then(|cell| {
                 let find = app.bottom.find.as_ref()?;
                 let key = rows.key(cell);
-                let occurrence = find.drawn_occurrence(cell.id, key.detail)?;
+                if key.notice_hit.is_some() {
+                    return None;
+                }
+                let occurrence = find.occurrence_in(cell.id)?;
                 Some(cache.find_hit.rows(key, &lines, &find.query, occurrence))
             })
             .unwrap_or_default();
@@ -388,11 +391,11 @@ fn rows_for<'a>(
         }
     });
     let unseen = app.arrivals.unseen(agent);
-    let revealed = app
+    let notice_hit = app
         .bottom
         .find
         .as_ref()
-        .and_then(|find| find.revealed_in(agent));
+        .and_then(|find| find.current_notice(agent));
     Rows {
         visible: projection.committed,
         pending: projection.pending,
@@ -405,7 +408,7 @@ fn rows_for<'a>(
         stream,
         width,
         detail: app.details,
-        revealed,
+        notice_hit,
         theme,
         keys: &app.keys,
         theme_epoch: app.theme_epoch,
@@ -451,14 +454,28 @@ fn apply_scroll(app: &App, area: Rect, cache: &mut ViewCache, theme: &Theme) {
             ScrollIntent::Reveal(cell) => match rows.find(cell) {
                 Some(item) => {
                     let lines = rows.lines(item, layout);
-                    let whole = rows.cell(item).is_some_and(|row| rows.key(row).detail);
-                    let find = app.bottom.find.as_ref().and_then(|bar| {
-                        Some((bar.query.as_str(), bar.drawn_occurrence(cell, whole)?))
-                    });
+                    let find = app
+                        .bottom
+                        .find
+                        .as_ref()
+                        .and_then(|bar| Some((bar.query.as_str(), bar.occurrence_in(cell)?)));
+                    let row = if rows.notice_hit.is_some_and(|(id, _, _)| id == cell) {
+                        let current = theme.find_hit(true).add_modifier;
+                        (0..lines.len())
+                            .find(|&i| {
+                                lines.get(i).is_some_and(|line| {
+                                    line.spans
+                                        .iter()
+                                        .any(|s| s.style.add_modifier.contains(current))
+                                })
+                            })
+                            .unwrap_or(0)
+                    } else {
+                        hit_row(&lines, find, view, rows.divider_rows(cell))
+                    };
                     let hit = Pos {
                         item,
-                        row: rows.gap(item, layout)
-                            + hit_row(&lines, find, view, rows.divider_rows(cell)),
+                        row: rows.gap(item, layout) + row,
                     };
                     rows.up(hit, usize::from(PINNED_ROWS), layout)
                 }

@@ -1,6 +1,10 @@
 //! Cell family: notices (`• ` dim sentence), errors (`✗` red, `└` cause, hint) and compaction. Owner: W2.
 //! Handles `CellModel::{Notice, Error, Compaction}`.
 
+mod search;
+use search::{Field, focused_text};
+pub(crate) use search::{FieldHit, NoticeFields};
+
 use std::borrow::Cow;
 
 use aether_core::note::NoteLevel;
@@ -152,52 +156,8 @@ fn post(
     theme: &Theme,
     detail: bool,
 ) -> Layout {
-    let text = authored(notice, theme);
-    let Post {
-        kind: label,
-        id,
-        body,
-    } = Post::of(kind, &text, notice.first_separator());
-    let hue = match kind {
-        NoticeKind::Note(NoteLevel::Info) => theme.accent(),
-        NoticeKind::Note(NoteLevel::Applied) => theme.success(),
-        NoticeKind::Note(NoteLevel::Refused) => theme.failure(),
-        _ => theme.secondary(),
-    };
-    let gutter = vec![span(format!("{} ", theme.glyphs().pipe), theme.rule())];
-    let mut rows = headed(&label, id.as_deref(), hue, width, detail, theme);
-    let body = clean(&body);
-    if body.trim().is_empty() && !(detail && notice.detail_payload().is_some()) {
-        return rows;
-    }
-    let style = match kind {
-        NoticeKind::Note(_) => theme.text(),
-        _ => theme.secondary(),
-    };
-    if matches!(kind, NoticeKind::Trigger { .. }) && !detail {
-        let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
-        let mut row = gutter.clone();
-        row.push(span(flat, style));
-        rows.push(Line::from(truncate(row, width, theme)), Default::default());
-        return rows;
-    }
-    rows.append(wrap_text_layout(
-        &body,
-        style,
-        width,
-        gutter.clone(),
-        gutter.clone(),
-    ));
-    if detail && let Some(payload) = notice.detail_payload() {
-        rows.append(wrap_text_layout(
-            payload,
-            theme.secondary(),
-            width,
-            gutter.clone(),
-            gutter,
-        ));
-    }
-    rows
+    let fields = NoticeFields::posted(kind, notice, theme);
+    fields.layout(width, detail, theme, None)
 }
 
 /// Cells that open with the dashed header, whose subject it may cut.
@@ -213,6 +173,7 @@ pub fn has_dashed_header(cell: &CellModel) -> bool {
 }
 
 /// What a posted notice says it is, who it is about, and what it says.
+#[derive(Debug, Clone)]
 struct Post {
     kind: String,
     id: Option<String>,
@@ -315,20 +276,17 @@ fn titled(text: &str) -> Option<(&str, &str, &str)> {
 
 /// An important host note: the dashed header, then its markdown behind the gutter.
 pub fn host_post(text: &str, level: NoteLevel, width: u16, detail: bool, theme: &Theme) -> Layout {
-    let width = usize::from(width);
-    let (kind, id, body) = titled(text).map_or_else(
-        || (level_label(level).to_owned(), None, text),
-        |(title, id, body)| (leveled(level, title), Some(id), body),
-    );
-    let mut rows = headed(&kind, id, theme.accent(), width, detail, theme);
+    NoticeFields::host(text, level).layout(usize::from(width), detail, theme, None)
+}
+
+fn markdown_body(text: &str, width: usize, theme: &Theme) -> Layout {
     let gutter = span(format!("{} ", theme.glyphs().pipe), theme.rule());
     let prefix = gutter.content.width();
-    let mut body = markdown::render_layout(body, width.saturating_sub(prefix), theme.text(), theme);
-    for (row, source) in body.rows_mut() {
+    let mut rows = markdown::render_layout(text, width.saturating_sub(prefix), theme.text(), theme);
+    for (row, source) in rows.rows_mut() {
         source.prefix += prefix;
         row.spans.insert(0, gutter.clone());
     }
-    rows.append(body);
     rows
 }
 
@@ -341,25 +299,37 @@ fn headed(
     width: usize,
     detail: bool,
     theme: &Theme,
+    focus: Option<FieldHit>,
 ) -> Layout {
-    let (header, cut) = dashed_header(kind, id, hue, width, theme);
+    let (mut header, cut) = dashed_header(kind, id, hue, width, theme);
+    let hidden = focus.filter(|hit| !hit.mark_header(&mut header, kind, id, theme));
     let mut rows = Layout::unmapped(vec![header]);
-    if !detail {
+    if !detail && hidden.is_none() {
         return rows;
     }
-    let whole = match (cut, id) {
-        (Cut::Kind, Some(id)) => format!("{kind} {} {id}", theme.glyphs().dot),
-        (Cut::Kind, None) => kind.to_owned(),
-        (Cut::Subject, Some(id)) => id.to_owned(),
-        (Cut::None, _) | (Cut::Subject, None) => return rows,
+    let (whole, subject_at) = match (cut, id) {
+        (Cut::Kind, Some(id)) => {
+            let lead = format!("{kind} {} ", theme.glyphs().dot);
+            let offset = lead.len();
+            (format!("{lead}{id}"), offset)
+        }
+        (Cut::Kind, None) => (kind.to_owned(), 0),
+        (Cut::Subject, Some(id)) => (id.to_owned(), 0),
+        _ => return rows,
     };
-    let gutter = vec![span(format!("{} ", theme.glyphs().pipe), theme.rule())];
-    rows.append(wrap_text_layout(
-        &clean(&whole),
+    let hidden = hidden.map(|hit| {
+        hit.shifted(if hit.field == Field::Subject {
+            subject_at
+        } else {
+            0
+        })
+    });
+    rows.append(focused_text(
+        &whole,
+        hidden,
         theme.secondary(),
         width,
-        gutter.clone(),
-        gutter,
+        theme,
     ));
     rows
 }

@@ -1003,27 +1003,18 @@ fn a_find_step_reveals_the_current_match() {
 
 /// `ls` with 20 files: the compact preview shows only the first 2 and last 3.
 fn push_listing(app: &mut App, id: AgentId) -> crate::app::transcript::CellId {
+    use crate::app::transcript::{CallStatus, CellModel};
     let output = (1..=20)
         .map(|i| format!("ux-file-{i:02}.txt"))
         .collect::<Vec<_>>()
         .join("\n");
-    push_exec(app, id, "ls", &output)
-}
-
-fn push_exec(
-    app: &mut App,
-    id: AgentId,
-    command: &str,
-    output: &str,
-) -> crate::app::transcript::CellId {
-    use crate::app::transcript::{CallStatus, CellModel};
     app.transcripts.get_mut(&id).unwrap().push_for_test(
         aether_core::time::now(),
         CellModel::Exec {
             call: None,
-            command: command.into(),
+            command: "ls".into(),
             status: CallStatus::Succeeded,
-            output: output.into(),
+            output,
             exit: Some(0),
             duration_ms: Some(10),
             is_search: false,
@@ -1033,156 +1024,77 @@ fn push_exec(
 }
 
 #[test]
-fn find_reaches_tool_output_the_preview_hides_and_opens_only_that_row() {
+fn find_reaches_tool_output_the_preview_hides_and_turns_details_on() {
     let (mut app, id) = app_with(AgentStatus::Ready);
     let cell = push_listing(&mut app, id);
     app.open_find();
     for c in "ux-file-20".chars() {
         app.popup_key(key(KeyCode::Char(c)));
     }
-    let bar = app.bottom.find.as_ref().unwrap();
-    assert_eq!(bar.matches, [cell]);
-    assert_eq!(bar.reveal, None, "a hit the preview shows opens nothing");
+    assert_eq!(app.bottom.find.as_ref().unwrap().matches, [cell]);
+    assert!(!app.details, "a hit the preview shows needs no details");
 
     app.popup_key(ctrl('u'));
     for c in "ux-file-03".chars() {
         app.popup_key(key(KeyCode::Char(c)));
     }
-    let bar = app.bottom.find.as_ref().unwrap();
-    assert_eq!(bar.matches, [cell]);
-    assert_eq!(
-        bar.reveal,
-        Some(cell),
-        "the hit is only in the row's detail"
-    );
-    assert!(!app.details, "find leaves the details setting alone");
-    let flash = app.live_flash().unwrap_or_default();
-    assert!(!flash.contains("details"), "{flash}");
+    assert_eq!(app.bottom.find.as_ref().unwrap().matches, [cell]);
+    assert!(app.details, "the hit is only in details");
+    let flash = app.live_flash().unwrap_or_default().to_owned();
+    assert!(flash.contains("details on"), "{flash}");
     let last = app.scroll_log.since(0).last().copied().unwrap();
     assert_eq!(last.intent, ScrollIntent::Reveal(cell));
 }
 
-fn type_in_find(app: &mut App, query: &str) {
+#[test]
+fn find_in_shell_output_and_an_edit_keeps_the_standard_details_behavior() {
+    use crate::app::transcript::{CallStatus, CellModel, FileChange, FileEdit};
+    let (mut app, id) = app_with(AgentStatus::Ready);
+    app.board.open = false;
+    let transcript = app.transcripts.get_mut(&id).unwrap();
+    let shell = transcript.push_for_test(
+        aether_core::time::now(),
+        CellModel::Exec {
+            call: None,
+            command: "zsh -lc 'cat matches.txt'".into(),
+            status: CallStatus::Succeeded,
+            output: "head\nsecond\nburied matches\nfourth\nfifth\nsixth\nlast".into(),
+            exit: Some(0),
+            duration_ms: Some(1),
+            is_search: false,
+            artifacts: vec![],
+        },
+    );
+    let edit = transcript.push_for_test(
+        aether_core::time::now(),
+        CellModel::Edited {
+            files: vec![FileEdit {
+                path: "matches.rs".into(),
+                change: FileChange::Edited,
+                added: 1,
+                removed: 0,
+                diff: vec![],
+            }],
+            status: CallStatus::Succeeded,
+        },
+    );
+    assert!(!crate::testing::render_to(&app, 100, 35).contains("buried matches"));
     app.open_find();
-    for c in query.chars() {
+    for c in "matches".chars() {
         app.popup_key(key(KeyCode::Char(c)));
     }
-}
-
-/// Details draw the command whole, quotes and all; the summary draws what it runs.
-#[test]
-fn find_counts_a_command_once_though_details_quote_it() {
-    for details in [false, true] {
-        let (mut app, id) = app_with(AgentStatus::Ready);
-        let cell = push_exec(&mut app, id, "bash -lc 'cargo test'", "ok");
-        app.details = details;
-        type_in_find(&mut app, "cargo test");
-        let bar = app.bottom.find.as_ref().unwrap();
-        assert_eq!(bar.matches, [cell], "details {details}");
-        assert_eq!(bar.reveal, None, "both forms show the command");
-        assert_eq!(
-            app.details, details,
-            "find leaves the details setting alone"
-        );
-    }
-}
-
-/// Of seven output lines the preview hides the third and fourth: the hidden
-/// `repeat` is the first hit and opens the row, the tail's is the second.
-/// The cell each hit of `query` lies in, and whether each opens its row.
-fn find_reveals(app: &mut App, query: &str) -> (Vec<crate::app::transcript::CellId>, Vec<bool>) {
-    type_in_find(app, query);
-    let hits = app.bottom.find.as_ref().unwrap().matches.clone();
-    let mut reveals = Vec::with_capacity(hits.len());
-    for at in 0..hits.len() {
-        let bar = app.bottom.find.as_ref().unwrap();
-        assert_eq!(bar.current, Some(at));
-        reveals.push(bar.reveal.is_some());
-        app.popup_key(key(KeyCode::Down));
-    }
-    assert!(!app.details, "find leaves the details setting alone");
-    (hits, reveals)
-}
-
-#[test]
-fn find_keeps_the_row_closed_on_the_last_of_many_equal_lines() {
-    let (mut app, id) = app_with(AgentStatus::Ready);
-    let output = format!("head\nstart\n{}done\nok", "retrying\n".repeat(35));
-    let cell = push_exec(&mut app, id, "ls", &output);
-    let closed = crate::testing::render_to(&app, 100, 30);
-    assert_eq!(closed.matches("retrying").count(), 1, "{closed}");
-
-    let (hits, reveals) = find_reveals(&mut app, "retrying");
-    assert_eq!(hits, vec![cell; 35]);
-    assert!(reveals[..34].iter().all(|opens| *opens), "{reveals:?}");
-    assert!(!reveals[34], "the preview shows the last");
-}
-
-#[test]
-fn find_tells_the_shell_wrapper_from_the_command_it_runs() {
-    let (mut app, id) = app_with(AgentStatus::Ready);
-    let command = "/usr/bin/zsh -lc 'echo /usr/bin/env foo'";
-    let cell = push_exec(&mut app, id, command, "ok");
-    let closed = crate::testing::render_to(&app, 100, 30);
-    assert_eq!(closed.matches("/usr/bin").count(), 1, "{closed}");
-
-    let (hits, reveals) = find_reveals(&mut app, "bin");
-    assert_eq!(hits, [cell, cell]);
-    assert_eq!(reveals, [true, false], "only the open row draws the shell");
-}
-
-#[test]
-fn find_tells_the_hidden_lines_marker_from_a_hidden_line() {
-    let (mut app, id) = app_with(AgentStatus::Ready);
-    let cell = push_exec(&mut app, id, "ls", "a\nb\nlines.txt\nd\ne\nf\ng");
-    let closed = crate::testing::render_to(&app, 100, 30);
-    assert!(closed.contains("+2 lines"), "{closed}");
-    assert!(!closed.contains("lines.txt"), "{closed}");
-
-    let (hits, reveals) = find_reveals(&mut app, "lines");
-    assert_eq!(hits, [cell, cell]);
-    assert_eq!(reveals, [false, true], "the marker, then the hidden file");
-}
-
-#[test]
-fn find_pairs_a_long_tail_line_by_its_place_not_its_start() {
-    let (mut app, id) = app_with(AgentStatus::Ready);
-    let record = format!("snapshot {}", "x".repeat(1_090));
-    let output = format!("head\nstart\n{record} first\nmiddle\n{record} second\ndone\nok");
-    let cell = push_exec(&mut app, id, "ls", &output);
-
-    let (hits, reveals) = find_reveals(&mut app, "snapshot");
-    assert_eq!(hits, [cell, cell]);
     assert_eq!(
-        reveals,
-        [true, false],
-        "the preview shows the second record"
+        app.bottom.find.as_ref().unwrap().matches,
+        [shell, shell, edit]
     );
-}
-
-#[test]
-fn find_tells_a_hidden_line_from_an_equal_line_the_preview_shows() {
-    let (mut app, id) = app_with(AgentStatus::Ready);
-    let output = "head\nstart\nrepeat\nmiddle\nrepeat\nlastA\nlastB";
-    let cell = push_exec(&mut app, id, "ls", output);
-    let closed = crate::testing::render_to(&app, 100, 30);
-    assert_eq!(closed.matches("repeat").count(), 1, "{closed}");
-    assert!(!closed.contains("middle"), "{closed}");
-
-    type_in_find(&mut app, "repeat");
-    let bar = app.bottom.find.as_ref().unwrap();
-    assert_eq!(bar.matches, [cell, cell]);
-    assert_eq!(bar.reveal, Some(cell), "the first is the hidden line");
-    let open = crate::testing::render_to(&app, 100, 30);
-    assert!(open.contains("middle"), "the row is open: {open}");
-
     app.popup_key(key(KeyCode::Down));
-    let bar = app.bottom.find.as_ref().unwrap();
-    assert_eq!(bar.current, Some(1));
-    assert_eq!(bar.reveal, None, "the preview shows the second");
-    let closed = crate::testing::render_to(&app, 100, 30);
-    assert!(!closed.contains("middle"), "the row is closed: {closed}");
-    assert!(!app.details, "find leaves the details setting alone");
+    assert!(app.details, "the standard Find opens global details");
+    let screen = crate::testing::render_to(&app, 100, 35);
+    for phrase in ["zsh -lc", "buried matches", "matches.rs"] {
+        assert!(screen.contains(phrase), "{screen}");
+    }
+    app.popup_key(key(KeyCode::Esc));
+    assert!(app.details, "closing Find keeps details on");
 }
 
 /// The sweep's repro: a reply finishing while find is open joins its matches unasked.

@@ -1360,24 +1360,19 @@ fn compact_find_prefers_shown_text_and_reveals_matches_after_narrowing() {
         "shown coordination text does not need details"
     );
     app.reduce(AppEvent::Resize(80, 40));
-    let bar = app.bottom.find.as_ref().unwrap();
-    assert_eq!(bar.reveal, Some(bar.matches[0]), "the row now cuts the hit");
+    assert!(aether_tui::ui::bottom::find::current_needs_details(
+        app.bottom.find.as_ref().unwrap()
+    ));
     app.reduce(AppEvent::Key(KeyEvent::new(
         KeyCode::Enter,
         KeyModifiers::NONE,
     )));
-    assert!(!app.details, "find opens the hit's row, not every row");
-    let shown = render_to(&app, 80, 40);
-    let in_transcript = |row: &str| row.contains("needle") && !row.contains("find needle");
-    assert!(shown.lines().any(in_transcript), "{shown}");
+    assert!(app.details);
     app.reduce(AppEvent::Key(KeyEvent::new(
         KeyCode::Esc,
         KeyModifiers::NONE,
     )));
-    assert!(
-        !render_to(&app, 80, 40).contains("needle"),
-        "the row is compact again once find closes"
-    );
+    assert!(render_to(&app, 80, 40).contains("needle"));
 }
 
 #[test]

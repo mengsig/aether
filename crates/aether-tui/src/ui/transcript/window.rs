@@ -16,6 +16,7 @@ use crate::app::name_of_id;
 use crate::app::transcript::CellModel;
 use crate::app::transcript::{AgentTranscript, Cell, CellId};
 use crate::ui::cells::ChatCell;
+use crate::ui::cells::notice::{FieldHit, NoticeFields};
 use crate::ui::cells::text::{Layout, RowSource};
 use crate::ui::theme::tokens::Theme;
 
@@ -80,8 +81,7 @@ pub struct Rows<'a> {
     pub stream: Option<StreamView<'a>>,
     pub width: u16,
     pub detail: bool,
-    /// The cell Find draws whole to show a hit only its detail holds.
-    pub revealed: Option<CellId>,
+    pub notice_hit: Option<(CellId, &'a NoticeFields, FieldHit)>,
     pub theme: &'a Theme,
     pub keys: &'a crate::keys::KeyBindings,
     pub theme_epoch: u32,
@@ -158,22 +158,21 @@ impl<'a> Rows<'a> {
             cell: cell.id,
             revision: cell.revision,
             width: self.width,
-            detail: self.detail || self.policy.expands(&cell.model) || self.reveals(cell),
+            detail: self.detail || self.policy.expands(&cell.model),
             theme_epoch: self.theme_epoch,
             names: self.names,
             presentation: self.presentation,
             compact: self.compact(cell),
             unseen: self.divider_count(cell.id),
+            notice_hit: self
+                .notice_hit
+                .filter(|(id, _, _)| *id == cell.id)
+                .map(|(_, _, hit)| hit),
         }
     }
 
-    fn reveals(&self, cell: &Cell) -> bool {
-        self.revealed == Some(cell.id)
-    }
-
-    /// Whether the mode draws `cell` on one line; never the cell Find reveals.
     pub fn compact(&self, cell: &Cell) -> bool {
-        self.policy.compact(&cell.model) && !self.reveals(cell)
+        self.policy.compact(&cell.model) && !self.notice_hit.is_some_and(|(id, _, _)| id == cell.id)
     }
 
     pub fn divider_rows(&self, id: CellId) -> usize {
@@ -209,6 +208,12 @@ impl<'a> Rows<'a> {
         if let Some(lines) = cache.get(&key) {
             return ItemLines::Cell(lines);
         }
+        if let Some((_, fields, hit)) = self.notice_hit.filter(|(id, _, _)| *id == cell.id) {
+            let layout = fields.layout(usize::from(self.width), key.detail, self.theme, Some(hit));
+            let layout = Arc::new(self.under_divider(&key, layout));
+            cache.insert(key, Arc::clone(&layout));
+            return ItemLines::Cell(layout);
+        }
         if key.compact
             && let Some(line) = crate::ui::cells::compact::line(&cell.model, self.width, self.theme)
         {
@@ -225,7 +230,7 @@ impl<'a> Rows<'a> {
                 let job = self.schedules.iter().find(|job| job.id == id)?;
                 Some(job.name.clone())
             },
-            self.detail || self.reveals(cell),
+            self.detail,
         );
         let model = scheduled.as_ref().unwrap_or(model);
         let mut layout = if matches!(model, CellModel::Header { .. }) {

@@ -873,8 +873,7 @@ impl App {
         self.reveal_find_match();
     }
 
-    /// Scroll to the current match. The details setting stays as it is: the
-    /// bar's `reveal` has the match's own row drawn whole when it needs to be.
+    /// Scroll to the current match, turning details on when only they show it.
     fn reveal_find_match(&mut self) {
         let Some(agent) = self.selected else {
             return;
@@ -885,6 +884,15 @@ impl App {
         let Some(cell) = bar.current.and_then(|i| bar.matches.get(i).copied()) else {
             return;
         };
+        if !self.details && find::current_needs_details(bar) {
+            self.details = true;
+            let dot = self.theme.glyphs().dot;
+            self.flash(format!(
+                "details on to show the match {dot} {} hides them",
+                self.keys
+                    .display(crate::keys::KeyAction::Details, self.theme.ascii())
+            ));
+        }
         self.scroll_log.push(agent, ScrollIntent::Reveal(cell));
     }
 

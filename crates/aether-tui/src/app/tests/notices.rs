@@ -251,15 +251,20 @@ fn find_reveals_a_subject_the_file_viewer_narrows_the_header_past() {
     );
     app.reduce(ctrl_key(KeyCode::Char('f')));
     app.reduce(AppEvent::Paste("candidate-tail".into()));
-    let reveal = |app: &App| app.bottom.find.as_ref().and_then(|bar| bar.reveal);
-    assert_eq!(reveal(&app), None, "the whole header shows the subject");
-
+    assert!(
+        frame(&app, 120, 30)
+            .0
+            .lines()
+            .any(|row| row.contains("Outcome ·") && row.contains("candidate-tail"))
+    );
+    let scans = crate::ui::bottom::find::scans(app.bottom.find.as_ref().unwrap());
     app.viewer.open = true;
     assert!(crate::viewer::visible(&app));
     app.reduce(AppEvent::Resize(120, 30));
-    assert!(
-        reveal(&app).is_some(),
-        "beside the viewer the header cuts it"
+    assert_eq!(
+        crate::ui::bottom::find::scans(app.bottom.find.as_ref().unwrap()),
+        scans,
+        "source fields do not depend on pane width"
     );
     assert!(!app.details, "find opens the row, not every row");
     let (shown, current) = frame(&app, 120, 30);
@@ -277,32 +282,43 @@ fn find_reveals_a_subject_the_file_viewer_narrows_the_header_past() {
 }
 
 #[test]
-fn a_resize_lays_out_again_only_the_rows_that_follow_the_width() {
-    use aether_core::model::MessageRole;
-    let (mut app, id) = app_with_agent();
-    app.board.open = false;
-    app.reduce(AppEvent::Resize(120, 30));
-    crate::testing::push_message(&mut app, id, MessageRole::Assistant, "the release is cut");
-    let outcome = note(NoteLevel::Info, "Outcome (release-7): Done");
-    deliver(&mut app, 2, id, outcome);
-    app.reduce(ctrl_key(KeyCode::Char('f')));
-    app.reduce(AppEvent::Paste("release".into()));
-    let bar = app.bottom.find.as_ref().expect("find is open");
-    assert_eq!(bar.matches.len(), 2);
-    let before = crate::ui::bottom::find::layouts(bar);
-    let headed = app.transcripts[&id]
-        .cells
-        .iter()
-        .filter(|cell| crate::ui::cells::notice::has_dashed_header(&cell.model))
-        .count();
-    assert!(
-        0 < headed && headed < before,
-        "{headed} of {before} follow it"
-    );
-
-    app.reduce(AppEvent::Resize(90, 30));
-    let bar = app.bottom.find.as_ref().expect("find is open");
-    assert_eq!(bar.matches.len(), 2);
-    let again = crate::ui::bottom::find::layouts(bar) - before;
-    assert_eq!(again, headed, "a reply reads the same at any width");
+fn a_clipped_title_and_its_detail_copy_count_as_one_occurrence() {
+    for details in [false, true] {
+        let (mut app, id) = app_with_agent();
+        app.board.open = false;
+        app.reduce(AppEvent::Resize(60, 30));
+        let subject = format!("{}echo-tail", "echo-".repeat(8));
+        deliver(
+            &mut app,
+            1,
+            id,
+            note(NoteLevel::Info, &format!("Outcome ({subject}): echo-tail")),
+        );
+        if details {
+            app.reduce(ctrl_key(KeyCode::Char('t')));
+        }
+        app.reduce(ctrl_key(KeyCode::Char('f')));
+        app.reduce(AppEvent::Paste("echo-tail".into()));
+        for in_subject in [true, false] {
+            let bar = app.bottom.find.as_ref().unwrap();
+            assert_eq!(bar.matches.len(), 2, "one subject and one body");
+            let (text, marked) = frame(&app, 60, 30);
+            let selected: Vec<_> = text
+                .lines()
+                .zip(marked)
+                .filter(|(row, _)| !row.contains("find "))
+                .filter(|(row, styles)| {
+                    row.match_indices("echo-tail").any(|(at, _)| {
+                        let col = row[..at].chars().count();
+                        styles[col..col + 9].iter().all(|on| *on)
+                    })
+                })
+                .map(|(row, _)| row)
+                .collect();
+            assert_eq!(selected.len(), 1, "{text}");
+            assert_eq!(selected[0].contains("echo-echo-"), in_subject, "{text}");
+            assert_eq!(app.details, details);
+            app.reduce(key(KeyCode::Enter));
+        }
+    }
 }

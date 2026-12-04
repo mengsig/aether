@@ -1,24 +1,19 @@
 //! Ctrl+F find in the viewed transcript (footer bar). Owner: W4.
 
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use aether_core::id::{AgentId, ScheduleId};
-use aether_core::schedule::Schedule;
+use aether_core::id::AgentId;
 
 use crate::app::App;
-use crate::app::transcript::{Cell, CellId, CellModel, CellRevision, TranscriptEpoch};
+use crate::app::transcript::{CellId, CellRevision, TranscriptEpoch};
+use crate::ui::cells::notice::{FieldHit, NoticeFields, has_dashed_header};
 use crate::ui::cells::{ChatCell, plain_theme};
 use crate::ui::theme::tokens::Theme;
-
-mod pairing;
-
-use pairing::Hit;
 
 /// Layout width for indexing; source lines rejoin soft wraps before matching.
 const FIND_WIDTH: u16 = 1_000;
@@ -29,11 +24,6 @@ pub struct FindBar {
     /// One entry per occurrence, oldest first; repeated cell ids identify successive hits.
     pub matches: Vec<CellId>,
     pub current: Option<usize>,
-    /// The current hit's cell while only its detail holds the hit: that row
-    /// alone draws its detail, and the details setting stays as it is.
-    pub reveal: Option<CellId>,
-    /// Where the current hit is in each form its row can draw.
-    pub(crate) hit: Option<Hit>,
     /// Plain lines per cell revision: rendering every cell on each key misses the frame.
     pub plain: PlainIndex,
 }
@@ -44,25 +34,26 @@ pub struct PlainIndex {
     /// The lowercased query every cached `hit` answers.
     needle: String,
     cells: HashMap<CellId, Searchable>,
+    notices: HashMap<CellId, IndexedNotice>,
+    notice_context: Option<(TranscriptEpoch, u32)>,
     /// The transcript `matches` were last computed from; unchanged means nothing to rescan.
     scanned: Option<(TranscriptEpoch, u64)>,
-    /// What every entry was laid out under; a change drops them all.
-    presentation: Option<(u32, u64, bool)>,
-    /// Compact-row and transcript widths of the last scan; entries keep their own.
-    widths: (u16, u16),
+    presentation: Option<(u32, u64, bool, u16)>,
     #[cfg(test)]
     scans: usize,
-    #[cfg(test)]
-    layouts: usize,
 }
 
-/// A cell's text in both views, whichever is on screen: details hold rows
-/// the compact preview omits, and a hit in either counts.
+#[derive(Debug, Clone)]
+struct IndexedNotice {
+    revision: CellRevision,
+    fields: NoticeFields,
+    hits: Option<Vec<FieldHit>>,
+}
+
+/// A cell's text in both views: details hold rows the compact preview omits.
 #[derive(Debug, Clone)]
 struct Searchable {
     revision: CellRevision,
-    /// The width both texts were laid out at.
-    width: u16,
     /// Source lines joined by `\n`: one contiguous scan, and a one-line query never spans two.
     compact: String,
     /// `None` where details show nothing the compact text does not.
@@ -74,20 +65,12 @@ struct Searchable {
 }
 
 impl Searchable {
-    /// `compact` and `detail` are the cell as each view draws it; `theme` is
-    /// `plain_theme()`, resolved once per refresh rather than per cell.
-    fn of(
-        (compact, detail): (&impl ChatCell, &impl ChatCell),
-        revision: CellRevision,
-        width: u16,
-        theme: &Theme,
-    ) -> Self {
-        debug_assert!(width > 0, "a zero width lays out nothing to search");
-        let compact = compact.layout(width, false, theme).rejoined().join("\n");
-        let detail = detail.layout(width, true, theme).rejoined().join("\n");
+    /// `theme` is `plain_theme()`, resolved once per refresh rather than per cell.
+    fn of(cell: &impl ChatCell, revision: CellRevision, theme: &Theme) -> Self {
+        let compact = cell.layout(FIND_WIDTH, false, theme).rejoined().join("\n");
+        let detail = cell.layout(FIND_WIDTH, true, theme).rejoined().join("\n");
         Searchable {
             revision,
-            width,
             detail: (detail != compact).then_some(detail),
             compact,
             one_line: false,
@@ -96,105 +79,44 @@ impl Searchable {
     }
 
     fn matches(&self, needle: &Needle) -> usize {
+        let compact = needle.count(&self.compact);
         match &self.detail {
-            Some(_) => self.hits(needle).len(),
-            None => needle.count(&self.compact),
+            Some(detail) => compact.max(needle.count(detail)),
+            None => compact,
         }
-    }
-
-    /// The cell's hits in order: those the closed row shows, then the rest.
-    fn hits(&self, needle: &Needle) -> Vec<Hit> {
-        let Some(detail) = &self.detail else {
-            let both = |at| Hit {
-                shown: Some(at),
-                whole: Some(at),
-            };
-            return (0..needle.count(&self.compact)).map(both).collect();
-        };
-        if !self.one_line {
-            return pairing::hits(&self.compact, detail, needle);
-        }
-        // One line sums the cell up in other words: its hits stand for the
-        // first as many of the whole cell's.
-        let (shown, whole) = (needle.count(&self.compact), needle.count(detail));
-        (0..shown.max(whole))
-            .map(|at| Hit {
-                shown: (at < shown).then_some(at),
-                whole: (at < whole).then_some(at),
-            })
-            .collect()
-    }
-
-    /// Fit the texts to how `policy` draws the cell: whole, or on one line.
-    fn fit(
-        &mut self,
-        cell: &Cell,
-        policy: &crate::view_modes::Policy<'_>,
-        width: u16,
-        theme: &Theme,
-    ) {
-        // These rows are already expanded; finding them must not reveal hidden categories.
-        if policy.expands(&cell.model)
-            && let Some(detail) = self.detail.take()
-        {
-            self.compact = detail;
-            self.hit = None;
-        }
-        if !policy.compact(&cell.model) {
-            return;
-        }
-        let Some(line) = crate::ui::cells::compact::line(&cell.model, width, theme) else {
-            return;
-        };
-        self.one_line = true;
-        let compact = line.to_string();
-        if self.compact == compact {
-            return;
-        }
-        let whole = cell.model.layout(FIND_WIDTH, true, theme);
-        self.detail = Some(whole.rejoined().join("\n"));
-        self.compact = compact;
-        self.hit = None;
     }
 }
 
+fn occurrence_at<'a>(
+    text: &'a str,
+    needle: &Needle,
+    mut index: usize,
+) -> Option<(&'a str, usize, usize)> {
+    for line in text.split('\n') {
+        let hits = needle.ranges(line);
+        if let Some(&(start, end)) = hits.get(index) {
+            return Some((line, start, end));
+        }
+        index -= hits.len();
+    }
+    None
+}
+
 impl FindBar {
-    /// Where the current hit is in its row's two forms, once the index holds the row.
-    fn current_hit(&self) -> Option<Hit> {
+    pub(crate) fn current_notice(
+        &self,
+        agent: AgentId,
+    ) -> Option<(CellId, &NoticeFields, FieldHit)> {
+        if self.plain.agent != Some(agent) {
+            return None;
+        }
         let cell = *self.matches.get(self.current?)?;
-        let ordinal = self.occurrence_in(cell)?;
-        let entry = self.plain.cells.get(&cell)?;
-        let hits = entry.hits(&Needle::new(&self.query));
-        debug_assert!(ordinal < hits.len(), "a match is one of its row's hits");
-        hits.get(ordinal).copied()
+        let notice = self.plain.notices.get(&cell)?;
+        let hit = *notice.hits.as_ref()?.get(self.occurrence_in(cell)?)?;
+        Some((cell, &notice.fields, hit))
     }
 
-    /// Point `hit` and `reveal` at the current match.
-    fn aim(&mut self) {
-        self.hit = self.current_hit();
-        let hidden = self.hit.is_some_and(|hit| hit.shown.is_none());
-        let cell = self.current.and_then(|at| self.matches.get(at).copied());
-        debug_assert!(!hidden || cell.is_some(), "a hit has a row");
-        self.reveal = cell.filter(|_| hidden);
-    }
-
-    /// Which occurrence in `cell` as drawn is the current hit: `whole` when
-    /// the row draws its detail. `None` when that form does not show the hit.
-    pub(crate) fn drawn_occurrence(&self, cell: CellId, whole: bool) -> Option<usize> {
-        let ordinal = self.occurrence_in(cell)?;
-        // A bar no index has aimed yet knows one form: the hit's place among the matches.
-        let Some(hit) = self.hit else {
-            return Some(ordinal);
-        };
-        if whole { hit.whole } else { hit.shown }
-    }
-
-    /// The cell to draw whole in `agent`'s transcript, when that is the one searched.
-    pub(crate) fn revealed_in(&self, agent: AgentId) -> Option<CellId> {
-        self.reveal.filter(|_| self.plain.agent == Some(agent))
-    }
-
-    fn occurrence_in(&self, cell: CellId) -> Option<usize> {
+    pub(crate) fn occurrence_in(&self, cell: CellId) -> Option<usize> {
         let current = self.current?;
         if self.matches.get(current) != Some(&cell) {
             return None;
@@ -213,24 +135,35 @@ impl FindBar {
 /// Runs after most events while open; an unchanged transcript skips the walk.
 pub fn refresh(bar: &mut FindBar, app: &App) {
     let transcript = app.selected.and_then(|id| app.transcripts.get(&id));
+    let cells = transcript.map(|t| t.cells.as_slice()).unwrap_or_default();
     let source = transcript.map(|t| (t.epoch, t.committed_revision()));
-    let screen = transcript_width(app);
-    let compact_rows = app
-        .policy(app.selected)
+    let policy = app.policy(app.selected);
+    let width = if policy
         .definition
-        .is_some_and(|d| d.density == crate::view_modes::Density::Compact);
-    let widths = (if compact_rows { screen } else { FIND_WIDTH }, screen);
+        .is_some_and(|d| d.density == crate::view_modes::Density::Compact)
+    {
+        crate::ui::bottom_width(app.size.0, app.board_mode())
+    } else {
+        FIND_WIDTH
+    };
     let index = &mut bar.plain;
-    // The view mode a details toggle changes decides which rows are drawn whole.
-    let presentation = (app.presentation_revision, app.names_version, app.details);
+    let presentation = (
+        app.presentation_revision,
+        app.names_version,
+        app.details,
+        width,
+    );
     if index.agent != app.selected || index.presentation != Some(presentation) {
         index.presentation = Some(presentation);
         index.agent = app.selected;
         index.cells.clear();
+        index.notices.clear();
         index.scanned = None;
     }
-    if index.widths != widths {
-        index.widths = widths;
+    let notice_context = transcript.map(|t| (t.epoch, app.theme_epoch));
+    if index.notice_context != notice_context {
+        index.notice_context = notice_context;
+        index.notices.clear();
         index.scanned = None;
     }
     if bar.query.is_empty() {
@@ -241,6 +174,10 @@ pub fn refresh(bar: &mut FindBar, app: &App) {
     let needle = fold(&bar.query);
     if index.needle != needle {
         index.cells.values_mut().for_each(|entry| entry.hit = None);
+        index
+            .notices
+            .values_mut()
+            .for_each(|entry| entry.hits = None);
         index.needle.clone_from(&needle);
         index.scanned = None;
     }
@@ -252,43 +189,10 @@ pub fn refresh(bar: &mut FindBar, app: &App) {
     {
         index.scans += 1;
     }
-    let matches = scan(index, app, &Needle::new(&bar.query));
-    set_matches(bar, matches);
-}
-
-/// Columns the transcript draws in: beside the file viewer, then beside a docked board.
-fn transcript_width(app: &App) -> u16 {
-    let screen = Rect::new(0, 0, app.size.0, app.size.1);
-    let beside_viewer = if crate::viewer::visible(app) {
-        crate::viewer::split(screen, &app.viewer).0.width
-    } else {
-        screen.width
-    };
-    debug_assert!(
-        beside_viewer <= screen.width,
-        "the viewer only takes columns"
-    );
-    // A full-screen viewer hides the transcript: index it as it draws once that closes.
-    let cols = if beside_viewer == 0 {
-        screen.width
-    } else {
-        beside_viewer
-    };
-    crate::ui::bottom_width(cols, app.board_mode_at(cols))
-}
-
-/// One id per occurrence in the rows the viewed transcript draws, oldest first.
-/// Only cells whose revision or width changed are laid out again.
-fn scan(index: &mut PlainIndex, app: &App, searcher: &Needle) -> Vec<CellId> {
-    let transcript = app.selected.and_then(|id| app.transcripts.get(&id));
-    let cells = transcript.map(|t| t.cells.as_slice()).unwrap_or_default();
-    let policy = app.policy(app.selected);
-    let (compact_width, screen) = index.widths;
     let theme = plain_theme();
-    // `names_version` keys the index, so a renamed schedule re-lays out.
-    let jobs = &app.schedules.jobs;
-    let named = policy.definition.is_some() || app.details && app.view_mode != "standard";
+    let searcher = Needle::new(&bar.query);
     let mut matches = Vec::new();
+    let named = policy.definition.is_some() || app.details && app.view_mode != "standard";
     let mut after_failed = false;
     for cell in cells.iter().chain(
         transcript
@@ -308,66 +212,61 @@ fn scan(index: &mut PlainIndex, app: &App, searcher: &Needle) -> Vec<CellId> {
         if folded {
             continue;
         }
-        let width = index_width(&cell.model, screen);
-        let entry = match index.cells.entry(cell.id) {
-            Entry::Occupied(kept)
-                if kept.get().revision == cell.revision && kept.get().width == width =>
-            {
-                kept.into_mut()
+        if has_dashed_header(&cell.model) {
+            index.cells.remove(&cell.id);
+            let build = || IndexedNotice {
+                revision: cell.revision,
+                fields: NoticeFields::for_find(&cell.model, app),
+                hits: None,
+            };
+            let notice = index.notices.entry(cell.id).or_insert_with(build);
+            if notice.revision != cell.revision {
+                *notice = build();
             }
-            stale => {
-                #[cfg(test)]
-                {
-                    index.layouts += 1;
-                }
-                stale
-                    .insert_entry(drawn(cell, jobs, width, &theme))
-                    .into_mut()
+            let hits = notice
+                .hits
+                .get_or_insert_with(|| notice.fields.hits(|s| searcher.ranges(s)));
+            matches.extend(std::iter::repeat_n(cell.id, hits.len()));
+            continue;
+        }
+        index.notices.remove(&cell.id);
+        let entry = index
+            .cells
+            .entry(cell.id)
+            .or_insert_with(|| Searchable::of(&cell.model, cell.revision, &theme));
+        if entry.revision != cell.revision {
+            *entry = Searchable::of(&cell.model, cell.revision, &theme);
+        }
+        // These rows are already expanded; finding them must not reveal hidden categories.
+        if policy.expands(&cell.model)
+            && let Some(detail) = entry.detail.take()
+        {
+            entry.compact = detail;
+            entry.hit = None;
+        }
+        if policy.compact(&cell.model)
+            && let Some(line) = crate::ui::cells::compact::line(&cell.model, width, &theme)
+        {
+            entry.one_line = true;
+            let compact = line.to_string();
+            if entry.compact != compact {
+                entry.detail = Some(
+                    cell.model
+                        .layout(FIND_WIDTH, true, &theme)
+                        .rejoined()
+                        .join("\n"),
+                );
+                entry.compact = compact;
+                entry.hit = None;
             }
-        };
-        entry.fit(cell, &policy, compact_width, &theme);
+        }
         let hit = match entry.hit {
             Some(hit) => hit,
-            None => *entry.hit.insert(entry.matches(searcher)),
+            None => *entry.hit.insert(entry.matches(&searcher)),
         };
         matches.extend(std::iter::repeat_n(cell.id, hit));
     }
-    matches
-}
-
-/// The cell's searchable text in both views: a scheduled trigger goes under
-/// its listed name, to which details add the id.
-fn drawn(cell: &Cell, jobs: &[Schedule], width: u16, theme: &Theme) -> Searchable {
-    let name_of = |id: ScheduleId| {
-        let job = jobs.iter().find(|job| job.id == id)?;
-        Some(job.name.clone())
-    };
-    let compact = cell.model.with_schedule_name(name_of, false);
-    let detail = cell.model.with_schedule_name(name_of, true);
-    debug_assert_eq!(
-        compact.is_some(),
-        detail.is_some(),
-        "a listed schedule names both views"
-    );
-    debug_assert!(
-        detail.is_none() || matches!(cell.model, CellModel::Notice { .. }),
-        "only a scheduled trigger takes a schedule's name"
-    );
-    let views = (
-        compact.as_ref().unwrap_or(&cell.model),
-        detail.as_ref().unwrap_or(&cell.model),
-    );
-    Searchable::of(views, cell.revision, width, theme)
-}
-
-/// A dashed header cuts its subject to the transcript's width, and only at
-/// that width does the index see which part details alone show.
-fn index_width(model: &CellModel, screen: u16) -> u16 {
-    if screen > 0 && crate::ui::cells::notice::has_dashed_header(model) {
-        screen
-    } else {
-        FIND_WIDTH
-    }
+    set_matches(bar, matches);
 }
 
 /// Full walks of the viewed transcript so far.
@@ -376,10 +275,23 @@ pub(crate) fn scans(bar: &FindBar) -> usize {
     bar.plain.scans
 }
 
-/// Cells laid out for the index so far.
-#[cfg(test)]
-pub(crate) fn layouts(bar: &FindBar) -> usize {
-    bar.plain.layouts
+/// The current match shows only in details: its compact preview leaves it out.
+pub fn current_needs_details(bar: &FindBar) -> bool {
+    let Some(cell) = bar.current.and_then(|i| bar.matches.get(i)) else {
+        return false;
+    };
+    let needle = Needle::new(&bar.query);
+    let occurrence = bar.occurrence_in(*cell).unwrap_or(0);
+    bar.plain.cells.get(cell).is_some_and(|entry| {
+        if entry.one_line {
+            return occurrence >= needle.count(&entry.compact);
+        }
+        let Some(detail) = &entry.detail else {
+            return false;
+        };
+        let detail = occurrence_at(detail, &needle, occurrence);
+        detail.is_some() && detail != occurrence_at(&entry.compact, &needle, occurrence)
+    })
 }
 
 /// Cells whose compact or detail text contains `query` on one line, ignoring case.
@@ -395,8 +307,7 @@ pub(crate) fn matching_cells<'a, C: ChatCell + 'a>(
     let theme = plain_theme();
     cells
         .filter(|(_, cell)| {
-            let entry = Searchable::of((*cell, *cell), CellRevision::default(), FIND_WIDTH, &theme);
-            entry.matches(&needle) > 0
+            Searchable::of(*cell, CellRevision::default(), &theme).matches(&needle) > 0
         })
         .map(|(id, _)| id)
         .collect()
@@ -419,7 +330,6 @@ pub(crate) fn set_matches(bar: &mut FindBar, matches: Vec<CellId>) {
         })
         .or((!matches.is_empty()).then_some(0));
     bar.matches = matches;
-    bar.aim();
 }
 
 /// Next (`1`) or previous (`-1`) match, wrapping. `false` when there is none.
@@ -432,7 +342,6 @@ pub fn step(bar: &mut FindBar, delta: isize) -> bool {
     let current = isize::try_from(current).unwrap_or(0);
     let next = (current + delta).rem_euclid(len);
     bar.current = usize::try_from(next).ok();
-    bar.aim();
     true
 }
 
@@ -743,13 +652,13 @@ mod tests {
         };
         set_matches(&mut bar, vec![CellId(4)]);
         let mut terminal = Terminal::new(TestBackend::new(90, 1)).unwrap();
-        let flash = Some("copied 3 lines to the clipboard");
+        let flash = Some("details on to show the match · ctrl+t hides them");
         terminal
             .draw(|f| render(f, f.area(), &bar, flash, &theme))
             .unwrap();
         assert_eq!(
             text(terminal.backend().buffer()),
-            "  find ux-file-03▍  1 of 1 · copied 3 lines to the clipboard"
+            "  find ux-file-03▍  1 of 1 · details on to show the match · ctrl+t hides them"
         );
     }
 

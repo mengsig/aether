@@ -31,8 +31,8 @@ From the top:
   its replies and tool calls (`•`), and their children (`└`). Posted notices
   and triggers have dashed headers that identify their kind and source. An
   applied or refused note names its level (`Refused: Outcome`). A subject too
-  long for the header is cut; Ctrl+T shows it whole, and Ctrl+F turns details
-  on for a match in the cut part.
+  long for the header is cut; Ctrl+T shows it whole, and Ctrl+F reveals the
+  matching notice when its subject is clipped.
   A trigger has one body row. Ctrl+T shows the sanitized preview, capped at
   4 KiB with a `[truncated]` marker. A schedule delivery names its schedule
   once the TUI has listed it. Ctrl+T shows the id, and an unlisted schedule
@@ -299,11 +299,10 @@ auto-approve toggle.
 - **Ctrl+F** finds text in the viewed transcript, ignoring case. The bar
   replaces the hint row: Enter or ↓ for the next match, ↑ for the previous,
   Esc to close. The counter counts individual occurrences; only the current
-  occurrence is bold, underlined and shown in reverse video. Find searches
-  everything a row can show, summary or details: a schedule's name and its
-  id both match, whichever is on screen, and text both forms show counts
-  once. It never changes the details setting. When only a row's details hold the current match, that one row
-  shows its details until the match moves on or find closes.
+  occurrence is bold, underlined and shown in reverse video. For a dashed
+  notice, Find counts each match in its title, subject, body or expanded
+  payload once. Listed schedules can be found by name or id. A hidden match
+  opens the matching notice locally, including the source text of a post.
 - **Ctrl+T** toggles details: full tool outputs and reasoning instead of the
   summaries.
 - **PgUp / PgDn** scroll by a page and **Shift+↑ / Shift+↓** by a line.
@@ -806,7 +805,7 @@ listed. A few take an argument directly: `/theme nord`, `/mouse scroll`,
 | `/cancel` | end the viewed agent for good (asks first) |  |
 | `/pause [subtree]` | pause the viewed agent, or everything under it, after its turn |  |
 | `/resume [subtree]` | resume a paused agent, or everything paused under it |  |
-| `/wake` | wake a failed agent in place, keeping its history |  |
+| `/wake` | wake a failed or completed agent in place, keeping its history |  |
 | `/restart` | recreate a failed agent from its last checkpoint |  |
 | `/rename <new name>` | rename the viewed agent |  |
 | `/instructions <text>` | replace the viewed agent's standing instructions |  |
@@ -951,8 +950,8 @@ AETHER_VIEW_MODE=brief aether
 Named modes show inter-agent deliveries immediately, promote the same cell when
 consumed, retain full outbound message bodies, and show deduplicated own-task
 results. Standard keeps consumption-time display and its normal outgoing preview.
-Find searches full retained text of visible cells and, when a hit needs them,
-shows the details of that hit's row alone. Compact rows prefer shown occurrences
+Find searches full retained text of visible cells and enables details when a hit
+needs them. Dashed notices reveal their own matching field. Compact rows prefer shown occurrences
 and reindex when the pane width changes; hidden categories do not create phantom
 matches. Mouse copy uses the
 shown rows; `/copy` retains its last-assistant-reply behavior. ASCII decoration,

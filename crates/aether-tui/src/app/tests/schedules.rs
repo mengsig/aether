@@ -316,10 +316,6 @@ fn find_count(app: &mut App, query: &str) -> Option<usize> {
     app.bottom.find.as_ref().map(|bar| bar.matches.len())
 }
 
-fn find_reveal(app: &App) -> Option<crate::app::transcript::CellId> {
-    app.bottom.find.as_ref().and_then(|bar| bar.reveal)
-}
-
 /// Whether the transcript draws `phrase` as the current find hit; `None`
 /// when no transcript row holds it.
 fn drawn_as_current_hit(app: &App, phrase: &str) -> Option<bool> {
@@ -345,7 +341,6 @@ fn find_by_schedule_id_opens_only_that_row_with_details_off() {
     assert_eq!(find_count(&mut app, &id), Some(1));
     app.reduce(key(KeyCode::Enter));
     assert!(!app.details, "find leaves the details setting alone");
-    assert!(find_reveal(&app).is_some());
     assert_eq!(drawn_as_current_hit(&app, &id), Some(true));
     let shown = crate::testing::render_to(&app, 120, 40);
     assert!(shown.contains("ux-file-02"), "{shown}");
@@ -383,7 +378,6 @@ fn find_on_a_visible_schedule_name_opens_nothing() {
         );
         app.reduce(key(KeyCode::Enter));
         assert_eq!(app.details, details, "find never toggles details");
-        assert_eq!(find_reveal(&app), None, "the match is already on screen");
         assert_eq!(drawn_as_current_hit(&app, "nightly"), Some(true));
         let id_shown = drawn_as_current_hit(&app, &schedule.to_string()).is_some();
         assert_eq!(id_shown, details, "the row keeps the form it had");
@@ -402,9 +396,8 @@ fn find_counts_a_compact_only_phrase_whatever_the_details_setting() {
         assert_eq!(find_count(&mut app, phrase), Some(1), "details {details}");
         app.reduce(key(KeyCode::Enter));
         assert_eq!(app.details, details, "find never toggles details");
-        assert_eq!(find_reveal(&app), None, "no detail holds the phrase");
         let drawn = drawn_as_current_hit(&app, phrase);
-        assert_eq!(drawn, (!details).then_some(true), "details {details}");
+        assert_eq!(drawn, Some(true), "details {details}");
     }
 }
 
@@ -425,9 +418,7 @@ fn find_on_a_subject_the_closed_header_shows_opens_nothing_where_details_move_it
     assert!(!app.details);
 
     assert_eq!(find_count(&mut app, "build-42"), Some(1));
-    assert_eq!(find_reveal(&app), None, "the closed header shows the hit");
     app.reduce(key(KeyCode::Enter));
-    assert_eq!(find_reveal(&app), None, "the closed header shows the hit");
     assert!(!app.details, "find leaves the details setting alone");
 }
 
@@ -440,7 +431,6 @@ fn find_on_a_phrase_that_begins_where_details_add_the_id_opens_nothing() {
             app.reduce(ctrl_key(KeyCode::Char('t')));
         }
         assert_eq!(find_count(&mut app, " / build-42"), Some(1));
-        assert_eq!(find_reveal(&app), None, "both forms show the hit");
         assert_eq!(drawn_as_current_hit(&app, " / build-42"), Some(true));
         assert_eq!(app.details, details, "find never toggles details");
     }
@@ -470,38 +460,21 @@ fn find_counts_a_header_phrase_and_the_same_phrase_in_the_payload_apart() {
             app.reduce(ctrl_key(KeyCode::Char('t')));
         }
         assert_eq!(find_count(&mut app, phrase), Some(2), "details {details}");
-        assert_eq!(find_reveal(&app), None, "the closed header shows the first");
-        // With details on the header holds the id, so only the payload draws the phrase.
-        let first = drawn_as_current_hit(&app, phrase);
-        assert_eq!(first, Some(!details), "details {details}");
-
-        app.reduce(key(KeyCode::Enter));
-        assert!(
-            find_reveal(&app).is_some(),
-            "only the payload holds the second"
-        );
-        assert_eq!(app.details, details, "find never toggles details");
         assert_eq!(drawn_as_current_hit(&app, phrase), Some(true));
+        app.reduce(key(KeyCode::Enter));
+        assert_eq!(app.details, details);
+        let (text, current) = super::notices::frame(&app, 120, 40);
+        let (row, line) = text
+            .lines()
+            .enumerate()
+            .find(|(_, line)| line.contains("see nightly"))
+            .expect("payload revealed");
+        let col = line[..line.find(phrase).unwrap()].chars().count();
+        assert!(
+            current[row][col..col + phrase.len()].iter().all(|on| *on),
+            "{text}"
+        );
     }
-}
-
-/// A hit the listing's preview hides opens the listing, and the next hit closes it.
-#[test]
-fn find_moves_the_opened_row_with_the_current_hit() {
-    let (mut app, _) = nightly_delivery();
-    assert_eq!(find_count(&mut app, "ux-file-03"), Some(1));
-    let listing = find_reveal(&app).expect("only the listing's detail holds the hit");
-    assert_eq!(drawn_as_current_hit(&app, "ux-file-03"), Some(true));
-
-    app.reduce(ctrl_key(KeyCode::Char('u')));
-    app.reduce(AppEvent::Paste("build-42".into()));
-    assert_eq!(find_reveal(&app), None, "the header shows this hit");
-    assert_ne!(
-        app.bottom.find.as_ref().map(|bar| bar.matches.clone()),
-        Some(vec![listing])
-    );
-    assert_eq!(drawn_as_current_hit(&app, "build-42"), Some(true));
-    assert_eq!(drawn_as_current_hit(&app, "ux-file-03"), None);
 }
 
 fn schedule_delivery(target: AgentId, schedule: aether_core::id::ScheduleId, seq: u64) -> Event {
