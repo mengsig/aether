@@ -1,13 +1,50 @@
 use aether_core::{
     id::{AgentId, InvocationId},
     model::ModelRef,
-    snapshot::Invocation,
+    snapshot::{Invocation, InvocationSnapshot},
 };
 use rusqlite::{Transaction, params};
 use serde::Serialize;
 
 use super::{SqliteStore, write_tally::WriteTally};
 use crate::{InvocationReasoning, Result};
+
+#[derive(Serialize)]
+struct StoredSnapshot<'a> {
+    #[serde(flatten)]
+    snapshot: &'a InvocationSnapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    responses_model: Option<&'a str>,
+}
+
+pub(super) fn put_snapshot(
+    tx: &Transaction<'_>,
+    snapshot: &InvocationSnapshot,
+    resolved_model: Option<&str>,
+    tally: &mut WriteTally,
+) -> Result<()> {
+    debug_assert!(resolved_model.is_none_or(|id| !id.is_empty()));
+    debug_assert!(resolved_model.is_none() || snapshot.adapter.is_some());
+    let body = tally.json(
+        "snapshots",
+        &StoredSnapshot {
+            snapshot,
+            responses_model: resolved_model,
+        },
+    )?;
+    tx.execute(
+        "INSERT OR REPLACE INTO snapshots(id, agent_id, turn, created_at, body)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            snapshot.id.to_string(),
+            snapshot.agent_id.to_string(),
+            i64::from(snapshot.turn),
+            snapshot.created_at.to_rfc3339(),
+            body,
+        ],
+    )?;
+    Ok(())
+}
 
 #[derive(Serialize)]
 struct StoredInvocation<'a> {
@@ -17,7 +54,7 @@ struct StoredInvocation<'a> {
     responses_reasoning: Option<&'a InvocationReasoning>,
 }
 
-pub(super) fn put(
+pub(super) fn put_invocation(
     tx: &Transaction<'_>,
     invocation: &Invocation,
     reasoning: Option<&InvocationReasoning>,
@@ -58,6 +95,8 @@ pub(super) fn read(
     store: &SqliteStore,
     agent: AgentId,
     link: &ModelRef,
+    resolved_model: &str,
+    adapter: &str,
     invocations: &[InvocationId],
 ) -> Result<Vec<(InvocationId, InvocationReasoning)>> {
     if invocations.is_empty() {
@@ -70,11 +109,15 @@ pub(super) fn read(
             FROM json_each(?1) AS wanted JOIN invocations AS i ON i.id = wanted.value
             WHERE i.agent_id = ?2 AND json_type(i.body, '$.responses_reasoning') = 'object'
         ), switch AS (
-            SELECT MAX(seq) AS seq FROM events
-            WHERE agent_id = ?2 AND type IN ('snapshot.created', 'agent.config_updated')
-              AND seq > (SELECT MIN(json_extract(body, '$.snapshot_seq')) FROM reasoning)
-              AND (json_extract(body, '$.kind.model.provider') <> ?3
-                OR json_extract(body, '$.kind.model.model') <> ?4)
+            SELECT MAX(e.seq) AS seq FROM events AS e
+            LEFT JOIN snapshots AS s ON
+                e.type = 'snapshot.created' AND s.id = json_extract(e.body, '$.kind.snapshot')
+            WHERE e.agent_id = ?2 AND e.type IN ('snapshot.created', 'agent.config_updated')
+              AND e.seq > (SELECT MIN(json_extract(body, '$.snapshot_seq')) FROM reasoning)
+              AND (json_extract(e.body, '$.kind.model.provider') <> ?3
+                OR json_extract(e.body, '$.kind.model.model') <> ?4
+                OR json_extract(s.body, '$.responses_model') <> ?5
+                OR json_extract(s.body, '$.adapter') <> ?6)
         )
         SELECT json_array(id, json(body)) FROM reasoning
         WHERE json_extract(body, '$.snapshot_seq') > COALESCE((SELECT seq FROM switch), 0)";
@@ -86,6 +129,8 @@ pub(super) fn read(
             &agent.to_string(),
             &link.provider,
             &link.model,
+            &resolved_model,
+            &adapter,
         ],
     )?;
     debug_assert!(found.len() <= invocations.len());

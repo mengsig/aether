@@ -125,7 +125,6 @@ impl OpenAiResponsesMapper {
         if item["type"].as_str() == Some("reasoning")
             && let Some(item) = ResponsesReasoningItem::new(item.clone())
         {
-            self.carrying_reasoning = true;
             self.reasoning.insert(index, item);
         }
     }
@@ -172,6 +171,9 @@ impl OpenAiResponsesMapper {
                 "max_output_tokens" => StopReason::MaxTokens,
                 "content_filter" => StopReason::Refusal {
                     category: Some("content_filter".into()),
+                },
+                _ if self.carrying_reasoning => StopReason::Other {
+                    value: "incomplete".into(),
                 },
                 other => StopReason::Other {
                     value: other.to_owned(),
@@ -251,6 +253,7 @@ impl EventMapper for OpenAiResponsesMapper {
             .and_then(Value::as_str)
             .or(event.event.as_deref())
             .unwrap_or("");
+        self.carrying_reasoning |= observes_reasoning(kind, &data);
         let mut out = Vec::new();
         match kind {
             "response.created" | "response.in_progress" => {
@@ -390,6 +393,14 @@ impl EventMapper for OpenAiResponsesMapper {
         }
         Ok(out)
     }
+}
+
+fn observes_reasoning(kind: &str, data: &Value) -> bool {
+    kind.starts_with("response.reasoning")
+        || data["item"]["type"] == "reasoning"
+        || data["response"]["output"]
+            .as_array()
+            .is_some_and(|output| output.iter().any(|item| item["type"] == "reasoning"))
 }
 
 fn index_of(data: &Value, field: &str) -> u64 {

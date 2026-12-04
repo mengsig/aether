@@ -326,3 +326,61 @@ fn malformed_and_failed_stream_diagnostics_exclude_opaque_items() {
     assert_eq!(failure.class, ModelErrorClass::RateLimit);
     assert!(!format!("{failure:?}").contains("rs_fixture_private"));
 }
+
+#[tokio::test]
+async fn first_turn_errors_keep_reasoning_out_of_diagnostics_before_item_completion() {
+    let id = "rs_fixture_private";
+    let item = opaque_item(id);
+    let events = [
+        vec![
+            ev(
+                "response.output_item.added",
+                json!({"output_index": 0, "item": {"type": "reasoning", "id": id}}),
+            ),
+            ev(
+                "error",
+                json!({"message": format!("rejected {id}"), "code": "rate_limit_exceeded"}),
+            ),
+        ],
+        vec![ev(
+            "response.failed",
+            json!({"response": {
+                "output": [item],
+                "error": {"message": format!("rejected {item}"), "type": "rate_limit_error"}
+            }}),
+        )],
+    ];
+    for events in events {
+        let stream = mapped_stream(events, OpenAiResponsesMapper::new());
+        let failure = crate::client::collect_partial(stream, |_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(failure.error.class, ModelErrorClass::RateLimit);
+        assert!(!failure.error.message.contains(id));
+        assert!(!failure.error.message.contains("opaque_fixture"));
+        assert!(!failure.partial.content.iter().any(|block| matches!(
+            block,
+            aether_core::model::ContentBlock::ResponsesReasoning(_)
+        )));
+    }
+}
+
+#[test]
+fn an_unknown_incomplete_reason_cannot_echo_the_opaque_item() {
+    let item = opaque_item("rs_fixture_private");
+    let mut mapper = OpenAiResponsesMapper::new();
+    let events = mapper
+        .map(&ev(
+            "response.incomplete",
+            json!({"response": {
+                "output": [item],
+                "incomplete_details": {"reason": format!("incomplete {item}")}
+            }}),
+        ))
+        .unwrap();
+    assert!(events.iter().any(|event| matches!(
+        event,
+        StreamEvent::Stop { reason: StopReason::Other { value } } if value == "incomplete"
+    )));
+    assert!(!format!("{events:?}").contains("rs_fixture_private"));
+}

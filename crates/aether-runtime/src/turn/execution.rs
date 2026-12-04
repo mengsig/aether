@@ -433,7 +433,10 @@ pub(super) async fn run_link(
                     token_estimate: snapshot.token_estimate,
                     layers: snapshot.layers.clone(),
                 }))
-                .mutate(Mutation::PutSnapshot(snapshot.clone())),
+                .mutate(super::responses_reasoning::record_snapshot(
+                    snapshot.clone(),
+                    &canonical,
+                )),
         )?;
         let error = ModelError::new(
             ModelErrorClass::ContextLimit,
@@ -470,7 +473,10 @@ pub(super) async fn run_link(
                 token_estimate: snapshot.token_estimate,
                 layers: snapshot.layers.clone(),
             }))
-            .mutate(Mutation::PutSnapshot(snapshot.clone()));
+            .mutate(super::responses_reasoning::record_snapshot(
+                snapshot.clone(),
+                &canonical,
+            ));
         if let Some(user) = &assembled.new_user_message {
             commit.push_event(ctx.draft(EventKind::AgentMessage {
                 role: MessageRole::User,

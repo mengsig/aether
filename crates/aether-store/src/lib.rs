@@ -202,6 +202,10 @@ pub enum Mutation {
     SetLease(Lease),
     ClearLease(AgentId),
     PutSnapshot(InvocationSnapshot),
+    PutResponsesSnapshot {
+        snapshot: InvocationSnapshot,
+        resolved_model: String,
+    },
     PutInvocation(Invocation),
     PutInvocationWithReasoning {
         invocation: Invocation,
@@ -951,6 +955,8 @@ pub trait Store: Send + Sync {
         &self,
         _agent: AgentId,
         _link: &ModelRef,
+        _resolved_model: &str,
+        _adapter: &str,
         _invocations: &[InvocationId],
     ) -> Result<Vec<(InvocationId, InvocationReasoning)>> {
         Ok(Vec::new())

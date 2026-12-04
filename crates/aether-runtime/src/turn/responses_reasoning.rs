@@ -4,6 +4,23 @@ use aether_model::adapters::openai_responses::{ADAPTER, CODEX_ADAPTER};
 
 use super::*;
 
+fn enabled(adapter: &str) -> bool {
+    matches!(adapter, ADAPTER | CODEX_ADAPTER)
+}
+
+pub(super) fn record_snapshot(snapshot: InvocationSnapshot, model: &ModelRef) -> Mutation {
+    if snapshot.adapter.as_deref().is_some_and(enabled) {
+        debug_assert_eq!(snapshot.model.provider, model.provider);
+        debug_assert!(!model.model.is_empty());
+        Mutation::PutResponsesSnapshot {
+            snapshot,
+            resolved_model: model.model.clone(),
+        }
+    } else {
+        Mutation::PutSnapshot(snapshot)
+    }
+}
+
 pub(super) fn restore(
     runtime: &Runtime,
     agent: AgentId,
@@ -12,7 +29,7 @@ pub(super) fn restore(
     adapter: &str,
     transcript: &mut [TranscriptEntry],
 ) -> Result<bool> {
-    if !matches!(adapter, ADAPTER | CODEX_ADAPTER) {
+    if !enabled(adapter) {
         return Ok(false);
     }
     let invocations: Vec<_> = transcript
@@ -21,7 +38,7 @@ pub(super) fn restore(
         .collect();
     let mut saved: BTreeMap<_, _> = runtime
         .store
-        .invocation_reasoning(agent, link, &invocations)?
+        .invocation_reasoning(agent, link, &model.model, adapter, &invocations)?
         .into_iter()
         .filter(|(_, state)| state.model == *model && state.adapter == adapter)
         .collect();

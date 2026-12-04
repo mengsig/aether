@@ -6,7 +6,7 @@ use aether_core::id::CheckpointId;
 use aether_core::model::{ModelError, ModelRequest, ResponsesOutputBlock};
 use aether_model::client::{ModelClient, ModelStream};
 use aether_model::testing::{ScriptedClient, ScriptedResponse};
-use aether_store::SqliteStore;
+use aether_store::{SqliteStore, Store};
 use aether_tools::ToolRegistry;
 use serde_json::{Value, json};
 
@@ -34,27 +34,50 @@ struct Fixture {
     runtime: Arc<Runtime>,
     client: Arc<ResponsesFixture>,
     agent: AgentId,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 impl Fixture {
     async fn new(responses: impl IntoIterator<Item = ScriptedResponse>) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        Self::create(
+            tempfile::tempdir().unwrap(),
+            ModelRef::new("openai-responses", "gpt-6-luna"),
+            responses,
+        )
+        .await
+    }
+
+    async fn boot(
+        dir: &std::path::Path,
+        store: Arc<dyn Store>,
+        model: ModelRef,
+        responses: impl IntoIterator<Item = ScriptedResponse>,
+    ) -> (Arc<Runtime>, Arc<ResponsesFixture>) {
         let client = Arc::new(ResponsesFixture(ScriptedClient::with_responses(responses)));
         let runtime = Runtime::start_with_engines(
             RuntimeConfig {
-                default_model: Some(ModelRef::new("openai-responses", "gpt-6-luna")),
-                workspace_root: Some(dir.path().to_path_buf()),
+                default_model: Some(model),
+                workspace_root: Some(dir.to_path_buf()),
                 ..Default::default()
             },
-            Arc::new(SqliteStore::open_in_memory().unwrap()),
-            Arc::new(aether_model::Models::load(Some(dir.path().to_path_buf())).unwrap()),
+            store,
+            Arc::new(aether_model::Models::load(Some(dir.to_path_buf())).unwrap()),
             Arc::new(ToolRegistry::with_builtins()),
             Some(client.clone()),
             Default::default(),
         )
         .await
         .unwrap();
+        (runtime, client)
+    }
+
+    async fn create(
+        dir: tempfile::TempDir,
+        model: ModelRef,
+        responses: impl IntoIterator<Item = ScriptedResponse>,
+    ) -> Self {
+        let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+        let (runtime, client) = Self::boot(dir.path(), store, model, responses).await;
         let (agent, _) = runtime
             .create_agent(
                 CreateAgentSpec {
@@ -73,7 +96,7 @@ impl Fixture {
             runtime,
             client,
             agent: agent.id,
-            _dir: dir,
+            dir,
         }
     }
 
@@ -115,6 +138,59 @@ impl Fixture {
             .unwrap();
         assert_eq!(agent.model, model);
     }
+}
+
+fn write_alias(dir: &std::path::Path, canonical: &str) {
+    std::fs::write(
+        dir.join("providers.toml"),
+        format!(
+            r#"
+[[providers.openai-responses.add_models]]
+id = "{canonical}"
+aliases = ["fixture-fast"]
+capabilities_from = "gpt-6-luna"
+"#
+        ),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn returning_to_an_alias_target_does_not_resurrect_its_reasoning() {
+    let dir = tempfile::tempdir().unwrap();
+    let alias = ModelRef::new("openai-responses", "fixture-fast");
+    write_alias(dir.path(), "fixture-a");
+    let (one, _) = reply("First answer", "one");
+    let mut fixture = Fixture::create(dir, alias.clone(), [one]).await;
+    let first = fixture.say("First question").await;
+    assert_eq!(first.model.model, "fixture-a");
+    assert!(replay(&first).is_empty());
+
+    for (canonical, text) in [("fixture-b", "Second"), ("fixture-a", "Third")] {
+        fixture.runtime.shutdown().await;
+        write_alias(fixture.dir.path(), canonical);
+        let (runtime, client) = Fixture::boot(
+            fixture.dir.path(),
+            fixture.runtime.store().clone(),
+            alias.clone(),
+            [ScriptedClient::text(&format!("{text} answer"))],
+        )
+        .await;
+        fixture.runtime = runtime;
+        fixture.client = client;
+        let next = fixture.say(&format!("{text} question")).await;
+        let agent = fixture
+            .runtime
+            .store()
+            .agent(fixture.agent)
+            .unwrap()
+            .unwrap();
+        assert_eq!(agent.model, alias);
+        assert_eq!(next.model.model, canonical);
+        assert!(next.messages.iter().any(|m| m.text() == "First answer"));
+        assert!(replay(&next).is_empty());
+    }
+    fixture.runtime.shutdown().await;
 }
 
 fn reply(visible: &str, id: &str) -> (ScriptedResponse, Value) {
