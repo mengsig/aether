@@ -1,6 +1,74 @@
 use super::*;
 
 #[tokio::test]
+async fn listed_model_does_not_hide_open_list_cache_support() {
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use aether_core::model::SystemBlock;
+    use aether_model::auth::MemoryCredentialStore;
+    use aether_model::{Models, Registry};
+
+    for provider_id in ["openai", "openai-responses"] {
+        let mut registry = Registry::builtin();
+        let mut provider = registry.provider(provider_id).unwrap().clone();
+        let adapter = under_test(provider.protocol).unwrap();
+        let server = FixtureServer::start(Canned::sse(fixture(&adapter, "usage.sse"))).await;
+        provider.base_url = server.base_url();
+        registry.insert(provider);
+
+        let listed = ModelRef::new(provider_id, "gpt-6-luna");
+        let unlisted = ModelRef::new(provider_id, "gpt-4o");
+        let mut req = ModelRequest::new(unlisted.clone(), vec![Message::user_text("Hello")]);
+        req.system = vec![
+            SystemBlock {
+                text: "Stable assignment".into(),
+                cache: true,
+            },
+            SystemBlock {
+                text: "Turn 1".into(),
+                cache: false,
+            },
+        ];
+        for warm in [true, false] {
+            let models = Models::new(
+                registry.clone(),
+                Default::default(),
+                Arc::new(MemoryCredentialStore::new()),
+                PathBuf::from("/unused"),
+            )
+            .unwrap()
+            .with_env(|key| (key == "OPENAI_API_KEY").then(|| CREDENTIAL.to_owned()));
+            assert!(
+                models
+                    .resolve(&unlisted)
+                    .unwrap()
+                    .model
+                    .capabilities
+                    .prompt_caching
+            );
+            if warm {
+                models.client(&listed).await.unwrap();
+            }
+            let client = models.client(&unlisted).await.unwrap();
+            let response = tokio::time::timeout(Duration::from_secs(5), async {
+                let stream = client.stream(req.clone(), CancellationToken::new()).await?;
+                collect(stream, |_| {}).await
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(response.text(), "Counted.");
+        }
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2, "{provider_id}");
+        let cold: Value = serde_json::from_str(&requests[1].body).unwrap();
+        assert!(cold["prompt_cache_key"].is_string(), "{provider_id}");
+        assert_eq!(requests[0].body, requests[1].body, "{provider_id}");
+    }
+}
+
+#[tokio::test]
 async fn rejected_thinking_binding_beta_retries_once_without_preserved_thinking() {
     use aether_core::model::{ContentBlock, Message, ModelRef};
     use aether_model::adapters::anthropic::AnthropicClient;
@@ -322,6 +390,10 @@ async fn usage_and_reasoning_normalize_to_the_same_numbers() {
         assert_eq!(resp.text(), "Counted.", "{label}");
         assert_eq!(resp.usage.input_tokens, 20, "{label}: uncached input only");
         assert_eq!(resp.usage.cache_read_tokens, 10, "{label}");
+        assert_eq!(
+            resp.usage.cache_write_tokens, 0,
+            "{label}: no write counter"
+        );
         assert_eq!(resp.usage.output_tokens, 12, "{label}");
         assert_eq!(
             resp.usage.reasoning_tokens, a.reasoning_tokens,

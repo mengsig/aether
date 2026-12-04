@@ -4,7 +4,7 @@
 #[path = "models/default_tests.rs"]
 mod default_tests;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 use crate::adapters::{AdapterConfig, RequestAuth};
 use crate::auth::{
     AuthError, AuthInteraction, AuthKind, AuthResolver, CredentialInfo, CredentialStore,
-    FileCredentialStore,
+    FileCredentialStore, ResolvedAuth,
 };
 use crate::client::ModelClient;
 use crate::config::{AetherConfig, ConfigError, ModelSection, config_dir, load_config};
@@ -391,27 +391,40 @@ impl Models {
             )
         })?;
         require_private_endpoint(&provider.base_url, &auth.auth)?;
+        if provider.model(&resolved.model.id).is_none() {
+            debug_assert!(provider.flags.open_model_list || provider.models.is_empty());
+            // Use the resolved profile for this model on the shared HTTP transport.
+            let capabilities = HashMap::from([(resolved.model.id, resolved.model.capabilities)]);
+            return self.build_adapter(provider, auth, capabilities);
+        }
         let key = format!("{}:{}", provider.id, auth.auth.fingerprint());
         let mut clients = self.clients.lock().await;
         if let Some(client) = clients.get(&key) {
             return Ok(client.clone());
         }
-        let mut headers: BTreeMap<String, String> = provider.headers.clone();
-        headers.extend(auth.headers);
         let mut capabilities = HashMap::new();
-        for m in &provider.models {
-            let profile = self.effective_capabilities(provider, m);
-            capabilities.insert(m.id.clone(), profile.clone());
-            for alias in &m.aliases {
+        for model in &provider.models {
+            let profile = self.effective_capabilities(provider, model);
+            capabilities.insert(model.id.clone(), profile.clone());
+            for alias in &model.aliases {
                 capabilities.insert(alias.clone(), profile.clone());
             }
         }
-        if !capabilities.contains_key(&resolved.model.id) {
-            capabilities.insert(
-                resolved.model.id.clone(),
-                resolved.model.capabilities.clone(),
-            );
-        }
+        debug_assert!(capabilities.contains_key(&resolved.model.id));
+        let client = self.build_adapter(provider, auth, capabilities)?;
+        clients.insert(key, client.clone());
+        Ok(client)
+    }
+
+    fn build_adapter(
+        &self,
+        provider: &ProviderDef,
+        auth: ResolvedAuth,
+        capabilities: HashMap<String, CapabilityProfile>,
+    ) -> Result<Arc<dyn ModelClient>, ModelError> {
+        debug_assert!(!capabilities.is_empty());
+        let mut headers = provider.headers.clone();
+        headers.extend(auth.headers);
         let config = AdapterConfig {
             base_url: provider.base_url.clone(),
             auth: auth.auth,
@@ -455,7 +468,6 @@ impl Models {
                 ));
             }
         };
-        clients.insert(key, client.clone());
         Ok(client)
     }
 
@@ -896,6 +908,24 @@ mod tests {
             .err()
             .expect("expected an error");
         assert_eq!(unknown.class, ModelErrorClass::NotFound);
+    }
+
+    #[tokio::test]
+    async fn open_list_models_do_not_enter_the_shared_adapter_cache() {
+        let models = models(vec![("OPENAI_API_KEY", "fixture-key")], None);
+        let listed = ModelRef::new("openai", "gpt-6-luna");
+        let cached = models.client(&listed).await.expect("listed model");
+        for model in ["deployment:a", "typo", "deployment:b"] {
+            let client = models
+                .client(&ModelRef::new("openai", model))
+                .await
+                .expect("open-list model");
+            assert_eq!(client.adapter(), "openai-chat-completions/1");
+            assert!(!Arc::ptr_eq(&client, &cached));
+        }
+        assert_eq!(models.clients.lock().await.len(), 1);
+        let again = models.client(&listed).await.expect("listed model reused");
+        assert!(Arc::ptr_eq(&cached, &again));
     }
 
     #[test]
