@@ -286,6 +286,8 @@ pub enum EngineEvent {
         tool_use_id: String,
         content: String,
         is_error: bool,
+        /// A process exit code supplied by the engine.
+        exit_code: Option<i64>,
     },
     /// Subscription or rate-limit information, kept verbatim for the UI.
     RateLimit { payload: Value },

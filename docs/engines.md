@@ -235,7 +235,8 @@ Each record can include the tool, a preview of its arguments, the recorded
 exit code, excerpts from the result, and a pointer to an artifact or output
 log. Results marked as errors get priority, then newer results within each
 group. The checkpoint counts omitted results when the budget fills. Pressure
-folds keep recent tool calls and results verbatim.
+folds keep recent tool calls and results verbatim. Each prompt uses the space
+left after the recent transcript for this evidence.
 
 An agent created with `config.compaction_tokens` (at least 100,000) compacts
 at that size on every automatic path above, in place of its model's

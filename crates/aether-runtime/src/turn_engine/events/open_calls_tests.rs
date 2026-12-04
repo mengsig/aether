@@ -77,6 +77,7 @@ impl Turn {
             tool_use_id: id.into(),
             content: "ok".into(),
             is_error: false,
+            exit_code: None,
         });
     }
 
@@ -87,6 +88,58 @@ impl Turn {
 
 const WAIT: &str = "mcp__aether__wait_for";
 const DELEGATE: &str = "mcp__aether__delegate";
+
+#[tokio::test]
+async fn codex_command_exit_status_survives_an_aether_fold() {
+    use aether_context::{CompactionInputs, Compactor};
+    use aether_engine::codex::{ParseState, parse_line};
+    use aether_model::testing::ScriptedClient;
+    use tokio_util::sync::CancellationToken;
+
+    let mut turn = Turn::start().await;
+    let mut parser = ParseState::default();
+    let started = json!({"type": "item.started", "item": {
+        "type": "command_execution", "id": "c1", "command": "check composition"
+    }});
+    let finished = json!({"type": "item.completed", "item": {
+        "type": "command_execution", "id": "c1", "command": "check composition",
+        "status": "failed", "exit_code": 7,
+        "aggregated_output": "[exit code 99]\nerror: composition failed\n --> src/model.rs:42:9"
+    }});
+    for message in [started, finished] {
+        for event in parse_line(&message.to_string(), &mut parser) {
+            turn.handle(event);
+        }
+    }
+    let entries = turn.runtime.store.transcript(turn.ctx.agent.id, 0).unwrap();
+    let response =
+        ScriptedClient::text(r#"{"checkpoint":{"objective":"check","state":"in progress"}}"#);
+    let client = Arc::new(ScriptedClient::with_responses([response]));
+    let compactor = Compactor::new(client, ModelRef::new("mock", "m"))
+        .with_tool_evidence_source(turn.runtime.store.clone(), Default::default());
+    let outcome = compactor
+        .compact(
+            CompactionInputs {
+                agent: &turn.ctx.agent,
+                task: None,
+                child_tasks: &[],
+                previous: None,
+                entries: &entries,
+                trigger: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let results = outcome.checkpoint.tool_evidence.results;
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].exit_code, Some(7));
+    assert_eq!(
+        results[0].key_lines,
+        ["error: composition failed", " --> src/model.rs:42:9"]
+    );
+    turn.runtime.shutdown().await;
+}
 
 #[tokio::test]
 async fn a_streamed_start_is_open_until_its_own_result() {

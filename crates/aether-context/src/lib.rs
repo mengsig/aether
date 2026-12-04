@@ -198,7 +198,7 @@ impl ContextManager {
         );
         push_text(
             LayerKind::Checkpoint,
-            inputs.checkpoint.map(render::checkpoint),
+            inputs.checkpoint.map(render::checkpoint_summary),
             u32::from(inputs.checkpoint.is_some()),
         );
 
@@ -271,7 +271,13 @@ impl ContextManager {
         if reference_turn.is_some() {
             tail_tokens = count(&messages);
         }
-        let used = fixed + tail_tokens;
+        let evidence_tokens = add_checkpoint_evidence(
+            &mut layers,
+            inputs.checkpoint,
+            tail_budget.saturating_sub(tail_tokens),
+            est,
+        );
+        let used = fixed + tail_tokens + evidence_tokens;
         let needs_compaction = dropped > 0 || budget.over_threshold(used);
 
         layers.push(ContextLayer {
@@ -371,6 +377,33 @@ impl ContextManager {
             ..Default::default()
         }
     }
+}
+
+fn add_checkpoint_evidence(
+    layers: &mut [ContextLayer],
+    checkpoint: Option<&Checkpoint>,
+    tokens: u32,
+    estimator: &TokenEstimator,
+) -> u32 {
+    let Some(checkpoint) = checkpoint else {
+        return 0;
+    };
+    let layer = layers.iter_mut().find(|l| l.kind == LayerKind::Checkpoint);
+    debug_assert!(layer.as_ref().is_some_and(|l| l.text.is_some()));
+    let Some(layer) = layer else {
+        return 0;
+    };
+    let Some(text) = &mut layer.text else {
+        return 0;
+    };
+    text.push_str(&render::checkpoint_evidence(
+        &checkpoint.tool_evidence,
+        tokens,
+    ));
+    let old_tokens = layer.tokens;
+    layer.tokens = estimator.text(text);
+    debug_assert!(layer.tokens >= old_tokens && layer.tokens - old_tokens <= tokens);
+    layer.tokens - old_tokens
 }
 
 /// Build the model request from a snapshot. Stable layers come first and

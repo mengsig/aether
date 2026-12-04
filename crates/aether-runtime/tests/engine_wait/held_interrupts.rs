@@ -93,6 +93,7 @@ async fn acknowledge(turn: &TurnStarted, reply: String) {
         tool_use_id: "held".into(),
         content: reply,
         is_error: false,
+        exit_code: None,
     };
     let events = turn.events.upgrade().expect("the turn is live");
     events.send(result).await.expect("the result");

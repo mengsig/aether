@@ -628,7 +628,7 @@ pub(crate) async fn compact(
     }
 }
 
-/// The history a turn would be sent: the checkpoint, then the transcript after it.
+/// Estimate the checkpoint and raw transcript retained by a fold.
 fn history_tokens(
     checkpoint: Option<&aether_core::checkpoint::Checkpoint>,
     entries: &[TranscriptEntry],

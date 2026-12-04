@@ -16,7 +16,6 @@ const EVIDENCE_BYTES: usize = 16 * 1024;
 const MAX_RECORDS: usize = 48;
 const ARGUMENT_BYTES: usize = 256;
 const LINE_BYTES: usize = 256;
-const LOG_PATH_BYTES: usize = 320;
 
 struct Call<'a> {
     id: &'a str,
@@ -204,14 +203,18 @@ fn receipts_for_invocation(
         .into_iter()
         .filter_map(|call| {
             let (seq, outcome) = settled.remove(&call.id).flatten()?;
-            Some((call.provider_call_id, Receipt::from_outcome(seq, &outcome)))
+            let receipt = Receipt::from_outcome(seq, &call.name, &outcome);
+            Some((call.provider_call_id, receipt))
         })
         .collect())
 }
 
 impl Receipt {
-    fn from_outcome(seq: u64, outcome: &ToolOutcome) -> Self {
-        let fields = outcome.structured.as_ref();
+    fn from_outcome(seq: u64, tool: &str, outcome: &ToolOutcome) -> Self {
+        let fields = outcome
+            .structured
+            .as_ref()
+            .filter(|_| matches!(tool, "bash" | "shell_output" | "shell_stop"));
         Self {
             seq,
             exit_code: fields
@@ -222,7 +225,7 @@ impl Receipt {
             output_log: fields
                 .and_then(|fields| fields.get("output_path"))
                 .and_then(serde_json::Value::as_str)
-                .filter(|path| !path.is_empty() && path.len() <= LOG_PATH_BYTES)
+                .filter(|path| !path.is_empty())
                 .map(str::to_owned),
         }
     }
@@ -234,7 +237,6 @@ impl FoldedResult<'_> {
             .call
             .as_ref()
             .map(|c| redactor.redact(c.name))
-            .filter(|name| name.len() <= 64)
             .map(|name| name.into_owned());
         let arguments_preview = self.call.as_ref().map(|call| {
             prefix(&redactor.redact(&call.input.to_string()), ARGUMENT_BYTES).to_owned()
@@ -250,69 +252,166 @@ impl FoldedResult<'_> {
             arguments_preview,
             is_error: self.is_error,
             exit_code: receipt.and_then(|r| r.exit_code),
-            key_lines: select_lines(self.content, redactor),
+            key_lines: select_lines(self.content, receipt, redactor),
             artifact: receipt.and_then(|r| r.artifact),
             output_log,
         }
     }
 }
 
-fn select_lines(content: &[ToolResultBlock], redactor: &Redactor) -> Vec<String> {
-    const DIAGNOSTICS: usize = 4;
-    const LOCATIONS: usize = 2;
-    let mut diagnostics: Vec<((usize, usize), String)> = Vec::new();
-    let mut locations = Vec::new();
-    let mut preview = Vec::new();
-    for (block_index, block) in content.iter().enumerate() {
-        let ToolResultBlock::Text { text } = block else {
+fn select_lines(
+    content: &[ToolResultBlock],
+    receipt: Option<&Receipt>,
+    redactor: &Redactor,
+) -> Vec<String> {
+    let mut excerpts: [Vec<Excerpt>; 4] = Default::default();
+    let mut footers = FooterLines::default();
+    for (block, content) in content.iter().enumerate() {
+        let ToolResultBlock::Text { text } = content else {
             continue;
         };
         let text = redactor.redact(text);
-        for (line_index, line) in text.lines().enumerate() {
-            if line.trim().is_empty() {
+        for (index, line) in text.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
                 continue;
             }
-            let lower = line.to_ascii_lowercase();
-            let (lines, limit) = if lower.contains("error")
-                || lower.contains("failed")
-                || lower.contains("panic")
-                || lower.contains("traceback")
-                || lower.contains("assertion")
-                || lower.starts_with("fail ")
-                || lower.starts_with("--- fail:")
-                || lower.starts_with("fail:")
-                || (lower.starts_with("---- ") && lower.ends_with(" stdout ----"))
-                || lower.starts_with("[exit code: ")
-                || lower == "[terminated by signal]"
-            {
-                (&mut diagnostics, DIAGNOSTICS)
-            } else if line.contains('/')
-                || line.starts_with("  File \"")
-                || line.trim_start().starts_with("--> ")
-                || line.split_once(':').is_some_and(|(path, _)| {
-                    path.contains('.') && !path.trim().contains(char::is_whitespace)
-                })
-            {
-                (&mut locations, LOCATIONS)
-            } else {
-                (&mut preview, 2)
-            };
-            if lines.len() < limit {
-                let excerpt = prefix(line, LINE_BYTES);
-                if !lines.iter().any(|(_, existing)| existing == excerpt) {
-                    lines.push(((block_index, line_index), excerpt.to_owned()));
-                }
+            if footers.capture((block, index), line) {
+                continue;
             }
+            footers = FooterLines::default();
+            let kind = line_kind(trimmed);
+            let (bucket, limit) = match kind {
+                LineKind::Diagnostic => (&mut excerpts[0], 4),
+                LineKind::SourceLocation => (&mut excerpts[1], 2),
+                LineKind::OtherPath => (&mut excerpts[2], 2),
+                LineKind::Preview => (&mut excerpts[3], 2),
+            };
+            add_excerpt(
+                bucket,
+                limit,
+                kind == LineKind::Preview,
+                (block, index),
+                line,
+            );
         }
     }
-    if diagnostics.is_empty() && locations.is_empty() {
-        return preview.into_iter().map(|(_, line)| line).collect();
+    let [diagnostics, locations, paths, preview] = excerpts;
+    debug_assert!(diagnostics.len() <= 4);
+    debug_assert!(locations.len() <= 2);
+    let mut lines = if diagnostics.is_empty() {
+        preview
+    } else {
+        diagnostics
+    };
+    lines.extend(locations.into_iter().chain(paths).take(2));
+    lines.extend(footers.unrecorded(receipt));
+    lines.sort_unstable_by_key(|(index, _)| *index);
+    lines.into_iter().map(|(_, line)| line).collect()
+}
+
+type Excerpt = ((usize, usize), String);
+
+#[derive(Default)]
+struct FooterLines {
+    exit: Option<Excerpt>,
+    log: Option<Excerpt>,
+    artifact: Option<Excerpt>,
+}
+
+impl FooterLines {
+    fn capture(&mut self, position: (usize, usize), line: &str) -> bool {
+        let trimmed = line.trim();
+        let slot = if is_exit_line(trimmed) {
+            &mut self.exit
+        } else if trimmed.starts_with("[output log: ") && trimmed.ends_with(']') {
+            &mut self.log
+        } else if trimmed.starts_with("[full output stored as artifact ") && trimmed.ends_with(']')
+        {
+            &mut self.artifact
+        } else {
+            return false;
+        };
+        *slot = Some((position, line.to_owned()));
+        true
     }
-    debug_assert!(diagnostics.len() <= DIAGNOSTICS);
-    debug_assert!(locations.len() <= LOCATIONS);
-    diagnostics.extend(locations);
-    diagnostics.sort_unstable_by_key(|(index, _)| *index);
-    diagnostics.into_iter().map(|(_, line)| line).collect()
+
+    fn unrecorded(self, receipt: Option<&Receipt>) -> impl Iterator<Item = Excerpt> {
+        [
+            self.exit
+                .filter(|_| receipt.is_none_or(|r| r.exit_code.is_none())),
+            self.log
+                .filter(|_| receipt.is_none_or(|r| r.output_log.is_none())),
+            self.artifact
+                .filter(|_| receipt.is_none_or(|r| r.artifact.is_none())),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
+fn add_excerpt(
+    excerpts: &mut Vec<Excerpt>,
+    limit: usize,
+    keep_last: bool,
+    position: (usize, usize),
+    line: &str,
+) {
+    debug_assert!(excerpts.len() <= limit);
+    let excerpt = prefix(line, LINE_BYTES);
+    if excerpts.iter().any(|(_, saved)| saved == excerpt) {
+        return;
+    }
+    if excerpts.len() == limit && keep_last {
+        excerpts.pop();
+    }
+    if excerpts.len() < limit {
+        debug_assert!(excerpts.last().is_none_or(|(last, _)| *last < position));
+        excerpts.push((position, excerpt.to_owned()));
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum LineKind {
+    Diagnostic,
+    SourceLocation,
+    OtherPath,
+    Preview,
+}
+
+fn line_kind(line: &str) -> LineKind {
+    let lower = line.to_ascii_lowercase();
+    if ["error", "failed", "panic", "traceback", "assertion"]
+        .into_iter()
+        .any(|word| lower.contains(word))
+        || lower.starts_with("fail ")
+        || lower.starts_with("--- fail:")
+        || lower.starts_with("fail:")
+        || (lower.starts_with("---- ") && lower.ends_with(" stdout ----"))
+    {
+        return LineKind::Diagnostic;
+    }
+    if line.starts_with("--> ")
+        || line.starts_with("File \"")
+        || line.split_once(':').is_some_and(|(path, rest)| {
+            path.contains(['.', '/']) && rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        })
+    {
+        return LineKind::SourceLocation;
+    }
+    if line.contains('/') {
+        return LineKind::OtherPath;
+    }
+    LineKind::Preview
+}
+
+fn is_exit_line(line: &str) -> bool {
+    line == "[terminated by signal]"
+        || line
+            .strip_prefix("[exit code: ")
+            .or_else(|| line.strip_prefix("[exit code "))
+            .and_then(|value| value.strip_suffix(']'))
+            .is_some_and(|value| value == "?" || value.parse::<i64>().is_ok())
 }
 
 fn prefix(text: &str, max_bytes: usize) -> &str {
