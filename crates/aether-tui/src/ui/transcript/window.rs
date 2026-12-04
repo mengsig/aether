@@ -55,6 +55,13 @@ impl<'a> ItemLines<'a> {
         }
     }
 
+    pub fn notice_hit(&self) -> &[(usize, usize, usize)] {
+        match self {
+            Self::Cell(layout) => &layout.notice_hit,
+            Self::Stream(_) => &[],
+        }
+    }
+
     /// Where row `row` sits in its source line; the stream does not track it.
     pub fn source(&self, row: usize) -> RowSource {
         match self {

@@ -7,7 +7,6 @@ use unicode_segmentation::UnicodeSegmentation;
 use super::*;
 use crate::app::App;
 use crate::ui::cells::text::RowSource;
-use crate::ui::transcript::highlight_line;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Field {
@@ -34,34 +33,27 @@ impl FieldHit {
         }
     }
 
-    pub(super) fn mark_header(
+    pub(super) fn in_header(
         self,
-        line: &mut Line<'static>,
+        line: &Line<'_>,
         title: &str,
         subject: Option<&str>,
         theme: &Theme,
-    ) -> bool {
+    ) -> Option<(usize, usize)> {
         let (index, field) = match self.field {
             Field::Title => (1, title),
             Field::Subject => (3, subject.unwrap_or_default()),
-            _ => return false,
+            _ => return None,
         };
-        let Some(part) = line.spans.get(index) else {
-            return false;
-        };
+        let part = line.spans.get(index)?;
         // Truncation puts the ellipsis in its own span. Only the source prefix is searchable.
         if (part.content == theme.glyphs().ellipsis && part.content != field)
             || !part.content.starts_with(&field[..self.end])
         {
-            return false;
+            return None;
         }
         let offset: usize = line.spans[..index].iter().map(|s| s.content.len()).sum();
-        highlight_line(
-            line,
-            &[(offset + self.start, offset + self.end)],
-            theme.find_hit(true),
-        );
-        true
+        Some((offset + self.start, offset + self.end))
     }
 }
 
@@ -313,7 +305,7 @@ fn matched_line(text: &str, hit: FieldHit, style: Style, width: usize, theme: &T
     let mut rows = Layout::default();
     for (index, (from, part)) in literal_rows(text, room).into_iter().enumerate() {
         let to = from + part.len();
-        let mut line = Line::from(vec![
+        let line = Line::from(vec![
             span(prefix.clone(), theme.rule()),
             span(part.to_owned(), style),
         ]);
@@ -322,7 +314,7 @@ fn matched_line(text: &str, hit: FieldHit, style: Style, width: usize, theme: &T
                 prefix.len() + hit.start.max(from) - from,
                 prefix.len() + hit.end.min(to) - from,
             );
-            highlight_line(&mut line, &[range], theme.find_hit(true));
+            rows.notice_hit.push((index, range.0, range.1));
         }
         rows.push(
             line,

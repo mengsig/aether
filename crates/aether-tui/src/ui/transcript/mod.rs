@@ -195,8 +195,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, cache: &mut ViewCache, t
                     }
                     if let Some(find) = &app.bottom.find {
                         highlight_matches(&mut line, (&lines, layout_row), &find.query, theme);
-                        for &(_, start, end) in
-                            current_hit.iter().filter(|(at, _, _)| *at == layout_row)
+                        for &(_, start, end) in current_hit
+                            .iter()
+                            .chain(lines.notice_hit())
+                            .filter(|(at, _, _)| *at == layout_row)
                         {
                             highlight_line(&mut line, &[(start, end)], theme.find_hit(true));
                         }
@@ -460,16 +462,7 @@ fn apply_scroll(app: &App, area: Rect, cache: &mut ViewCache, theme: &Theme) {
                         .as_ref()
                         .and_then(|bar| Some((bar.query.as_str(), bar.occurrence_in(cell)?)));
                     let row = if rows.notice_hit.is_some_and(|(id, _, _)| id == cell) {
-                        let current = theme.find_hit(true).add_modifier;
-                        (0..lines.len())
-                            .find(|&i| {
-                                lines.get(i).is_some_and(|line| {
-                                    line.spans
-                                        .iter()
-                                        .any(|s| s.style.add_modifier.contains(current))
-                                })
-                            })
-                            .unwrap_or(0)
+                        lines.notice_hit().first().map_or(0, |&(row, _, _)| row)
                     } else {
                         hit_row(&lines, find, view, rows.divider_rows(cell))
                     };

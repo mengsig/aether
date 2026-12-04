@@ -301,9 +301,13 @@ fn headed(
     theme: &Theme,
     focus: Option<FieldHit>,
 ) -> Layout {
-    let (mut header, cut) = dashed_header(kind, id, hue, width, theme);
-    let hidden = focus.filter(|hit| !hit.mark_header(&mut header, kind, id, theme));
+    let (header, cut) = dashed_header(kind, id, hue, width, theme);
+    let visible = focus.and_then(|hit| hit.in_header(&header, kind, id, theme));
+    let hidden = focus.filter(|_| visible.is_none());
     let mut rows = Layout::unmapped(vec![header]);
+    if let Some((start, end)) = visible {
+        rows.notice_hit.push((0, start, end));
+    }
     if !detail && hidden.is_none() {
         return rows;
     }
