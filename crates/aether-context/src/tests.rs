@@ -279,7 +279,7 @@ fn inbox_becomes_the_new_user_turn() {
         Some(MessageRole::User)
     );
     assert!(!out.needs_compaction);
-    // Stable system layers first, cache breakpoint on the role/task layer.
+    // With no checkpoint, the assignment is the last stable layer.
     let cached: Vec<bool> = out.request.system.iter().map(|b| b.cache).collect();
     assert_eq!(cached, vec![true, false]);
     assert_eq!(out.request.effort, Some(aether_core::model::Effort::High));
@@ -426,13 +426,24 @@ fn checkpoint_tool_evidence_uses_only_space_left_by_recent_results() {
     );
     assert_eq!(assembled.dropped_messages, 0);
     assert!(assembled.snapshot.token_estimate <= baseline.snapshot.token_estimate + slack);
-    let checkpoint_layer = assembled
-        .snapshot
-        .layers
+    let stable_prefix = |request: &ModelRequest| {
+        request
+            .system
+            .iter()
+            .position(|block| block.cache)
+            .expect("stable checkpoint breakpoint")
+    };
+    let end = stable_prefix(&assembled.request);
+    assert_eq!(end, stable_prefix(&baseline.request));
+    assert_eq!(
+        assembled.request.system[..=end],
+        baseline.request.system[..=end]
+    );
+    let evidence_block = assembled.request.system[end + 1..]
         .iter()
-        .find(|l| l.kind == LayerKind::Checkpoint)
+        .find(|block| block.text.contains("## Tool evidence"))
         .unwrap();
-    let text = checkpoint_layer.text.as_deref().unwrap();
+    let text = &evidence_block.text;
     assert!(text.contains("small old result"));
     assert!(!text.contains("large old result"));
     assert!(text.contains(r#""omitted_results":1"#));
@@ -856,6 +867,156 @@ fn recording_memory_ids_leaves_the_prompt_bytes_unchanged() {
         "own memories, then repository notes"
     );
     assert_eq!(assembled.snapshot.memory_ids, rendered);
+}
+
+#[test]
+fn successive_turns_keep_stable_context_and_tools_before_runtime_state() {
+    let (mut agent, memories, at) = fixed_prompt_fixture();
+    let parent = self::agent();
+    agent.parent = Some(parent.id);
+    agent.config.token_budget = Some(9_000);
+    agent.config.max_turns = Some(10);
+    let task = Task::new("Review the example", Actor::user(), agent.run, at);
+    let checkpoint = cache_test_checkpoint(agent.id, at);
+    let first = cache_test_turn(&agent, &parent, &task, &checkpoint, &[], &[], 1);
+
+    let mut parent = parent;
+    parent.status = AgentStatus::Completed { summary: None };
+    agent.stats.turns = 1;
+    agent.stats.usage.input_tokens = 300;
+    let mut task = task;
+    task.status = aether_core::task::TaskStatus::Active;
+    let mut checkpoint = checkpoint;
+    checkpoint.version += 1;
+    checkpoint.provenance.to_seq += 1;
+    let inbox = [InboxItem {
+        id: InboxItemId::new(),
+        agent_id: agent.id,
+        seq: 1,
+        kind: InboxKind::Message {
+            message_id: aether_core::id::MessageId::new(),
+            from: Actor::user(),
+            content: vec![ContentBlock::text("inbox update")],
+        },
+        delivered_at: at,
+    }];
+    let next = cache_test_turn(&agent, &parent, &task, &checkpoint, &inbox, &memories, 2);
+    assert_ne!(first.snapshot.id, next.snapshot.id);
+    assert_ne!(first.snapshot.created_at, next.snapshot.created_at);
+    assert_eq!(
+        cache_test_prefix(&first.request),
+        cache_test_prefix(&next.request)
+    );
+
+    let suffix = &next.request.system[4..];
+    assert_eq!(suffix.len(), 2);
+    let status = &suffix[0].text;
+    for expected in [
+        "Turn 2.",
+        "Token budget remaining: 8700.",
+        "Turns used 1/10.",
+        "status: active",
+        "nobody above you can answer",
+        "history through event 10",
+    ] {
+        assert!(status.contains(expected), "{expected}: {status}");
+    }
+    let memory = &suffix[1].text;
+    assert!(memory.contains("Commit with the resolved git identity"));
+    let inbox = next.request.messages.last().unwrap().text();
+    assert!(inbox.contains("inbox update"));
+}
+
+fn cache_test_checkpoint(agent_id: AgentId, at: Timestamp) -> Checkpoint {
+    Checkpoint {
+        id: aether_core::id::CheckpointId::new(),
+        agent_id,
+        version: 1,
+        draft: aether_core::checkpoint::CheckpointDraft {
+            objective: "Review the example".into(),
+            state: "Preserved history".into(),
+            ..Default::default()
+        },
+        provenance: aether_core::checkpoint::CheckpointProvenance {
+            from_seq: 1,
+            to_seq: 9,
+            source_snapshot: None,
+            compactor_model: None,
+            previous: None,
+            trigger: None,
+        },
+        created_at: at,
+    }
+}
+
+fn cache_test_turn(
+    agent: &Agent,
+    parent: &Agent,
+    task: &Task,
+    checkpoint: &Checkpoint,
+    inbox: &[InboxItem],
+    memories: &[MemoryRecord],
+    turn: u32,
+) -> Assembled {
+    let profile = caps();
+    let mut input = inputs(agent, Some(task), &[], inbox, &profile);
+    input.parent = Some(parent);
+    input.checkpoint = Some(checkpoint);
+    input.memories = memories;
+    input.turn = turn;
+    input.now = checkpoint.created_at + chrono::Duration::seconds(i64::from(turn));
+    input.model_profile = Some("Model guidance");
+    input.tools = ["write_file", "read_file"]
+        .map(|name| ToolSpec {
+            name: name.into(),
+            description: format!("Call {name}"),
+            input_schema: serde_json::json!({"type": "object"}),
+            strict: false,
+        })
+        .into();
+    if turn == 2 {
+        input.tools.reverse();
+    }
+    ContextManager::new()
+        .with_policy("System policy")
+        .assemble(input)
+}
+
+fn cache_test_prefix(request: &ModelRequest) -> Vec<u8> {
+    use aether_model::adapters::anthropic::request::build;
+
+    let wire = build(request, &caps()).unwrap().body;
+    let system = wire["system"].as_array().unwrap();
+    let breakpoints: Vec<_> = system
+        .iter()
+        .enumerate()
+        .filter_map(|(i, block)| block.get("cache_control").map(|_| i))
+        .collect();
+    assert_eq!(breakpoints, [3]);
+    assert_eq!(
+        system[3]["cache_control"],
+        serde_json::json!({"type": "ephemeral"})
+    );
+    assert!(
+        system[3]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Preserved history")
+    );
+    assert_eq!(wire["tools"][0]["name"], "read_file");
+    let bytes = serde_json::to_vec(&(&wire["tools"], &system[..=3])).unwrap();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    for volatile in [
+        "Turn ",
+        "priority",
+        "Token budget",
+        "inbox update",
+        "through event",
+        "2026-09-13",
+    ] {
+        assert!(!text.contains(volatile), "{volatile}: {text}");
+    }
+    bytes
 }
 
 const FIXED_SYSTEM_PROMPT: &str = "Parent: none.

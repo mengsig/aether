@@ -152,7 +152,7 @@ pub(crate) async fn execute(
     let ablation = runtime.parity_ablation;
     let status = aether_context::render::engine_runtime_state(&context_inputs);
     let resume_notes = crate::tool_interruption::resume_notes(runtime, ctx.agent.id)?;
-    let assembled = runtime.context.assemble(context_inputs);
+    let assembled = runtime.context.assemble_for_engine(context_inputs);
     let mut status = if ablation.keeps_runtime_status(assembled.synthesized_task_message) {
         status
     } else {
