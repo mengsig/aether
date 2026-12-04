@@ -310,13 +310,12 @@ fn matched_line(text: &str, hit: FieldHit, style: Style, width: usize, theme: &T
         String::new()
     };
     let room = width.saturating_sub(display_width(&prefix)).max(1);
-    let mut from = 0;
     let mut rows = Layout::default();
-    let mut used = 0;
-    let mut emit = |from: usize, to: usize| {
+    for (index, (from, part)) in literal_rows(text, room).into_iter().enumerate() {
+        let to = from + part.len();
         let mut line = Line::from(vec![
             span(prefix.clone(), theme.rule()),
-            span(text[from..to].to_owned(), style),
+            span(part.to_owned(), style),
         ]);
         if from < hit.end && hit.start < to {
             let range = (
@@ -329,19 +328,37 @@ fn matched_line(text: &str, hit: FieldHit, style: Style, width: usize, theme: &T
             line,
             RowSource {
                 prefix: display_width(&prefix),
-                continues: (from > 0).then_some(0),
+                continues: (index > 0).then_some(0),
             },
         );
-    };
-    for (offset, cluster) in text.grapheme_indices(true) {
-        let size = display_width(cluster);
-        if used > 0 && used + size > room {
-            emit(from, offset);
-            from = offset;
+    }
+    rows
+}
+
+/// Keep every source byte (even a space at the break) so offsets map directly to the row.
+fn literal_rows(text: &str, room: usize) -> Vec<(usize, &str)> {
+    debug_assert!(room > 0);
+    debug_assert!(!text.contains('\n'));
+    let mut rows = Vec::new();
+    let (mut start, mut at, mut used) = (0, 0, 0);
+    for word in text.split_inclusive(' ') {
+        let width = display_width(word);
+        if used > 0 && used + width > room {
+            rows.push((start, &text[start..at]));
+            start = at;
             used = 0;
         }
-        used += size;
+        for cluster in word.graphemes(true) {
+            let width = display_width(cluster);
+            if used > 0 && used + width > room {
+                rows.push((start, &text[start..at]));
+                start = at;
+                used = 0;
+            }
+            at += cluster.len();
+            used += width;
+        }
     }
-    emit(from, text.len());
+    rows.push((start, &text[start..]));
     rows
 }
