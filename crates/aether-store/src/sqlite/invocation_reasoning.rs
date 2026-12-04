@@ -102,7 +102,8 @@ pub(super) fn read(
     if invocations.is_empty() {
         return Ok(Vec::new());
     }
-    // Snapshot sequence also excludes a turn that finished after a model switch.
+    // Snapshot sequence excludes turns that finished after a switch.
+    // A snapshot with unknown resolved identity is also a replay boundary.
     let sql = "
         WITH reasoning AS MATERIALIZED (
             SELECT i.id, json_extract(i.body, '$.responses_reasoning') AS body
@@ -116,8 +117,9 @@ pub(super) fn read(
               AND e.seq > (SELECT MIN(json_extract(body, '$.snapshot_seq')) FROM reasoning)
               AND (json_extract(e.body, '$.kind.model.provider') <> ?3
                 OR json_extract(e.body, '$.kind.model.model') <> ?4
-                OR json_extract(s.body, '$.responses_model') <> ?5
-                OR json_extract(s.body, '$.adapter') <> ?6)
+                OR (e.type = 'snapshot.created' AND (
+                    json_extract(s.body, '$.responses_model') IS NOT ?5
+                    OR json_extract(s.body, '$.adapter') IS NOT ?6)))
         )
         SELECT json_array(id, json(body)) FROM reasoning
         WHERE json_extract(body, '$.snapshot_seq') > COALESCE((SELECT seq FROM switch), 0)";

@@ -157,6 +157,15 @@ capabilities_from = "gpt-6-luna"
 
 #[tokio::test]
 async fn returning_to_an_alias_target_does_not_resurrect_its_reasoning() {
+    assert_no_replay_after_alias_switch(false).await;
+}
+
+#[tokio::test]
+async fn returning_to_an_alias_target_drops_reasoning_after_a_legacy_snapshot() {
+    assert_no_replay_after_alias_switch(true).await;
+}
+
+async fn assert_no_replay_after_alias_switch(legacy_snapshot: bool) {
     let dir = tempfile::tempdir().unwrap();
     let alias = ModelRef::new("openai-responses", "fixture-fast");
     write_alias(dir.path(), "fixture-a");
@@ -189,8 +198,23 @@ async fn returning_to_an_alias_target_does_not_resurrect_its_reasoning() {
         assert_eq!(next.model.model, canonical);
         assert!(next.messages.iter().any(|m| m.text() == "First answer"));
         assert!(replay(&next).is_empty());
+        if legacy_snapshot && canonical == "fixture-b" {
+            rewrite_as_legacy_snapshot(&fixture);
+        }
     }
     fixture.runtime.shutdown().await;
+}
+
+fn rewrite_as_legacy_snapshot(fixture: &Fixture) {
+    let store = fixture.runtime.store();
+    let invocations = store.invocations_for_agent(fixture.agent).unwrap();
+    assert_eq!(invocations.len(), 2);
+    assert_eq!(invocations[1].model.model, "fixture-fast");
+    let snapshot = store.snapshot(invocations[1].snapshot_id).unwrap().unwrap();
+    fixture
+        .runtime
+        .apply(Commit::new().mutate(Mutation::PutSnapshot(snapshot)))
+        .unwrap();
 }
 
 fn reply(visible: &str, id: &str) -> (ScriptedResponse, Value) {
