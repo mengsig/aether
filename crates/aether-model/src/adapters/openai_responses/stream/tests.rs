@@ -44,7 +44,7 @@ async fn text_reasoning_and_usage_assemble() {
         ),
         ev(
             "response.completed",
-            json!({"type":"response.completed","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":30,"output_tokens":12,"input_tokens_details":{"cached_tokens":10},"output_tokens_details":{"reasoning_tokens":4}}}}),
+            json!({"type":"response.completed","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":30,"output_tokens":12,"input_tokens_details":{"cached_tokens":10,"cache_write_tokens":5},"output_tokens_details":{"reasoning_tokens":4}}}}),
         ),
     ];
     let resp = collect(mapped_stream(events, OpenAiResponsesMapper::new()), |_| {})
@@ -53,8 +53,10 @@ async fn text_reasoning_and_usage_assemble() {
     assert_eq!(resp.provider_message_id.as_deref(), Some("resp_1"));
     assert_eq!(resp.text(), "Hello, world.");
     assert_eq!(resp.stop_reason, Some(StopReason::EndTurn));
-    assert_eq!(resp.usage.input_tokens, 20);
+    assert_eq!(resp.usage.input_tokens, 15);
     assert_eq!(resp.usage.cache_read_tokens, 10);
+    assert_eq!(resp.usage.cache_write_tokens, 5);
+    assert_eq!(resp.usage.context_tokens(), 30);
     assert_eq!(resp.usage.output_tokens, 12);
     assert_eq!(resp.usage.reasoning_tokens, Some(4));
     assert!(

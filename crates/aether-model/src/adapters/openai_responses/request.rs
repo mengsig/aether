@@ -7,9 +7,7 @@ use aether_core::model::{
 use serde_json::{Value, json};
 
 use super::Dialect;
-use crate::adapters::{merge_extra_body, openai_cache_key, openai_system_prompt};
-
-pub(crate) const OPENAI_EXPLICIT_CACHE: &str = "openai.explicit_prompt_caching";
+use crate::adapters::{add_openai_cache, merge_extra_body, openai_system_prompt};
 
 pub fn build(req: &ModelRequest, profile: &CapabilityProfile, dialect: Dialect) -> Value {
     let mut body = serde_json::Map::new();
@@ -34,17 +32,8 @@ fn add_input(
         && matches!(req.model.provider.as_str(), "openai-responses" | "openai");
     let (stable, volatile) = openai_system_prompt(req, profile, official);
     let mut input = Vec::with_capacity(req.messages.len() + 2);
-    if volatile.is_some() {
-        body.insert("prompt_cache_key".into(), json!(openai_cache_key(&stable)));
-    }
-    let explicit = volatile.is_some()
-        && profile
-            .extensions
-            .get(OPENAI_EXPLICIT_CACHE)
-            .and_then(Value::as_bool)
-            == Some(true);
+    let explicit = volatile.is_some() && add_openai_cache(body, &stable, profile);
     if explicit {
-        body.insert("prompt_cache_options".into(), json!({"mode": "explicit"}));
         input.push(json!({"role": "developer", "content": [{
             "type": "input_text",
             "text": stable,
@@ -292,6 +281,7 @@ fn push_assistant(out: &mut Vec<Value>, msg: &Message) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adapters::OPENAI_EXPLICIT_CACHE;
     use aether_core::model::{Effort, ModelRef, SystemBlock, ToolSpec};
     use pretty_assertions::assert_eq;
 

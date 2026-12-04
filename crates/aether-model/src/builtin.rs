@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use aether_core::model::{CapabilityProfile, Effort, ModelCost, ModelCostTier, ThinkingSupport};
 
-use crate::adapters::openai_responses::request::OPENAI_EXPLICIT_CACHE;
+use crate::adapters::OPENAI_EXPLICIT_CACHE;
 use crate::auth::{AuthMethods, CredentialImport, OAuthKind};
 use crate::profile::ModelFamily;
 use crate::registry::{ModelDef, Protocol, ProviderDef, ProviderFlags};

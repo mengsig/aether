@@ -9,7 +9,7 @@ pub mod streaming;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
-use aether_core::model::{CapabilityProfile, Effort, ModelRequest};
+use aether_core::model::{CapabilityProfile, Effort, ModelRequest, Usage};
 use reqwest::header::{HeaderMap, HeaderName};
 use serde_json::{Map, Value};
 
@@ -111,6 +111,8 @@ pub fn shadows_credential(headers: &HeaderMap, name: &HeaderName) -> bool {
     CREDENTIAL_HEADERS.iter().any(|h| name == h) && headers.contains_key(name)
 }
 
+pub(crate) const OPENAI_EXPLICIT_CACHE: &str = "openai.explicit_prompt_caching";
+
 fn openai_system_prompt(
     req: &ModelRequest,
     profile: &CapabilityProfile,
@@ -142,9 +144,49 @@ fn openai_system_prompt(
     (stable, volatile)
 }
 
-fn openai_cache_key(stable: &str) -> String {
+fn add_openai_cache(
+    body: &mut Map<String, Value>,
+    stable: &str,
+    profile: &CapabilityProfile,
+) -> bool {
     use sha2::{Digest, Sha256};
-    hex::encode(Sha256::digest(stable.as_bytes()))
+
+    debug_assert!(profile.prompt_caching);
+    debug_assert!(!stable.is_empty());
+    let key = hex::encode(Sha256::digest(stable.as_bytes()));
+    body.insert("prompt_cache_key".into(), Value::String(key));
+    let explicit = profile.extensions.get(OPENAI_EXPLICIT_CACHE) == Some(&Value::Bool(true));
+    if explicit {
+        body.insert(
+            "prompt_cache_options".into(),
+            serde_json::json!({"mode": "explicit"}),
+        );
+    }
+    explicit
+}
+
+fn set_openai_input_usage(usage: &mut Usage, total: u64, details: Option<&Value>) {
+    let tokens = |key| {
+        details
+            .and_then(|value| value.get(key))
+            .and_then(Value::as_u64)
+    };
+    let reads = tokens("cached_tokens").unwrap_or(0);
+    let writes = tokens("cache_write_tokens").unwrap_or(0);
+    let cached = reads.saturating_add(writes);
+    if cached > total {
+        tracing::warn!(
+            total,
+            reads,
+            writes,
+            "cache tokens exceed total prompt input"
+        );
+    }
+    usage.input_tokens = total.saturating_sub(cached);
+    usage.cache_read_tokens = reads;
+    usage.cache_write_tokens = writes;
+    debug_assert!(usage.input_tokens <= total);
+    debug_assert_eq!(usage.context_tokens(), total.max(cached));
 }
 
 /// Merge a caller's `extra_body` extension into a finished request body,

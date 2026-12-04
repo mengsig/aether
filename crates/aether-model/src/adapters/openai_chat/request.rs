@@ -6,7 +6,7 @@ use aether_core::model::{
 };
 use serde_json::{Value, json};
 
-use crate::adapters::{merge_extra_body, openai_cache_key, openai_system_prompt};
+use crate::adapters::{add_openai_cache, merge_extra_body, openai_system_prompt};
 use crate::registry::{Protocol, ProviderFlags};
 
 /// Fail before sending an unsupported GPT-6 tool request; never silently drop
@@ -66,7 +66,6 @@ pub fn build(req: &ModelRequest, profile: &CapabilityProfile, flags: &ProviderFl
     let mut body = json!({
         "model": req.model.model,
         "stream": true,
-        "messages": build_messages(req, &stable, volatile.as_deref()),
     });
     let obj = body
         .as_object_mut()
@@ -77,9 +76,9 @@ pub fn build(req: &ModelRequest, profile: &CapabilityProfile, flags: &ProviderFl
     }
 
     add_tools(obj, req, profile);
-    if volatile.is_some() {
-        obj.insert("prompt_cache_key".into(), json!(openai_cache_key(&stable)));
-    }
+    let explicit = volatile.is_some() && add_openai_cache(obj, &stable, profile);
+    let messages = build_messages(req, &stable, volatile.as_deref(), explicit);
+    obj.insert("messages".into(), Value::Array(messages));
 
     if let Some(max) = req.max_output_tokens {
         let key = if flags.max_completion_tokens {
@@ -163,15 +162,26 @@ fn add_tools(
     );
 }
 
-fn build_messages(req: &ModelRequest, stable: &str, volatile: Option<&str>) -> Vec<Value> {
+fn build_messages(
+    req: &ModelRequest,
+    stable: &str,
+    volatile: Option<&str>,
+    explicit: bool,
+) -> Vec<Value> {
     let mut out = Vec::with_capacity(req.messages.len() + 2);
-    for system in [Some(stable), volatile]
-        .into_iter()
-        .flatten()
-        .filter(|text| !text.is_empty())
-    {
-        out.push(json!({"role": "system", "content": system}));
+    debug_assert!(!explicit || !stable.is_empty());
+    if !stable.is_empty() {
+        let content = if explicit {
+            json!([{"type": "text", "text": stable, "prompt_cache_breakpoint": {"mode": "explicit"}}])
+        } else {
+            json!(stable)
+        };
+        out.push(json!({"role": "system", "content": content}));
     }
+    if let Some(volatile) = volatile.filter(|text| !text.is_empty()) {
+        out.push(json!({"role": "system", "content": volatile}));
+    }
+    debug_assert!(!explicit || out[0]["content"].is_array());
     for msg in &req.messages {
         match msg.role {
             MessageRole::User => push_user(&mut out, msg),
@@ -413,6 +423,53 @@ mod tests {
             "Stable assignment\n\nTurn 2"
         );
         assert_eq!(compatible["messages"][1]["role"], "user");
+    }
+
+    #[test]
+    fn chat_marks_the_stable_text_part_on_explicit_cache_models() {
+        let model = ModelRef::new("openai", "gpt-6-luna");
+        let profile = crate::Registry::builtin()
+            .resolve(&model)
+            .unwrap()
+            .model
+            .capabilities;
+        let mut req = ModelRequest::new(model, vec![Message::user_text("First inbox message")]);
+        req.system = vec![
+            SystemBlock {
+                text: "Stable assignment".into(),
+                cache: true,
+            },
+            SystemBlock {
+                text: "Turn 1".into(),
+                cache: false,
+            },
+        ];
+        let flags = ProviderFlags::default();
+        let first = build(&req, &profile, &flags);
+        req.system[1].text = "Turn 2".into();
+        req.messages[0] = Message::user_text("Second inbox message");
+        let next = build(&req, &profile, &flags);
+
+        assert_eq!(next["prompt_cache_options"], json!({"mode": "explicit"}));
+        assert!(first["prompt_cache_key"].is_string());
+        assert_eq!(first["prompt_cache_key"], next["prompt_cache_key"]);
+        assert_eq!(first["messages"][0], next["messages"][0]);
+        assert_eq!(
+            next["messages"][0],
+            json!({"role": "system", "content": [{
+                "type": "text", "text": "Stable assignment", "prompt_cache_breakpoint": {"mode": "explicit"}
+            }]})
+        );
+        assert_eq!(next["messages"][1]["content"], "Turn 2");
+        assert_eq!(next["messages"][2]["content"], "Second inbox message");
+        req.model.provider = "compatible".into();
+        let compatible = build(&req, &profile, &flags);
+        assert!(compatible.get("prompt_cache_options").is_none());
+        assert!(compatible.get("prompt_cache_key").is_none());
+        assert_eq!(
+            compatible["messages"][0]["content"],
+            "Stable assignment\n\nTurn 2"
+        );
     }
 
     #[test]

@@ -391,7 +391,12 @@ impl Models {
             )
         })?;
         require_private_endpoint(&provider.base_url, &auth.auth)?;
-        let key = format!("{}:{}", provider.id, auth.auth.fingerprint());
+        let mut key = format!("{}:{}", provider.id, auth.auth.fingerprint());
+        // Open-list models get individual profiles, including per-model overrides.
+        if provider.model(&resolved.model.id).is_none() {
+            key.push(':');
+            key.push_str(&resolved.model.id);
+        }
         let mut clients = self.clients.lock().await;
         if let Some(client) = clients.get(&key) {
             return Ok(client.clone());
