@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::adapters::set_openai_input_usage;
 use crate::adapters::streaming::EventMapper;
-use crate::http::{classify_openai_error, interrupted_stream, safe_provider_text};
+use crate::http::{classify_openai_error_types, interrupted_stream, safe_provider_text};
 use crate::sse::SseEvent;
 
 /// Where a block sits in the response: which output item, and which content
@@ -472,7 +472,7 @@ fn stream_error(error: &Value) -> ModelError {
     // Both levels' types feed one classification, so a decisive outer type
     // (authentication, quota) is never shadowed by a nested rate limit.
     let outer_kind = nested.and(error["type"].as_str()).unwrap_or("");
-    let kind = format!("{} {outer_kind}", detail["type"].as_str().unwrap_or(""));
+    let kinds = [detail["type"].as_str().unwrap_or(""), outer_kind];
     let combined;
     let evidence = if nested.is_some() {
         let extra_code = outer_code.filter(|outer| Some(*outer) != code);
@@ -487,7 +487,7 @@ fn stream_error(error: &Value) -> ModelError {
         raw.unwrap_or("")
     };
     debug_assert!(nested.is_some() || outer_kind.is_empty());
-    let class = classify_openai_error(kind.trim(), evidence, code);
+    let class = classify_openai_error_types(&kinds, evidence, code);
     let message = safe_provider_text(
         outer_message
             .or(raw)

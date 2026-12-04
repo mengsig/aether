@@ -1310,6 +1310,23 @@ fn reasoning_tool_continuation(reasoning: Option<ContentBlock>) -> Vec<Transcrip
 }
 
 #[test]
+fn replayed_reasoning_text_counts_without_reported_usage() {
+    let estimator = TokenEstimator;
+    let reasoning = |text: &str| {
+        let item = aether_core::model::ResponsesReasoningItem::new(serde_json::json!({
+            "type": "reasoning", "id": "rs_text", "encrypted_content": "opaque",
+            "content": [{"type": "reasoning_text", "text": text}]
+        }))
+        .unwrap();
+        assert_eq!(item.reported_tokens(), None);
+        Message::assistant_blocks(vec![ContentBlock::ResponsesReasoning(item)])
+    };
+    let empty = estimator.message(&reasoning(""));
+    let large = estimator.message(&reasoning(&"r".repeat(36_000)));
+    assert!(large >= empty + 10_000, "empty={empty} large={large}");
+}
+
+#[test]
 fn replayed_reasoning_counts_when_fitting_a_tool_continuation_near_the_limit() {
     let a = agent();
     let mut c = caps();

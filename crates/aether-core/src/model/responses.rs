@@ -51,10 +51,15 @@ impl ResponsesReasoningItem {
     /// Bytes of the strings the item carries back to the provider.
     pub fn wire_text_len(&self) -> usize {
         let text = |value: &Value| value.as_str().map_or(0, str::len);
-        let summary: usize = self.item["summary"].as_array().map_or(0, |parts| {
-            parts.iter().map(|part| text(&part["text"])).sum()
-        });
-        text(&self.item["id"]) + text(&self.item["encrypted_content"]) + summary
+        let parts_text = |field: &str| -> usize {
+            self.item[field].as_array().map_or(0, |parts| {
+                parts.iter().map(|part| text(&part["text"])).sum()
+            })
+        };
+        text(&self.item["id"])
+            + text(&self.item["encrypted_content"])
+            + parts_text("summary")
+            + parts_text("content")
     }
 }
 
@@ -103,10 +108,11 @@ mod tests {
         }
         item.as_object_mut().unwrap().remove("status");
         item["summary"] = json!([{"type": "summary_text", "text": "abc"}]);
+        item["content"] = json!([{"type": "reasoning_text", "text": "defgh"}]);
         let mut sized = ResponsesReasoningItem::new(item.clone()).unwrap();
         assert_eq!(
             sized.wire_text_len(),
-            "rs_fixture".len() + "opaque_fixture".len() + 3
+            "rs_fixture".len() + "opaque_fixture".len() + 3 + 5
         );
         let unreported = sized.clone();
         sized.set_reported_tokens(9);

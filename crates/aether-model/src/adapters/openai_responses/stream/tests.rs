@@ -354,6 +354,20 @@ fn uninformative_nested_errors_use_the_outer_error_signals() {
 }
 
 #[test]
+fn a_wrapped_api_error_is_a_retryable_server_error_like_a_flat_one() {
+    for payload in [
+        json!({"type": "api_error", "message": "oops"}),
+        json!({"type": "error", "error": {"type": "api_error", "message": "oops"}}),
+    ] {
+        let error = OpenAiResponsesMapper::new()
+            .map(&ev("error", payload.clone()))
+            .unwrap_err();
+        assert_eq!(error.class, ModelErrorClass::Server, "{payload}");
+        assert!(error.is_retryable(), "{payload}");
+    }
+}
+
+#[test]
 fn mixed_level_error_signals_keep_classifier_precedence() {
     for (payload, expected) in [
         (

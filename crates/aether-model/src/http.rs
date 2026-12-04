@@ -205,6 +205,18 @@ pub fn map_http_error(status: u16, headers: &HeaderMap, body: &str) -> ModelErro
 /// another provider would do better, so spending every link of the chain on
 /// it buys nothing. Shared by both OpenAI adapters so they cannot drift apart.
 pub fn classify_openai_error(kind: &str, message: &str, code: Option<&str>) -> ModelErrorClass {
+    classify_openai_error_types(&[kind], message, code)
+}
+
+/// [`classify_openai_error`] over several error types, such as a wrapped
+/// error's outer and nested ones: each predicate holds if any type matches.
+pub fn classify_openai_error_types(
+    kinds: &[&str],
+    message: &str,
+    code: Option<&str>,
+) -> ModelErrorClass {
+    debug_assert!(!kinds.is_empty(), "classification needs at least one type");
+    let has = |needle: &str| kinds.iter().any(|kind| kind.contains(needle));
     let lower = format!(
         "{} {}",
         message.to_lowercase(),
@@ -214,26 +226,28 @@ pub fn classify_openai_error(kind: &str, message: &str, code: Option<&str>) -> M
         return ModelErrorClass::ContextLimit;
     }
     // A typed auth failure outranks quota wording in its explanation.
-    if kind.contains("authentication") {
+    if has("authentication") {
         return ModelErrorClass::Auth;
     }
-    if let Some(class) = aether_core::model::provider_exhaustion(&format!("{kind} {lower}")) {
+    if let Some(class) =
+        aether_core::model::provider_exhaustion(&format!("{} {lower}", kinds.join(" ")))
+    {
         return class;
     }
-    if kind.contains("rate_limit") {
+    if has("rate_limit") {
         return ModelErrorClass::RateLimit;
     }
     // After `rate_limit`: a throttle message naming the API key is no auth failure.
     if is_auth_signal(&lower) {
         return ModelErrorClass::Auth;
     }
-    if kind.contains("overloaded") {
+    if has("overloaded") {
         return ModelErrorClass::Overloaded;
     }
-    if kind.contains("server") || kind == "api_error" {
+    if has("server") || kinds.contains(&"api_error") {
         return ModelErrorClass::Server;
     }
-    if kind.contains("invalid_request") {
+    if has("invalid_request") {
         return ModelErrorClass::InvalidRequest;
     }
     if lower.contains("rate_limit") || lower.contains("rate limit") {
