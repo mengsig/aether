@@ -49,6 +49,7 @@ async fn exec_server_hides_provider_auth_while_app_server_keeps_it() {
     t.cwd = dir.clone();
     t.hidden_env = vec![SECRET.into()];
     t.tool_hidden_env = vec![SECRET.into(), KEY.into()];
+    t.build_env = vec![("PATH".into(), dir.join("empty"))];
     t.network_access = false;
     t.mcp = None;
     let result = engine.run(t.clone(), CancellationToken::new()).await;
@@ -411,7 +412,18 @@ fn loopback_sandbox_matches_network_and_summary_matrix() {
 
 #[test]
 fn loopback_sandbox_isolates_the_network_and_keeps_arguments_literal() {
+    let dir = tempfile::Builder::new()
+        .prefix("helper bin ")
+        .tempdir()
+        .unwrap();
+    for helper in ["bwrap", "socat"] {
+        crate::test_script::write(&dir.path().join(helper), "#!/bin/sh\nexit 0\n");
+    }
+    let helpers = CodexAppEngine::new("codex", "0.159.3")
+        .loopback_helpers(Some(dir.path().as_os_str()))
+        .unwrap();
     let args = super::super::loopback::bwrap_args(
+        &helpers,
         std::path::Path::new("/tmp/aether-codex-x/exec.sock"),
         "/opt/codex bin/codex",
         "abc123",
@@ -428,22 +440,25 @@ fn loopback_sandbox_isolates_the_network_and_keeps_arguments_literal() {
         assert!(args[..script_at].iter().any(|a| a == flag), "{flag}");
     }
     assert!(!args.iter().any(|a| a == "--share-net"));
-    let script = &args[script_at + 1];
+    let script = args[script_at + 1].to_str().unwrap();
     assert!(script.contains("--ws-auth capability-token --ws-token-sha256 \"$3\""));
     assert!(script.contains("cat <&3 >/dev/null; kill \"$server\""));
     assert!(script.contains(
-        "bwrap --dev-bind / / --unshare-pid --proc /proc --seccomp 9 -- \"$2\" exec-server"
+        "\"$6\" --dev-bind / / --unshare-pid --proc /proc --seccomp 9 -- \"$2\" exec-server"
     ));
+    assert!(script.starts_with("\"$7\" \"UNIX-LISTEN:$1,fork\""));
     assert!(script.contains("</dev/null 9<\"$5\" &"));
     assert_eq!(
-        args[args.len() - 6..],
+        args[args.len() - 8..],
         [
             "sh",
             "/tmp/aether-codex-x/exec.sock",
             "/opt/codex bin/codex",
             "abc123",
             "47001",
-            "/tmp/aether-codex-x/unix.bpf"
+            "/tmp/aether-codex-x/unix.bpf",
+            dir.path().join("bwrap").to_str().unwrap(),
+            dir.path().join("socat").to_str().unwrap(),
         ]
     );
 }
@@ -591,50 +606,39 @@ fn loopback_sandbox_is_confirmed_only_when_it_is_the_sole_environment() {
     assert!(!confirms(&json!({"thread": {}})));
 }
 
-#[test]
-fn network_policy_requires_the_sandbox_dependencies() {
-    let engine = CodexAppEngine::new("codex", "test");
-    assert!(engine.validate_network_policy(true).is_ok());
-    let reason = crate::offline::dependency_limitation("Codex", |p| p == "bwrap");
-    if cfg!(target_os = "linux") {
-        let reason = reason.unwrap();
-        assert!(reason.starts_with("Network-denied Codex turns require"));
-        assert!(reason.contains("missing: socat."));
-    } else {
-        assert_eq!(reason, None);
-    }
-}
-
 /// The sandbox relies on experimental app-server methods verified on 0.159.
 #[test]
 fn loopback_sandbox_requires_a_verified_codex_and_its_dependencies() {
-    let all = |_: &str| true;
+    let dir = tempfile::tempdir().unwrap();
+    let path = Some(dir.path().as_os_str());
+    for helper in ["bwrap", "socat"] {
+        crate::test_script::write(&dir.path().join(helper), "#!/bin/sh\nexit 0\n");
+    }
     for version in ["0.159.0", "0.159.3", "codex-cli 0.160.1"] {
         assert!(
             CodexAppEngine::new("codex", version)
-                .validate_loopback_support(all)
+                .loopback_helpers(path)
                 .is_ok(),
             "{version}"
         );
     }
     for version in ["0.158.9", "test", ""] {
-        let Err(crate::EngineError::Unsupported(reason)) =
-            CodexAppEngine::new("codex", version).validate_loopback_support(all)
-        else {
+        let engine = CodexAppEngine::new("codex", version);
+        assert!(engine.validate_network_policy(true).is_ok());
+        let Err(crate::EngineError::Unsupported(reason)) = engine.loopback_helpers(path) else {
             panic!("{version} must be refused");
         };
         assert!(reason.contains("codex >= 0.159.0"), "{reason}");
     }
-    let missing =
-        CodexAppEngine::new("codex", "0.159.3").validate_loopback_support(|p| p == "bwrap");
-    if cfg!(target_os = "linux") {
-        let Err(crate::EngineError::Unsupported(reason)) = missing else {
-            panic!("a missing socat must be refused");
-        };
-        assert!(reason.contains("missing: socat."), "{reason}");
-    } else {
-        assert!(missing.is_ok());
-    }
+    std::fs::remove_file(dir.path().join("socat")).unwrap();
+    let Err(crate::EngineError::Unsupported(reason)) =
+        CodexAppEngine::new("codex", "0.159.3").loopback_helpers(path)
+    else {
+        panic!("a missing socat must be refused");
+    };
+    assert!(reason.starts_with("Network-denied Codex turns require"));
+    assert!(reason.contains("missing: socat."), "{reason}");
+    assert!(reason.contains(&format!("Searched daemon PATH: {:?}.", dir.path())));
 }
 
 /// Codex's permissions text claims network is enabled inside the loopback sandbox, so

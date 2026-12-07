@@ -13,7 +13,7 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use crate::detect::{self, DetectError, EngineVersion};
-use crate::offline::{self, executable_on_path};
+use crate::offline::SandboxHelpers;
 use crate::{
     Engine, EngineError, EngineImage, EngineKind, EngineLaunchContext, EngineRun, EngineTurn,
     run_process_with_env,
@@ -105,23 +105,22 @@ impl ClaudeCodeEngine {
                 "network-denied turns require claude >= {MIN_VERSION} (found {version})"
             ));
         }
-        if let Some(reason) =
-            offline::dependency_limitation("Claude", |program| executable_on_path(program, path))
+        if cfg!(target_os = "linux")
+            && let Err(reason) = SandboxHelpers::resolve("Claude", path)
         {
             limitations.push(reason);
         }
         (!limitations.is_empty()).then(|| limitations.join("; "))
     }
 
-    fn validate_offline_support(
-        &self,
-        has_executable: impl Fn(&str) -> bool,
-    ) -> Result<(), EngineError> {
+    fn validate_offline_support(&self, path: Option<&std::ffi::OsStr>) -> Result<(), EngineError> {
         let supported = EngineVersion::parse(&self.version).is_some_and(|v| v >= MIN_VERSION);
         if !supported {
             return Err(EngineError::Unsupported("Network-denied Claude turns require Claude Code 2.1.219 or newer for strict sandbox network enforcement".into()));
         }
-        if let Some(reason) = offline::dependency_limitation("Claude", has_executable) {
+        if cfg!(target_os = "linux")
+            && let Err(reason) = SandboxHelpers::resolve("Claude", path)
+        {
             return Err(EngineError::Unsupported(reason));
         }
         Ok(())
@@ -382,8 +381,7 @@ impl Engine for ClaudeCodeEngine {
         if network_access {
             return Ok(());
         }
-        let path = std::env::var_os("PATH");
-        self.validate_offline_support(|program| executable_on_path(program, path.as_deref()))
+        self.validate_offline_support(std::env::var_os("PATH").as_deref())
     }
 
     fn compacts_natively(&self) -> bool {
