@@ -12,7 +12,7 @@ test-group = "kernel-real-bash"
 
 # The PR tier (`make pr-test`, `scripts/ci.sh fast`): scripts/ci.sh runs this
 # profile with `--lib --bins`, so the integration binaries under `tests/` are
-# release tier only. The unit tests below each took 3 s or more in CI (they
+# release tier only. The unit tests below each took 3 s or more in CI (most
 # spawn processes, drive a browser or wait out real timeouts) and are release
 # tier only too. The release tier (`make release-test`) runs the default profile.
 [profile.pr]
