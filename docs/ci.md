@@ -1,24 +1,45 @@
 # CI
 
-`.github/workflows/ci.yml` runs `scripts/ci.sh`, the same script `make ci` runs on
-your machine, so a check that fails in CI fails locally with the same command.
+`.github/workflows/ci.yml` runs `scripts/ci.sh`, the same script `make pr-test`
+and `make release-test` run on your machine, so a check that fails in CI fails
+locally with the same command.
+
+## Test tiers
+
+| Tier | Command | Runs | Contents |
+| --- | --- | --- | --- |
+| PR | `make pr-test` (`scripts/ci.sh lint fast`) | every change, every pull request into `next`, every push to `next` | `lint`, then the `fast` unit tests |
+| Release | `make release-test` (`scripts/ci.sh`; `make ci` is its old name) | before a release (`next` into `main`), pull requests into `main`, pushes to `main` | `lint`, `test`, `binary`: everything |
+
+`make test` runs the `fast` stage alone. The `fast` stage runs
+`cargo nextest run --profile pr --workspace --lib --bins --retries 1`: the unit
+tests of every crate, without the integration tests under `tests/`, the
+doc-tests, or the slow unit tests that the `pr` profile of
+`.config/nextest.toml` filters out (those that spawn processes, drive a browser
+or wait out real timeouts). Those run in the release tier only. To move another
+slow unit test there, add a `test(=<path>)` line to that filter; an integration
+test is release tier already. Without cargo-nextest, `fast` runs every unit test
+with `cargo test --workspace --lib --bins`.
 
 ## What runs
 
 | Job | Runner | When | Command |
 | --- | --- | --- | --- |
 | `lint` | `ubuntu-latest` | every pull request to `main` or `next`, every push to `main` or `next`, manual dispatch | `scripts/ci.sh lint` |
-| `test` | `ubuntu-latest` | every pull request to `main`, every push to `main` or `next`, manual dispatch | `scripts/ci.sh test` |
-| `binary` | `ubuntu-latest` | every pull request to `main`, every push to `main` or `next`, manual dispatch | `scripts/ci.sh binary` |
+| `fast` | `ubuntu-latest` | every pull request to `next`, every push to `next` | `scripts/ci.sh fast` |
+| `test` | `ubuntu-latest` | every pull request to `main`, every push to `main`, manual dispatch | `scripts/ci.sh test` |
+| `binary` | `ubuntu-latest` | every pull request to `main`, every push to `main`, manual dispatch | `scripts/ci.sh binary` |
 | `macos` | `macos-latest` | `ci:macos` label or manual dispatch, from `.github/workflows/ci-macos.yml` | `scripts/ci.sh` |
 | `upgrade` | `ubuntu-latest` | nightly, release tags, pull requests that touch the protocol, client, bridge or store, manual dispatch, from `.github/workflows/upgrade.yml` | `scripts/upgrade_compat.py` ([Upgrade lane](#upgrade-lane)) |
 
-A pull request whose base is `next` runs only `lint`; `test` and `binary` run
-when `next` is pushed and on pull requests to `main`. A push that changes only
+A pull request whose base is `next`, and a push to `next`, run the PR tier:
+`lint` and `fast`. `test` and `binary` run on pull requests to `main`, pushes
+to `main` and a manual dispatch. A push that changes only
 documentation starts nothing; a pull request that changes only documentation
 starts the jobs, which run just the link check in `lint` and stop.
 
-The three stages together are the whole script, split so they run side by side:
+`lint`, `test` and `binary` together are the whole script, split so they run
+side by side; `fast` is a subset of `test`:
 
 - **`lint`**: `scripts/lib_test.sh`, `sh -n install.sh`, the host CI slot
   tests (`scripts/ci_slot_test.sh`), `shellcheck` on `install.sh`,
@@ -28,6 +49,7 @@ The three stages together are the whole script, split so they run side by side:
   anchors of every tracked Markdown document (`python3 scripts/check_links.py`),
   `cargo fmt --all --check`,
   `cargo clippy --workspace --all-targets -- -D warnings`.
+- **`fast`**: the PR tier's unit tests ([Test tiers](#test-tiers)).
 - **`test`**: `cargo nextest run --workspace --retries 1`, then the doc-tests
   with `cargo test --workspace --doc` ([why](#why-nextest-with-one-retry)).
 - **`binary`**: builds the release binary, then checks everything that needs it
@@ -40,7 +62,8 @@ The three stages together are the whole script, split so they run side by side:
 ## Run the same checks locally
 
 ```sh
-make ci                   # every stage, in order: lint, test, binary
+make pr-test              # the PR tier: lint, fast
+make release-test         # the release tier, every stage in order: lint, test, binary
 scripts/ci.sh lint test   # only the stages you name, in the order given
 ```
 
@@ -279,7 +302,7 @@ that binary in a test group of the same size, 4, instead. The other tests that
 serialize with a lock do so only for state of their own process, such as the
 `tracing` dispatcher or `/proc/self/io`, which a process per test gives them
 anyway. nextest does not run doc-tests, so `cargo test --workspace --doc`
-follows it. `make test` stays `cargo test --workspace`.
+follows it. `make test` runs the `fast` stage ([Test tiers](#test-tiers)).
 
 ## What CI does not cover
 

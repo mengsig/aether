@@ -18,16 +18,18 @@ version only.
 ```sh
 git clone https://github.com/mengsig/aether.git
 cd aether
-make ci      # everything CI runs: scripts/ci.sh
+make pr-test # the PR tier: lint and the fast unit tests
 ```
 
-`make ci` is the check a pull request has to pass. While you work, the
-narrower targets are faster:
+`make pr-test` is the check a pull request into `next` has to pass. The full
+loop, `make release-test` (`make ci` is its old name), runs before a release
+and on pull requests into `main`; see [docs/ci.md](docs/ci.md#test-tiers).
+While you work, the narrower targets are faster:
 
 ```sh
 make fmt     # cargo fmt --all
 make lint    # cargo clippy --workspace --all-targets -- -D warnings
-make test    # cargo test --workspace
+make test    # the fast unit tests (scripts/ci.sh fast)
 make build   # cargo build --release -p aether
 cargo test -p aether-runtime some_test_name   # one crate, one test
 ```

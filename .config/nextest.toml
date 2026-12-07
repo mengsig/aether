@@ -9,3 +9,42 @@ kernel-real-bash = { max-threads = 4 }
 [[profile.default.overrides]]
 filter = "binary_id(aether-runtime::kernel)"
 test-group = "kernel-real-bash"
+
+# The PR tier (`make pr-test`, `scripts/ci.sh fast`): scripts/ci.sh runs this
+# profile with `--lib --bins`, so the integration binaries under `tests/` are
+# release tier only. The unit tests below each took 3 s or more in CI (they
+# spawn processes, drive a browser or wait out real timeouts) and are release
+# tier only too. The release tier (`make release-test`) runs the default profile.
+[profile.pr]
+default-filter = """
+not (
+    test(=auth::cli::tests::status_timeout_reports_the_program_and_reason)
+  | test(=background::tests::an_exited_shell_pins_its_group_until_the_group_is_stopped)
+  | test(=background::tests::stopped_logs_remain_readable_until_eviction_or_agent_end)
+  | test(=bridge::tests::a_bridge_without_a_daemon_explains_itself_on_every_tool_call)
+  | test(=claude_code::tests::claude_builds_into_the_agents_build_cache)
+  | test(=claude_code::tests::fresh_and_resumed_claude_get_the_agent_temp_dir)
+  | test(=claude_code::tests::ownership_is_recorded_at_fresh_spawn_even_without_init_output)
+  | test(=claude_code::tests::ownership_recording_failure_stops_claude_launch)
+  | test(=claude_code::tests::telemetry::spawned_telemetry_environment)
+  | test(=claude_code::tests::token_file::a_hidden_token_variable_is_not_passed_on)
+  | test(=claude_code::tests::token_file::token_file_is_read_again_for_every_spawn)
+  | test(=claude_code::tests::token_file::token_reaches_the_child_environment_and_never_its_arguments)
+  | test(=claude_code::tests::token_file::without_a_token_file_aether_adds_no_token_variable)
+  | test(=codex_app::tests::launch::fresh_and_resumed_app_servers_get_the_agent_temp_dir_and_build_cache)
+  | test(=image_input::clipboard::tests::bounds::smart_paste_times_out_a_hung_helper)
+  | test(=mount::tests::a_failing_or_hanging_status_read_closes_the_tunnel_within_5s)
+  | test(=orphans::tests::spares_a_carrier_tagged_like_the_daemon_itself)
+  | test(=process_interrupt::tests::an_unresponsive_interrupt_still_closes_the_stream)
+  | test(=process_interrupt::tests::stdout_read_errors_after_a_receipt_keep_the_success_and_reap)
+  | test(=runner::alt_keys_tests::alt_shortcuts_fire_through_the_running_input_loop_in_every_encoding)
+  | test(=runner::reconnect_tests::reconnect_catches_up_more_than_one_recent_history_window)
+  | test(=schema::tests::exclusive_open_falls_back_when_a_reader_pins_the_wal)
+  | test(=sqlite::tests::history_retention::retention_snapshot_rejects_a_database_over_the_memory_limit)
+  | test(=sqlite::tests::subtree::a_selective_filter_reads_a_bounded_walk_and_goes_on_below_it)
+  | test(=turn_engine::tests::store_lock::an_engine_reply_under_a_held_lock_lands_once_it_clears)
+  | test(=ui::markdown::stream::tests::random_replies_stream_as_they_render)
+  | test(=viewer::document_tests::chromium_screenshot_cannot_read_local_files_or_reach_the_network)
+  | test(=viewer::document_tests::deeply_nested_or_oversized_html_fails_visibly_and_quickly)
+)
+"""
