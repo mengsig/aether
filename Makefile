@@ -1,11 +1,15 @@
-.PHONY: ci ci-checks fmt lint test build install bench-release bench-calibrate bench-memory
-# `ci` uses the shared host policy (or CI_HOST_SLOTS) in scripts/ci_slot.sh.
-# `ci-checks` runs scripts/ci.sh without a slot.
-ci:      ; sh scripts/ci_slot.sh ./scripts/ci.sh
+.PHONY: pr-test release-test ci ci-checks fmt lint test build install bench-release bench-calibrate bench-memory
+# Two test tiers (docs/ci.md#test-tiers). `pr-test` is what every change and merge into
+# next runs: lint plus the fast unit tests. `release-test` is the full loop, run before a
+# release (next into main); `ci` is its old name. Both use scripts/ci_slot.sh's host policy.
+pr-test:      ; sh scripts/ci_slot.sh ./scripts/ci.sh lint fast
+release-test: ; sh scripts/ci_slot.sh ./scripts/ci.sh
+ci:           release-test
+# `ci-checks` runs the release tier without a slot.
 ci-checks: ; ./scripts/ci.sh
 fmt:     ; cargo fmt --all
 lint:    ; cargo clippy --workspace --all-targets -- -D warnings
-test:    ; cargo test --workspace
+test:    ; ./scripts/ci.sh fast
 build:   ; cargo build --release -p aether
 install: ; cargo install --path crates/aether --locked
 

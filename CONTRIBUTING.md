@@ -18,23 +18,26 @@ version only.
 ```sh
 git clone https://github.com/mengsig/aether.git
 cd aether
-make ci      # everything CI runs: scripts/ci.sh
+make pr-test # the PR tier: lint and the fast unit tests
 ```
 
-`make ci` is the check a pull request has to pass. While you work, the
-narrower targets are faster:
+`make pr-test` is the check a pull request into `next` has to pass. The full
+loop, `make release-test` (`make ci` is its old name), runs before a release
+and on pull requests into `main`; see [docs/ci.md](docs/ci.md#test-tiers).
+While you work, the narrower targets are faster:
 
 ```sh
 make fmt     # cargo fmt --all
 make lint    # cargo clippy --workspace --all-targets -- -D warnings
-make test    # cargo test --workspace
+make test    # the fast unit tests (scripts/ci.sh fast)
 make build   # cargo build --release -p aether
 cargo test -p aether-runtime some_test_name   # one crate, one test
 ```
 
 Things worth knowing:
 
-- **Host CI slots.** `make ci` and Archon's `make ci` share slots configured
+- **Host CI slots.** `make pr-test`, `make release-test` (`make ci`) and
+  Archon's `make ci` share slots configured
   in `${XDG_RUNTIME_DIR:-/tmp}/heavy-ci/slots`. Without that file,
   `CI_HOST_SLOTS` sets the count (default 1, 0 skips the slots).
   `make ci-checks` always runs without a slot. See [docs/ci.md](docs/ci.md#host-ci-slots).
@@ -45,15 +48,17 @@ Things worth knowing:
   `ionice` (only these two if `systemd-run` is unusable). `CI_LOW_PRIORITY=0`
   turns that wrapping off. `CI_TEST_THREADS` (default 4) sets
   `NEXTEST_TEST_THREADS` and `RUST_TEST_THREADS` unless you set them.
-- **cargo-nextest.** The test stage of `make ci` runs the tests under
+- **cargo-nextest.** The `fast` and `test` stages run the tests under
   [cargo-nextest](https://nexte.st/) with one retry, and lists a test that
   passed only on its retry as `FLAKY`. Install it with
   `cargo install cargo-nextest --locked`; without it the stage runs
-  `cargo test` and says so.
+  `cargo test` and says so, and `fast` then runs every unit test, slow ones
+  included, since its slow-test filter needs nextest.
 - **Memory.** A full build links many test binaries. On a machine with little
-  free memory, limit the parallelism: `CARGO_BUILD_JOBS=4 make ci`, and
-  `NEXTEST_TEST_THREADS=4` for the tests (`RUST_TEST_THREADS=4` with
-  `make test`). The hosted CI sets neither: each of its jobs has a runner to
+  free memory, limit the parallelism: `CARGO_BUILD_JOBS=4 make release-test`,
+  and `NEXTEST_TEST_THREADS=4` for the tests of `make test`, `make pr-test`
+  and `make release-test` (`RUST_TEST_THREADS=4` only without cargo-nextest
+  or with a direct `cargo test`). The hosted CI sets neither: each of its jobs has a runner to
   itself.
 - **Optional tools.** `make ci` also runs the Python and TypeScript client
   suites, a mock end-to-end run and terminal captures. Those steps need

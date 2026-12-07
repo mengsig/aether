@@ -10,8 +10,9 @@ The [Makefile](../Makefile) provides these entry points:
 
 ```sh
 CARGO_BUILD_JOBS=4 cargo build -p aether
-make test       # workspace tests
-make ci         # full local verification
+make test         # the fast unit tests
+make pr-test      # the PR tier: lint and the fast unit tests
+make release-test # the release tier: full local verification (`make ci`)
 ```
 
 Run Cargo jobs sequentially on machines with limited memory. Full CI also
