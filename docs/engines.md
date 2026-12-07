@@ -85,9 +85,11 @@ the model only loopback is reachable; a later network-allowed turn on that threa
 retracts it. Playwright's default `chrome-headless-shell` works; full Chrome's
 unix-socket process singleton aborts, exactly as in Claude's sandbox.
 These turns need Codex 0.159.0 or newer (its experimental `environment/add`
-and per-turn `environments`) plus `bwrap` and `socat`, or they fail; other
-platforms keep Codex's network-disabled workspace sandbox. Legacy `codex exec`
-cannot enforce that scope and refuses the turn.
+and per-turn `environments`) plus `bwrap` and `socat` on the daemon's `PATH`.
+Aether launches both helpers by their resolved absolute paths. A missing
+helper is reported with the daemon's search path. Other platforms keep Codex's
+network-disabled workspace sandbox. Legacy `codex exec` cannot enforce that
+scope and refuses the turn.
 
 For a Linux Codex workspace-write sandbox, an `allowed_paths` entry adds a
 writable root only when it names an existing directory. Codex can already

@@ -16,7 +16,10 @@ pub(crate) const AGENT_ENV: &str = aether_core::agent::PROCESS_AGENT_ENV;
 /// The command to spawn `program` as an engine of `owner`'s run. The caller
 /// still spawns it in a new session with [`crate::spawn_gated`] and passes
 /// the child to [`adopt`].
-pub(crate) fn command(program: &str, owner: Option<ProcessOwner>) -> tokio::process::Command {
+pub(crate) fn command(
+    program: impl AsRef<std::ffi::OsStr>,
+    owner: Option<ProcessOwner>,
+) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(program);
     let Some(owner) = owner else {
         return command;

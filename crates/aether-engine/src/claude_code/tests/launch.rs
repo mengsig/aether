@@ -732,17 +732,15 @@ fn the_native_subagent_tool_is_always_disallowed() {
 fn offline_prerequisites_are_checked_without_restricting_online_turns() {
     let old = ClaudeCodeEngine::new("claude", "2.1.218");
     assert!(old.validate_network_policy(true).is_ok());
-    assert!(old.validate_offline_support(|_| true).is_err());
+    assert!(old.validate_offline_support(None).is_err());
     let current = ClaudeCodeEngine::new("claude", "2.1.265");
-    assert!(current.validate_offline_support(|_| true).is_ok());
-    if cfg!(target_os = "linux") {
-        let error = current
-            .validate_offline_support(|name| name == "bwrap")
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("socat"), "{error}");
-        assert!(error.contains("offline"), "{error}");
-    }
+    let dir = fake_claude("exit 0");
+    install_fake_sandbox_dependencies(dir.path());
+    assert!(
+        current
+            .validate_offline_support(Some(dir.path().as_os_str()))
+            .is_ok()
+    );
 }
 
 /// Writes an executable shell script named `claude` under a fresh temp
@@ -783,12 +781,12 @@ async fn detected_engine_reports_missing_offline_dependencies() {
     copy_fake(dir.path(), "bwrap");
     let limitation = engine.limitation_on(path).unwrap();
     assert!(limitation.contains("missing: socat."));
-    assert!(!limitation.contains("bwrap"));
+    assert!(limitation.contains(&format!("Searched daemon PATH: {:?}.", dir.path())));
     assert!(limitation.contains("host authority"));
     assert!(limitation.contains("without network=false when offline execution is not required"));
     assert!(limitation.contains("fail_task"));
     assert!(limitation.contains("rather than waiting"));
-    let error = engine.validate_offline_support(|name| executable_on_path(name, path));
+    let error = engine.validate_offline_support(path);
     assert!(matches!(error, Err(EngineError::Unsupported(reason)) if reason == limitation));
     assert!(engine.validate_network_policy(true).is_ok());
     install_fake_sandbox_dependencies(dir.path());

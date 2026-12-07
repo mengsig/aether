@@ -16,6 +16,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::detect::{self, DetectError, EngineVersion};
+use crate::offline::SandboxHelpers;
 use crate::{
     Engine, EngineError, EngineKind, EngineLaunchContext, EngineRun, EngineTurn, PermissionDecision,
 };
@@ -101,20 +102,17 @@ impl CodexAppEngine {
 
     /// Whether network-denied Linux turns can run in the loopback sandbox:
     /// a verified Codex version plus `bwrap` and `socat`.
-    fn validate_loopback_support(
+    fn loopback_helpers(
         &self,
-        has_executable: impl Fn(&str) -> bool,
-    ) -> Result<(), EngineError> {
+        path: Option<&std::ffi::OsStr>,
+    ) -> Result<SandboxHelpers, EngineError> {
         if !EngineVersion::parse(&self.version).is_some_and(|v| v >= LOOPBACK_MIN_VERSION) {
             return Err(EngineError::Unsupported(format!(
                 "Network-denied Codex turns require codex >= {LOOPBACK_MIN_VERSION} for the loopback-only sandbox (found {})",
                 self.version
             )));
         }
-        match crate::offline::dependency_limitation("Codex", has_executable) {
-            Some(reason) => Err(EngineError::Unsupported(reason)),
-            None => Ok(()),
-        }
+        SandboxHelpers::resolve("Codex", path).map_err(EngineError::Unsupported)
     }
 
     /// Process arguments: the server plus Aether's MCP bridge as an override.
@@ -393,10 +391,8 @@ impl Engine for CodexAppEngine {
         if network_access || !cfg!(target_os = "linux") {
             return Ok(());
         }
-        let path = std::env::var_os("PATH");
-        self.validate_loopback_support(|program| {
-            crate::offline::executable_on_path(program, path.as_deref())
-        })
+        self.loopback_helpers(std::env::var_os("PATH").as_deref())
+            .map(drop)
     }
 
     fn validate_workspace_scope(
@@ -459,9 +455,10 @@ impl CodexAppEngine {
             turn.extra_dirs = sandbox_scope::writable_directories(&turn.extra_dirs)?;
         }
         let sandbox = if loopback_sandboxed(&turn) {
-            self.validate_network_policy(false)?;
+            let helpers = self.loopback_helpers(std::env::var_os("PATH").as_deref())?;
             Some(
                 loopback::start(
+                    &helpers,
                     &self.program,
                     &turn.cwd,
                     &turn.tool_hidden_env,
