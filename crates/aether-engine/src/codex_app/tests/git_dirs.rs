@@ -118,6 +118,7 @@ async fn a_launched_sandboxed_turn_sends_its_git_directories_as_writable_roots()
     let engine = CodexAppEngine::new(server.path().join("codex").to_string_lossy(), "test");
     let mut t = turn(None, false);
     t.cwd = linked;
+    t.extra_dirs.clear();
     t.mcp = None;
     let mut run = engine
         .run(t, CancellationToken::new())
@@ -134,12 +135,9 @@ async fn a_launched_sandboxed_turn_sends_its_git_directories_as_writable_roots()
     assert_eq!(request["method"], "turn/start");
     let common = canonical(main.join(".git"));
     let own = canonical(main.join(".git/worktrees/linked"));
-    // Linux launches drop the fixture's `/shared`, which does not exist.
-    let shared = (!cfg!(target_os = "linux")).then_some("/shared");
-    let expected: Vec<&str> = shared.into_iter().chain([own.as_str(), &common]).collect();
     assert_eq!(
         request["params"]["sandboxPolicy"]["writableRoots"],
-        json!(expected)
+        json!([own, common])
     );
 }
 
