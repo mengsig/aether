@@ -93,21 +93,70 @@ async fn only_a_sandboxed_turn_in_a_repository_gets_git_directories() {
     assert_eq!(summary.extra_dirs, [PathBuf::from("/shared")]);
 }
 
-/// Whether `codex sandbox` commits in `cwd` with only `roots` writable beside it.
-fn commits_in_codex_sandbox(cwd: &Path, roots: &[PathBuf]) -> bool {
+/// A `codex app-server` stand-in that saves the `turn/start` request beside
+/// itself, as `turn.json`, and completes the turn.
+fn capturing_app_server() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = r#"#!/bin/sh
+read -r init
+echo '{"jsonrpc":"2.0","id":1,"result":{}}'
+read -r start
+echo '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"t1"},"model":"m"}}'
+read -r turn
+printf '%s\n' "$turn" > "$(dirname "$0")/turn.json"
+echo '{"jsonrpc":"2.0","id":3,"result":{"turn":{"id":"u1"}}}'
+echo '{"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"id":"u1","status":"completed","items":[]}}}'
+"#;
+    crate::test_script::write(&dir.path().join("codex"), script);
+    dir
+}
+
+#[tokio::test]
+async fn a_launched_sandboxed_turn_sends_its_git_directories_as_writable_roots() {
+    let (_root, main, linked) = repositories();
+    let server = capturing_app_server();
+    let engine = CodexAppEngine::new(server.path().join("codex").to_string_lossy(), "test");
+    let mut t = turn(None, false);
+    t.cwd = linked;
+    t.mcp = None;
+    let mut run = engine
+        .run(t, CancellationToken::new())
+        .await
+        .expect("spawns");
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while run.events.recv().await.is_some() {}
+    })
+    .await
+    .expect("the fake app server ends the turn");
+
+    let sent = std::fs::read_to_string(server.path().join("turn.json")).expect("turn/start");
+    let request: Value = serde_json::from_str(&sent).expect("JSON-RPC line");
+    assert_eq!(request["method"], "turn/start");
+    let common = canonical(main.join(".git"));
+    let own = canonical(main.join(".git/worktrees/linked"));
+    // Linux launches drop the fixture's `/shared`, which does not exist.
+    let shared = (!cfg!(target_os = "linux")).then_some("/shared");
+    let expected: Vec<&str> = shared.into_iter().chain([own.as_str(), &common]).collect();
+    assert_eq!(
+        request["params"]["sandboxPolicy"]["writableRoots"],
+        json!(expected)
+    );
+}
+
+/// `codex sandbox`'s output for a commit in `cwd` with only `roots` writable beside it.
+fn commit_in_codex_sandbox(cwd: &Path, roots: &[PathBuf]) -> std::process::Output {
     let mut filesystem = String::from(r#""/"="read",":workspace_roots"="write""#);
     for root in roots {
         filesystem.push_str(&format!(",{}=\"write\"", json!(root)));
     }
-    let output = std::process::Command::new("codex")
+    std::process::Command::new("codex")
         .args(["sandbox", "-P", "probe", "-c"])
         .arg(format!("permissions.probe.filesystem={{{filesystem}}}"))
         .args(["--", "sh", "-c"])
         .arg("echo change >> file && git add file && git -c user.name=t -c user.email=t@example.com commit -q -m change")
         .current_dir(cwd)
         .output()
-        .expect("run codex sandbox");
-    output.status.success()
+        .expect("run codex sandbox")
 }
 
 /// `cargo test -p aether-engine --lib codex_app::tests::git_dirs -- --ignored`
@@ -117,9 +166,15 @@ fn commits_in_codex_sandbox(cwd: &Path, roots: &[PathBuf]) -> bool {
 async fn codex_sandbox_commits_only_with_the_granted_git_directories() {
     let (_root, main, linked) = repositories();
     for cwd in [&linked, &main] {
-        assert!(!commits_in_codex_sandbox(cwd, &[]), "{cwd:?} ungranted");
+        let denied = commit_in_codex_sandbox(cwd, &[]);
+        let stderr = String::from_utf8_lossy(&denied.stderr);
+        assert!(
+            !denied.status.success() && stderr.contains("index.lock': Read-only file system"),
+            "{cwd:?} ungranted: {denied:?}"
+        );
         let roots = crate::git_dir::commit_dirs(cwd).await;
         assert!(!roots.is_empty());
-        assert!(commits_in_codex_sandbox(cwd, &roots), "{cwd:?} granted");
+        let granted = commit_in_codex_sandbox(cwd, &roots);
+        assert!(granted.status.success(), "{cwd:?} granted: {granted:?}");
     }
 }

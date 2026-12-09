@@ -12,8 +12,8 @@ const GIT_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 /// it, and its objects and refs. `None` when `cwd` is in no repository, or
 /// the directory is inside `cwd` and so already writable.
 pub(crate) async fn outside_common_dir(cwd: &Path) -> Option<PathBuf> {
-    let stdout = rev_parse(cwd, &["--path-format=absolute", "--git-common-dir"]).await?;
-    let common = resolved(&named_path(stdout)?)?;
+    let common = query_path(cwd, &["--path-format=absolute", "--git-common-dir"]).await?;
+    let common = resolved(&common)?;
     let workspace = resolved(cwd)?;
     debug_assert!(common.is_absolute() && workspace.is_absolute());
     (!common.starts_with(&workspace)).then_some(common)
@@ -21,25 +21,27 @@ pub(crate) async fn outside_common_dir(cwd: &Path) -> Option<PathBuf> {
 
 /// Every Git directory a commit in `cwd` writes, resolved and each named once:
 /// the worktree's own (index, HEAD) and the shared one (objects, refs). Empty
-/// when `cwd` is in no repository; never a directory that holds `cwd` itself.
+/// when `cwd` is in no repository, when the directories are not provably its
+/// checkout's (`owned_by_checkout`), or when one holds `cwd` itself.
 pub(crate) async fn commit_dirs(cwd: &Path) -> Vec<PathBuf> {
-    let args = [
-        "--absolute-git-dir",
-        "--path-format=absolute",
-        "--git-common-dir",
-    ];
-    let Some(stdout) = rev_parse(cwd, &args).await else {
+    let Some(git_dir) = query_path(cwd, &["--absolute-git-dir"]).await else {
         return Vec::new();
     };
-    let Some(named) = named_paths(stdout).filter(|named| named.len() == 2) else {
-        tracing::warn!(cwd = %cwd.display(), "git did not name the workspace's two Git directories; a sandboxed commit may fail");
+    let common = query_path(cwd, &["--path-format=absolute", "--git-common-dir"]).await;
+    let top = query_path(cwd, &["--show-toplevel"]).await;
+    let (Some(common), Some(top)) = (common, top) else {
         return Vec::new();
     };
-    let Some(workspace) = resolved(cwd) else {
+    let resolved_all = (resolved(cwd), resolved(&git_dir), resolved(&common));
+    let (Some(workspace), Some(git_dir), Some(common)) = resolved_all else {
         return Vec::new();
     };
-    let mut dirs: Vec<PathBuf> = Vec::with_capacity(named.len());
-    for dir in named.iter().filter_map(|dir| resolved(dir)) {
+    if !owned_by_checkout(&top, &git_dir, &common) {
+        tracing::warn!(cwd = %cwd.display(), git_dir = %git_dir.display(), common = %common.display(), "the workspace's Git directories are not provably its checkout's; they stay unwritable");
+        return Vec::new();
+    }
+    let mut dirs: Vec<PathBuf> = Vec::with_capacity(2);
+    for dir in [git_dir, common] {
         // A bare repository or a Git directory above the workspace would grant
         // a working tree, not only Git metadata.
         if workspace.starts_with(&dir) {
@@ -53,6 +55,44 @@ pub(crate) async fn commit_dirs(cwd: &Path) -> Vec<PathBuf> {
             .all(|dir| dir.is_absolute() && !workspace.starts_with(dir))
     );
     dirs
+}
+
+/// Whether resolved `git_dir` and `common` belong to the checkout at `top` by
+/// links a sandboxed turn could not have forged: its own `.git` directory, or
+/// a linked worktree's `<common>/worktrees/<name>` whose `gitdir` names `top`'s
+/// `.git` file back. Both of those live outside the worktree.
+fn owned_by_checkout(top: &Path, git_dir: &Path, common: &Path) -> bool {
+    debug_assert!(git_dir.is_absolute() && common.is_absolute());
+    let dot_git = top.join(".git");
+    let Ok(metadata) = std::fs::symlink_metadata(&dot_git) else {
+        return false;
+    };
+    if metadata.is_dir() {
+        return git_dir == common && resolved(&dot_git).as_deref() == Some(git_dir);
+    }
+    if !metadata.is_file() {
+        return false;
+    }
+    let worktrees = git_dir.parent();
+    let in_worktrees = worktrees.is_some_and(|dir| {
+        dir.file_name() == Some("worktrees".as_ref()) && dir.parent() == Some(common)
+    });
+    in_worktrees && back_link(git_dir).is_some_and(|link| Some(link) == resolved(&dot_git))
+}
+
+/// The resolved `.git` file a linked worktree's Git directory names in its
+/// `gitdir`, which Git may write relative to that directory.
+fn back_link(git_dir: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(git_dir.join("gitdir")).ok()?;
+    let link = text.strip_suffix('\n').unwrap_or(&text);
+    (!link.is_empty())
+        .then(|| git_dir.join(link))
+        .and_then(|link| resolved(&link))
+}
+
+/// The one path `git rev-parse <args>` names in `cwd`.
+async fn query_path(cwd: &Path, args: &[&str]) -> Option<PathBuf> {
+    named_path(rev_parse(cwd, args).await?)
 }
 
 /// `git rev-parse <args>`'s output in `cwd`, or `None`, with a warning
@@ -87,26 +127,17 @@ async fn rev_parse(cwd: &Path, args: &[&str]) -> Option<Vec<u8>> {
     }
 }
 
-/// The one path git printed, exactly: only its closing `\n` is dropped, so a
-/// name ending in a space or a `\r` names that directory and no neighbour.
+/// The path git printed, exactly: only its closing `\n` is dropped, so a name
+/// ending in a space or a `\r`, or holding a `\n`, names that directory.
 fn named_path(stdout: Vec<u8>) -> Option<PathBuf> {
-    let mut paths = named_paths(stdout)?;
-    debug_assert!(paths.len() == 1, "one path asked for: {paths:?}");
-    paths.pop()
-}
-
-/// The paths git printed, one a line, each exactly as `named_path` reads it.
-fn named_paths(stdout: Vec<u8>) -> Option<Vec<PathBuf>> {
     let Ok(text) = String::from_utf8(stdout) else {
         tracing::warn!(
             "git named the workspace's Git directory in bytes that are not UTF-8; a sandboxed commit may fail"
         );
         return None;
     };
-    let lines = text.strip_suffix('\n')?.split('\n');
-    lines
-        .map(|line| (!line.is_empty()).then(|| PathBuf::from(line)))
-        .collect()
+    let path = text.strip_suffix('\n')?;
+    (!path.is_empty()).then(|| PathBuf::from(path))
 }
 
 /// `path` with its links resolved, as the sandbox will mount it.
@@ -206,6 +237,70 @@ mod tests {
         assert!(commit_dirs(&inside).await.is_empty());
     }
 
+    /// A checkout `name` under `root` with one commit, and its linked worktree
+    /// `<name>-linked`, made with `extra` Git options.
+    fn checkout(root: &Path, name: &str, extra: &[&str]) -> (PathBuf, PathBuf) {
+        let main = root.join(name);
+        std::fs::create_dir(&main).expect("main");
+        git(&main, &["init", "-q"]);
+        git(&main, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        let linked = root.join(format!("{name}-linked"));
+        let mut args = extra.to_vec();
+        args.extend(["worktree", "add", "-q", linked.to_str().expect("utf-8")]);
+        git(&main, &args);
+        (main, linked)
+    }
+
+    #[tokio::test]
+    async fn a_line_feed_in_the_checkout_name_keeps_both_grants() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let parent = root.path().join("valid\ncheckouts");
+        std::fs::create_dir(&parent).expect("parent");
+        let (main, linked) = checkout(&parent, "main", &[]);
+        let common = std::fs::canonicalize(main.join(".git")).expect("canonical");
+        let own = common.join("worktrees/main-linked");
+
+        assert_eq!(commit_dirs(&main).await, std::slice::from_ref(&common));
+        assert_eq!(commit_dirs(&linked).await, [own, common.clone()]);
+        assert_eq!(outside_common_dir(&linked).await, Some(common));
+    }
+
+    #[tokio::test]
+    async fn a_relative_worktree_back_link_still_proves_ownership() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let relative = ["-c", "worktree.useRelativePaths=true"];
+        let (main, linked) = checkout(root.path(), "main", &relative);
+        let common = std::fs::canonicalize(main.join(".git")).expect("canonical");
+        let back_link = std::fs::read_to_string(common.join("worktrees/main-linked/gitdir"));
+        assert!(!back_link.expect("back-link").starts_with('/'), "relative");
+
+        assert_eq!(
+            commit_dirs(&linked).await,
+            [common.join("worktrees/main-linked"), common]
+        );
+    }
+
+    /// A workspace whose `.git` points at another checkout's Git metadata,
+    /// as a sandboxed turn could write it, gets no grant.
+    #[tokio::test]
+    async fn a_forged_git_pointer_grants_nothing() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (other, _other_linked) = checkout(root.path(), "other", &[]);
+        let other_git = std::fs::canonicalize(other.join(".git")).expect("canonical");
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir(&workspace).expect("workspace");
+
+        let targets = [other_git.join("worktrees/other-linked"), other_git.clone()];
+        for target in &targets {
+            let pointer = format!("gitdir: {}\n", target.display());
+            std::fs::write(workspace.join(".git"), pointer).expect("pointer");
+            assert!(commit_dirs(&workspace).await.is_empty(), "{target:?}");
+        }
+        std::fs::remove_file(workspace.join(".git")).expect("pointer");
+        std::os::unix::fs::symlink(&other_git, workspace.join(".git")).expect("link");
+        assert!(commit_dirs(&workspace).await.is_empty(), "a linked .git");
+    }
+
     /// The reviewer's case: a Git directory whose name ends in a space, with
     /// a decoy beside it that a trimmed name would grant instead.
     #[tokio::test]
@@ -247,12 +342,9 @@ mod tests {
         assert_eq!(named_path(b"/a/b".to_vec()), None, "cut short");
         assert_eq!(named_path(b"\n".to_vec()), None, "empty");
         assert_eq!(
-            named_paths(b"/a/.git/worktrees/w\n/a/.git\n".to_vec()),
-            Some(vec![
-                PathBuf::from("/a/.git/worktrees/w"),
-                PathBuf::from("/a/.git")
-            ])
+            named_path(b"/a\nb/.git\n".to_vec()),
+            Some(PathBuf::from("/a\nb/.git")),
+            "a line feed inside the name is part of it"
         );
-        assert_eq!(named_paths(b"/a\n\n".to_vec()), None, "an empty line");
     }
 }

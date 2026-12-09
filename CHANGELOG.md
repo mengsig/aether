@@ -51,6 +51,11 @@ release is also the text of its GitHub release.
   (`git rev-parse --absolute-git-dir`) and its shared one
   (`--git-common-dir`) as writable roots. A workspace in no repository gets
   neither, and a Git directory that holds the workspace is never added.
+  Both are granted only when they provably belong to the checkout: its own
+  `.git` directory, or a linked worktree's `<common>/worktrees/<name>` whose
+  `gitdir` file names the checkout's `.git` back. A `.git` file the turn could
+  have rewritten to point elsewhere grants nothing; so does a submodule or a
+  `--separate-git-dir` checkout, which still cannot commit when sandboxed.
 
 - **Wait cycles are found over every wait at once (#507).** A parent waiting
   on any one of several children (`any`, `at_least`) that each wait for its
