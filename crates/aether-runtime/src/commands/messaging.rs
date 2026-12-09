@@ -2,7 +2,7 @@ use super::{MessageDelivery, questions};
 use crate::attachments::{CheckedImage, message_content};
 use crate::submission::wrong_shape;
 use crate::{CommitHold, Result, Runtime, RuntimeError};
-use aether_core::agent::{Agent, AgentStatus, AgentStatusKind, ProcessOwner};
+use aether_core::agent::{Agent, AgentStatusKind};
 use aether_core::attachment::{AttachmentRef, ImageAttachment};
 use aether_core::event::{Actor, EventDraft, EventKind};
 use aether_core::id::{AgentId, InboxItemId, MessageId};
@@ -20,9 +20,6 @@ fn ended_refusal(id: AgentId, status: AgentStatusKind) -> RuntimeError {
         ),
         AgentStatusKind::Cancelled => {
             format!("; start a fresh copy from its checkpoint with `aether restart {id}`")
-        }
-        AgentStatusKind::Completed => {
-            format!("; wake it with `aether wake {id}` to continue the same conversation")
         }
         _ => String::new(),
     };
@@ -178,121 +175,28 @@ impl Runtime {
         check_content_size(&content)?;
         // Before the liveness read, keyed or not: a recipient ending in
         // between would otherwise get a delivery committed after its end.
-        let mut settled = false;
-        loop {
-            let hold = self.hold();
-            if let Some(outcome) = self.replayed_submission(&hold, submission.as_ref())? {
-                return sent_message(outcome);
-            }
-            let agent = self
-                .store
-                .agent(to)?
-                .ok_or_else(|| RuntimeError::NotFound(to.to_string()))?;
-            if !agent.status.is_terminal() {
-                return self.deliver_message_held(
-                    hold,
-                    &agent,
-                    content,
-                    images,
-                    from,
-                    submission,
-                    Answering::Pending,
-                );
-            }
-            if !self.message_revives(&agent, &from)? {
-                return Err(ended_refusal(to, agent.status.kind()));
-            }
-            if !settled && let Some(pending) = self.prepare_reap_on_wake(&hold, &agent)? {
-                drop(hold);
-                self.reap_ended_agent(pending);
-                settled = true;
-                continue;
-            }
-            return self.revive_with_message(hold, &agent, content, images, from, submission);
-        }
-    }
-
-    pub(crate) fn send_process_handoff(&self, owner: ProcessOwner, text: String) -> Result<()> {
-        check_text_size("message", text.len())?;
         let hold = self.hold();
-        let Some(agent) = self.store.agent(owner.agent)? else {
-            return Ok(());
-        };
-        if agent.process_owner() != owner || agent.status.is_terminal() {
-            return Ok(());
+        // Before the liveness check, not after: an agent that has finished
+        // since the first delivery must not turn a retry into a refusal.
+        if let Some(outcome) = self.replayed_submission(&hold, submission.as_ref())? {
+            return sent_message(outcome);
+        }
+        let agent = self
+            .store
+            .agent(to)?
+            .ok_or_else(|| RuntimeError::NotFound(to.to_string()))?;
+        if agent.status.is_terminal() {
+            return Err(ended_refusal(to, agent.status.kind()));
         }
         self.deliver_message_held(
             hold,
             &agent,
-            vec![ContentBlock::text(text)],
-            &[],
-            Actor::System,
-            None,
-            Answering::Pending,
-        )?;
-        Ok(())
-    }
-
-    /// Whether a message from `from` wakes the ended `agent`: only a worker
-    /// whose task completed implicitly, from its final answer, and only for
-    /// the agent that is its parent or created that task. A worker that
-    /// called `complete_task` said it was done and is never woken this way.
-    fn message_revives(&self, agent: &Agent, from: &Actor) -> Result<bool> {
-        let Actor::Agent { id: sender } = from else {
-            return Ok(false);
-        };
-        if !matches!(agent.status, AgentStatus::Completed { .. }) {
-            return Ok(false);
-        }
-        let Some(task) = agent.current_task else {
-            return Ok(false);
-        };
-        let Some(task) = self.store.task(task)? else {
-            return Ok(false);
-        };
-        let implicit =
-            task.owner == Some(agent.id) && task.result().is_some_and(|result| result.implicit);
-        let entitled = agent.parent == Some(*sender) || task.creator == Actor::agent(*sender);
-        Ok(implicit && entitled)
-    }
-
-    /// Wake a worker that completed implicitly as its next run and deliver
-    /// the message to that run, in one commit: both land or neither does.
-    fn revive_with_message(
-        &self,
-        hold: CommitHold<'_>,
-        ended: &Agent,
-        content: Vec<ContentBlock>,
-        images: &[CheckedImage],
-        from: Actor,
-        submission: Option<Submission>,
-    ) -> Result<MessageId> {
-        let to = ended.id;
-        let woken = self.prepare_wake(&hold, to, &from);
-        let (agent, mut commit) = woken.map_err(|error| match error {
-            RuntimeError::Invalid(reason) => RuntimeError::Invalid(format!(
-                "agent {to} is completed and this message cannot resume it: {reason}"
-            )),
-            other => other,
-        })?;
-        assert!(
-            agent.generation > ended.generation,
-            "a message resumes a completed worker as its next run"
-        );
-        let message = self.message_commit(
-            &hold,
-            &mut commit,
-            &agent,
             content,
+            images,
             from,
-            submission.as_ref(),
+            submission,
             Answering::Pending,
-        )?;
-        self.store_images(&hold, images)?;
-        // Outside the sweep rounds, as every wake commits.
-        self.engine_spawns
-            .outside_holds(|| self.apply_held(hold, commit))?;
-        Ok(message)
+        )
     }
 
     /// Answer exactly this one of the agent's pending questions, no other.
@@ -350,42 +254,11 @@ impl Runtime {
         submission: Option<Submission>,
         answering: Answering,
     ) -> Result<MessageId> {
-        let mut commit = Commit::new();
-        let message = self.message_commit(
-            &hold,
-            &mut commit,
-            agent,
-            content,
-            from,
-            submission.as_ref(),
-            answering,
-        )?;
-        self.store_images(&hold, images)?;
-        self.apply_held(hold, commit)?;
-        Ok(message)
-    }
-
-    /// Append one message's delivery to `agent` to `commit`: its event and
-    /// inbox item, the questions it answers and its retry record.
-    #[allow(clippy::too_many_arguments)]
-    fn message_commit(
-        &self,
-        hold: &CommitHold<'_>,
-        commit: &mut Commit,
-        agent: &Agent,
-        content: Vec<ContentBlock>,
-        from: Actor,
-        submission: Option<&Submission>,
-        answering: Answering,
-    ) -> Result<MessageId> {
-        assert!(
-            !agent.status.is_terminal(),
-            "an ended agent takes no message"
-        );
         let at = now();
         let to = agent.id;
         let message = MessageId::new();
         let answers = self.answers_of(agent, &from, message, answering)?;
+        let mut commit = Commit::new();
         commit.push_event(
             EventDraft::new(
                 from.clone(),
@@ -400,8 +273,8 @@ impl Runtime {
             .run(agent.run),
         );
         self.push_inbox(
-            hold,
-            commit,
+            &hold,
+            &mut commit,
             agent,
             InboxKind::Message {
                 message_id: message,
@@ -413,12 +286,13 @@ impl Runtime {
         for answer in answers {
             commit.push_event(answer);
         }
-        if let Some(submission) = submission {
+        if let Some(submission) = &submission {
             commit.push_mutation(Mutation::RecordSubmission(
                 submission.record(at, SubmissionOutcome::Message { message }),
             ));
         }
-        debug_assert!(!commit.is_empty(), "a delivery records its message");
+        self.store_images(&hold, images)?;
+        self.apply_held(hold, commit)?;
         Ok(message)
     }
 

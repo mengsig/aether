@@ -8,35 +8,31 @@
 //! would be the daemon's stderr for its whole life, inherited by every tool
 //! child it spawns, and would grow without bound.
 //!
-//! The daemon reports progress and errors in the startup log beside the socket.
-//! The launcher watches both the log and its child's exit status.
+//! Instead a daemon that will not start writes the error that stopped it to a
+//! file beside the socket (`aether daemon` does this; see `cli::daemon`), and
+//! the client reports that file with the exit status it saw. A daemon that
+//! dies without writing - a panic, a signal - is reported by its status alone.
+//!
+//! That file holds one start's message: whoever spawns next clears it, so two
+//! clients starting at once can overwrite each other's, and a daemon that lost
+//! a race leaves one beside a socket that serves. It is read only when nothing
+//! answered there, so a stale message is never reported as a live failure.
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::Duration;
 
-use crate::start_log::{
-    FreshLog, LogSnapshot, StartupProgress, errors_for, parse_fresh, pid_alive, read_fresh_text,
-};
 use crate::{Client, ClientError, Result};
 
-/// How long a client waits for a daemon that has reported no progress.
+/// How long a client waits for a daemon it started to answer.
 const START_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// How long a client keeps waiting after the last fresh progress record.
-const PROGRESS_IDLE: Duration = Duration::from_secs(15);
 
 /// Exit status when another daemon holds the store or socket lock.
 pub const DAEMON_LOCK_BUSY_EXIT: u8 = 75;
 
 /// How much of a startup log this client will read to quote it.
 const STARTUP_LOG_TAIL: u64 = 8 * 1024;
-
-/// Connect to the daemon, starting it if needed. Silent while it starts.
-pub async fn ensure_daemon(socket: impl AsRef<Path>, daemon_command: Command) -> Result<Client> {
-    ensure_daemon_with_progress(socket, daemon_command, |_| {}).await
-}
 
 /// Connect to the daemon, starting it if needed.
 ///
@@ -47,12 +43,7 @@ pub async fn ensure_daemon(socket: impl AsRef<Path>, daemon_command: Command) ->
 ///
 /// A successful exit or lock contention can mean another daemon is coming
 /// up. Other child failures are reported as soon as they are observed.
-/// `on_progress` is called when a starting daemon reports a new step.
-pub async fn ensure_daemon_with_progress(
-    socket: impl AsRef<Path>,
-    daemon_command: Command,
-    on_progress: impl FnMut(&StartupProgress),
-) -> Result<Client> {
+pub async fn ensure_daemon(socket: impl AsRef<Path>, daemon_command: Command) -> Result<Client> {
     let socket = socket.as_ref();
     match Client::connect(socket).await {
         Ok(client) => return Ok(client),
@@ -60,151 +51,58 @@ pub async fn ensure_daemon_with_progress(
         Err(e) => return Err(e),
     }
     let starting = StartingDaemon::spawn(daemon_command, socket)?;
-    watch_startup_with_progress(starting, socket, on_progress).await
+    watch_startup(starting, socket).await
 }
 
-/// Wait for `starting` to either answer on `socket` or prove it never will.
-/// Shared by `ensure_daemon` and `aether daemon`'s manual, detached start, so
-/// both report a dead child the same way.
+/// Wait for `starting` to either answer on `socket` or prove it never will,
+/// within [`START_TIMEOUT`]. Shared by `ensure_daemon` and `aether daemon`'s
+/// manual, detached start, so both report a dead child the same way.
 pub async fn watch_startup(starting: StartingDaemon, socket: &Path) -> Result<Client> {
-    watch_startup_with_progress(starting, socket, |_| {}).await
+    watch_startup_with_timeout(starting, socket, START_TIMEOUT).await
 }
 
-/// [`watch_startup`], calling `on_progress` for each new step reported.
-///
-/// The wait is [`START_TIMEOUT`], pushed back by [`PROGRESS_IDLE`] each time a
-/// live daemon writes a fresh record, so a long migration is not mistaken for
-/// a hang while a silent one still times out.
-pub async fn watch_startup_with_progress(
-    starting: StartingDaemon,
-    socket: &Path,
-    on_progress: impl FnMut(&StartupProgress),
-) -> Result<Client> {
-    let timing = WaitTiming {
-        initial: START_TIMEOUT,
-        idle: PROGRESS_IDLE,
-    };
-    watch_startup_timed(starting, socket, timing, on_progress).await
-}
-
-#[derive(Clone, Copy)]
-struct WaitTiming {
-    initial: Duration,
-    idle: Duration,
-}
-
-/// What a watch has seen of the daemon's progress so far.
-struct ProgressWatch<F> {
-    on_progress: F,
-    last: Option<StartupProgress>,
-}
-
-impl<F: FnMut(&StartupProgress)> ProgressWatch<F> {
-    fn report(&mut self, progress: StartupProgress) {
-        if !self
-            .last
-            .as_ref()
-            .is_some_and(|last| last.same_step(&progress))
-        {
-            (self.on_progress)(&progress);
-        }
-        self.last = Some(progress);
-    }
-
-    /// Report `progress` if it is a new step. Returns whether it shows a
-    /// daemon that is alive now: recent, and its process still exists.
-    fn observe(&mut self, progress: StartupProgress, idle: Duration) -> bool {
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        let recent = progress.timestamp_ms.abs_diff(now_ms) <= idle.as_millis() as u64;
-        if !recent || self.last.as_ref() == Some(&progress) || !pid_alive(progress.pid) {
-            return false;
-        }
-        self.report(progress);
-        true
-    }
-}
-
-async fn watch_startup_timed(
+async fn watch_startup_with_timeout(
     mut starting: StartingDaemon,
     socket: &Path,
-    timing: WaitTiming,
-    on_progress: impl FnMut(&StartupProgress),
-) -> Result<Client> {
-    let mut watch = ProgressWatch {
-        on_progress,
-        last: None,
-    };
-    let result = wait_for_socket(&mut starting, socket, timing, &mut watch).await;
-    starting.detach();
-    result
-}
-
-async fn wait_for_socket(
-    starting: &mut StartingDaemon,
-    socket: &Path,
-    timing: WaitTiming,
-    watch: &mut ProgressWatch<impl FnMut(&StartupProgress)>,
+    timeout: Duration,
 ) -> Result<Client> {
     debug_assert!(!socket.as_os_str().is_empty());
-    debug_assert!(!timing.initial.is_zero() && !timing.idle.is_zero());
-    let began = tokio::time::Instant::now();
-    let mut deadline = began + timing.initial;
+    debug_assert!(!timeout.is_zero());
+    let deadline = tokio::time::Instant::now() + timeout;
     let mut delay = Duration::from_millis(100);
-    let mut poll_at = (began + delay).min(deadline);
-    let connection = Client::connect(socket);
-    tokio::pin!(connection);
+    let mut exited: Option<ExitStatus> = None;
     loop {
-        // A pending handshake must not hide a child exit.
-        if let Ok(result) = tokio::time::timeout_at(poll_at, connection.as_mut()).await {
-            match result {
-                Ok(client) => {
-                    report_listening(starting, &client, watch);
-                    return Ok(client);
-                }
-                Err(e) if e.is_connection_failure() => connection.set(Client::connect(socket)),
-                Err(e) => return Err(e),
+        match Client::connect(socket).await {
+            Ok(client) => {
+                starting.detach();
+                return Ok(client);
+            }
+            Err(e) if e.is_connection_failure() => {}
+            Err(e) => {
+                starting.detach();
+                return Err(e);
             }
         }
         // A successful connection takes precedence over the child exit status.
-        let exited = starting.exited()?;
-        if exited.is_some_and(|status| {
+        if exited.is_none() {
+            match starting.exited() {
+                Ok(status) => exited = status,
+                Err(e) => {
+                    starting.detach();
+                    return Err(e.into());
+                }
+            }
+        }
+        let failed = exited.is_some_and(|status| {
             !status.success() && status.code() != Some(i32::from(DAEMON_LOCK_BUSY_EXIT))
-        }) {
-            return Err(starting.never_answered(socket, exited, watch.last.as_ref()));
+        });
+        if failed || tokio::time::Instant::now() >= deadline {
+            let failure = starting.never_answered(socket, exited);
+            starting.detach();
+            return Err(failure);
         }
-        let mut fresh = starting.progress_log();
-        if let Some(progress) = fresh.latest_progress.take()
-            && watch.observe(progress, timing.idle)
-        {
-            deadline = deadline.max(tokio::time::Instant::now() + timing.idle);
-        }
-        if let Some(other) = watch.last.as_ref().filter(|p| p.pid != starting.child.id())
-            && exited.is_some()
-            && let Some(error) = fresh.competing_failure(other.pid)
-        {
-            return Err(error);
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(starting.never_answered(socket, exited, watch.last.as_ref()));
-        }
-        tokio::time::sleep_until(poll_at.min(deadline)).await;
+        tokio::time::sleep_until((tokio::time::Instant::now() + delay).min(deadline)).await;
         delay = (delay * 2).min(Duration::from_secs(1));
-        poll_at = (tokio::time::Instant::now() + delay).min(deadline);
-    }
-}
-
-fn report_listening(
-    starting: &StartingDaemon,
-    client: &Client,
-    watch: &mut ProgressWatch<impl FnMut(&StartupProgress)>,
-) {
-    if let Some(progress) = starting.progress_log().latest_progress
-        && progress.phase == "listening"
-        && client
-            .welcome()
-            .is_some_and(|welcome| welcome.pid == progress.pid)
-    {
-        watch.report(progress);
     }
 }
 
@@ -213,13 +111,11 @@ fn report_listening(
 pub struct StartingDaemon {
     child: Child,
     startup_log: PathBuf,
-    before: LogSnapshot,
 }
 
 impl StartingDaemon {
-    /// Spawn `command` detached, and note what the startup log beside
-    /// `socket` holds so that only later writes are read as this start's. The
-    /// log is shared with other starts and is never removed or truncated here.
+    /// Spawn `command` detached, and clear the startup log beside `socket` so
+    /// that whatever is found there afterwards is this daemon's.
     pub fn spawn(mut command: Command, socket: &Path) -> std::io::Result<Self> {
         if socket.as_os_str().is_empty() {
             return Err(std::io::Error::new(
@@ -228,24 +124,27 @@ impl StartingDaemon {
             ));
         }
         let startup_log = aether_protocol::paths::startup_log_path_for(socket);
-        let before = match LogSnapshot::capture(&startup_log) {
-            Ok(before) => before,
-            Err(error) => {
-                tracing::warn!(path = %startup_log.display(), %error, "cannot read the previous daemon startup log");
-                LogSnapshot::default()
+        // An older start's words would otherwise be read as this one's.
+        match std::fs::remove_file(&startup_log) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "cannot clear the daemon startup log {}: {e}",
+                        startup_log.display()
+                    ),
+                ));
             }
-        };
+        }
         aether_spawn::detach_session(&mut command);
         let child = command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
-        Ok(Self {
-            child,
-            startup_log,
-            before,
-        })
+        Ok(Self { child, startup_log })
     }
 
     /// Where this daemon leaves the error that stopped it.
@@ -279,41 +178,17 @@ impl StartingDaemon {
         self.child.try_wait()
     }
 
-    /// What was written to the log since this start began. A log that cannot
-    /// be read is reported, not taken for an empty one.
-    fn fresh_log(&self) -> std::io::Result<FreshLog> {
-        let text = read_fresh_text(&self.startup_log, &self.before, STARTUP_LOG_TAIL)?;
-        Ok(parse_fresh(&text))
-    }
-
-    /// The newest progress record of this start, from this daemon or another
-    /// that took over. An unreadable log only means no progress is known.
-    fn progress_log(&self) -> FreshLog {
-        match self.fresh_log() {
-            Ok(fresh) => fresh,
-            Err(e) => {
-                tracing::debug!(path = %self.startup_log.display(), error = %e, "cannot read daemon startup progress");
-                FreshLog::default()
-            }
-        }
-    }
-
     /// Why nothing answered on `socket` within the wait: what the daemon this
     /// client started did, in its own words wherever it left any.
-    fn never_answered(
-        &self,
-        socket: &Path,
-        exited: Option<ExitStatus>,
-        progress: Option<&StartupProgress>,
-    ) -> ClientError {
+    fn never_answered(&self, socket: &Path, exited: Option<ExitStatus>) -> ClientError {
         let Some(status) = exited else {
-            let reached = progress.map_or(String::new(), |p| format!(" (last step: {})", p.phase));
             return ClientError::Io(std::io::Error::new(
                 ErrorKind::TimedOut,
                 format!(
-                    "the daemon did not answer on {}{reached}; it is still running, and \
+                    "the daemon did not answer on {} within {}s; it is still running, and \
                      anything it wrote while starting is in {}",
                     socket.display(),
+                    START_TIMEOUT.as_secs(),
                     self.startup_log.display()
                 ),
             ));
@@ -328,17 +203,51 @@ impl StartingDaemon {
     /// message. A log that cannot be read says so rather than reading empty.
     fn startup_output(&self) -> String {
         let nothing = || format!("it wrote nothing to {}", self.startup_log.display());
-        match self.fresh_log() {
-            Ok(fresh) => {
-                let text = tail(&errors_for(&fresh.errors, self.child.id()));
-                if text.is_empty() { nothing() } else { text }
+        match read_tail(&self.startup_log, STARTUP_LOG_TAIL) {
+            Ok(text) => {
+                let tail = tail(&text);
+                if tail.is_empty() { nothing() } else { tail }
             }
+            Err(e) if e.kind() == ErrorKind::NotFound => nothing(),
             Err(e) => format!(
                 "its startup log {} could not be read: {e}",
                 self.startup_log.display()
             ),
         }
     }
+}
+
+/// The last `limit` bytes of `path` as text. The whole file is never read:
+/// a client must stay bounded whatever it is pointed at.
+fn read_tail(path: &Path, limit: u64) -> std::io::Result<String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    // A late replacement must not block before its descriptor can be validated.
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.nlink() > 1 {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "the daemon startup log must be a regular file without multiple hard links",
+        ));
+    }
+    if metadata.uid() != rustix::process::geteuid().as_raw() {
+        return Err(std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            "the daemon startup log is not owned by the current user",
+        ));
+    }
+    let len = metadata.len();
+    if len > limit {
+        file.seek(SeekFrom::Start(len - limit))?;
+    }
+    let mut bytes = Vec::with_capacity(len.min(limit) as usize);
+    file.take(limit).read_to_end(&mut bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// The end of a startup log: the error a daemon dies with is its last lines,
@@ -366,17 +275,6 @@ fn tail(output: &str) -> String {
 mod tests {
     use super::*;
 
-    fn fresh_text(path: &Path, limit: u64) -> std::io::Result<String> {
-        read_fresh_text(path, &LogSnapshot::default(), limit)
-    }
-
-    fn timing(initial: Duration) -> WaitTiming {
-        WaitTiming {
-            initial,
-            idle: Duration::from_millis(600),
-        }
-    }
-
     #[tokio::test]
     async fn a_failed_child_returns_before_the_startup_timeout() {
         let dir = tempfile::tempdir().unwrap();
@@ -386,10 +284,7 @@ mod tests {
         let starting = StartingDaemon::spawn(command, &socket).unwrap();
         std::fs::write(starting.startup_log(), "bad configuration").unwrap();
         let began = std::time::Instant::now();
-        let error = tokio::time::timeout(Duration::from_secs(2), watch_startup(starting, &socket))
-            .await
-            .expect("the child died before the socket opened")
-            .unwrap_err();
+        let error = watch_startup(starting, &socket).await.unwrap_err();
         assert!(began.elapsed() < Duration::from_secs(2));
         assert!(matches!(error, ClientError::DaemonStartup(_)));
         let message = error.to_string();
@@ -411,13 +306,9 @@ mod tests {
             let starting = StartingDaemon::spawn(command, &socket).unwrap();
             let timeout = Duration::from_millis(400);
             let began = std::time::Instant::now();
-            let error = tokio::time::timeout(
-                Duration::from_secs(2),
-                watch_startup_timed(starting, &socket, timing(timeout), |_| {}),
-            )
-            .await
-            .expect("watch deadline")
-            .unwrap_err();
+            let error = watch_startup_with_timeout(starting, &socket, timeout)
+                .await
+                .unwrap_err();
             assert!(began.elapsed() >= timeout, "status {status} returned early");
             assert!(matches!(error, ClientError::DaemonStartup(_)), "{error}");
             assert!(
@@ -426,285 +317,6 @@ mod tests {
                     .contains(&format!("exit status: {status}"))
             );
         }
-    }
-
-    fn record(pid: u32, timestamp_ms: i64, phase: &str, done: u64) -> String {
-        format!(
-            "AETHER_STARTUP_V1 {{\"timestamp_ms\":{timestamp_ms},\"pid\":{pid},\"phase\":\"{phase}\",\"done\":{done},\"total\":100}}\n"
-        )
-    }
-
-    fn now_ms() -> i64 {
-        chrono::Utc::now().timestamp_millis()
-    }
-
-    fn append(path: &Path, text: &str) {
-        use std::io::Write as _;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .unwrap();
-        file.write_all(text.as_bytes()).unwrap();
-    }
-
-    /// Writes one record per 100ms for `count` records, as a live daemon would.
-    fn heartbeats(log: PathBuf, pid: u32, count: u64) -> std::thread::JoinHandle<()> {
-        std::thread::spawn(move || {
-            for done in 0..count {
-                append(&log, &record(pid, now_ms(), "migrating", done));
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        })
-    }
-
-    fn sleeping_child(socket: &Path) -> StartingDaemon {
-        let mut command = Command::new("sh");
-        command.args(["-c", "exec sleep 3"]);
-        StartingDaemon::spawn(command, socket).unwrap()
-    }
-
-    async fn silent_wait(starting: StartingDaemon, socket: &Path) -> (ClientError, Duration) {
-        let began = std::time::Instant::now();
-        let error = tokio::time::timeout(
-            Duration::from_secs(2),
-            watch_startup_timed(starting, socket, timing(Duration::from_millis(300)), |_| {}),
-        )
-        .await
-        .expect("silent watch deadline")
-        .unwrap_err();
-        (error, began.elapsed())
-    }
-
-    #[tokio::test]
-    async fn fresh_progress_from_a_live_daemon_extends_the_wait() {
-        let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("absent.sock");
-        let starting = sleeping_child(&socket);
-        let pid = starting.child.id();
-        append(
-            starting.startup_log(),
-            &record(pid, now_ms(), "migrating", 0),
-        );
-        let writer = heartbeats(starting.startup_log().to_owned(), pid, 10);
-        let mut seen = Vec::new();
-        let began = std::time::Instant::now();
-        let error = tokio::time::timeout(
-            Duration::from_secs(5),
-            watch_startup_timed(starting, &socket, timing(Duration::from_millis(300)), |p| {
-                seen.push((p.phase.clone(), p.done, p.total))
-            }),
-        )
-        .await
-        .expect("wait ends after the last heartbeat")
-        .unwrap_err();
-        writer.join().unwrap();
-
-        assert!(
-            began.elapsed() >= Duration::from_millis(1400),
-            "{:?}",
-            began.elapsed()
-        );
-        assert!(began.elapsed() < Duration::from_secs(5));
-        assert!(
-            error.to_string().contains("last step: migrating"),
-            "{error}"
-        );
-        assert_eq!(
-            seen.first(),
-            Some(&("migrating".to_owned(), Some(0), Some(100)))
-        );
-        assert!(seen.len() >= 3, "expected intermediate steps: {seen:?}");
-        assert_eq!(seen.last().and_then(|step| step.1), Some(9));
-        assert!(seen.windows(2).all(|steps| steps[0].1 < steps[1].1));
-    }
-
-    #[tokio::test]
-    async fn a_launcher_follows_a_competing_daemon_and_reports_its_failure() {
-        for writes_error in [true, false] {
-            check_competing_failure(writes_error).await;
-        }
-    }
-
-    async fn check_competing_failure(writes_error: bool) {
-        let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("absent.sock");
-        let mut command = Command::new("sh");
-        command.args(["-c", &format!("exit {DAEMON_LOCK_BUSY_EXIT}")]);
-        let starting = StartingDaemon::spawn(command, &socket).unwrap();
-        let log = starting.startup_log().to_owned();
-        let mut winner = tokio::process::Command::new("sleep")
-            .arg("5")
-            .kill_on_drop(true)
-            .spawn()
-            .expect("competing daemon");
-        let pid = winner.id().expect("winner pid");
-        append(&log, &record(pid, now_ms(), "migrating", 0));
-
-        let (seen, observed) = tokio::sync::oneshot::channel();
-        let mut seen = Some(seen);
-        let wait = watch_startup_timed(
-            starting,
-            &socket,
-            timing(Duration::from_millis(200)),
-            |progress| {
-                assert_eq!(progress.pid, pid);
-                assert_eq!(progress.phase, "migrating");
-                seen.take()
-                    .expect("one observed step")
-                    .send(())
-                    .expect("observer");
-            },
-        );
-        let stop_winner = async {
-            observed.await.expect("observe the winner's progress");
-            tokio::time::sleep(Duration::from_millis(400)).await;
-            if writes_error {
-                append(
-                    &log,
-                    &format!(
-                        "AETHER_STARTUP_ERROR_V1 {{\"pid\":{pid},\"error\":\"winner failed\"}}\n"
-                    ),
-                );
-            }
-            winner.kill().await.expect("reap the winner");
-        };
-        let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
-            tokio::join!(wait, stop_winner)
-        })
-        .await
-        .expect("the losing launcher sees the winner stop");
-        let error = result.unwrap_err();
-        let reason = if writes_error {
-            "winner failed"
-        } else {
-            "the process exited"
-        };
-        assert!(matches!(error, ClientError::DaemonStartup(_)), "{error}");
-        assert!(
-            error
-                .to_string()
-                .contains(&format!("PID {pid}) stopped before it listened: {reason}")),
-            "{error}"
-        );
-    }
-
-    #[tokio::test]
-    async fn stale_or_dead_progress_does_not_extend_the_wait() {
-        let mut dead = Command::new("true").spawn().unwrap();
-        dead.wait().unwrap();
-        let cases = [
-            ("an old timestamp", std::process::id(), 1),
-            ("a dead pid", dead.id(), now_ms()),
-        ];
-        for (name, pid, timestamp) in cases {
-            let dir = tempfile::tempdir().unwrap();
-            let socket = dir.path().join("absent.sock");
-            let starting = sleeping_child(&socket);
-            append(
-                starting.startup_log(),
-                &record(pid, timestamp, "migrating", 1),
-            );
-            let (error, elapsed) = silent_wait(starting, &socket).await;
-            assert!(elapsed < Duration::from_millis(900), "{name}: {elapsed:?}");
-            assert!(matches!(error, ClientError::Io(_)), "{name}: {error}");
-        }
-    }
-
-    #[tokio::test]
-    async fn progress_left_by_an_earlier_start_is_not_fresh() {
-        let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("absent.sock");
-        let log = aether_protocol::paths::startup_log_path_for(&socket);
-        append(&log, &record(std::process::id(), now_ms(), "migrating", 1));
-        let starting = sleeping_child(&socket);
-        let (_, elapsed) = silent_wait(starting, &socket).await;
-        assert!(elapsed < Duration::from_millis(900), "{elapsed:?}");
-        assert!(log.exists(), "a spawner never removes the shared log");
-    }
-
-    #[tokio::test]
-    async fn a_child_that_fails_fast_reports_its_text_despite_progress() {
-        let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("absent.sock");
-        let log = aether_protocol::paths::startup_log_path_for(&socket);
-        let script = format!(
-            "printf 'AETHER_STARTUP_V1 {{\"timestamp_ms\":%s000,\"pid\":%s,\"phase\":\"opening_store\",\"done\":null,\"total\":null}}\n' \"$(date +%s)\" $$ >> {log}; \
-             printf 'AETHER_STARTUP_ERROR_V1 {{\"pid\":%s,\"error\":\"store is corrupt\"}}\n' $$ >> {log}; exit 3",
-            log = log.display()
-        );
-        let mut command = Command::new("sh");
-        command.args(["-c", &script]);
-        let starting = StartingDaemon::spawn(command, &socket).unwrap();
-        let began = std::time::Instant::now();
-        let error = tokio::time::timeout(Duration::from_secs(2), watch_startup(starting, &socket))
-            .await
-            .expect("the child died before the socket opened")
-            .unwrap_err();
-        assert!(began.elapsed() < Duration::from_secs(2));
-        let message = error.to_string();
-        assert!(
-            message.contains("before it listened: store is corrupt"),
-            "{message}"
-        );
-        assert!(!message.contains("AETHER_STARTUP"), "{message}");
-    }
-
-    #[test]
-    fn errors_of_other_daemons_are_not_quoted_for_this_one() {
-        let text = "AETHER_STARTUP_ERROR_V1 {\"pid\":7,\"error\":\"mine\"}\n\
-                    AETHER_STARTUP_ERROR_V1 {\"pid\":8,\"error\":\"theirs\"}\n";
-        let fresh = parse_fresh(text);
-        assert_eq!(errors_for(&fresh.errors, 7), "mine");
-        assert_eq!(errors_for(&fresh.errors, 9), "");
-        assert!(fresh.latest_progress.is_none());
-    }
-
-    #[test]
-    fn each_heartbeat_extends_the_deadline_once() {
-        let mut seen = Vec::new();
-        let mut watch = ProgressWatch {
-            on_progress: |progress: &StartupProgress| seen.push(progress.phase.clone()),
-            last: None,
-        };
-        let idle = Duration::from_secs(15);
-        let mut progress = StartupProgress {
-            timestamp_ms: now_ms(),
-            pid: std::process::id(),
-            phase: "opening_store".into(),
-            done: None,
-            total: None,
-        };
-        assert!(watch.observe(progress.clone(), idle));
-        assert!(!watch.observe(progress.clone(), idle));
-        progress.timestamp_ms += 1;
-        assert!(watch.observe(progress, idle));
-        assert_eq!(
-            seen,
-            ["opening_store"],
-            "only phase changes reach the caller"
-        );
-    }
-
-    #[test]
-    fn a_snapshot_separates_appended_text_from_a_rewritten_log() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("aetherd.startup.log");
-        std::fs::write(&log, "old line\n").unwrap();
-        let before = LogSnapshot::capture(&log).unwrap();
-
-        append(&log, "new line\n");
-        assert_eq!(read_fresh_text(&log, &before, 4096).unwrap(), "new line\n");
-
-        std::fs::write(&log, "rewritten after truncation\n").unwrap();
-        assert_eq!(
-            read_fresh_text(&log, &before, 4096).unwrap(),
-            "rewritten after truncation\n"
-        );
-        assert_eq!(
-            read_fresh_text(&dir.path().join("none"), &before, 4096).unwrap(),
-            ""
-        );
     }
 
     #[test]
@@ -738,7 +350,7 @@ mod tests {
         assert!(text.len() > STARTUP_LOG_TAIL as usize * 2, "a long log");
         std::fs::write(&log, &text).expect("the log");
 
-        let read = fresh_text(&log, STARTUP_LOG_TAIL).expect("the tail");
+        let read = read_tail(&log, STARTUP_LOG_TAIL).expect("the tail");
         assert!(
             read.len() as u64 <= STARTUP_LOG_TAIL,
             "{} bytes",
@@ -746,7 +358,7 @@ mod tests {
         );
         assert!(tail(&read).ends_with("Error: the last word"), "{read}");
         assert_eq!(
-            fresh_text(&log, STARTUP_LOG_TAIL * 1_000).expect("a short log whole"),
+            read_tail(&log, STARTUP_LOG_TAIL * 1_000).expect("a short log whole"),
             text,
             "a file under the limit is read whole"
         );
@@ -762,11 +374,11 @@ mod tests {
         std::fs::write(&target, "private target bytes").expect("target");
 
         symlink(&target, &log).expect("symlink");
-        assert!(fresh_text(&log, STARTUP_LOG_TAIL).is_err());
+        assert!(read_tail(&log, STARTUP_LOG_TAIL).is_err());
         std::fs::remove_file(&log).expect("remove symlink");
 
         std::fs::hard_link(&target, &log).expect("hard link");
-        assert!(fresh_text(&log, STARTUP_LOG_TAIL).is_err());
+        assert!(read_tail(&log, STARTUP_LOG_TAIL).is_err());
         assert_eq!(
             std::fs::read_to_string(target).unwrap(),
             "private target bytes"
@@ -814,7 +426,7 @@ mod tests {
     #[ignore = "subprocess fixture exercised by the FIFO regression"]
     fn diagnostic_fifo_fixture() {
         let fifo = std::env::var_os("AETHER_DIAGNOSTIC_FIFO").expect("FIFO fixture path");
-        let error = fresh_text(Path::new(&fifo), STARTUP_LOG_TAIL).expect_err("reject FIFO");
+        let error = read_tail(Path::new(&fifo), STARTUP_LOG_TAIL).expect_err("reject FIFO");
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
     }
 }

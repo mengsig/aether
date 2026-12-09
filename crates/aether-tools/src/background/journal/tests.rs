@@ -112,9 +112,9 @@ async fn recovery_rejects_reused_pid_wrong_uid_and_previous_boot() {
         .spawn()
         .unwrap();
     let pid = child.id().unwrap();
-    let (journal, _) = Journal::recover(dir.path().join("journal"), |_| false).unwrap();
+    let (journal, _) = Journal::recover(dir.path().join("journal")).unwrap();
     for mismatch in ["start", "uid", "boot"] {
-        let (registration, durability) = journal.register(ProcessId::new(), pid, None).unwrap();
+        let (registration, durability) = journal.register(ProcessId::new(), pid).unwrap();
         durability.sync().unwrap();
         let mut record: Record =
             serde_json::from_slice(&std::fs::read(&registration.0).unwrap()).unwrap();
@@ -124,59 +124,11 @@ async fn recovery_rejects_reused_pid_wrong_uid_and_previous_boot() {
             _ => record.boot_id.push_str("-previous"),
         }
         std::fs::write(&registration.0, serde_json::to_vec(&record).unwrap()).unwrap();
-        Journal::recover(journal.directory.clone(), |_| false).unwrap();
+        Journal::recover(journal.directory.clone()).unwrap();
         assert!(alive(pid as i32), "mismatched {mismatch} must not kill");
         assert!(!registration.0.exists());
     }
     child.kill().await.unwrap();
-}
-
-#[tokio::test]
-async fn recovery_preserves_only_background_jobs_of_the_handed_up_run() {
-    let dir = tempfile::tempdir().unwrap();
-    let (journal, _) = Journal::recover(dir.path().join("journal"), |_| false).unwrap();
-    let spawn = || {
-        tokio::process::Command::new("sleep")
-            .arg("30")
-            .process_group(0)
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap()
-    };
-    let mut handed_up = spawn();
-    let mut revived = spawn();
-    let first = ProcessOwner::first(AgentId::new());
-    let second = ProcessOwner::new(first.agent, 1);
-    let register = |child: &tokio::process::Child, run| {
-        let (registration, durability) = journal
-            .register(ProcessId::new(), child.id().unwrap(), Some(run))
-            .unwrap();
-        durability.sync().unwrap();
-        registration
-    };
-    let earlier_record = register(&handed_up, first);
-    let later_record = register(&revived, second);
-
-    let (mut recovered, unstopped) =
-        Journal::recover(journal.directory, |run| run == first).unwrap();
-    assert!(unstopped.is_empty());
-    assert_eq!(recovered.recovered_runs().collect::<Vec<_>>(), [first]);
-    assert!(handed_up.try_wait().unwrap().is_none());
-    tokio::time::timeout(Duration::from_secs(5), revived.wait())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(!later_record.0.exists());
-
-    recovered.stop_recovered_runs(&[second]).unwrap();
-    assert!(handed_up.try_wait().unwrap().is_none());
-    recovered.stop_recovered_runs(&[first]).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), handed_up.wait())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(!earlier_record.0.exists());
-    assert_eq!(recovered.recovered_runs().count(), 0);
 }
 
 #[tokio::test]
@@ -194,8 +146,8 @@ async fn recovery_kills_a_group_whose_leader_was_reaped() {
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let (journal, _) = Journal::recover(dir.path().join("journal"), |_| false).unwrap();
-    let (registration, durability) = journal.register(id, child.id().unwrap(), None).unwrap();
+    let (journal, _) = Journal::recover(dir.path().join("journal")).unwrap();
+    let (registration, durability) = journal.register(id, child.id().unwrap()).unwrap();
     durability.sync().unwrap();
     ready(&dir.path().join("descendant")).await;
     let pid = std::fs::read_to_string(dir.path().join("descendant"))
@@ -206,7 +158,7 @@ async fn recovery_kills_a_group_whose_leader_was_reaped() {
     std::fs::write(dir.path().join("exit"), "exit").unwrap();
     child.wait().await.unwrap();
     assert!(alive(pid));
-    Journal::recover(journal.directory, |_| false).unwrap();
+    Journal::recover(journal.directory).unwrap();
     dead(pid).await;
     assert!(!registration.0.exists());
 }
@@ -214,10 +166,10 @@ async fn recovery_kills_a_group_whose_leader_was_reaped() {
 #[test]
 fn malformed_record_refuses_recovery_and_remains_visible() {
     let dir = tempfile::tempdir().unwrap();
-    let (journal, _) = Journal::recover(dir.path().join("journal"), |_| false).unwrap();
+    let (journal, _) = Journal::recover(dir.path().join("journal")).unwrap();
     let path = journal.directory.join("bad.json");
     std::fs::write(&path, b"incomplete").unwrap();
-    let error = Journal::recover(journal.directory, |_| false).unwrap_err();
+    let error = Journal::recover(journal.directory).unwrap_err();
     assert!(error.to_string().contains(&path.display().to_string()));
     assert!(path.exists());
 }
@@ -233,8 +185,8 @@ async fn recovery_spares_a_leaderless_group_in_another_session() {
         .args(["-c", "env -u AETHER_BACKGROUND_JOB sleep 60 & echo $! > descendant.tmp && mv descendant.tmp descendant; while [ ! -e exit ]; do sleep 0.01; done"])
         .current_dir(dir.path()).process_group(0).kill_on_drop(true).spawn().unwrap();
     let pgid = child.id().unwrap() as i32;
-    let (journal, _) = Journal::recover(dir.path().join("journal"), |_| false).unwrap();
-    let (registration, durability) = journal.register(id, pgid as u32, None).unwrap();
+    let (journal, _) = Journal::recover(dir.path().join("journal")).unwrap();
+    let (registration, durability) = journal.register(id, pgid as u32).unwrap();
     durability.sync().unwrap();
     ready(&dir.path().join("descendant")).await;
     let pid = std::fs::read_to_string(dir.path().join("descendant"))
@@ -264,7 +216,7 @@ async fn recovery_spares_a_leaderless_group_in_another_session() {
         .expect("a published record names its session");
     record.session = Some(session + 1);
     std::fs::write(&registration.0, serde_json::to_vec(&record).unwrap()).unwrap();
-    Journal::recover(journal.directory, |_| false).unwrap();
+    Journal::recover(journal.directory).unwrap();
     let survived = alive(pid);
     killpg(Pid::from_raw(pgid), Signal::SIGKILL).unwrap();
     assert!(
@@ -285,7 +237,7 @@ async fn a_leaderless_call_group_without_the_token_is_spared_and_its_agent_repor
         .env(CALL_ENV, call.to_string())
         .args(["-c", "env -u AETHER_FOREGROUND_CALL sleep 300 & echo $! > tokenless.tmp && mv tokenless.tmp tokenless; while [ ! -e exit ]; do sleep 0.01; done"])
         .current_dir(dir.path()).process_group(0).kill_on_drop(true).spawn().unwrap();
-    let (journal, _) = Journal::recover(dir.path().join("journal"), |_| false).unwrap();
+    let (journal, _) = Journal::recover(dir.path().join("journal")).unwrap();
     let agent = AgentId::new();
     let registration = journal
         .register_foreground(call, child.id().unwrap(), agent)
@@ -305,7 +257,7 @@ async fn a_leaderless_call_group_without_the_token_is_spared_and_its_agent_repor
     std::fs::write(dir.path().join("exit"), "exit").unwrap();
     child.wait().await.unwrap();
     assert!(alive(tokenless), "the call's command outlives its shell");
-    let recovered = Journal::recover(journal.directory, |_| false);
+    let recovered = Journal::recover(journal.directory);
     let spared = alive(tokenless);
     let _ = nix::sys::signal::kill(Pid::from_raw(tokenless), Signal::SIGKILL);
     let (_, unstopped) = recovered.unwrap();
@@ -342,7 +294,7 @@ fn another_users_member_does_not_disown_the_recorded_group() {
         return;
     };
     let dir = tempfile::tempdir().unwrap();
-    let (journal, _) = Journal::recover(dir.path().join("journal"), |_| false).unwrap();
+    let (journal, _) = Journal::recover(dir.path().join("journal")).unwrap();
     let proc_root = dir.path().join("proc");
     // The recorded leader is ours; the other entry is the other user's
     // process, whose group the fake leader's stat claims.
@@ -363,7 +315,6 @@ fn another_users_member_does_not_disown_the_recorded_group() {
         call: Some(ProcessId::new()),
         session: Some(7),
         agent: None,
-        origin: None,
     };
     assert_eq!(
         journal.matches(&record, &proc_root).unwrap(),
@@ -381,7 +332,7 @@ fn another_users_member_left_in_a_calls_group_parks_its_agent() {
         return;
     };
     let dir = tempfile::tempdir().unwrap();
-    let (journal, _) = Journal::recover(dir.path().join("journal"), |_| false).unwrap();
+    let (journal, _) = Journal::recover(dir.path().join("journal")).unwrap();
     let proc_root = dir.path().join("proc");
     // The call's shell is gone; only the other user's member is left.
     std::fs::create_dir_all(&proc_root).unwrap();
@@ -396,7 +347,6 @@ fn another_users_member_left_in_a_calls_group_parks_its_agent() {
         call: Some(ProcessId::new()),
         session: Some(7),
         agent: Some(agent),
-        origin: None,
     };
     let path = journal.directory.join("call.json");
     std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
@@ -408,7 +358,7 @@ fn another_users_member_left_in_a_calls_group_parks_its_agent() {
 #[test]
 fn unreadable_proc_entries_preserve_the_record_without_failing_recovery() {
     let dir = tempfile::tempdir().unwrap();
-    let (journal, _) = Journal::recover(dir.path().join("journal"), |_| false).unwrap();
+    let (journal, _) = Journal::recover(dir.path().join("journal")).unwrap();
     let record = Record {
         pgid: 12345,
         start_time: 1,
@@ -418,7 +368,6 @@ fn unreadable_proc_entries_preserve_the_record_without_failing_recovery() {
         call: None,
         session: None,
         agent: None,
-        origin: None,
     };
     let path = journal.directory.join("owned.json");
     std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
@@ -434,7 +383,7 @@ fn unreadable_proc_entries_preserve_the_record_without_failing_recovery() {
 #[test]
 fn an_inconclusive_foreground_record_refuses_the_start() {
     let dir = tempfile::tempdir().unwrap();
-    let (journal, _) = Journal::recover(dir.path().join("journal"), |_| false).unwrap();
+    let (journal, _) = Journal::recover(dir.path().join("journal")).unwrap();
     let record = Record {
         pgid: 12345,
         start_time: 1,
@@ -444,7 +393,6 @@ fn an_inconclusive_foreground_record_refuses_the_start() {
         call: Some(ProcessId::new()),
         session: None,
         agent: None,
-        origin: None,
     };
     let path = journal.directory.join("call.json");
     std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
@@ -469,7 +417,7 @@ fn recovery_clears_the_record_when_a_job_process_exits_mid_scan() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let (journal, _) = Journal::recover(dir.path().join("journal"), |_| false).unwrap();
+    let (journal, _) = Journal::recover(dir.path().join("journal")).unwrap();
     let job = ProcessId::new();
     let mut child = std::process::Command::new("sleep")
         .arg("60")
@@ -484,7 +432,6 @@ fn recovery_clears_the_record_when_a_job_process_exits_mid_scan() {
         call: None,
         session: None,
         agent: None,
-        origin: None,
     };
     let path = journal.directory.join(format!("{job}.json"));
     std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
@@ -521,20 +468,20 @@ fn recovery_clears_the_record_when_a_job_process_exits_mid_scan() {
 #[test]
 fn recovery_removes_unpublished_temporary_records() {
     let dir = tempfile::tempdir().unwrap();
-    let (journal, _) = Journal::recover(dir.path().join("journal"), |_| false).unwrap();
+    let (journal, _) = Journal::recover(dir.path().join("journal")).unwrap();
     let path = journal.directory.join(".tmp-crashed");
     std::fs::write(&path, "unfinished").unwrap();
-    Journal::recover(journal.directory, |_| false).unwrap();
+    Journal::recover(journal.directory).unwrap();
     assert!(!path.exists());
 }
 
 #[test]
 fn recovery_removes_empty_records_published_before_their_fsync() {
     let dir = tempfile::tempdir().unwrap();
-    let (journal, _) = Journal::recover(dir.path().join("journal"), |_| false).unwrap();
+    let (journal, _) = Journal::recover(dir.path().join("journal")).unwrap();
     let path = journal.directory.join(format!("{}.json", ProcessId::new()));
     std::fs::write(&path, b"").unwrap();
-    Journal::recover(journal.directory, |_| false).unwrap();
+    Journal::recover(journal.directory).unwrap();
     assert!(!path.exists());
 }
 
@@ -714,8 +661,8 @@ async fn recovery_kills_setsid_descendants_after_the_original_group_is_gone() {
         .env(JOB_ENV, id.to_string())
         .args(["-c", "setsid bash -c 'echo $$ > escaped.tmp; mv escaped.tmp escaped; exec sleep 60' </dev/null >/dev/null 2>&1 & while [ ! -e exit ]; do sleep 0.01; done"])
         .current_dir(dir.path()).process_group(0).kill_on_drop(true).spawn().unwrap();
-    let (journal, _) = Journal::recover(dir.path().join("journal"), |_| false).unwrap();
-    let (registration, durability) = journal.register(id, child.id().unwrap(), None).unwrap();
+    let (journal, _) = Journal::recover(dir.path().join("journal")).unwrap();
+    let (registration, durability) = journal.register(id, child.id().unwrap()).unwrap();
     durability.sync().unwrap();
     ready(&dir.path().join("escaped")).await;
     let pid = std::fs::read_to_string(dir.path().join("escaped"))
@@ -726,7 +673,7 @@ async fn recovery_kills_setsid_descendants_after_the_original_group_is_gone() {
     std::fs::write(dir.path().join("exit"), b"exit").unwrap();
     child.wait().await.unwrap();
     assert!(alive(pid));
-    Journal::recover(journal.directory, |_| false).unwrap();
+    Journal::recover(journal.directory).unwrap();
     dead(pid).await;
     assert!(!registration.0.exists());
 }
@@ -868,7 +815,7 @@ async fn recovery_stops_a_leaderless_foreground_group_its_call_token_proves() {
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let (journal, _) = Journal::recover(dir.path().join("journal"), |_| false).unwrap();
+    let (journal, _) = Journal::recover(dir.path().join("journal")).unwrap();
     let registration = journal
         .register_foreground(call, child.id().unwrap(), AgentId::new())
         .unwrap();
@@ -893,7 +840,7 @@ async fn recovery_stops_a_leaderless_foreground_group_its_call_token_proves() {
     std::fs::write(dir.path().join("exit"), "exit").unwrap();
     child.wait().await.unwrap();
     assert!(alive(member), "the call's command outlives its shell");
-    let (_, unstopped) = Journal::recover(journal.directory, |_| false).unwrap();
+    let (_, unstopped) = Journal::recover(journal.directory).unwrap();
     assert!(
         unstopped.is_empty(),
         "a proven call was stopped, not left to inspect"
@@ -959,7 +906,6 @@ fn a_leader_that_cannot_be_read_after_its_stop_is_resumed() {
         call: Some(ProcessId::new()),
         session: None,
         agent: None,
-        origin: None,
     };
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let proc_root = dir.path().to_owned();

@@ -248,7 +248,7 @@ pub(super) fn park_grace(
     configured: std::time::Duration,
 ) -> std::time::Duration {
     match next {
-        Some(Next::Completed(_) | Next::ImplicitlyCompleted { .. } | Next::Failed(_)) => {
+        Some(Next::Completed(_) | Next::Failed(_)) => {
             configured.min(crate::DEFAULT_ENGINE_PARK_GRACE)
         }
         _ if background_running => BACKGROUND_GRACE.min(configured),

@@ -165,7 +165,7 @@ fn fail(runtime: &Runtime, id: AgentId) {
 }
 
 #[tokio::test]
-async fn creation_rechecks_when_its_creators_model_changed_before_the_hold() {
+async fn creation_is_refused_when_its_creators_tier_changed_before_the_hold() {
     let (runtime, _dir) = fixture().await;
     let lead = creator(&runtime, None);
     let template = child_template(BALANCED, Effort::Low);
@@ -176,9 +176,8 @@ async fn creation_rechecks_when_its_creators_model_changed_before_the_hold() {
         error.contains("changed while this schedule was being created"),
         "{error}"
     );
-    let scheduled = schedule(&runtime, &lead, template);
-    assert_eq!(scheduled.owner, Actor::agent(lead.id));
-    assert!(children(&runtime, lead.id).is_empty());
+    let error = refused(&runtime, &lead, template);
+    assert!(error.contains("above your own fast tier"), "{error}");
 }
 
 #[tokio::test]

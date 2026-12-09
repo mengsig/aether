@@ -12,17 +12,6 @@ use aether_core::id::ArtifactId;
 
 use crate::tool::{ToolContext, ToolError};
 
-pub(crate) const SEARCH_PREVIEW_BYTES: usize = 30_000;
-
-pub(crate) fn append_search_depth_notice(text: &mut String, notice: &str) {
-    text.push('\n');
-    if notice.len() <= SEARCH_PREVIEW_BYTES.saturating_sub(text.len()) {
-        text.push_str(notice);
-    } else {
-        text.push_str("[directory depth limit reached; skipped paths omitted]");
-    }
-}
-
 /// How much tool output may enter the model context directly.
 #[derive(Debug, Clone, Copy)]
 pub struct OutputPolicy {

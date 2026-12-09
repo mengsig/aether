@@ -21,20 +21,6 @@ pub(super) fn adaptive_policy() -> DelegationPolicy {
 
 /// A lead on the frontier model carrying `policy`, as Archon creates one.
 pub(super) async fn lead_harness(policy: DelegationPolicy) -> (ComposeHarness, tempfile::TempDir) {
-    let harness = lead_harness_with(AgentConfig {
-        delegation_policy: Some(policy),
-        ..Default::default()
-    })
-    .await;
-    assert!(
-        harness.0.ctx.agent.config.delegation_policy.is_some(),
-        "the policy is stored"
-    );
-    harness
-}
-
-/// A lead on the frontier model created with `config`.
-pub(super) async fn lead_harness_with(config: AgentConfig) -> (ComposeHarness, tempfile::TempDir) {
     // A scripted client stands in for provider auth, as in a real daemon
     // with credentials; the children's turns are never inspected.
     let dir = tempfile::tempdir().expect("config dir");
@@ -58,13 +44,20 @@ pub(super) async fn lead_harness_with(config: AgentConfig) -> (ComposeHarness, t
                 role: "lead".into(),
                 objective: Some("lead the change".into()),
                 model: Some(ModelRef::new("anthropic", "claude-fable-5-2")),
-                config: Some(config),
+                config: Some(AgentConfig {
+                    delegation_policy: Some(policy),
+                    ..Default::default()
+                }),
                 start: false,
                 ..Default::default()
             },
             Actor::user(),
         )
         .expect("create lead");
+    assert!(
+        agent.config.delegation_policy.is_some(),
+        "the policy is stored"
+    );
     let ctx = TurnCtx {
         agent,
         task,
@@ -77,7 +70,6 @@ pub(super) async fn lead_harness_with(config: AgentConfig) -> (ComposeHarness, t
         reply_given_unrecorded: false,
         start_handoff: None,
         unanswered_tool_error: None,
-        resume_since: 0,
     };
     (ComposeHarness { runtime, ctx }, dir)
 }
@@ -403,22 +395,33 @@ async fn max_parallel_counts_unfinished_workers_but_not_exempt_roles() {
 }
 
 #[tokio::test]
-async fn an_exempt_role_is_bounded_by_its_model_list() {
+async fn an_exempt_role_is_still_bounded_by_the_parents_tier() {
     let mut policy = adaptive_policy();
     policy.exempt_models = vec![ModelRef::new("anthropic", "claude-fable-5-1")];
     let (mut h, _dir) = lead_harness(policy).await;
-    let unlisted = run(
+    h.ctx.agent.model = ModelRef::new("anthropic", "claude-sonnet-5-5");
+    let stored = h
+        .runtime
+        .store
+        .agent(h.ctx.agent.id)
+        .expect("read")
+        .expect("lead");
+    let mut demoted = stored;
+    demoted.model = ModelRef::new("anthropic", "claude-sonnet-5-5");
+    h.runtime
+        .store
+        .commit(aether_store::Commit::new().mutate(aether_store::Mutation::UpsertAgent(demoted)))
+        .expect("move the lead to the balanced tier");
+    let above = run(
         &mut h,
         delegate("reviewer", "anthropic/claude-opus-5-5", Effort::High, None),
     )
     .await;
-    assert!(unlisted.is_error, "{}", unlisted.content);
+    assert!(above.is_error, "{}", above.content);
     assert!(
-        unlisted
-            .content
-            .contains("the model for your role is outside"),
+        above.content.contains("above your own balanced tier"),
         "{}",
-        unlisted.content
+        above.content
     );
     let planned = run(
         &mut h,

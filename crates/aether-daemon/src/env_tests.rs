@@ -109,7 +109,6 @@ async fn a_host_shell_hides_inherited_provider_keys_and_keeps_public_env() {
     let tools = tool_registry(&Default::default(), &providers(), None);
     let ctx = ToolContext {
         agent_id: AgentId::new(),
-        generation: 0,
         task_id: None,
         instance_id: "test".into(),
         scope: Scope::default(),

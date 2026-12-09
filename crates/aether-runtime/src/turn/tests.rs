@@ -1,17 +1,13 @@
 use super::*;
 use aether_core::id::TaskId;
 
-mod auth_answer;
-mod child_preamble;
 mod compaction;
-mod completion_nudge;
 mod delegation_policy;
 mod heartbeat;
 mod lifecycle;
 mod prose_structured;
 mod resources;
 mod scheduled_children;
-mod silent_senders;
 mod stale_completion;
 mod subtree_reads;
 mod tool_results;
@@ -50,7 +46,6 @@ impl ComposeHarness {
             reply_given_unrecorded: false,
             start_handoff: None,
             unanswered_tool_error: None,
-            resume_since: 0,
         };
         (Self { runtime, ctx }, dir)
     }

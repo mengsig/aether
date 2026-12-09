@@ -13,7 +13,6 @@ class Welcome(TypedDict, total=False):
     features: list[str]  # optional
     idle_timeout_secs: int | None  # optional
     instance_id: str
-    managed_by: str | None  # optional
     min_protocol_version: int | None  # optional
     pid: int
     protocol_version: int

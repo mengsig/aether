@@ -60,11 +60,8 @@ fn file_picker_search_is_limited_to_64_recent_messages() {
 fn file_picker_checks_the_active_message_before_recent_finished_messages() {
     let mut app = app_with_transcript(&["[old](old.md)"]);
     let agent = app.selected.expect("agent");
-    let transcript = app.transcripts.get_mut(&agent).expect("transcript");
-    // The newest id, minted as the transcript mints a live cell's.
-    let id = transcript.next_cell_id();
-    transcript.active = Some(Cell {
-        id,
+    app.transcripts.get_mut(&agent).expect("transcript").active = Some(Cell {
+        id: super::super::transcript::CellId(u64::MAX),
         revision: Default::default(),
         at: app.now,
         model: CellModel::Assistant {

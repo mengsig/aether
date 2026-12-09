@@ -57,14 +57,10 @@ impl App {
     }
 
     fn dispatch_typed_keys(&mut self, keys: Vec<KeyEvent>) -> Vec<Effect> {
-        if keys.is_empty() {
-            return Vec::new();
-        }
         let mut effects = Vec::new();
         for key in keys {
             effects.extend(self.dispatch_typed_key(key));
         }
-        self.track_arrivals(true);
         effects
     }
 

@@ -276,17 +276,14 @@ fn blocks(content: &[aether_core::model::ContentBlock]) -> String {
     use aether_core::model::ContentBlock as B;
     content
         .iter()
-        .filter_map(|b| {
-            Some(match b {
-                B::Text { text } => text.clone(),
-                B::Thinking { text, .. } => format!("(thinking) {text}"),
-                B::ResponsesReasoning(_) => return None,
-                B::ToolUse { name, .. } => format!("[call {name}]"),
-                B::ToolResult { tool_use_id, .. } => format!("[result {tool_use_id}]"),
-                B::Image { media_type, .. } => format!("[image {media_type}]"),
-                B::ImageRef(image) => image.label(),
-                B::Compaction { .. } => "[compaction summary]".into(),
-            })
+        .map(|b| match b {
+            B::Text { text } => text.clone(),
+            B::Thinking { text, .. } => format!("(thinking) {text}"),
+            B::ToolUse { name, .. } => format!("[call {name}]"),
+            B::ToolResult { tool_use_id, .. } => format!("[result {tool_use_id}]"),
+            B::Image { media_type, .. } => format!("[image {media_type}]"),
+            B::ImageRef(image) => image.label(),
+            B::Compaction { .. } => "[compaction summary]".into(),
         })
         .collect::<Vec<_>>()
         .join(" ")

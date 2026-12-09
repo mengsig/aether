@@ -21,7 +21,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use aether_core::agent::ProcessOwner;
+use aether_core::id::AgentId;
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::{Pid, getpgid};
 
@@ -76,7 +76,7 @@ fn start_time(_pid: u32) -> Option<u64> {
 /// Reap engines recorded in `dir` by a previous daemon, then record the
 /// engines this process spawns there. `interrupted` names the agents whose
 /// turn that daemon left in flight. Returns the leader pids it killed.
-pub fn init(dir: &Path, interrupted: &HashSet<ProcessOwner>) -> io::Result<Vec<u32>> {
+pub fn init(dir: &Path, interrupted: &HashSet<AgentId>) -> io::Result<Vec<u32>> {
     prepare_dir(dir)?;
     let reaped = reap(dir, interrupted)?;
     // A second init in one process keeps the first directory.
@@ -107,7 +107,7 @@ fn prepare_dir(dir: &Path) -> io::Result<()> {
 
 /// Kill every recorded group whose leader still matches, and its token
 /// carriers but those [`spared`] given `interrupted`, and clear the records.
-pub fn reap(dir: &Path, interrupted: &HashSet<ProcessOwner>) -> io::Result<Vec<u32>> {
+pub fn reap(dir: &Path, interrupted: &HashSet<AgentId>) -> io::Result<Vec<u32>> {
     let mut reaped = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let path = entry?.path();
@@ -179,7 +179,7 @@ pub fn recorded_tokens() -> io::Result<Vec<String>> {
 /// `tokens` left outside their groups, as the next start would after a crash:
 /// what runs for no agent or for one of the `interrupted`, whose turn the stop
 /// cut short, but kept processes. Every token is swept; the first error is returned.
-pub fn kill_carriers(tokens: &[String], interrupted: &HashSet<ProcessOwner>) -> io::Result<()> {
+pub fn kill_carriers(tokens: &[String], interrupted: &HashSet<AgentId>) -> io::Result<()> {
     let mut first_error = None;
     for token in tokens {
         if let Err(error) = kill_tagged(token, interrupted) {
@@ -307,7 +307,7 @@ const TAGGED_SWEEPS: usize = 10;
 /// keep appearing. Unexpected errors are returned so the caller keeps the
 /// record and the next start retries.
 #[cfg(target_os = "linux")]
-fn kill_tagged(token: &str, interrupted: &HashSet<ProcessOwner>) -> io::Result<()> {
+fn kill_tagged(token: &str, interrupted: &HashSet<AgentId>) -> io::Result<()> {
     assert!(!token.is_empty(), "an empty token would match any process");
     let entry_token = format!("{TOKEN_ENV}={token}");
     let mut signalled = HashSet::new();
@@ -331,7 +331,7 @@ fn kill_tagged(token: &str, interrupted: &HashSet<ProcessOwner>) -> io::Result<(
 #[cfg(target_os = "linux")]
 fn sweep_tagged(
     entry_token: &str,
-    interrupted: &HashSet<ProcessOwner>,
+    interrupted: &HashSet<AgentId>,
     signalled: &mut HashSet<(u32, u64)>,
 ) -> io::Result<bool> {
     use rustix::process::{Pid as RustixPid, PidfdFlags, Signal as RustixSignal};
@@ -401,23 +401,31 @@ fn carrier_environment(process: &Path) -> io::Result<Option<Vec<u8>>> {
 /// sweep decides its ownership. A tag the daemon inherited from an agent's
 /// shell spares too: that agent's end, under the daemon that runs it, stops it.
 #[cfg(target_os = "linux")]
-fn spared(environment: &[u8], interrupted: &HashSet<ProcessOwner>) -> bool {
+fn spared(environment: &[u8], interrupted: &HashSet<AgentId>) -> bool {
     let agent = format!("{}=", aether_core::agent::PROCESS_AGENT_ENV);
     let keep = format!("{}=1", aether_core::agent::PROCESS_KEEP_ENV);
     let entries = || environment.split(|b| *b == 0);
     if entries().any(|entry| entry == keep.as_bytes()) {
         return true;
     }
-    let tagged = entries().any(|entry| {
-        entry
+    entries().any(|entry| {
+        let Some(tag) = entry
             .strip_prefix(agent.as_bytes())
-            .is_some_and(|tag| !tag.is_empty())
-    });
-    tagged && ProcessOwner::from_environ(environment).is_none_or(|run| !interrupted.contains(&run))
+            .filter(|tag| !tag.is_empty())
+        else {
+            return false;
+        };
+        // An unreadable tag is no agent of this store, so none whose turn was cut short.
+        let cut_short = std::str::from_utf8(tag)
+            .ok()
+            .and_then(|tag| tag.parse::<AgentId>().ok())
+            .is_some_and(|agent| interrupted.contains(&agent));
+        !cut_short
+    })
 }
 
 #[cfg(not(target_os = "linux"))]
-fn kill_tagged(_token: &str, _interrupted: &HashSet<ProcessOwner>) -> io::Result<()> {
+fn kill_tagged(_token: &str, _interrupted: &HashSet<AgentId>) -> io::Result<()> {
     Ok(())
 }
 
@@ -618,18 +626,17 @@ mod tests {
     /// in a session of its own; its kept server and an idle agent's stay up.
     #[test]
     fn stops_an_interrupted_agents_engine_commands_but_spares_kept_and_idle_servers() {
-        use aether_core::agent::{PROCESS_AGENT_ENV, PROCESS_GENERATION_ENV, PROCESS_KEEP_ENV};
+        use aether_core::agent::{PROCESS_AGENT_ENV, PROCESS_KEEP_ENV};
         let dir = tempfile::tempdir().unwrap();
         let token = "tok-interrupted-engine-group-0001";
-        let interrupted = ProcessOwner::new(aether_core::id::AgentId::new(), 1);
-        let cut_short = interrupted.agent.to_string();
-        let idle = aether_core::id::AgentId::new().to_string();
+        let interrupted = AgentId::new();
+        let cut_short = interrupted.to_string();
+        let idle = AgentId::new().to_string();
         let in_group = |group: i32| {
             std::process::Command::new("sleep")
                 .arg("30")
                 .env(TOKEN_ENV, token)
                 .env(PROCESS_AGENT_ENV, &cut_short)
-                .env(PROCESS_GENERATION_ENV, "1")
                 .env_remove(PROCESS_KEEP_ENV)
                 .process_group(group)
                 .spawn()
@@ -637,13 +644,11 @@ mod tests {
         };
         let mut engine = in_group(0);
         let mut tool = in_group(engine.id() as i32);
-        let current = [
-            (PROCESS_AGENT_ENV, cut_short.as_str()),
-            (PROCESS_GENERATION_ENV, "1"),
-        ];
-        let mut own_session_tool = carrier(token, &current);
-        let mut handed_up = carrier(token, &[(PROCESS_AGENT_ENV, &cut_short)]);
-        let mut kept = carrier(token, &[current[0], current[1], (PROCESS_KEEP_ENV, "1")]);
+        let mut own_session_tool = carrier(token, &[(PROCESS_AGENT_ENV, &cut_short)]);
+        let mut kept = carrier(
+            token,
+            &[(PROCESS_AGENT_ENV, &cut_short), (PROCESS_KEEP_ENV, "1")],
+        );
         let mut idle_server = carrier(token, &[(PROCESS_AGENT_ENV, &idle)]);
         let pid = engine.id();
         let started = start_time(pid).unwrap();
@@ -654,14 +659,13 @@ mod tests {
         .unwrap();
         let reaped = reap(dir.path(), &HashSet::from([interrupted])).unwrap();
         let stopped = [&mut engine, &mut tool, &mut own_session_tool].map(exits_soon);
-        let survived = [&mut kept, &mut idle_server, &mut handed_up].map(alive);
+        let survived = [&mut kept, &mut idle_server].map(alive);
         for child in [
             &mut engine,
             &mut tool,
             &mut own_session_tool,
             &mut kept,
             &mut idle_server,
-            &mut handed_up,
         ] {
             child.kill().unwrap();
             child.wait().unwrap();
@@ -672,8 +676,8 @@ mod tests {
             "the engine and both its tool commands are stopped"
         );
         assert_eq!(
-            survived, [true; 3],
-            "kept, idle, and handed-up servers stay up"
+            survived, [true; 2],
+            "a kept server and an idle agent's server stay up"
         );
     }
 

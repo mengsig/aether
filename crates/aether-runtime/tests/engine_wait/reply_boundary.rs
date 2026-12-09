@@ -38,7 +38,6 @@ async fn parking_waits_for_the_native_tool_reply_before_interrupting() {
             tool_use_id: "unrelated".into(),
             content: "ok".into(),
             is_error: false,
-            exit_code: None,
         })
         .await
         .unwrap();
@@ -52,7 +51,6 @@ async fn parking_waits_for_the_native_tool_reply_before_interrupting() {
             tool_use_id: "wait-reply".into(),
             content: "Waiting for your next message.".into(),
             is_error: false,
-            exit_code: None,
         })
         .await
         .unwrap();
@@ -125,7 +123,6 @@ async fn completed_bridge_replies_survive_missing_or_rejected_native_echoes() {
                         tool_use_id: "completed-call".into(),
                         content: "The user doesn't want to proceed with this tool use. The tool use was rejected.".into(),
                         is_error: true,
-                        exit_code: None,
                     }).await.unwrap();
                 }
                 wait_until_stopped(&turn.observed, Duration::from_secs(2)).await;
@@ -215,7 +212,6 @@ async fn bridge_requests_can_arrive_before_their_native_stream_events() {
             tool_use_id: "late-request".into(),
             content: reply.clone(),
             is_error: false,
-            exit_code: None,
         })
         .await
         .unwrap();

@@ -1,25 +1,15 @@
 //! Cell family: notices (`• ` dim sentence), errors (`✗` red, `└` cause, hint) and compaction. Owner: W2.
 //! Handles `CellModel::{Notice, Error, Compaction}`.
 
-mod search;
-use search::{Field, focused_text};
-pub(crate) use search::{FieldHit, NoticeFields};
-
 use std::borrow::Cow;
 
 use aether_core::note::NoteLevel;
 use ratatui::text::Line;
 
-use unicode_width::UnicodeWidthStr;
-
-use super::text::{
-    Layout, cap_layout, clean, plain, span, truncate, under, width_of, wrap_text_layout,
-};
+use super::text::{Layout, cap_layout, clean, plain, span, truncate, under, wrap_text_layout};
 use super::{Tone, bullet};
 use crate::app::transcript::{CellModel, CompactionState, NoticeKind, NoticeText};
 use crate::format;
-use crate::ui::markdown;
-use crate::ui::text_width::display_width;
 use crate::ui::theme::tokens::Theme;
 
 /// Rows an error's cause takes in the compact view.
@@ -46,9 +36,13 @@ pub fn layout(cell: &CellModel, width: u16, detail: bool, theme: &Theme) -> Layo
             text,
         } => error(text, None, None, width, theme, detail),
         CellModel::Notice {
-            kind: kind @ (NoticeKind::Trigger { .. } | NoticeKind::Note(_) | NoticeKind::Echo),
+            kind: NoticeKind::Trigger { .. },
             text,
-        } => post(kind, text, width, theme, detail),
+        } if !detail => one_row(&authored(text, theme), width, theme),
+        CellModel::Notice {
+            kind: NoticeKind::Note(level),
+            text,
+        } => note(*level, &authored(text, theme), width, theme),
         CellModel::Notice { text, .. } => {
             let mut rows = sentence(Tone::Neutral, &authored(text, theme), width, theme);
             if detail && let Some(payload) = text.detail_payload() {
@@ -147,249 +141,37 @@ fn arrow(theme: &Theme) -> &'static str {
     if theme.ascii() { "->" } else { "→" }
 }
 
-/// A posted notice: a dashed header naming its kind and subject, then the
-/// body behind a gutter. Triggers keep to one body row until details open.
-fn post(
-    kind: &NoticeKind,
-    notice: &NoticeText,
-    width: usize,
-    theme: &Theme,
-    detail: bool,
-) -> Layout {
-    let fields = NoticeFields::posted(kind, notice, theme);
-    fields.layout(width, detail, theme, None)
-}
-
-/// Cells that open with the dashed header, whose subject it may cut.
-pub fn has_dashed_header(cell: &CellModel) -> bool {
-    matches!(
-        cell,
-        CellModel::Post { .. }
-            | CellModel::Notice {
-                kind: NoticeKind::Trigger { .. } | NoticeKind::Note(_) | NoticeKind::Echo,
-                ..
-            }
-    )
-}
-
-/// What a posted notice says it is, who it is about, and what it says.
-#[derive(Debug, Clone)]
-struct Post {
-    kind: String,
-    id: Option<String>,
-    body: String,
-}
-
-impl Post {
-    /// `separator` is where the TUI joined the trigger's source to its
-    /// payload; a source may hold the same glyph itself.
-    fn of(kind: &NoticeKind, text: &str, separator: Option<usize>) -> Self {
-        let (source, rest) = match kind {
-            NoticeKind::Trigger { .. } => {
-                let (head, rest) = match separator.filter(|at| text.is_char_boundary(*at)) {
-                    // Past the glyph, whichever set drew it, and the space after it.
-                    Some(at) => (
-                        text[..at].trim_end(),
-                        text[at..].split_once(' ').map_or("", |(_, rest)| rest),
-                    ),
-                    None => (text, ""),
-                };
-                match head.strip_prefix("Trigger from ") {
-                    Some(source) => (Some(source), rest),
-                    None => (None, text),
-                }
-            }
-            _ => (None, text),
-        };
-        let source = source.filter(|s| !s.is_empty());
-        let label = match kind {
-            NoticeKind::Trigger { .. } => "Trigger",
-            NoticeKind::Echo => "Command",
-            NoticeKind::Note(level) => level_label(*level),
-            _ => "Notice",
-        };
-        if let Some((title, id, body)) = titled(rest) {
-            let kind = match kind {
-                NoticeKind::Note(level) => leveled(*level, title),
-                _ => title.to_owned(),
-            };
-            let subject = match source {
-                Some(source) => format!("{source} / {id}"),
-                None => id.to_owned(),
-            };
-            debug_assert!(!kind.is_empty() && !subject.is_empty());
-            return Self {
-                kind,
-                id: Some(subject),
-                body: body.to_owned(),
-            };
-        }
-        Self {
-            kind: label.to_owned(),
-            id: source.map(str::to_owned),
-            body: rest.to_owned(),
-        }
-    }
-}
-
-/// The header word of an untitled note at `level`.
-fn level_label(level: NoteLevel) -> &'static str {
-    match level {
-        NoteLevel::Info => "Note",
-        NoteLevel::Applied => "Applied",
-        NoteLevel::Refused => "Refused",
-    }
-}
-
-/// A titled note's header kind. Hue alone would carry an applied or refused
-/// level, which plain text loses; it leads so a cut header still names it.
-fn leveled(level: NoteLevel, title: &str) -> String {
-    debug_assert!(!title.is_empty(), "a titled note has a title");
-    let label = level_label(level);
-    match level {
-        NoteLevel::Applied | NoteLevel::Refused if !title.eq_ignore_ascii_case(label) => {
-            format!("{label}: {title}")
-        }
-        _ => title.to_owned(),
-    }
-}
-
-/// `Outcome (qi_01…): Done: …` as `("Outcome", "qi_01…", "Done: …")`.
-fn titled(text: &str) -> Option<(&str, &str, &str)> {
-    let (kind, rest) = text.split_once(" (")?;
-    let (id, body) = rest.split_once(')')?;
-    let word = |c: char| c.is_alphabetic() || c == ' ';
-    let kind_ok = kind.chars().next().is_some_and(char::is_uppercase)
-        && kind.chars().all(word)
-        && kind.len() <= 24;
-    let id_ok = !id.is_empty() && id.len() <= 64 && !id.contains(char::is_whitespace);
-    if !(kind_ok && id_ok) {
-        return None;
-    }
-    let body = match body.strip_prefix(':') {
-        Some(body) => body,
-        None if body.is_empty() => body,
-        None => return None,
-    };
-    Some((kind, id, body.trim_start()))
-}
-
-/// An important host note: the dashed header, then its markdown behind the gutter.
-pub fn host_post(text: &str, level: NoteLevel, width: u16, detail: bool, theme: &Theme) -> Layout {
-    NoticeFields::host(text, level).layout(usize::from(width), detail, theme, None)
-}
-
-fn markdown_body(text: &str, width: usize, theme: &Theme) -> Layout {
-    let gutter = span(format!("{} ", theme.glyphs().pipe), theme.rule());
-    let prefix = gutter.content.width();
-    let mut rows = markdown::render_layout(text, width.saturating_sub(prefix), theme.text(), theme);
-    for (row, source) in rows.rows_mut() {
-        source.prefix += prefix;
-        row.spans.insert(0, gutter.clone());
-    }
-    rows
-}
-
-/// The dashed header; when it cuts the kind or the subject, details give
-/// what it cut whole on the gutter rows below.
-fn headed(
-    kind: &str,
-    id: Option<&str>,
-    hue: ratatui::style::Style,
-    width: usize,
-    detail: bool,
-    theme: &Theme,
-    focus: Option<FieldHit>,
-) -> Layout {
-    let (header, cut) = dashed_header(kind, id, hue, width, theme);
-    let visible = focus.and_then(|hit| hit.in_header(&header, kind, id, theme));
-    let hidden = focus.filter(|_| visible.is_none());
-    let mut rows = Layout::unmapped(vec![header]);
-    if let Some((start, end)) = visible {
-        rows.notice_hit.push((0, start, end));
-    }
-    if !detail && hidden.is_none() {
-        return rows;
-    }
-    let (whole, subject_at) = match (cut, id) {
-        (Cut::Kind, Some(id)) => {
-            let lead = format!("{kind} {} ", theme.glyphs().dot);
-            let offset = lead.len();
-            (format!("{lead}{id}"), offset)
-        }
-        (Cut::Kind, None) => (kind.to_owned(), 0),
-        (Cut::Subject, Some(id)) => (id.to_owned(), 0),
-        _ => return rows,
-    };
-    let hidden = hidden.map(|hit| {
-        hit.shifted(if hit.field == Field::Subject {
-            subject_at
-        } else {
-            0
-        })
-    });
-    rows.append(focused_text(
-        &whole,
-        hidden,
-        theme.secondary(),
-        width,
-        theme,
-    ));
-    rows
-}
-
-/// What a dashed header could not show whole; a cut kind leaves no room
-/// for the subject.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Cut {
-    None,
-    Subject,
-    Kind,
-}
-
-/// `╌╌ Outcome · qi_01M8… ╌╌╌╌╌╌╌╌`: the kind, the subject cut with an
-/// ellipsis rather than wrapped, and dashes out to the full width.
-fn dashed_header(
-    kind: &str,
-    id: Option<&str>,
-    hue: ratatui::style::Style,
-    width: usize,
-    theme: &Theme,
-) -> (Line<'static>, Cut) {
-    let g = theme.glyphs();
-    let lead = format!("{0}{0} ", g.dash);
-    // Room for the id: the lead, the kind, ` · `, a space and two dashes stay.
-    // Measured as `truncate` measures, or a cut it makes goes unflagged.
-    let fixed = display_width(&lead) + display_width(kind) + 3 + 1 + 2;
-    let room = width.saturating_sub(fixed);
-    let subject_cut = id.is_some_and(|id| display_width(&clean(id)) > room || room < 2);
-    // The lead, the kind and the space before the dashes must fit uncut.
-    let cut = if display_width(&lead) + display_width(kind) + 1 > width {
-        Cut::Kind
-    } else if subject_cut {
-        Cut::Subject
-    } else {
-        Cut::None
-    };
-    let id = id
-        .filter(|_| room >= 2)
-        .map(|id| truncate(vec![span(clean(id), theme.secondary())], room, theme));
-    let mut row = vec![
-        span(lead, theme.rule()),
-        span(kind.to_owned(), hue.patch(theme.title())),
+/// `• ` and the sentence on one dim row, cut at the width; details wrap it whole.
+fn one_row(text: &str, width: usize, theme: &Theme) -> Layout {
+    let flat = clean(text).split_whitespace().collect::<Vec<_>>().join(" ");
+    let row = vec![
+        bullet(theme, Tone::Neutral),
+        span(" ", theme.text()),
+        span(flat, theme.secondary()),
     ];
-    if let Some(id) = id {
-        row.push(span(format!(" {} ", g.dot), theme.rule()));
-        row.extend(id);
-    }
-    row.push(span(" ", theme.rule()));
-    let used = width_of(&row);
-    row.push(span(
-        g.dash
-            .repeat(width.saturating_sub(used) / g.dash.width().max(1)),
-        theme.rule(),
-    ));
-    (Line::from(truncate(row, width, theme)), cut)
+    Layout::unmapped(vec![Line::from(truncate(row, width, theme))])
+}
+
+/// A label (`note`, `applied` or `refused`), then the client's text at full
+/// brightness: apart from the dim status notices and from anything the agent said.
+fn note(level: NoteLevel, text: &str, width: usize, theme: &Theme) -> Layout {
+    let (label, hue) = match level {
+        NoteLevel::Info => ("note", theme.accent()),
+        NoteLevel::Applied => ("applied", theme.success()),
+        NoteLevel::Refused => ("refused", theme.failure()),
+    };
+    let first = vec![
+        span(label, hue.patch(theme.title())),
+        span(" ", theme.text()),
+    ];
+    let indent = " ".repeat(label.len() + 1);
+    wrap_text_layout(
+        &clean(text),
+        theme.text(),
+        width,
+        first,
+        vec![span(indent, theme.text())],
+    )
 }
 
 /// `• ` and one dim sentence, wrapped under a 2-column indent.

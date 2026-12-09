@@ -39,8 +39,7 @@ pub trait ModelClient: Send + Sync {
 }
 
 /// Fold a stream into a complete response, calling `on_event` for each event
-/// as it arrives (for live display). Private Responses replay items are left
-/// out; the runtime keeps them through [`collect_partial`].
+/// as it arrives (for live display).
 pub async fn collect(
     mut stream: ModelStream,
     mut on_event: impl FnMut(&StreamEvent),
@@ -51,9 +50,7 @@ pub async fn collect(
         on_event(&event);
         acc.apply(&event).map_err(accumulate_error)?;
     }
-    acc.finish()
-        .map(ModelResponse::without_private_replay)
-        .map_err(accumulate_error)
+    acc.finish().map_err(accumulate_error)
 }
 
 /// A stream that failed part-way, with everything accumulated before the failure.

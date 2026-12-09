@@ -30,31 +30,19 @@ impl Carrier {
     }
 }
 
-/// How long a host has to welcome a client that keeps its own timeouts.
-const HANDSHAKE_LIMIT: Duration = Duration::from_secs(15);
-
-/// Connect at the newest version both sides speak, a carrier per attempt.
-/// With no `request_timeout`, the caller bounds the handshake too.
-pub(crate) async fn connect(
-    remote: &SshRemote,
-    request_timeout: Option<Duration>,
-) -> Result<Client> {
-    crate::negotiation::newest_common(|version| connect_version(remote, version, request_timeout))
-        .await
+/// Connect at the newest version both this build and the host speak, each
+/// attempt on a carrier of its own.
+pub(crate) async fn connect(remote: &SshRemote) -> Result<Client> {
+    crate::negotiation::newest_common(|version| connect_version(remote, version)).await
 }
 
-async fn connect_version(
-    remote: &SshRemote,
-    version: u32,
-    request_timeout: Option<Duration>,
-) -> Result<Client> {
+async fn connect_version(remote: &SshRemote, version: u32) -> Result<Client> {
     let mut client = spawn_client(remote, std::ffi::OsStr::new("ssh"))?;
-    client.request_timeout = request_timeout;
-    let handshake = client.handshake_version(None, version);
-    let welcome = match request_timeout {
-        Some(_) => tokio::time::timeout(HANDSHAKE_LIMIT, handshake).await,
-        None => Ok(handshake.await),
-    };
+    let welcome = tokio::time::timeout(
+        Duration::from_secs(15),
+        client.handshake_version(None, version),
+    )
+    .await;
     match welcome {
         Ok(Ok(welcome)) => {
             if welcome.instance_id.is_empty() {

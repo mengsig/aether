@@ -5,9 +5,7 @@ use super::*;
 /// transcript tail, as a new agent linked to the old one in both directions.
 #[tokio::test]
 async fn a_failed_agent_restarts_from_its_checkpoint() {
-    use aether_core::checkpoint::{
-        Checkpoint, CheckpointDraft, CheckpointProvenance, ToolEvidence,
-    };
+    use aether_core::checkpoint::{Checkpoint, CheckpointDraft, CheckpointProvenance};
     use aether_core::id::CheckpointId;
 
     let h = harness(vec![
@@ -32,10 +30,6 @@ async fn a_failed_agent_restarts_from_its_checkpoint() {
             objective: "index the repository".into(),
             state: "half the files are indexed".into(),
             open_loops: vec!["the corrupt shard needs rebuilding".into()],
-            ..Default::default()
-        },
-        tool_evidence: ToolEvidence {
-            omitted_results: 2,
             ..Default::default()
         },
         provenance: CheckpointProvenance {
@@ -88,7 +82,6 @@ async fn a_failed_agent_restarts_from_its_checkpoint() {
     assert_ne!(inherited.id, source.id);
     assert_eq!(inherited.provenance.previous, Some(source.id));
     assert_eq!(inherited.draft, source.draft);
-    assert_eq!(inherited.tool_evidence, source.tool_evidence);
 
     // The transcript tail came across, in order.
     let tail = h.store.transcript(fresh.id, 0).expect("transcript");
@@ -211,11 +204,8 @@ async fn a_failed_agent_is_woken_in_place_and_answers_again() {
     let err = h
         .runtime
         .wake_agent(agent.id, Actor::user())
-        .expect_err("only a failed or completed agent is woken");
-    assert!(
-        err.to_string().contains("only a failed or completed agent"),
-        "{err}"
-    );
+        .expect_err("only a failed agent is woken");
+    assert!(err.to_string().contains("only a failed agent"), "{err}");
 
     // The wake item gives it a turn, after which it parks like any chat agent.
     h.wait_for("the woken agent took its wake turn", || {
@@ -293,10 +283,7 @@ async fn a_wake_is_refused_where_a_restart_carried_the_agent_on() {
         .runtime
         .wake_agent(fresh.id, Actor::user())
         .expect_err("a live agent is not woken");
-    assert!(
-        err.to_string().contains("only a failed or completed agent"),
-        "{err}"
-    );
+    assert!(err.to_string().contains("only a failed agent"), "{err}");
     // Nor is the row patched: any update belongs to the successor.
     let err = h
         .runtime

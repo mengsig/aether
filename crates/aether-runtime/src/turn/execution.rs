@@ -98,7 +98,7 @@ async fn manual_compaction(
         // The request alone woke this wait; anything else reaches it as the scheduler decides.
         Some(wait) => {
             !wait.involves_approval()
-                && crate::scheduler::urgent_inbox(runtime, &ctx.agent, Some(wait))?.is_some()
+                && crate::scheduler::urgent_inbox(runtime, &ctx.agent)?.is_some()
         }
         None if requests < inbox.len() => true,
         None => crate::scheduler::has_transcript_work(runtime, &ctx.agent)?,
@@ -358,16 +358,7 @@ pub(super) async fn run_link(
         .as_ref()
         .map(|c| c.provenance.to_seq)
         .unwrap_or(0);
-    let mut transcript = runtime.store.transcript(ctx.agent.id, transcript_after)?;
-    let canonical = aether_core::model::ModelRef::new(&model.provider, &resolved.model.id);
-    let replaying = super::responses_reasoning::restore(
-        runtime,
-        ctx.agent.id,
-        model,
-        &canonical,
-        client.adapter(),
-        &mut transcript,
-    )?;
+    let transcript = runtime.store.transcript(ctx.agent.id, transcript_after)?;
     let memories = retrieve_memories(runtime, ctx, pending_inbox, &resolved.model.capabilities)?;
     let memory_records: Vec<_> = memories.injected.iter().map(|m| m.record.clone()).collect();
     let notes = crate::notes::digest(runtime, ctx.agent.id)?;
@@ -384,11 +375,9 @@ pub(super) async fn run_link(
     agent_for_link.config.effort = resolved.model.effort_for(ctx.agent.config.effort);
     let profile = runtime.model_profile(&resolved);
     let interruption_notes = crate::tool_interruption::resume_notes(runtime, ctx.agent.id)?;
-    let parent = crate::turn::waiting::load_parent(runtime, &ctx.agent)?;
     let assembled = runtime.context.assemble(ContextInputs {
         agent: &agent_for_link,
         task: ctx.task.as_ref(),
-        parent: parent.as_ref(),
         children: &children,
         child_tasks: &child_tasks,
         pending_inbox,
@@ -410,9 +399,6 @@ pub(super) async fn run_link(
     });
 
     let mut snapshot = assembled.snapshot;
-    if replaying {
-        super::responses_reasoning::clean_snapshot(&mut snapshot);
-    }
     snapshot.params.effort_requested = ctx.agent.config.effort;
     snapshot.params.effort_effective = client.effective_effort(&resolved, assembled.request.effort);
     snapshot.memory_retrieval = memories.trace.clone();
@@ -433,10 +419,7 @@ pub(super) async fn run_link(
                     token_estimate: snapshot.token_estimate,
                     layers: snapshot.layers.clone(),
                 }))
-                .mutate(super::responses_reasoning::record_snapshot(
-                    snapshot.clone(),
-                    &canonical,
-                )),
+                .mutate(Mutation::PutSnapshot(snapshot.clone())),
         )?;
         let error = ModelError::new(
             ModelErrorClass::ContextLimit,
@@ -462,7 +445,7 @@ pub(super) async fn run_link(
         .await;
     }
     // Scoped: the hold is not `Send`, and this turn awaits the model below.
-    let snapshot_seq = {
+    {
         // `touch` and `agent_row` below both read rows this commit writes back.
         let hold = runtime.hold();
         let mut commit = Commit::new()
@@ -473,10 +456,7 @@ pub(super) async fn run_link(
                 token_estimate: snapshot.token_estimate,
                 layers: snapshot.layers.clone(),
             }))
-            .mutate(super::responses_reasoning::record_snapshot(
-                snapshot.clone(),
-                &canonical,
-            ));
+            .mutate(Mutation::PutSnapshot(snapshot.clone()));
         if let Some(user) = &assembled.new_user_message {
             commit.push_event(ctx.draft(EventKind::AgentMessage {
                 role: MessageRole::User,
@@ -517,15 +497,8 @@ pub(super) async fn run_link(
         commit
             .mutations
             .extend(runtime.memory_holdout_log(&memories, holdout_unit(ctx)));
-        let events = runtime.apply_held(hold, commit)?;
-        let event = events
-            .first()
-            .ok_or_else(|| RuntimeError::Internal("missing committed snapshot event".into()))?;
-        debug_assert!(
-            matches!(event.kind, EventKind::SnapshotCreated { snapshot: id, .. } if id == snapshot.id)
-        );
-        event.seq
-    };
+        runtime.apply_held(hold, commit)?;
+    }
 
     if cancel.is_cancelled() {
         return Ok(LinkOutcome::Done(Next::Cancelled(Some("cancelled".into()))));
@@ -543,7 +516,7 @@ pub(super) async fn run_link(
     // Aliases (`sol`) are Aether's; the provider knows only canonical ids. The
     // snapshot keeps the configured link, as the engine path does.
     let mut request = assembled.request;
-    request.model.clone_from(&canonical);
+    request.model.model.clone_from(&resolved.model.id);
     // The snapshot keeps references; only the request sent carries the bytes.
     runtime.inline_images(
         &mut request.messages,
@@ -624,10 +597,9 @@ pub(super) async fn run_link(
         .bus
         .publish_delta(ctx.agent.id, &mut deltas, DeltaKind::TurnFinished);
 
-    let mut response = match outcome {
+    let response = match outcome {
         Ok(r) => r,
         Err(mut failure) => {
-            super::responses_reasoning::take_items(&mut failure.partial.content);
             account_failed_stream(
                 &mut failure.partial.usage,
                 resolved.model.capabilities.cost,
@@ -650,7 +622,6 @@ pub(super) async fn run_link(
         }
     };
 
-    let reasoning = super::responses_reasoning::take_items(&mut response.content);
     let mut tool_ids = BTreeSet::new();
     let duplicate = response.content.iter().find_map(|block| match block {
         ContentBlock::ToolUse { id, .. } if !tool_ids.insert(id.as_str()) => Some(id.clone()),
@@ -707,20 +678,6 @@ pub(super) async fn run_link(
     count_turn(ctx);
     ctx.agent.stats.last_turn_at = Some(finished_at);
     ctx.agent.updated_at = finished_at;
-    let has_reasoning = !reasoning.is_empty();
-    let invocation_mutation = if has_reasoning {
-        Mutation::PutInvocationWithReasoning {
-            invocation,
-            reasoning: aether_store::InvocationReasoning {
-                snapshot_seq,
-                model: canonical,
-                adapter: client.adapter().to_owned(),
-                items: reasoning,
-            },
-        }
-    } else {
-        Mutation::PutInvocation(invocation)
-    };
     let mut commit = Commit::new()
         .event(ctx.draft(EventKind::InvocationCompleted {
             invocation: invocation_id,
@@ -730,8 +687,8 @@ pub(super) async fn run_link(
             stop_reason: response.stop_reason.clone(),
             duration_ms: (finished_at - started_at).num_milliseconds().max(0) as u64,
         }))
-        .mutate(invocation_mutation);
-    if !response.content.is_empty() || has_reasoning {
+        .mutate(Mutation::PutInvocation(invocation));
+    if !response.content.is_empty() {
         commit.push_event(ctx.draft(EventKind::AgentMessage {
             role: MessageRole::Assistant,
             content: response.content.clone(),
@@ -750,20 +707,15 @@ pub(super) async fn run_link(
     // is waited out. Each attempt takes its own hold: it is not `Send`. The
     // episode check is reset so a retry builds the same commit again.
     let checked = ctx.recovery_checked_for.clone();
-    let mut answered_refused = None;
     super::contention::write_through_lock(runtime, ctx.agent.id, "the model's response", || {
         let hold = runtime.hold();
         let mut commit = commit.clone();
         ctx.recovery_checked_for.clone_from(&checked);
         commit.push_mutation(Mutation::UpsertAgent(agent_row(runtime, ctx, &hold)?));
-        answered_refused =
-            close_exhaustion_episode(runtime, ctx, &hold, &mut commit, model, finished_at)?;
+        close_exhaustion_episode(runtime, ctx, &hold, &mut commit, model)?;
         runtime.apply_held(hold, commit)
     })
     .await?;
-    if let Some((provider, at)) = answered_refused {
-        crate::scheduler::settle_auth_answer(runtime, &provider, at);
-    }
 
     if let Some(StopReason::Refusal { category }) = &response.stop_reason {
         return Ok(LinkOutcome::Done(Next::Failed(format!(

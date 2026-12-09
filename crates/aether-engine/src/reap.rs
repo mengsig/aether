@@ -1,19 +1,17 @@
 //! Ending every process an agent left behind, once the agent ends or the
 //! daemon stops.
 //!
-//! The processes are found by the tag of the agent's run in their environment,
-//! set on its engines and host shell commands, and, on Linux with systemd, in
-//! that run's engine scopes ([`crate::scope`]). A run is an agent and how many
-//! completions it was woken past ([`ProcessOwner`]): what an earlier run left
-//! is never swept as a later run's. A process whose environment
+//! The processes are found by the agent's tag in their environment, set on
+//! its engines and host shell commands, and, on Linux with systemd, in the
+//! agent's engine scopes ([`crate::scope`]). A process whose environment
 //! sets `AETHER_KEEP_PROCESS=1` is never signalled. A daemon shutdown reaps the
-//! runs [`owners_with_processes`] names that its own store ran, in one sweep.
+//! agents [`agents_with_processes`] names that its own store ran, in one sweep.
 //! Elsewhere than Linux nothing can be found again after a turn, so only the
 //! turn's own process-group stop applies.
 
 use std::time::Duration;
 
-use aether_core::agent::ProcessOwner;
+use aether_core::id::AgentId;
 use aether_spawn::SpawnGate;
 
 /// How many SIGKILL rounds catch processes forked while the last one landed.
@@ -45,35 +43,31 @@ pub struct AgentProcess {
     pub command: String,
 }
 
-/// SIGTERM every live process of the engines and shell commands of `owner`'s
-/// run, including those forked meanwhile, then SIGKILL what outlives `grace`.
+/// SIGTERM every live process of `agent`'s engines and shell commands,
+/// including those forked meanwhile, then SIGKILL what outlives `grace`.
 /// `ended` is asked before each signal: once it is false - the agent was
 /// restarted, and its next engine carries the same tag - nothing more is signalled.
 #[cfg(target_os = "linux")]
-pub async fn reap_agent(
-    owner: ProcessOwner,
-    grace: Duration,
-    ended: impl Fn() -> bool,
-) -> ReapReport {
-    reap_agents(&[owner], grace, |_| ended(), &[]).await
+pub async fn reap_agent(agent: AgentId, grace: Duration, ended: impl Fn() -> bool) -> ReapReport {
+    reap_agents(&[agent], grace, |_| ended(), &[]).await
 }
 
-/// [`reap_agent`] for every one of `owners` at once, as an owner ends with
+/// [`reap_agent`] for every one of `agents` at once, as an owner ends with
 /// what it took over or the daemon stops: one scan of the processes per round.
-/// A run `ended` no longer holds is dropped from the sweep; the rest go on.
+/// An agent `ended` no longer holds is dropped from the sweep; the rest go on.
 /// Each round holds `gates` from asking `ended` to signalling, so a process an
 /// agent restarted meanwhile starts is never among those signalled.
 #[cfg(target_os = "linux")]
 pub async fn reap_agents(
-    owners: &[ProcessOwner],
+    agents: &[AgentId],
     grace: Duration,
-    ended: impl Fn(ProcessOwner) -> bool,
+    ended: impl Fn(AgentId) -> bool,
     gates: &[SpawnGate],
 ) -> ReapReport {
-    if owners.is_empty() {
+    if agents.is_empty() {
         return ReapReport::default();
     }
-    let mut sweep = linux::Sweep::new(owners).await;
+    let mut sweep = linux::Sweep::new(agents).await;
     reap(&mut sweep, grace, Rounds { ended, gates }).await
 }
 
@@ -85,9 +79,9 @@ struct Rounds<'a, F> {
 }
 
 #[cfg(target_os = "linux")]
-impl<F: Fn(ProcessOwner) -> bool> Rounds<'_, F> {
+impl<F: Fn(AgentId) -> bool> Rounds<'_, F> {
     /// Signal the sweep's live members but those in the sorted `skip`, with
-    /// every spawn held off; `None`, signalling nothing, once no run is ended.
+    /// every spawn held off; `None`, signalling nothing, once no agent is ended.
     fn signal(
         &self,
         sweep: &mut linux::Sweep,
@@ -106,13 +100,13 @@ impl<F: Fn(ProcessOwner) -> bool> Rounds<'_, F> {
     }
 }
 
-/// The live processes a sweep of `owners` would signal now, by pid.
+/// The live processes a sweep of `agents` would signal now, by pid.
 #[cfg(target_os = "linux")]
-pub async fn live_processes(owners: &[ProcessOwner]) -> Vec<AgentProcess> {
-    if owners.is_empty() {
+pub async fn live_processes(agents: &[AgentId]) -> Vec<AgentProcess> {
+    if agents.is_empty() {
         return Vec::new();
     }
-    let sweep = linux::Sweep::new(owners).await;
+    let sweep = linux::Sweep::new(agents).await;
     sweep
         .members()
         .into_iter()
@@ -123,26 +117,28 @@ pub async fn live_processes(owners: &[ProcessOwner]) -> Vec<AgentProcess> {
         .collect()
 }
 
-/// The runs some live process of this user is tagged with, or that still
-/// have an engine scope, sorted; never a run of the agent this daemon runs
-/// under itself. Another daemon's agents are among them: the caller keeps its own.
+/// The agents some live process of this user is tagged with, or that still
+/// have an engine scope, sorted; never the agent this daemon runs under itself.
+/// Another daemon's agents are among them: the caller keeps its own.
 #[cfg(target_os = "linux")]
-pub async fn owners_with_processes() -> Vec<ProcessOwner> {
+pub async fn agents_with_processes() -> Vec<AgentId> {
     let uid = nix::unistd::geteuid().as_raw();
-    let mut owners = linux::tagged_owners(std::path::Path::new("/proc"), std::process::id(), uid);
-    owners.extend(crate::scope::owners_with_units().await);
-    let own = linux::own_agent();
-    owners.retain(|owner| Some(owner.agent) != own);
-    owners.sort_unstable();
-    owners.dedup();
-    owners
+    let mut agents = linux::tagged_agents(std::path::Path::new("/proc"), std::process::id(), uid);
+    agents.extend(crate::scope::agents_with_units().await);
+    let own: Option<AgentId> = std::env::var(aether_core::agent::PROCESS_AGENT_ENV)
+        .ok()
+        .and_then(|tag| tag.parse().ok());
+    agents.retain(|agent| Some(*agent) != own);
+    agents.sort_unstable();
+    agents.dedup();
+    agents
 }
 
 #[cfg(target_os = "linux")]
 async fn reap(
     sweep: &mut linux::Sweep,
     grace: Duration,
-    rounds: Rounds<'_, impl Fn(ProcessOwner) -> bool>,
+    rounds: Rounds<'_, impl Fn(AgentId) -> bool>,
 ) -> ReapReport {
     use nix::sys::signal::Signal;
 
@@ -180,7 +176,7 @@ async fn reap(
     report.killed.sort_unstable();
     report.killed.dedup();
     report.survived = sweep.members();
-    log(sweep.owners(), &report);
+    log(sweep.agents(), &report);
     report
 }
 
@@ -197,7 +193,7 @@ fn unsignalled(alive: &[u32], terminated: &[u32]) -> Vec<u32> {
 
 #[cfg(target_os = "linux")]
 fn stopped_early(sweep: &linux::Sweep, report: ReapReport) -> ReapReport {
-    let agents = sweep.owners();
+    let agents = sweep.agents();
     tracing::info!(
         ?agents,
         ?report,
@@ -207,38 +203,34 @@ fn stopped_early(sweep: &linux::Sweep, report: ReapReport) -> ReapReport {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub async fn reap_agent(
-    owner: ProcessOwner,
-    _grace: Duration,
-    _ended: impl Fn() -> bool,
-) -> ReapReport {
-    tracing::debug!(agent = %owner, "agent processes cannot be found again on this platform");
+pub async fn reap_agent(agent: AgentId, _grace: Duration, _ended: impl Fn() -> bool) -> ReapReport {
+    tracing::debug!(%agent, "agent processes cannot be found again on this platform");
     ReapReport::default()
 }
 
 #[cfg(not(target_os = "linux"))]
 pub async fn reap_agents(
-    _owners: &[ProcessOwner],
+    _agents: &[AgentId],
     _grace: Duration,
-    _ended: impl Fn(ProcessOwner) -> bool,
+    _ended: impl Fn(AgentId) -> bool,
     _gates: &[SpawnGate],
 ) -> ReapReport {
     ReapReport::default()
 }
 
 #[cfg(not(target_os = "linux"))]
-pub async fn live_processes(_owners: &[ProcessOwner]) -> Vec<AgentProcess> {
+pub async fn live_processes(_agents: &[AgentId]) -> Vec<AgentProcess> {
     Vec::new()
 }
 
 /// Nothing can be found again on this platform.
 #[cfg(not(target_os = "linux"))]
-pub async fn owners_with_processes() -> Vec<ProcessOwner> {
+pub async fn agents_with_processes() -> Vec<AgentId> {
     Vec::new()
 }
 
 #[cfg(target_os = "linux")]
-fn log(agents: &[ProcessOwner], report: &ReapReport) {
+fn log(agents: &[AgentId], report: &ReapReport) {
     if !report.survived.is_empty() {
         tracing::error!(?agents, ?report, "agent processes survived SIGKILL");
     } else if !report.killed.is_empty() {
@@ -258,7 +250,6 @@ mod linux {
     use std::path::Path;
     use std::time::Duration;
 
-    use aether_core::agent::ProcessOwner;
     use aether_core::id::AgentId;
     use nix::sys::signal::Signal;
 
@@ -272,74 +263,74 @@ mod linux {
     pub(super) const POLL: Duration = Duration::from_millis(100);
     const PROC: &str = "/proc";
 
-    /// The agent whose tag this daemon carries itself: it was started from
-    /// that agent's shell, and its own children would match.
-    pub(super) fn own_agent() -> Option<AgentId> {
-        std::env::var(AGENT_ENV).ok()?.parse().ok()
+    /// The environment entry tagging `agent`'s processes, or none when this
+    /// daemon carries it itself: it was started from that agent's shell, and
+    /// its own children would match.
+    pub(super) fn tag_entry(agent: AgentId) -> Option<String> {
+        let tag = agent.to_string();
+        if std::env::var(AGENT_ENV).is_ok_and(|own| own == tag) {
+            tracing::warn!(%agent, "the daemon runs under this agent's tag; sparing tagged processes");
+            return None;
+        }
+        Some(format!("{AGENT_ENV}={tag}"))
     }
 
-    /// The runs of `owners` whose tags are swept, sorted for [`carries`]:
-    /// all but those of the agent the daemon runs under.
-    pub(super) fn swept_tags(owners: &[ProcessOwner], own: Option<AgentId>) -> Vec<ProcessOwner> {
-        let mut tags: Vec<ProcessOwner> = owners
+    /// The tag entries of `agents`, sorted for [`carries`].
+    fn tag_entries(agents: &[AgentId]) -> Vec<String> {
+        let mut tags: Vec<String> = agents
             .iter()
-            .copied()
-            .filter(|owner| Some(owner.agent) != own)
+            .filter_map(|agent| tag_entry(*agent))
             .collect();
-        if tags.len() != owners.len() {
-            tracing::warn!(agent = ?own, "the daemon runs under this agent's tag; sparing tagged processes");
-        }
         tags.sort_unstable();
-        tags.dedup();
         tags
     }
 
-    /// Where some runs' processes are looked for: the scopes listed at the
-    /// start, once their engines are in them, and their tags but those of
-    /// the agent the daemon carries itself.
+    /// Where some agents' processes are looked for: the scopes listed at the
+    /// start, once their engines are in them, and their tags but the one the
+    /// daemon carries itself.
     pub(super) struct Sweep {
-        owners: Vec<ProcessOwner>,
+        agents: Vec<AgentId>,
         units: Vec<Unit>,
-        tags: Vec<ProcessOwner>,
+        tags: Vec<String>,
     }
 
     impl Sweep {
-        pub(super) async fn new(owners: &[ProcessOwner]) -> Self {
-            assert!(!owners.is_empty(), "a sweep needs a run to look for");
+        pub(super) async fn new(agents: &[AgentId]) -> Self {
+            assert!(!agents.is_empty(), "a sweep needs an agent to look for");
             // An engine spawned before the caller's fence may not be in its scope yet.
-            if !crate::scope::settled(owners, crate::scope::ADOPTION_BUDGET).await {
+            if !crate::scope::settled(agents, crate::scope::ADOPTION_BUDGET).await {
                 tracing::warn!(
-                    ?owners,
+                    ?agents,
                     "an engine is still joining its scope; sweeping without it"
                 );
             }
             Self {
-                owners: owners.to_vec(),
-                units: crate::scope::owner_units(owners).await,
-                tags: swept_tags(owners, own_agent()),
+                agents: agents.to_vec(),
+                units: crate::scope::agent_units(agents).await,
+                tags: tag_entries(agents),
             }
         }
 
-        /// Drop the runs `ended` no longer holds, with their tags and
+        /// Drop the agents `ended` no longer holds, with their tags and
         /// scopes: a restarted one's processes are its next engine's. False once none is left.
-        pub(super) fn keep_ended(&mut self, ended: &impl Fn(ProcessOwner) -> bool) -> bool {
-            let before = self.owners.len();
-            self.owners.retain(|owner| ended(*owner));
-            if self.owners.len() != before {
-                tracing::info!(remaining = ?self.owners, "an agent resumed; sparing its processes");
-                self.tags = swept_tags(&self.owners, own_agent());
-                let owners = &self.owners;
+        pub(super) fn keep_ended(&mut self, ended: &impl Fn(AgentId) -> bool) -> bool {
+            let before = self.agents.len();
+            self.agents.retain(|agent| ended(*agent));
+            if self.agents.len() != before {
+                tracing::info!(remaining = ?self.agents, "an agent resumed; sparing its processes");
+                self.tags = tag_entries(&self.agents);
+                let agents = &self.agents;
                 self.units.retain(|unit| {
-                    owners
+                    agents
                         .iter()
-                        .any(|owner| crate::scope::belongs_to(unit, *owner))
+                        .any(|agent| crate::scope::belongs_to(unit, *agent))
                 });
             }
-            !self.owners.is_empty()
+            !self.agents.is_empty()
         }
 
-        pub(super) fn owners(&self) -> &[ProcessOwner] {
-            &self.owners
+        pub(super) fn agents(&self) -> &[AgentId] {
+            &self.agents
         }
 
         /// Live pids in the scopes or carrying a tag, sorted, without this
@@ -420,11 +411,14 @@ mod linux {
         }
     }
 
-    /// Pids under `proc_root` of user `uid` that are alive and tagged as one
-    /// of the sorted `tags`' runs, sorted, except `own`.
-    pub(super) fn tagged(proc_root: &Path, tags: &[ProcessOwner], own: u32, uid: u32) -> Vec<u32> {
+    /// Pids under `proc_root` of user `uid` that are alive and carry one of
+    /// `tags`, sorted, except `own`.
+    pub(super) fn tagged(proc_root: &Path, tags: &[String], own: u32, uid: u32) -> Vec<u32> {
         assert!(!tags.is_empty(), "no tag would select nothing");
-        assert!(tags.is_sorted(), "tags are searched, so kept sorted");
+        assert!(
+            tags.iter().all(|tag| tag.contains('=')),
+            "a tag is a whole environment entry: {tags:?}"
+        );
         let mut pids = Vec::new();
         for_each_candidate(proc_root, own, |pid| {
             if carries(proc_root, pid, tags, uid) {
@@ -435,19 +429,23 @@ mod linux {
         pids
     }
 
-    /// The runs named by the tags of the live processes of `uid` under
+    /// The agents named by the tag of a live process of `uid` under
     /// `proc_root`, sorted and deduplicated, except `own`'s.
-    pub(super) fn tagged_owners(proc_root: &Path, own: u32, uid: u32) -> Vec<ProcessOwner> {
-        let mut owners = Vec::new();
+    pub(super) fn tagged_agents(proc_root: &Path, own: u32, uid: u32) -> Vec<AgentId> {
+        let key = format!("{AGENT_ENV}=");
+        let named = |environment: Vec<u8>| -> Option<AgentId> {
+            let value = environment
+                .split(|byte| *byte == 0)
+                .find_map(|entry| entry.strip_prefix(key.as_bytes()))?;
+            std::str::from_utf8(value).ok()?.parse().ok()
+        };
+        let mut agents = Vec::new();
         for_each_candidate(proc_root, own, |pid| {
-            owners.extend(
-                environment(proc_root, pid, uid)
-                    .and_then(|environment| ProcessOwner::from_environ(&environment)),
-            );
+            agents.extend(environment(proc_root, pid, uid).and_then(named));
         });
-        owners.sort_unstable();
-        owners.dedup();
-        owners
+        agents.sort_unstable();
+        agents.dedup();
+        agents
     }
 
     /// Visit each pid listed under `proc_root`, without init and `own`, as it
@@ -489,13 +487,16 @@ mod linux {
         Some(format!("[{}]", name.trim()))
     }
 
-    /// Whether `pid` is a live process of `uid` whose environment tags it
-    /// as exactly one of the sorted `tags`' runs.
-    pub(super) fn carries(proc_root: &Path, pid: u32, tags: &[ProcessOwner], uid: u32) -> bool {
+    /// Whether `pid` is a live process of `uid` whose environment holds one
+    /// of the sorted `tags` exactly.
+    pub(super) fn carries(proc_root: &Path, pid: u32, tags: &[String], uid: u32) -> bool {
         debug_assert!(tags.is_sorted(), "tags are searched, so kept sorted");
-        environment(proc_root, pid, uid)
-            .and_then(|environment| ProcessOwner::from_environ(&environment))
-            .is_some_and(|owner| tags.binary_search(&owner).is_ok())
+        environment(proc_root, pid, uid).is_some_and(|environment| {
+            environment.split(|byte| *byte == 0).any(|entry| {
+                tags.binary_search_by(|tag| tag.as_bytes().cmp(entry))
+                    .is_ok()
+            })
+        })
     }
 
     /// The environment of `pid` if it is a live process of `uid`.

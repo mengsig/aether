@@ -158,7 +158,7 @@ impl ChatCell for CellModel {
         match self {
             CellModel::User { text, .. }
             | CellModel::Assistant { text }
-            | CellModel::Post { text, .. }
+            | CellModel::Post { text }
             | CellModel::Reasoning { text, .. }
             | CellModel::Question { text, .. } => Some(text),
             CellModel::Exec { output, .. } => Some(output),

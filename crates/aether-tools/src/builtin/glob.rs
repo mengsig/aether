@@ -1,7 +1,5 @@
 //! Find files by glob pattern, newest first.
 
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -13,7 +11,6 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::fs::{resolve_path, resource_paths};
-use crate::output::{SEARCH_PREVIEW_BYTES, append_search_depth_notice};
 use crate::tool::{Tool, ToolContext, ToolError, ToolExecution, parse_input};
 
 const DEFAULT_MAX_RESULTS: usize = 200;
@@ -41,7 +38,7 @@ impl Tool for GlobTool {
             "glob",
             "Find files matching a glob pattern such as `**/*.rs` or `src/**/test_*.py`, \
              relative to a directory. Results are sorted by modification time, newest first, \
-             and honor .gitignore. Large results are capped.",
+             and honor .gitignore.",
             json!({
                 "type": "object",
                 "properties": {
@@ -68,7 +65,7 @@ impl Tool for GlobTool {
         &self,
         input: Value,
         ctx: &ToolContext,
-        cancel: CancellationToken,
+        _cancel: CancellationToken,
     ) -> Result<ToolExecution, ToolError> {
         let Input {
             pattern,
@@ -87,25 +84,22 @@ impl Tool for GlobTool {
             .map_err(|e| ToolError::InvalidInput(format!("bad glob `{pattern}`: {e}")))?
             .compile_matcher();
         let max_results = max_results.unwrap_or(DEFAULT_MAX_RESULTS).max(1);
-        let cancel = cancel.child_token();
-        let _cancel_on_drop = cancel.clone().drop_guard();
         let (files, total, depth_notice) =
-            tokio::task::spawn_blocking(move || search(&root, &matcher, max_results, &cancel))
+            tokio::task::spawn_blocking(move || search(&root, &matcher, max_results))
                 .await
                 .map_err(|e| ToolError::Internal(e.to_string()))??;
-        let mut content = if total == 0 {
+        let mut content = if files.is_empty() {
             format!("No files match `{pattern}`")
         } else {
-            files.join("\n")
-        };
-        if total > files.len() {
-            if !content.is_empty() {
-                content.push('\n');
+            let mut c = files.join("\n");
+            if total > files.len() {
+                c.push_str(&format!("\n[showing {} of {total} matches]", files.len()));
             }
-            content.push_str(&format!("[showing {} of {total} matches]", files.len()));
-        }
+            c
+        };
         if let Some(notice) = &depth_notice {
-            append_search_depth_notice(&mut content, notice);
+            content.push('\n');
+            content.push_str(notice);
         }
         Ok(ToolExecution::Outcome(ToolOutcome {
             content,
@@ -121,15 +115,9 @@ fn search(
     root: &Path,
     matcher: &globset::GlobMatcher,
     max_results: usize,
-    cancel: &CancellationToken,
 ) -> Result<(Vec<String>, usize, Option<String>), ToolError> {
-    let mut hits = Hits::default();
-    let mut total = 0;
-    let mut walker = crate::walk::Walk::with_cancel(
-        root,
-        crate::walk::Options::default(),
-        Some(cancel.clone()),
-    )?;
+    let mut hits: Vec<(SystemTime, String)> = Vec::new();
+    let mut walker = crate::walk::Walk::new(root, crate::walk::Options::default())?;
     for entry in walker.by_ref() {
         let entry = entry?;
         if !entry.is_file() {
@@ -139,55 +127,16 @@ fn search(
         if !matcher.is_match(rel) {
             continue;
         }
-        total += 1;
         let mtime = entry.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        hits.push((Reverse(mtime), rel.display().to_string()), max_results);
+        hits.push((mtime, rel.display().to_string()));
     }
-    if cancel.is_cancelled() {
-        return Err(ToolError::Cancelled);
-    }
-    let files: Vec<_> = hits
-        .kept
-        .into_sorted_vec()
-        .into_iter()
-        .map(|(_, path)| path)
-        .collect();
-    assert!(files.len() <= total);
-    assert!(files.len() <= max_results);
-    Ok((files, total, walker.depth_limit_notice()))
-}
-
-type Hit = (Reverse<SystemTime>, String);
-
-#[derive(Default)]
-struct Hits {
-    kept: BinaryHeap<Hit>,
-    bytes: usize,
-    first_omitted: Option<Hit>,
-}
-
-impl Hits {
-    fn push(&mut self, hit: Hit, max_results: usize) {
-        // A worse hit cannot fit the sorted prefix once a better hit has been omitted.
-        if self
-            .first_omitted
-            .as_ref()
-            .is_some_and(|cutoff| &hit >= cutoff)
-        {
-            return;
-        }
-        self.bytes += hit.1.len() + 1;
-        self.kept.push(hit);
-        while self.bytes > SEARCH_PREVIEW_BYTES + 1 || self.kept.len() > max_results {
-            let Some(omitted) = self.kept.pop() else {
-                unreachable!("an empty heap cannot exceed the preview budget");
-            };
-            assert!(self.bytes > omitted.1.len());
-            self.bytes -= omitted.1.len() + 1;
-            self.first_omitted = Some(omitted);
-        }
-        assert_eq!(self.bytes == 0, self.kept.is_empty());
-    }
+    let total = hits.len();
+    hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    Ok((
+        hits.into_iter().take(max_results).map(|(_, p)| p).collect(),
+        total,
+        walker.depth_limit_notice(),
+    ))
 }
 
 #[cfg(test)]
@@ -208,7 +157,6 @@ mod tests {
             &root,
             &GlobBuilder::new("**").build().unwrap().compile_matcher(),
             100,
-            &CancellationToken::new(),
         )
         .map(|(entries, _, _)| entries.join("\n"));
         assert!(result.is_err(), "swapped root must fail: {result:?}");
@@ -250,70 +198,7 @@ mod tests {
         let ToolExecution::Outcome(o) = r else {
             panic!()
         };
-        assert_eq!(o.content, "sub/new.rs\n[showing 1 of 2 matches]");
-        assert_eq!(o.structured.unwrap(), json!({"matches": 2}));
-    }
-
-    #[tokio::test]
-    async fn keeps_the_sorted_prefix_when_paths_exceed_the_preview_budget() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut paths = Vec::new();
-        for i in (0..200).rev() {
-            let path = format!("{i:03}-{}", "a".repeat(220));
-            std::fs::File::create(dir.path().join(&path))
-                .unwrap()
-                .set_modified(SystemTime::UNIX_EPOCH)
-                .unwrap();
-            paths.push(path);
-        }
-        paths.reverse();
-        let shown = (SEARCH_PREVIEW_BYTES + 1) / (paths[0].len() + 1);
-        let ToolExecution::Outcome(out) = GlobTool
-            .execute(
-                json!({"pattern": "*", "max_results": 20_000}),
-                &ctx_in(dir.path()),
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap()
-        else {
-            panic!()
-        };
-        assert_eq!(
-            out.content,
-            format!(
-                "{}\n[showing {shown} of 200 matches]",
-                paths[..shown].join("\n")
-            )
-        );
-        assert!(out.truncated);
-        assert_eq!(out.structured.unwrap(), json!({"matches": 200}));
-    }
-
-    #[test]
-    fn never_fills_slack_with_a_path_ranked_after_an_omission() {
-        let time = Reverse(SystemTime::UNIX_EPOCH);
-        let best = (time, "a".repeat(SEARCH_PREVIEW_BYTES - 20));
-        let evicted = (time, "b".repeat(30));
-        let short = (time, "c".to_owned());
-        let mut hits = Hits::default();
-        hits.push(evicted.clone(), 10);
-        hits.push(best.clone(), 10);
-        assert_eq!(hits.first_omitted, Some(evicted));
-        assert!(hits.bytes + short.1.len() <= SEARCH_PREVIEW_BYTES);
-        hits.push(short, 10);
-        assert_eq!(hits.kept.into_sorted_vec(), vec![best]);
-    }
-
-    #[tokio::test]
-    async fn cancelled_glob_returns_a_cancellation_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let cancel = CancellationToken::new();
-        cancel.cancel();
-        let result = GlobTool
-            .execute(json!({"pattern": "*"}), &ctx_in(dir.path()), cancel)
-            .await;
-        assert!(matches!(result, Err(ToolError::Cancelled)));
+        assert!(o.content.contains("[showing 1 of 2 matches]"));
     }
 
     #[tokio::test]

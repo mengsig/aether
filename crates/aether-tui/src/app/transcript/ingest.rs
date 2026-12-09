@@ -18,9 +18,9 @@ use aether_core::tool::{ApprovalDecision, ToolOutcome};
 
 use super::tools::{self, Delegation, ToolShape, first_line};
 use super::{
-    AgentTranscript, ApprovalScope, ArtifactLink, CallStatus, CallTarget, Cell, CellChange, CellId,
-    CellModel, CellRevision, ChildOutcome, CompactionState, Cost, DescendantSummary, IngestCtx,
-    MemoryNote, NoticeKind, NoticeSeparator, NoticeText, Transcripts, UserFrom, reasoning_title,
+    AgentTranscript, ApprovalScope, ArtifactLink, CallStatus, CallTarget, Cell, CellId, CellModel,
+    CellRevision, ChildOutcome, CompactionState, Cost, DescendantSummary, IngestCtx, MemoryNote,
+    NoticeKind, NoticeSeparator, NoticeText, Transcripts, UserFrom, reasoning_title,
 };
 use crate::app::helpers::sibling_names;
 
@@ -29,9 +29,6 @@ use crate::app::helpers::sibling_names;
 pub(super) struct Private {
     /// Position of each committed cell in `cells`.
     pub index: HashMap<CellId, usize>,
-    /// Append order and, for an approval inserted before a call, its own order.
-    pub order: HashMap<CellId, (u64, u64)>,
-    next_order: u64,
     own_result_cells: HashMap<Option<TaskId>, CellId>,
     delivered: std::collections::HashSet<InboxItemId>,
     /// Tool calls not yet settled, and the cell each one draws into.
@@ -156,17 +153,19 @@ impl AgentTranscript {
         // Supplemental cells must not split the stock view's active tool groups.
         let cell = self.mint(at, model);
         let id = cell.id;
+        self.private.index.insert(id, self.cells.len());
+        self.cells.push(cell);
         self.named_only.insert(id);
-        self.append(cell);
+        self.changed(Some(id));
         id
     }
 
-    fn changed(&mut self, change: CellChange) {
+    fn changed(&mut self, cell: Option<CellId>) {
         self.committed = self.committed.wrapping_add(1);
-        if self.changes.len() == Self::CHANGE_CAPACITY {
+        if self.changes.len() == 256 {
             self.changes.pop_front();
         }
-        self.changes.push_back(change);
+        self.changes.push_back((self.committed, cell));
     }
 
     /// When the turns the next separator closes began: its `Worked for`
@@ -219,11 +218,10 @@ impl AgentTranscript {
         {
             let removed = self.cells.remove(at);
             self.private.index.remove(&removed.id);
-            self.private.order.remove(&removed.id);
             for (position, cell) in self.cells.iter().enumerate().skip(at) {
                 self.private.index.insert(cell.id, position);
             }
-            self.changed(CellChange::Splice(removed.id));
+            self.changed(None);
         }
         self.push(
             at,
@@ -246,7 +244,10 @@ impl AgentTranscript {
 
     pub(crate) fn retain_client_errors(&mut self, errors: Vec<Cell>) {
         for cell in errors {
-            self.append(cell);
+            self.private.index.insert(cell.id, self.cells.len());
+            let id = cell.id;
+            self.cells.push(cell);
+            self.changed(Some(id));
         }
     }
 
@@ -269,27 +270,16 @@ impl AgentTranscript {
 
     fn commit_active(&mut self) {
         if let Some(cell) = self.active.take() {
-            self.append(cell);
+            self.private.index.insert(cell.id, self.cells.len());
+            let id = cell.id;
+            self.cells.push(cell);
+            self.changed(Some(id));
         }
-    }
-
-    fn append(&mut self, cell: Cell) {
-        let id = cell.id;
-        let old_position = self.private.index.insert(id, self.cells.len());
-        self.private.next_order += 1;
-        let old_order = self
-            .private
-            .order
-            .insert(id, (self.private.next_order, u64::MAX));
-        self.changed(CellChange::Cell(id));
-        debug_assert!(old_position.is_none());
-        debug_assert!(old_order.is_none());
-        self.cells.push(cell);
     }
 
     /// Append a committed cell. An open explore group closes; an open wait
     /// stays live below it (child results land while their parent waits).
-    pub(crate) fn push(&mut self, at: Timestamp, model: CellModel) -> CellId {
+    fn push(&mut self, at: Timestamp, model: CellModel) -> CellId {
         if !matches!(
             self.active.as_ref().map(|c| &c.model),
             Some(CellModel::Waiting { .. })
@@ -298,7 +288,9 @@ impl AgentTranscript {
         }
         let cell = self.mint(at, model);
         let id = cell.id;
-        self.append(cell);
+        self.private.index.insert(id, self.cells.len());
+        self.cells.push(cell);
+        self.changed(Some(id));
         id
     }
 
@@ -309,23 +301,11 @@ impl AgentTranscript {
         };
         let cell = self.mint(at, model);
         let id = cell.id;
-        let anchor = self.private.order[&before];
-        debug_assert_eq!(
-            anchor.1,
-            u64::MAX,
-            "an approval anchors on an appended call"
-        );
         self.cells.insert(pos, cell);
         for (i, cell) in self.cells.iter().enumerate().skip(pos) {
             self.private.index.insert(cell.id, i);
         }
-        self.private.next_order += 1;
-        let old_order = self
-            .private
-            .order
-            .insert(id, (anchor.0, self.private.next_order));
-        self.changed(CellChange::Splice(id));
-        debug_assert!(old_order.is_none());
+        self.changed(None);
         id
     }
 
@@ -351,7 +331,7 @@ impl AgentTranscript {
             cell.revision.0 = cell.revision.0.wrapping_add(1);
         }
         if self.private.index.contains_key(&id) {
-            self.changed(CellChange::Cell(id));
+            self.changed(Some(id));
         }
     }
 
@@ -809,7 +789,6 @@ pub(in crate::app) fn bound_history(transcripts: &mut Transcripts, ctx: &IngestC
             .map(|(i, cell)| (cell.id, i))
             .collect();
         let retained = &t.private.index;
-        t.private.order.retain(|id, _| retained.contains_key(id));
         let present = |id: CellId| retained.contains_key(&id) || active == Some(id);
         t.named_only.retain(|id| present(*id));
         t.private.own_result_cells.retain(|_, id| present(*id));
@@ -829,7 +808,7 @@ pub(in crate::app) fn bound_history(transcripts: &mut Transcripts, ctx: &IngestC
             .artifacts
             .retain(|_, (_, _, seq)| *seq >= oldest || !t.private.calls.is_empty());
         t.older_available = true;
-        t.changed(CellChange::Reset);
+        t.changed(None);
     }
     if trimmed.is_empty() {
         return;
@@ -1187,7 +1166,7 @@ pub(in crate::app) fn replace_transcript(
         // Never the replaced transcript's revision, which find may hold.
         fresh.committed = current.committed;
         fresh.changes.clear();
-        fresh.changed(CellChange::Reset);
+        fresh.changed(None);
     }
     if fresh.live.is_some() {
         fresh.private.result_cell = None;
@@ -1439,7 +1418,7 @@ fn own_event(t: &mut AgentTranscript, agent: AgentId, event: &Event, look: &Look
                     );
                     let id = cell.id;
                     t.pending_messages.insert(id, cell);
-                    t.changed(CellChange::Cell(id));
+                    t.changed(Some(id));
                     Some(id)
                 } else {
                     None
@@ -1678,7 +1657,6 @@ fn own_event(t: &mut AgentTranscript, agent: AgentId, event: &Event, look: &Look
                         at,
                         CellModel::Post {
                             text: post_text(&note),
-                            level: note.level,
                         },
                     );
                     return;
@@ -2068,7 +2046,9 @@ fn consume_inbox(t: &mut AgentTranscript, at: Timestamp, items: &[InboxItemId]) 
         if let Some(id) = pending {
             if let Some(cell) = t.pending_messages.remove(&id) {
                 t.commit_active();
-                t.append(cell);
+                t.private.index.insert(id, t.cells.len());
+                t.cells.push(cell);
+                t.changed(Some(id));
             }
         } else if !text.is_empty() {
             t.push(at, CellModel::User { from, text, images });
@@ -2884,12 +2864,6 @@ impl AgentTranscript {
 
     pub(super) fn assert_window_indexes(&self) {
         assert_eq!(self.private.index.len(), self.cells.len());
-        assert_eq!(self.private.order.len(), self.cells.len());
-        assert!(
-            self.cells
-                .windows(2)
-                .all(|pair| self.private.order[&pair[0].id] < self.private.order[&pair[1].id])
-        );
         for (i, cell) in self.cells.iter().enumerate() {
             assert_eq!(self.private.index.get(&cell.id), Some(&i));
         }

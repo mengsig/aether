@@ -1,6 +1,6 @@
 use crate::app::{
     App,
-    transcript::{AgentTranscript, CellChange, CellId, TranscriptEpoch},
+    transcript::{AgentTranscript, CellId, TranscriptEpoch},
 };
 use aether_core::id::AgentId;
 use std::sync::Arc;
@@ -36,9 +36,20 @@ impl VisibleIndex {
             app.details,
         );
         let revision = transcript.committed_revision();
-        let valid_journal = transcript
-            .changes_after(self.revision)
-            .is_some_and(|mut changes| changes.all(|change| matches!(change, CellChange::Cell(_))));
+        let valid_journal = revision == self.revision
+            || transcript
+                .changes
+                .front()
+                .is_some_and(|(seq, _)| *seq <= self.revision + 1)
+                && transcript
+                    .changes
+                    .back()
+                    .is_some_and(|(seq, _)| *seq == revision)
+                && transcript
+                    .changes
+                    .iter()
+                    .filter(|(seq, _)| *seq > self.revision)
+                    .all(|(_, id)| id.is_some());
         let shows = |at: usize| {
             let cell = &transcript.cells[at];
             (named || !transcript.named_only.contains(&cell.id)) && policy.shows(&cell.model)
@@ -62,12 +73,12 @@ impl VisibleIndex {
         } else if revision != self.revision {
             let positions = Arc::make_mut(&mut self.positions);
             let pending = Arc::make_mut(&mut self.pending);
-            for change in transcript
-                .changes_after(self.revision)
-                .into_iter()
-                .flatten()
+            for (_, id) in transcript
+                .changes
+                .iter()
+                .filter(|(seq, _)| *seq > self.revision)
             {
-                let CellChange::Cell(id) = change else {
+                let Some(id) = *id else {
                     continue;
                 };
                 if let Some(at) = transcript.position(id) {

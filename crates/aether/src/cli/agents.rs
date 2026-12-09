@@ -361,7 +361,7 @@ pub async fn restart(
     Ok(())
 }
 
-/// Wake a failed or completed agent in place, keeping its history and context.
+/// Wake a failed agent in place, keeping its history and context.
 pub async fn wake(
     socket: impl Into<aether_client::Endpoint>,
     agent: super::AgentRef,

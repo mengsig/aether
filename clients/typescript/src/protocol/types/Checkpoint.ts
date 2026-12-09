@@ -6,7 +6,6 @@ import type {
   CheckpointDraft,
   CheckpointId,
   CheckpointProvenance,
-  ToolEvidence,
 } from "../../protocol.ts";
 
 /**
@@ -18,6 +17,5 @@ export interface Checkpoint {
   "draft": CheckpointDraft;
   "id": CheckpointId;
   "provenance": CheckpointProvenance;
-  "tool_evidence"?: ToolEvidence;
   "version": number;
 }

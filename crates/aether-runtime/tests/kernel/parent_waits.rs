@@ -240,7 +240,7 @@ async fn a_parents_message_wakes_a_child_waiting_on_its_own_delegation() {
 }
 
 #[tokio::test]
-async fn a_message_from_an_unrelated_agent_does_not_wake_a_waiting_agent() {
+async fn a_message_from_a_non_parent_agent_does_not_wake_a_waiting_agent() {
     let h = harness(vec![
         ScriptedClient::tool_call(
             "delegate",
@@ -251,7 +251,7 @@ async fn a_message_from_an_unrelated_agent_does_not_wake_a_waiting_agent() {
             json!({"model":"anthropic/claude-sonnet-5-5", "effort":"low", "role": "worker", "objective": "do the sub task", "wait": true}),
         ),
         ScriptedClient::tool_call("ask_user", json!({"question": "which colour?"})),
-        // No wake-up turn for middle: the message below is not urgent.
+        // No wake-up turn for middle: neither message below is urgent.
         ScriptedClient::tool_call("complete_task", json!({"summary": "leaf finished"})),
         ScriptedClient::tool_call("complete_task", json!({"summary": "middle done"})),
         ScriptedClient::tool_call("complete_task", json!({"summary": "top done"})),
@@ -259,15 +259,16 @@ async fn a_message_from_an_unrelated_agent_does_not_wake_a_waiting_agent() {
     .await;
     let (_top, middle, leaf) = waiting_middle_of_a_three_level_tree(&h).await;
 
-    // An unrelated agent speaks: it owns nothing middle waits on, so it is
-    // not urgent. (A message from the leaf, whose task it waits on, would be.)
-    h.runtime
-        .send_message(
-            middle,
-            vec![ContentBlock::text("just so you know")],
-            Actor::Agent { id: AgentId::new() },
-        )
-        .expect("send");
+    // Its own child and an unrelated agent both speak; neither is urgent.
+    for from in [leaf, AgentId::new()] {
+        h.runtime
+            .send_message(
+                middle,
+                vec![ContentBlock::text("just so you know")],
+                Actor::Agent { id: from },
+            )
+            .expect("send");
+    }
     // Several scheduler ticks (notified plus the one-second timer) must pass
     // without the wait being interrupted.
     let until = tokio::time::Instant::now() + Duration::from_millis(1_500);

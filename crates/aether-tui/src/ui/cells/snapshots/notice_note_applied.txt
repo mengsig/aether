@@ -1,24 +1,16 @@
 ── unicode 80 compact
-╌╌ Applied ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
-│ /answer 3 yes: answered question 3
+applied /answer 3 yes: answered question 3
 ── unicode 80 detail
-╌╌ Applied ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
-│ /answer 3 yes: answered question 3
+applied /answer 3 yes: answered question 3
 ── unicode 120 compact
-╌╌ Applied ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
-│ /answer 3 yes: answered question 3
+applied /answer 3 yes: answered question 3
 ── unicode 120 detail
-╌╌ Applied ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
-│ /answer 3 yes: answered question 3
+applied /answer 3 yes: answered question 3
 ── ascii 80 compact
-.. Applied .....................................................................
-| /answer 3 yes: answered question 3
+applied /answer 3 yes: answered question 3
 ── ascii 80 detail
-.. Applied .....................................................................
-| /answer 3 yes: answered question 3
+applied /answer 3 yes: answered question 3
 ── ascii 120 compact
-.. Applied .............................................................................................................
-| /answer 3 yes: answered question 3
+applied /answer 3 yes: answered question 3
 ── ascii 120 detail
-.. Applied .............................................................................................................
-| /answer 3 yes: answered question 3
+applied /answer 3 yes: answered question 3

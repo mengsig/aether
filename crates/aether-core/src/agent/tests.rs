@@ -55,7 +55,6 @@ fn agent_with(deadline: Option<Timestamp>) -> Agent {
         resume_wait: None,
         restarted_from: None,
         restarted_as: None,
-        generation: 0,
         engine_alive: false,
         last_event_at: None,
         config: AgentConfig {
@@ -259,7 +258,6 @@ fn agent(status: AgentStatus) -> Agent {
         resume_wait: None,
         restarted_from: None,
         restarted_as: None,
-        generation: 0,
         engine_alive: false,
         last_event_at: None,
         config: AgentConfig::default(),
@@ -639,82 +637,6 @@ fn wait_for_all_tasks() {
 }
 
 #[test]
-fn what_remains_of_a_wait_drops_only_met_parts() {
-    let [a, b, c, d] = std::array::from_fn(|_| TaskId::new());
-    let task = |id| WaitCondition::Task { id };
-    let met = Oracle {
-        terminal: BTreeSet::from([a, c]),
-    };
-    let all = WaitCondition::all_tasks([a, b]);
-    assert_eq!(all.remaining(&met), Some(WaitCondition::all_tasks([b])));
-    let two_of = WaitCondition::AtLeast {
-        n: 2,
-        of: vec![task(a), task(b), task(d)],
-    };
-    let one_of = WaitCondition::AtLeast {
-        n: 1,
-        of: vec![task(b), task(d)],
-    };
-    assert_eq!(two_of.remaining(&met), Some(one_of));
-    let nested = WaitCondition::Any {
-        of: vec![WaitCondition::all_tasks([a, b]), task(d)],
-    };
-    let rest = WaitCondition::Any {
-        of: vec![WaitCondition::all_tasks([b]), task(d)],
-    };
-    assert_eq!(nested.remaining(&met), Some(rest));
-    assert_eq!(WaitCondition::any_task([b, c]).remaining(&met), None);
-}
-
-struct CrossingDeadline {
-    at: Timestamp,
-    checked: std::cell::Cell<bool>,
-}
-
-impl WaitOracle for CrossingDeadline {
-    fn task_is_terminal(&self, _: TaskId) -> bool {
-        false
-    }
-    fn approval_is_resolved(&self, _: ApprovalId) -> bool {
-        false
-    }
-    fn has_unconsumed_inbox(&self) -> bool {
-        false
-    }
-    fn has_unconsumed_message_from(&self, _: AgentId) -> bool {
-        false
-    }
-    fn now(&self) -> Timestamp {
-        if self.checked.replace(true) {
-            self.at
-        } else {
-            self.at - chrono::Duration::milliseconds(1)
-        }
-    }
-}
-
-#[test]
-fn a_deadline_crossing_during_reduction_still_wakes_the_restored_wait() {
-    let at = now();
-    let of = vec![
-        WaitCondition::Task { id: TaskId::new() },
-        WaitCondition::Deadline { at },
-    ];
-    for wait in [
-        WaitCondition::Any { of: of.clone() },
-        WaitCondition::AtLeast { n: 1, of },
-    ] {
-        let oracle = CrossingDeadline {
-            at,
-            checked: std::cell::Cell::new(false),
-        };
-        let restored = wait.remaining(&oracle).expect("unmet at the first look");
-        assert_eq!(restored.earliest_deadline(), Some(at));
-        assert!(restored.is_satisfied(&oracle), "the next look wakes it");
-    }
-}
-
-#[test]
 fn at_least_and_nested_conditions() {
     let ids: Vec<TaskId> = (0..5).map(|_| TaskId::new()).collect();
     let two_of_five = WaitCondition::AtLeast {
@@ -789,51 +711,4 @@ fn non_finite_dollars_are_reported_without_panicking() {
         assert!(text.contains("non-finite amount"));
         assert!(text.contains("aether doctor"));
     }
-}
-
-#[test]
-fn could_end_without_ignores_deadlines_and_named_leaves() {
-    let (a, b) = (TaskId::new(), TaskId::new());
-    let sender = AgentId::new();
-    let without_a = |leaf: &WaitCondition| *leaf == WaitCondition::Task { id: a };
-    assert!(!WaitCondition::all_tasks([a, b]).could_end_without(&without_a));
-    assert!(WaitCondition::any_task([a, b]).could_end_without(&without_a));
-    let bounded = WaitCondition::Task { id: a }.with_deadline(now());
-    assert!(
-        !bounded.could_end_without(&without_a),
-        "a deadline is no way out of a cycle"
-    );
-    let asked = WaitCondition::MessageFrom { agent: sender };
-    assert!(asked.could_end_without(&without_a));
-    assert!(!asked.could_end_without(&|leaf| *leaf == asked));
-    let one_of_two = WaitCondition::AtLeast {
-        n: 1,
-        of: vec![WaitCondition::Task { id: a }, WaitCondition::Inbox],
-    };
-    assert!(one_of_two.could_end_without(&without_a));
-}
-
-#[test]
-fn an_inherited_preamble_is_shown_before_whatever_instructions_are_set() {
-    let mut config = AgentConfig {
-        inherited_preamble: Some("Run context.".into()),
-        ..Default::default()
-    };
-    let block = "--- Preamble set for every delegated agent in this tree ---\n\
-                 Run context.\n--- End of preamble ---";
-    assert_eq!(config.instructions_with_preamble().as_deref(), Some(block));
-    config.instructions = Some("  \n".into());
-    assert_eq!(config.instructions_with_preamble().as_deref(), Some(block));
-    config.instructions = Some(" Fix the lint.\n".into());
-    assert_eq!(
-        config.instructions_with_preamble(),
-        Some(format!("{block}\n\nFix the lint."))
-    );
-    config.inherited_preamble = None;
-    assert_eq!(
-        config.instructions_with_preamble().as_deref(),
-        Some("Fix the lint.")
-    );
-    config.instructions = None;
-    assert_eq!(config.instructions_with_preamble(), None);
 }

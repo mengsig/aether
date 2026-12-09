@@ -46,22 +46,6 @@ pub fn agent_slice_status() -> Option<String> {
     AGENTS.status()
 }
 
-/// The daemon's slice status, with a live diagnostic when it set MemoryHigh.
-pub async fn agent_slice_status_with_pressure() -> Option<String> {
-    let status = agent_slice_status()?;
-    #[cfg(target_os = "linux")]
-    if !super::linux::disabled() && AGENTS.memory_high_is_set() {
-        return Some(
-            match super::memory_pressure::probe_agent_slice_memory_pressure().await {
-                Ok(Some(pressure)) => format!("{status}; {pressure}"),
-                Ok(None) => status,
-                Err(error) => format!("{status}; memory pressure unavailable ({error})"),
-            },
-        );
-    }
-    Some(status)
-}
-
 /// The slice a new engine scope joins, set up first if it is not yet.
 #[cfg(target_os = "linux")]
 pub(super) async fn joined() -> Option<&'static str> {
@@ -90,11 +74,6 @@ impl AgentSlice {
 
     pub(super) fn status(&self) -> Option<String> {
         describe(self.slice, &self.state())
-    }
-
-    #[cfg(target_os = "linux")]
-    fn memory_high_is_set(&self) -> bool {
-        matches!(&*self.state(), State::Ready(limits) if limits.memory_high.is_some())
     }
 
     /// Where a scope goes once `limits` are set: nowhere new when all are off.
@@ -170,16 +149,6 @@ pub(super) async fn apply(
     slice: &str,
     limits: &AgentSliceLimits,
 ) -> Result<(), String> {
-    apply_with(parent, slice, limits, super::linux::systemctl).await
-}
-
-#[cfg(target_os = "linux")]
-async fn apply_with(
-    parent: &str,
-    slice: &str,
-    limits: &AgentSliceLimits,
-    systemctl: impl AsyncFn(&[&str]) -> Result<String, String>,
-) -> Result<(), String> {
     assert!(
         slice
             .strip_suffix(".slice")
@@ -191,7 +160,10 @@ async fn apply_with(
     let slice_args = set_property_args(slice, limits.slice_properties());
     let parent_args: Vec<&str> = parent_args.iter().map(String::as_str).collect();
     let slice_args: Vec<&str> = slice_args.iter().map(String::as_str).collect();
-    let (parent_set, slice_set) = tokio::join!(systemctl(&parent_args), systemctl(&slice_args),);
+    let (parent_set, slice_set) = tokio::join!(
+        super::linux::systemctl(&parent_args),
+        super::linux::systemctl(&slice_args),
+    );
     parent_set.and(slice_set).map(drop)
 }
 
@@ -242,12 +214,12 @@ mod tests {
         assert_eq!(
             describe("aether-agents.slice", &State::Pending(limits.clone())).as_deref(),
             Some(
-                "aether-agents.slice CPUWeight=20 IOWeight=20 MemoryHigh=off (set at the first engine)"
+                "aether-agents.slice CPUWeight=20 IOWeight=20 MemoryHigh=8G (set at the first engine)"
             )
         );
         assert_eq!(
             describe("aether-agents.slice", &State::Ready(limits.clone())).as_deref(),
-            Some("aether-agents.slice CPUWeight=20 IOWeight=20 MemoryHigh=off")
+            Some("aether-agents.slice CPUWeight=20 IOWeight=20 MemoryHigh=8G")
         );
         let failed = describe(
             "aether-agents.slice",
@@ -258,36 +230,5 @@ mod tests {
             failed.ends_with("not set (no bus); engines run outside it"),
             "{failed}"
         );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn default_resets_the_old_runtime_value_and_explicit_limits_still_apply() {
-        use aether_core::agent_slice::{AGENT_SLICE, AGENT_SLICE_PARENT};
-
-        let memory_high = std::cell::Cell::new("8G".to_owned());
-        let systemctl = async |args: &[&str]| {
-            assert_eq!(&args[..2], &["set-property", "--runtime"]);
-            assert_eq!(&args[3..5], &["CPUWeight=20", "IOWeight=20"]);
-            if args[2] == AGENT_SLICE {
-                assert_eq!(args.len(), 6);
-                memory_high.set(args[5].strip_prefix("MemoryHigh=").unwrap().to_owned());
-            } else {
-                assert_eq!(args[2], AGENT_SLICE_PARENT);
-                assert_eq!(args.len(), 5);
-            }
-            Ok(String::new())
-        };
-        let mut limits = AgentSliceLimits::default();
-        super::apply_with(AGENT_SLICE_PARENT, AGENT_SLICE, &limits, systemctl)
-            .await
-            .unwrap();
-        assert_eq!(memory_high.take(), "infinity");
-
-        limits.memory_high = Some("8G".into());
-        super::apply_with(AGENT_SLICE_PARENT, AGENT_SLICE, &limits, systemctl)
-            .await
-            .unwrap();
-        assert_eq!(memory_high.take(), "8G");
     }
 }

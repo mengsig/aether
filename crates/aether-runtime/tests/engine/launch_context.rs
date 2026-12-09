@@ -74,7 +74,6 @@ async fn launch_identity_survives_resume_and_compaction() {
     let expected = EngineLaunchContext {
         run_id: agent.run,
         agent_id: agent.id,
-        generation: agent.generation,
         task_id: Some(task.unwrap().id),
         spawns: spawns.clone(),
     };

@@ -71,8 +71,7 @@ fn notifications_become_events() {
             EngineEvent::ToolResult {
                 tool_use_id: "c1".into(),
                 content: "a\n\n[exit code 0]".into(),
-                is_error: false,
-                exit_code: Some(0),
+                is_error: false
             },
             EngineEvent::BackgroundTask {
                 id: "c1".into(),
@@ -99,8 +98,7 @@ fn notifications_become_events() {
         EngineEvent::ToolResult {
             tool_use_id: "m1".into(),
             content: "done".into(),
-            is_error: false,
-            exit_code: None,
+            is_error: false
         }
     );
     // A fresh thread starts from zero, so the whole reported total is this
@@ -282,8 +280,7 @@ fn an_mcp_tool_that_answers_with_an_error_is_a_failed_result() {
         Some(&EngineEvent::ToolResult {
             tool_use_id: "m1".into(),
             content: "no such model".into(),
-            is_error: true,
-            exit_code: None,
+            is_error: true
         }),
         "a completed item whose result is an error is still an error"
     );

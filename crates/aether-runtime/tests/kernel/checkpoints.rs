@@ -11,38 +11,73 @@ async fn harness(responses: Vec<aether_model::testing::ScriptedResponse>) -> Har
 
 #[tokio::test]
 async fn pressure_compaction_preserves_completed_tool_results() {
+    use aether_core::model::Message;
+
     for batch in [false, true] {
+        let checkpoint = json!({"checkpoint": {
+            "objective": "inspect results", "state": "inspection in progress"
+        }})
+        .to_string();
         let h = harness(vec![
-            ScriptedClient::text(
-                r#"{"checkpoint":{"objective":"inspect results","state":"in progress"}}"#,
-            ),
+            ScriptedClient::text(&checkpoint),
             ScriptedClient::text("after compaction"),
         ])
         .await;
         let (agent, _) = h.runtime.create_agent(idle_spec(), Actor::user()).unwrap();
         h.wait_until(agent.id, |s| s.kind() == AgentStatusKind::Waiting)
             .await;
-        let (messages, results) = diagnostic_transcript(batch);
-        let event = |kind| {
-            EventDraft::new(Actor::agent(agent.id), kind)
-                .agent(agent.id)
-                .run(agent.run)
-        };
+
+        let calls: Vec<_> = (0..6)
+            .map(|i| ContentBlock::ToolUse {
+                id: format!("c{i}"),
+                name: "shell".into(),
+                input: json!({}),
+            })
+            .collect();
+        let results: Vec<_> = (0..6)
+            .map(|i| ContentBlock::tool_result_text(format!("c{i}"), format!("OUTPUT-{i}"), false))
+            .collect();
+        let mut messages = vec![Message::user_text("inspect results")];
+        if batch {
+            messages.push(Message::assistant_blocks(calls.clone()));
+        }
+        for (call, result) in calls.into_iter().zip(&results) {
+            if !batch {
+                messages.push(Message::assistant_blocks(vec![call]));
+            }
+            messages.push(Message::user_blocks(vec![result.clone()]));
+        }
         let mut commit = Commit::new();
         for message in messages {
-            commit.push_event(event(EventKind::AgentMessage {
-                role: message.role,
-                content: message.content,
-                invocation: None,
-            }));
+            commit.push_event(
+                EventDraft::new(
+                    Actor::agent(agent.id),
+                    EventKind::AgentMessage {
+                        role: message.role,
+                        content: message.content,
+                        invocation: None,
+                    },
+                )
+                .agent(agent.id)
+                .run(agent.run)
+                .run(agent.run),
+            );
         }
         let trigger = CompactionTrigger::TokenThreshold {
             tokens: 800,
             threshold: 750,
         };
-        commit.push_event(event(EventKind::CompactionRequested {
-            trigger: trigger.clone(),
-        }));
+        commit.push_event(
+            EventDraft::new(
+                Actor::agent(agent.id),
+                EventKind::CompactionRequested {
+                    trigger: trigger.clone(),
+                },
+            )
+            .agent(agent.id)
+            .run(agent.run)
+            .run(agent.run),
+        );
         h.runtime.apply(commit).unwrap();
         h.runtime
             .send_message(
@@ -62,97 +97,30 @@ async fn pressure_compaction_preserves_completed_tool_results() {
             .unwrap()
             .expect("checkpoint");
         assert_eq!(checkpoint.provenance.trigger, Some(trigger));
-        let folded_results = if batch { 0 } else { results.len() - 4 };
-        assert_compacted_diagnostics(&h.client.requests(), &checkpoint, &results, folded_results);
-    }
-}
-
-fn diagnostic_transcript(batch: bool) -> (Vec<aether_core::model::Message>, Vec<ContentBlock>) {
-    use aether_core::model::Message;
-    let calls: Vec<_> = (0..12)
-        .map(|i| ContentBlock::ToolUse {
-            id: format!("c{i}"),
-            name: "bash".into(),
-            input: json!({"command": format!("run-check {i}")}),
-        })
-        .collect();
-    let results: Vec<_> = (0..calls.len()).map(|i| {
-        ContentBlock::tool_result_text(format!("c{i}"), format!(
-            "OUTPUT-{i}\n{}test check_{i} ... FAILED\nerror: missing value {i}\n --> fixtures/sample_{i}.rs:8:2\n",
-            "progress\n".repeat(250)
-        ), true)
-    }).collect();
-    let mut messages = vec![Message::user_text("inspect results")];
-    if batch {
-        messages.push(Message::assistant_blocks(calls.clone()));
-    }
-    for (call, result) in calls.into_iter().zip(&results) {
-        if !batch {
-            messages.push(Message::assistant_blocks(vec![call]));
-        }
-        messages.push(Message::user_blocks(vec![result.clone()]));
-    }
-    assert_eq!(results.len(), 12);
-    assert_eq!(messages.len(), if batch { 14 } else { 25 });
-    (messages, results)
-}
-
-fn assert_compacted_diagnostics(
-    requests: &[aether_core::model::ModelRequest],
-    checkpoint: &Checkpoint,
-    results: &[ContentBlock],
-    folded_results: usize,
-) {
-    assert_eq!(requests.len(), 2);
-    assert!(
-        requests[0]
-            .system
+        let requests = h.client.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[0]
+                .system
+                .iter()
+                .any(|block| block.text.contains("compaction service"))
+        );
+        let folded = requests[0].messages[0].text();
+        let raw: Vec<_> = requests[1]
+            .messages
             .iter()
-            .any(|block| block.text.contains("compaction service"))
-    );
-    let folded = requests[0].messages[0].text();
-    let checkpoint_prompt = requests[1]
-        .system
-        .iter()
-        .find(|block| block.text.contains("## Tool evidence"));
-    let raw: Vec<_> = requests[1]
-        .messages
-        .iter()
-        .flat_map(|message| &message.content)
-        .collect();
-    assert_eq!(checkpoint.tool_evidence.results.len(), folded_results);
-    assert_eq!(checkpoint.tool_evidence.omitted_results, 0);
-    for (i, result) in results.iter().enumerate() {
-        if i >= folded_results {
-            assert!(raw.contains(&result), "lost raw result {i}");
-            continue;
+            .flat_map(|message| &message.content)
+            .collect();
+        for (i, result) in results.iter().enumerate() {
+            if batch || i >= 2 {
+                assert!(raw.contains(&result), "lost raw result {i}, batch={batch}");
+            } else {
+                assert!(
+                    folded.contains(&format!("OUTPUT-{i}")),
+                    "lost folded result {i}"
+                );
+            }
         }
-        let prompt = &checkpoint_prompt.expect("retained evidence layer").text;
-        assert!(
-            folded.contains(&format!("OUTPUT-{i}")),
-            "lost compactor preview {i}"
-        );
-        assert!(
-            !raw.contains(&result),
-            "folded result {i} still in raw tail"
-        );
-        for line in [
-            format!("test check_{i} ... FAILED"),
-            format!("error: missing value {i}"),
-            format!("fixtures/sample_{i}.rs:8:2"),
-        ] {
-            assert!(prompt.contains(&line), "lost folded evidence {line}");
-        }
-        let record = &checkpoint.tool_evidence.results[i];
-        assert_eq!(record.tool.as_deref(), Some("bash"));
-        assert_eq!(
-            record.arguments_preview,
-            Some(json!({"command": format!("run-check {i}")}).to_string())
-        );
-        assert!(record.is_error);
-        assert_eq!(record.exit_code, None);
-        assert_eq!(record.artifact, None);
-        assert_eq!(record.output_log, None);
     }
 }
 

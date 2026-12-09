@@ -124,11 +124,10 @@ async fn a_childs_question_wakes_its_waiting_parent_and_the_answer_comes_back() 
     );
 }
 
-/// A report from a child wakes a parent waiting on that child's task, and the
-/// parent's wait resumes after its turn: a parent deaf to the child it waits
-/// on is half of a deadlock.
+/// A report from a child that is not waiting on its parent keeps the old
+/// rule: it waits until the parent's own condition is satisfied.
 #[tokio::test]
-async fn a_childs_report_wakes_its_parent_and_the_wait_resumes() {
+async fn a_childs_report_still_waits_for_the_parents_condition() {
     let h = harness(vec![ScriptedClient::tool_call(
         "delegate",
         json!({"model": "anthropic/claude-sonnet-5-5", "effort": "low", "role": "worker",
@@ -150,52 +149,21 @@ async fn a_childs_report_wakes_its_parent_and_the_wait_resumes() {
         ],
         None,
     ));
-    h.client
-        .push(ScriptedClient::text("Noted; still waiting for the worker."));
     parent_turn.cancel();
     let child = first_child(&h, parent.id).await;
-    let waiting = h
-        .wait_until(parent.id, |s| matches!(s, AgentStatus::Waiting { .. }))
+    h.wait_until(child.id, |s| matches!(s, AgentStatus::Waiting { .. }))
         .await;
-    let AgentStatus::Waiting { condition } = &waiting else {
-        unreachable!()
-    };
-    assert_eq!(condition.task_ids().len(), 1, "{condition:?}");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    while h
-        .store
-        .agent(parent.id)
-        .expect("agent")
-        .expect("exists")
-        .stats
-        .turns
-        < 2
-    {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the report never woke the parent"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let restored = h
-        .wait_until(parent.id, |s| matches!(s, AgentStatus::Waiting { .. }))
-        .await;
-    assert_eq!(
-        restored, waiting,
-        "the interrupted wait is restored unchanged"
-    );
-    let reasons = h
-        .store
-        .events(0, 10_000, &EventFilter::for_agent(parent.id))
-        .expect("events")
-        .into_iter()
-        .filter_map(|e| match e.kind {
-            EventKind::AgentResumed { reason, .. } => Some(reason),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    let woke = format!("message from {}, whose task you are waiting on", child.id);
-    assert!(reasons.contains(&woke), "{reasons:?}");
+    let calls = h.client.requests().len();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(h.client.requests().len(), calls, "the report woke nobody");
+    assert!(matches!(
+        h.store
+            .agent(parent.id)
+            .expect("agent")
+            .expect("exists")
+            .status,
+        AgentStatus::Waiting { .. }
+    ));
 }
 
 fn system_text(request: &aether_core::model::ModelRequest) -> String {
@@ -305,7 +273,7 @@ async fn a_delegated_child_is_told_how_to_ask_its_parent() {
         .runtime
         .create_agent(child_spec, Actor::user())
         .expect("child");
-    let prompt = aether_context::render::role_task(&child, None, Some(&root));
+    let prompt = aether_context::render::role_task(&child, None);
     assert!(
         prompt.contains(&format!("send_message to {}", root.id)),
         "{prompt}"

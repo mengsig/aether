@@ -193,10 +193,10 @@ fn admission(
         return Some("owner has an in-flight turn");
     }
     let updated_at = if let Some(owner) = owner {
-        // A completed or failed owner can still resume its native session.
+        // Failed is wakeable in place, even if archived or temporarily blocked.
         // A durable successor is the permanent wake refusal.
         match owner.status.kind() {
-            AgentStatusKind::Cancelled => {}
+            AgentStatusKind::Completed | AgentStatusKind::Cancelled => {}
             AgentStatusKind::Failed if owner.restarted_as.is_some() => {}
             _ => return Some("owner is live or resumable"),
         }

@@ -1,5 +1,5 @@
 //! Cell family: assistant markdown: `• ` dim gutter on the first row, 2-column indent. Owner: W2.
-//! Handles `CellModel::Assistant`; a host's `CellModel::Post` takes a notice's dashed header.
+//! Handles `CellModel::Assistant` and a host's `CellModel::Post`, whose bullet is accented.
 
 use ratatui::text::Line;
 
@@ -15,15 +15,12 @@ pub fn display_lines(cell: &CellModel, width: u16, theme: &Theme) -> Vec<Line<'s
     layout(cell, width, false, theme).into_lines()
 }
 
-pub fn layout(cell: &CellModel, width: u16, detail: bool, theme: &Theme) -> Layout {
-    let text = match cell {
-        CellModel::Assistant { text } => text,
-        CellModel::Post { text, level } => {
-            return super::notice::host_post(text, *level, width, detail, theme);
-        }
+pub fn layout(cell: &CellModel, width: u16, _detail: bool, theme: &Theme) -> Layout {
+    let (text, bullet_style) = match cell {
+        CellModel::Assistant { text } => (text, theme.secondary()),
+        CellModel::Post { text } => (text, theme.accent()),
         _ => return Layout::default(),
     };
-    let bullet_style = theme.secondary();
     let mut rows = markdown::render_layout(text, text_width(width), theme.text(), theme);
     let (bullet, indent) = gutters(theme, bullet_style);
     for (i, (row, source)) in rows.rows_mut().enumerate() {
@@ -76,7 +73,7 @@ pub fn gutter_from(
 }
 
 pub fn detail_lines(cell: &CellModel, width: u16, theme: &Theme) -> Vec<Line<'static>> {
-    layout(cell, width, true, theme).into_lines()
+    display_lines(cell, width, theme)
 }
 
 pub fn plain_lines(cell: &CellModel, width: u16) -> Vec<String> {

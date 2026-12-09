@@ -208,19 +208,13 @@ impl RowSource {
 pub struct Layout {
     lines: Vec<Line<'static>>,
     sources: Vec<RowSource>,
-    /// (row, start byte, end byte) of a selected notice field after wrapping.
-    pub(crate) notice_hit: Vec<(usize, usize, usize)>,
 }
 
 impl Layout {
     /// Rows whose wrapping is unknown: each is matched as its own source line.
     pub fn unmapped(lines: Vec<Line<'static>>) -> Self {
         let sources = vec![RowSource::default(); lines.len()];
-        Self {
-            lines,
-            sources,
-            ..Self::default()
-        }
+        Self { lines, sources }
     }
 
     pub fn push(&mut self, line: Line<'static>, source: RowSource) {
@@ -238,13 +232,6 @@ impl Layout {
     }
 
     pub fn append(&mut self, mut other: Layout) {
-        let offset = self.len();
-        self.notice_hit.extend(
-            other
-                .notice_hit
-                .into_iter()
-                .map(|(row, start, end)| (offset + row, start, end)),
-        );
         self.lines.append(&mut other.lines);
         self.sources.append(&mut other.sources);
     }
@@ -277,7 +264,6 @@ impl Layout {
     pub fn truncate(&mut self, rows: usize) {
         self.lines.truncate(rows);
         self.sources.truncate(rows);
-        self.notice_hit.retain(|&(row, _, _)| row < rows);
     }
 
     /// Source lines rebuilt from rows, soft wraps rejoined over their dropped spaces.
@@ -300,14 +286,11 @@ impl Layout {
     pub fn row_bytes(&self) -> usize {
         self.lines.capacity() * size_of::<Line<'static>>()
             + self.sources.capacity() * size_of::<RowSource>()
-            + self.notice_hit.capacity() * size_of::<(usize, usize, usize)>()
     }
 
     /// Drop the last row.
     pub fn pop(&mut self) -> Option<Line<'static>> {
         self.sources.pop();
-        self.notice_hit
-            .retain(|&(row, _, _)| row < self.sources.len());
         self.lines.pop()
     }
 }
@@ -550,14 +533,13 @@ pub fn cap_rows(
 }
 
 /// [`cap_rows`] over a layout.
-pub fn cap_layout(mut rows: Layout, max: usize, width: usize, theme: &Theme) -> Layout {
-    debug_assert!(
-        rows.notice_hit.is_empty(),
-        "a revealed field must not be capped"
-    );
-    rows.sources.truncate(max);
-    rows.lines = cap_rows(rows.lines, max, width, theme);
-    rows
+pub fn cap_layout(rows: Layout, max: usize, width: usize, theme: &Theme) -> Layout {
+    let Layout { lines, mut sources } = rows;
+    sources.truncate(max);
+    Layout {
+        lines: cap_rows(lines, max, width, theme),
+        sources,
+    }
 }
 
 /// A preview row: a line of output, or the elision marker for `n` lines.

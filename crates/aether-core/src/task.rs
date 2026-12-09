@@ -72,10 +72,6 @@ pub struct TaskResult {
     pub artifacts: Vec<ArtifactId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structured: Option<Value>,
-    /// The agent's final prose answer was recorded as the result without a
-    /// successful `complete_task` call.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub implicit: bool,
 }
 
 impl TaskResult {
@@ -84,7 +80,6 @@ impl TaskResult {
             summary: text.into(),
             artifacts: Vec::new(),
             structured: None,
-            implicit: false,
         }
     }
 }
@@ -313,7 +308,6 @@ mod tests {
                     summary: "ok".into(),
                     artifacts: vec![art],
                     structured: None,
-                    implicit: false,
                 },
             },
             at,

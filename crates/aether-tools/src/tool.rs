@@ -26,9 +26,6 @@ pub enum WorkspaceMode {
 #[derive(Clone)]
 pub struct ToolContext {
     pub agent_id: AgentId,
-    /// Which run of the agent the call is for: how many completions the agent
-    /// was woken past. Tags the host commands the call starts.
-    pub generation: u32,
     pub task_id: Option<TaskId>,
     /// The daemon instance this call runs under. Labels the containers it
     /// starts, so a second daemon's orphan sweep cannot reap them.
@@ -56,7 +53,6 @@ impl std::fmt::Debug for ToolContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ToolContext")
             .field("agent_id", &self.agent_id)
-            .field("generation", &self.generation)
             .field("task_id", &self.task_id)
             .field("instance_id", &self.instance_id)
             .field("scope", &self.scope)

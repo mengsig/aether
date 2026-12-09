@@ -48,7 +48,7 @@ pub enum SlashCommand {
     },
     /// Recreate the selected agent from its last checkpoint after it failed.
     Restart,
-    /// Wake the selected agent in place after failure or completion, keeping its history.
+    /// Wake the selected agent in place after it failed, history and all.
     Wake,
     /// Clear finished agents and runs out of the tree, chat and timeline.
     /// They stay in the store, in reports and in replay.

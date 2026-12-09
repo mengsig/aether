@@ -3,8 +3,6 @@ use serde_json::Value;
 
 use crate::attachment::AttachmentRef;
 
-use super::ResponsesReasoningItem;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MessageRole {
@@ -89,10 +87,6 @@ pub enum ContentBlock {
         #[serde(default)]
         redacted: bool,
     },
-    /// Temporary wire history. The runtime keeps it out of snapshots and events.
-    #[serde(skip)]
-    #[schemars(skip)]
-    ResponsesReasoning(ResponsesReasoningItem),
     ToolUse {
         /// Provider-issued call id, echoed back in the matching tool result.
         id: String,

@@ -1248,8 +1248,6 @@ fn pager_wheel_scrolls_without_opening_or_closing_views() {
 fn the_theme_picker_follows_the_wheel() {
     let mut app = viewed_app();
     app.size = (80, 30);
-    // The wheel also clears the `N new` divider; seen first, it leaves the frame alone.
-    app.note_mouse_input();
     app.bottom
         .push_view(Box::new(super::theme::ThemeView::new(&app)));
     let mut cache = crate::ui::transcript::ViewCache::default();

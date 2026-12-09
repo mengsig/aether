@@ -149,7 +149,6 @@ async fn explicit_requests_do_not_replace_a_pending_model_handoff() {
         reply_given_unrecorded: false,
         start_handoff: None,
         unanswered_tool_error: None,
-        resume_since: 0,
     };
     let outcome = apply_action(
         &runtime,

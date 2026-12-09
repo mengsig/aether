@@ -20,7 +20,6 @@ async fn serve_proposal_miss(listener: UnixListener, code: ErrorCode) {
                 idle_timeout_secs: None,
                 device: None,
                 submission_horizon: None,
-                managed_by: None,
             })),
             Command::Memories { query } => {
                 assert_eq!(query.id.unwrap().to_string(), MEMORY);

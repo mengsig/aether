@@ -157,11 +157,9 @@ async fn codex_prices_all_reported_token_categories_as_an_estimate() {
     )
     .await
     .expect("scripted turn completed");
-    // Two turns: the prose answer, then the one after its completion nudge.
-    assert_eq!(settled.stats.turns, 2);
     let recorded = settled.stats.usage;
-    assert_eq!(recorded.total_tokens(), 12_000);
-    assert!((recorded.estimated_cost_usd.unwrap() - 0.064).abs() < 1e-12);
+    assert_eq!(recorded.total_tokens(), 6_000);
+    assert!((recorded.estimated_cost_usd.unwrap() - 0.032).abs() < 1e-12);
     assert_eq!(
         recorded.cost_basis,
         aether_core::model::CostBasis::ListPrice

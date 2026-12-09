@@ -209,9 +209,7 @@ pub(crate) struct PreparedAgent {
 /// terminal transition and its commit: the agent is reported terminal only
 /// once, and its processes are stopped only after that is durable.
 #[must_use = "an ended agent must be reaped after its terminal commit"]
-pub(crate) struct PendingReap(Option<aether_core::agent::ProcessOwner>);
-
-pub(crate) use termination::{Disposition, disposition_change};
+pub(crate) struct PendingReap(AgentId);
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]

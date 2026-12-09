@@ -25,7 +25,7 @@ pub(super) struct Closing {
     /// The close frame's reason; short, for a log.
     pub reason: &'static str,
     /// Sent with id 0 before the close, when the daemon has not said it.
-    pub notice: Option<Box<ErrorReply>>,
+    pub notice: Option<ErrorReply>,
 }
 
 impl Closing {
@@ -41,7 +41,7 @@ impl Closing {
         Self {
             code,
             reason,
-            notice: Some(Box::new(ErrorReply::new(error, reason))),
+            notice: Some(ErrorReply::new(error, reason)),
         }
     }
 
@@ -317,7 +317,7 @@ async fn close<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    if let Some(notice) = closing.notice.as_deref().cloned() {
+    if let Some(notice) = closing.notice.clone() {
         let frame = ServerFrame::Reply {
             id: 0,
             result: Err(notice),

@@ -147,9 +147,8 @@ async fn a_failed_engine_that_exits_after_a_host_stall_is_resumed() {
     let engine = StalledEngine::new(Exit::AfterAHostStall);
     let h = harness_with_engine_config(engine.clone(), |_| {}).await;
     let (id, _) = engine_worker(&h, "exit after the stall, then recover");
-    // At least: the recovered answer is then nudged once for `complete_task`.
     wait_for(h.store.as_ref(), id, |_| {
-        engine.launches.load(std::sync::atomic::Ordering::SeqCst) >= 2
+        engine.launches.load(std::sync::atomic::Ordering::SeqCst) == 2
     })
     .await;
     let retried = retries(&h, id);

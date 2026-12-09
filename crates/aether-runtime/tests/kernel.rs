@@ -287,8 +287,6 @@ mod scheduling_support;
 mod server_compaction;
 #[path = "kernel/shell_leases.rs"]
 mod shell_leases;
-#[path = "kernel/shutdown_grace.rs"]
-mod shutdown_grace;
 #[path = "kernel/shutdown_recovery.rs"]
 mod shutdown_recovery;
 #[path = "kernel/snapshot_reconstruction.rs"]
