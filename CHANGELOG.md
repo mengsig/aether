@@ -6,10 +6,22 @@ release is also the text of its GitHub release.
 
 ## 1.5.3
 
-Released YYYY-MM-DD. The 1.5.0 runtime plus three wait fixes, nothing else:
-on the hard set v3, 1.5.0 passed more tasks than the 1.5.1 and 1.5.2
-runtimes. The workspace and Python and TypeScript clients are 1.5.3. The wire
-protocol is version 26 and the store schema version 33, as in 1.5.0.
+Released YYYY-MM-DD. The 1.5.0 runtime plus three wait fixes, nothing else.
+On the hard set v3, 220 paired Haiku trials passed 105 for 1.5.0 and 98 for
+the 1.5.1 candidate (see 1.5.1), so later runtime changes are left out. The
+workspace and Python and TypeScript clients are 1.5.3. The wire protocol is
+version 26 and the store schema version 33, as in 1.5.0.
+
+### Before updating
+
+- **Remove `[model] claude_oauth_token_file`.** 1.5.3 does not support the
+  long-lived Claude token file of 1.5.1 (#477). `[model]` rejects unknown
+  keys, so a config that still sets it fails to load and the daemon does not
+  start.
+- **Agent memory throttling is on by default again.** With
+  `[resources] agents_memory_high` unset, the agents' slice gets the 1.5.0
+  default `MemoryHigh=8G`, not the `infinity` of 1.5.1 (#500). Set
+  `agents_memory_high = "off"` to keep it unlimited.
 
 ### Fixed
 
@@ -20,17 +32,16 @@ protocol is version 26 and the store schema version 33, as in 1.5.0.
   `message_from` naming an agent that was never started, has finished or is
   unknown is refused unless a message from it is already in the inbox.
 - **Parent and child wait deadlocks end (#507).** A message from the agent
-  owning an awaited task wakes the waiter, a wait cycle ends with a notice
-  naming who waits on whom, and `wait_for` refuses a wait on an ancestor's
-  task or one that would close a cycle.
+  owning an awaited task wakes the waiter, and a wait cycle ends with a notice
+  naming who waits on whom: a parent waiting on a child's task is woken, while
+  the child keeps waiting for its answer. `wait_for` refuses a wait on an
+  ancestor's task and the ancestor's side of a cycle. Cycles across groups of
+  alternative waits (#523) are not detected in 1.5.3.
 
 ### Not included
 
 The runtime changes of 1.5.1 and 1.5.2 are not in 1.5.3, among them #476,
-#477, #480/#487, #482, #483, #499 to #506, #513, #515 and #520 to #534. In
-particular `[model] claude_oauth_token_file` is not supported: `[model]`
-rejects unknown keys, so a config that sets it fails to load. Remove it
-before upgrading from 1.5.1 or 1.5.2.
+#477, #480/#487, #482, #483, #499 to #506, #513, #515 and #520 to #534.
 
 ## 1.5.2
 
