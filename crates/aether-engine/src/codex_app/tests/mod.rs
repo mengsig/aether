@@ -11,6 +11,7 @@ use crate::{Engine, EngineEvent, EngineOutcome, EngineTurn, PermissionDecision};
 
 mod counter_recovery;
 mod events;
+mod git_dirs;
 mod launch;
 mod live;
 mod permissions;

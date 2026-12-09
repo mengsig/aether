@@ -43,6 +43,15 @@ release is also the text of its GitHub release.
 
 ### Fixed
 
+- **A sandboxed Codex turn can commit.** Codex keeps every Git directory
+  read-only, even inside its writable roots, so `git add` failed with
+  `index.lock: Read-only file system` in a plain checkout and in a linked
+  worktree, such as an isolated child workspace. Workspace-write Codex turns
+  now also get the workspace's own Git directory
+  (`git rev-parse --absolute-git-dir`) and its shared one
+  (`--git-common-dir`) as writable roots. A workspace in no repository gets
+  neither, and a Git directory that holds the workspace is never added.
+
 - **Wait cycles are found over every wait at once (#507).** A parent waiting
   on any one of several children (`any`, `at_least`) that each wait for its
   message is now woken and refused like one waiting on all of them, with a

@@ -321,7 +321,11 @@ Each engine run gets the agent's own temp directory (see
   `include_only` after `set`, so if your `shell_environment_policy` allowlists
   variables, add `TMPDIR`, `TMP` and `TEMP` to it or its commands will not get
   them. Aether does not add include filters itself. The directory is also added
-  to the workspace-write sandbox's writable roots.
+  to the workspace-write sandbox's writable roots, as are the workspace's own
+  Git directory (`git rev-parse --absolute-git-dir`) and its shared one
+  (`--git-common-dir`): Codex keeps a Git directory read-only unless it is
+  named, even inside the workspace, so a commit fails without them. A Git
+  directory that holds the workspace is never added.
 - **Container backends** keep the container's own `/tmp`.
 
 ## Antigravity (agy)

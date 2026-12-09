@@ -14,6 +14,7 @@ pub mod codex;
 pub mod codex_app;
 pub mod contract;
 pub mod detect;
+mod git_dir;
 mod lifeline;
 mod offline;
 pub mod orphans;

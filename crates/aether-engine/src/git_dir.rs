@@ -1,4 +1,4 @@
-//! The Git directory a sandboxed turn needs to write to commit.
+//! The Git directories a sandboxed turn needs to write to commit.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -11,62 +11,113 @@ const GIT_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 /// linked worktree: a commit there writes the worktree's index and HEAD under
 /// it, and its objects and refs. `None` when `cwd` is in no repository, or
 /// the directory is inside `cwd` and so already writable.
-pub(super) async fn outside_common_dir(cwd: &Path) -> Option<PathBuf> {
+pub(crate) async fn outside_common_dir(cwd: &Path) -> Option<PathBuf> {
+    let stdout = rev_parse(cwd, &["--path-format=absolute", "--git-common-dir"]).await?;
+    let common = resolved(&named_path(stdout)?)?;
+    let workspace = resolved(cwd)?;
+    debug_assert!(common.is_absolute() && workspace.is_absolute());
+    (!common.starts_with(&workspace)).then_some(common)
+}
+
+/// Every Git directory a commit in `cwd` writes, resolved and each named once:
+/// the worktree's own (index, HEAD) and the shared one (objects, refs). Empty
+/// when `cwd` is in no repository; never a directory that holds `cwd` itself.
+pub(crate) async fn commit_dirs(cwd: &Path) -> Vec<PathBuf> {
+    let args = [
+        "--absolute-git-dir",
+        "--path-format=absolute",
+        "--git-common-dir",
+    ];
+    let Some(stdout) = rev_parse(cwd, &args).await else {
+        return Vec::new();
+    };
+    let Some(named) = named_paths(stdout).filter(|named| named.len() == 2) else {
+        tracing::warn!(cwd = %cwd.display(), "git did not name the workspace's two Git directories; a sandboxed commit may fail");
+        return Vec::new();
+    };
+    let Some(workspace) = resolved(cwd) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = Vec::with_capacity(named.len());
+    for dir in named.iter().filter_map(|dir| resolved(dir)) {
+        // A bare repository or a Git directory above the workspace would grant
+        // a working tree, not only Git metadata.
+        if workspace.starts_with(&dir) {
+            tracing::warn!(dir = %dir.display(), cwd = %cwd.display(), "a Git directory holds the workspace; it stays unwritable");
+        } else if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    debug_assert!(
+        dirs.iter()
+            .all(|dir| dir.is_absolute() && !workspace.starts_with(dir))
+    );
+    dirs
+}
+
+/// `git rev-parse <args>`'s output in `cwd`, or `None`, with a warning
+/// unless `cwd` is simply in no repository.
+async fn rev_parse(cwd: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    debug_assert!(!args.is_empty(), "rev-parse needs a query");
     let query = tokio::process::Command::new("git")
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .arg("rev-parse")
+        .args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .kill_on_drop(true)
         .output();
-    let output = match tokio::time::timeout(GIT_QUERY_TIMEOUT, query).await {
-        Ok(Ok(output)) if output.status.success() => output,
+    match tokio::time::timeout(GIT_QUERY_TIMEOUT, query).await {
+        Ok(Ok(output)) if output.status.success() => Some(output.stdout),
         Ok(Ok(output)) => {
             let stderr = String::from_utf8_lossy(&output.stderr);
             // Not a repository: there is nothing to commit to.
             if !stderr.contains("not a git repository") {
                 tracing::warn!(cwd = %cwd.display(), stderr = %stderr.trim(), "git did not name the workspace's Git directory; a sandboxed commit may fail");
             }
-            return None;
+            None
         }
         Ok(Err(error)) => {
             tracing::warn!(cwd = %cwd.display(), %error, "cannot ask git for the workspace's Git directory; a sandboxed commit may fail");
-            return None;
+            None
         }
         Err(_) => {
             tracing::warn!(cwd = %cwd.display(), "git did not name the workspace's Git directory in time; a sandboxed commit may fail");
-            return None;
+            None
         }
-    };
-    resolve_outside(cwd, &named_path(output.stdout)?)
+    }
 }
 
-/// The path git printed, exactly: only its closing `\n` is dropped, so a
+/// The one path git printed, exactly: only its closing `\n` is dropped, so a
 /// name ending in a space or a `\r` names that directory and no neighbour.
 fn named_path(stdout: Vec<u8>) -> Option<PathBuf> {
+    let mut paths = named_paths(stdout)?;
+    debug_assert!(paths.len() == 1, "one path asked for: {paths:?}");
+    paths.pop()
+}
+
+/// The paths git printed, one a line, each exactly as `named_path` reads it.
+fn named_paths(stdout: Vec<u8>) -> Option<Vec<PathBuf>> {
     let Ok(text) = String::from_utf8(stdout) else {
         tracing::warn!(
             "git named the workspace's Git directory in bytes that are not UTF-8; a sandboxed commit may fail"
         );
         return None;
     };
-    let path = text.strip_suffix('\n')?;
-    debug_assert!(!path.contains('\n'), "one path per line: {path:?}");
-    (!path.is_empty()).then(|| PathBuf::from(path))
+    let lines = text.strip_suffix('\n')?.split('\n');
+    lines
+        .map(|line| (!line.is_empty()).then(|| PathBuf::from(line)))
+        .collect()
 }
 
-/// `common` resolved, unless it lies inside `cwd`.
-fn resolve_outside(cwd: &Path, common: &Path) -> Option<PathBuf> {
-    let resolved = |path: &Path| match std::fs::canonicalize(path) {
+/// `path` with its links resolved, as the sandbox will mount it.
+fn resolved(path: &Path) -> Option<PathBuf> {
+    match std::fs::canonicalize(path) {
         Ok(path) => Some(path),
         Err(error) => {
             tracing::warn!(path = %path.display(), %error, "cannot resolve a path for the sandbox's writable Git directory");
             None
         }
-    };
-    let common = resolved(common)?;
-    let workspace = resolved(cwd)?;
-    debug_assert!(common.is_absolute() && workspace.is_absolute());
-    (!common.starts_with(&workspace)).then_some(common)
+    }
 }
 
 #[cfg(test)]
@@ -113,6 +164,48 @@ mod tests {
         assert_eq!(outside_common_dir(&plain).await, None, "no repository");
     }
 
+    #[tokio::test]
+    async fn a_commit_writes_the_worktree_and_the_shared_git_directories() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let main = root.path().join("main");
+        std::fs::create_dir(&main).expect("main");
+        git(&main, &["init", "-q"]);
+        git(&main, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        let linked = root.path().join("linked");
+        git(
+            &main,
+            &["worktree", "add", "-q", linked.to_str().expect("utf-8")],
+        );
+        let common = std::fs::canonicalize(main.join(".git")).expect("canonical");
+
+        assert_eq!(
+            commit_dirs(&linked).await,
+            [common.join("worktrees/linked"), common.clone()],
+            "a linked worktree's own Git directory and the shared one"
+        );
+        assert_eq!(
+            commit_dirs(&main).await,
+            [common],
+            "a plain checkout's one Git directory, though inside it"
+        );
+        let plain = root.path().join("plain");
+        std::fs::create_dir(&plain).expect("plain");
+        assert!(commit_dirs(&plain).await.is_empty(), "no repository");
+    }
+
+    #[tokio::test]
+    async fn a_git_directory_holding_the_workspace_is_never_granted() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let bare = root.path().join("bare.git");
+        std::fs::create_dir(&bare).expect("bare");
+        git(&bare, &["init", "-q", "--bare"]);
+        let inside = bare.join("hooks");
+        assert!(inside.is_dir(), "git init creates hooks");
+
+        assert!(commit_dirs(&bare).await.is_empty());
+        assert!(commit_dirs(&inside).await.is_empty());
+    }
+
     /// The reviewer's case: a Git directory whose name ends in a space, with
     /// a decoy beside it that a trimmed name would grant instead.
     #[tokio::test]
@@ -153,5 +246,13 @@ mod tests {
         assert_eq!(named_path(b"/a/\xff\n".to_vec()), None, "not UTF-8");
         assert_eq!(named_path(b"/a/b".to_vec()), None, "cut short");
         assert_eq!(named_path(b"\n".to_vec()), None, "empty");
+        assert_eq!(
+            named_paths(b"/a/.git/worktrees/w\n/a/.git\n".to_vec()),
+            Some(vec![
+                PathBuf::from("/a/.git/worktrees/w"),
+                PathBuf::from("/a/.git")
+            ])
+        );
+        assert_eq!(named_paths(b"/a\n\n".to_vec()), None, "an empty line");
     }
 }
