@@ -305,7 +305,7 @@ pub fn turn_params(turn: &EngineTurn, thread_id: &str, loopback_note_in_effect: 
     }
     if turn.summary_only {
         params["sandboxPolicy"] = json!({ "type": "readOnly" });
-    } else if turn.bypass_permissions && turn.network_access {
+    } else if !workspace_write(turn) {
         params["sandboxPolicy"] = json!({ "type": "dangerFullAccess" });
     } else {
         let roots: Vec<String> = crate::writable_dirs(turn)
@@ -326,6 +326,25 @@ pub fn turn_params(turn: &EngineTurn, thread_id: &str, loopback_note_in_effect: 
         }
     }
     params
+}
+
+/// Whether `turn_params` gives the turn Codex's `workspaceWrite` sandbox.
+fn workspace_write(turn: &EngineTurn) -> bool {
+    !turn.summary_only && !(turn.bypass_permissions && turn.network_access)
+}
+
+/// Makes the Git directories a commit in the workspace writes writable roots.
+/// Codex keeps every Git directory read-only, even inside a root, unless named.
+async fn grant_git_dirs(turn: &mut EngineTurn) {
+    if !workspace_write(turn) {
+        return;
+    }
+    for dir in crate::git_dir::commit_dirs(&turn.cwd).await {
+        debug_assert!(dir.is_absolute(), "a writable root is absolute: {dir:?}");
+        if !turn.extra_dirs.contains(&dir) {
+            turn.extra_dirs.push(dir);
+        }
+    }
 }
 
 /// Whether the turn's commands run in the loopback-only sandbox. Elsewhere,
@@ -454,6 +473,7 @@ impl CodexAppEngine {
             sandbox_scope::validate_workspace(&turn.cwd)?;
             turn.extra_dirs = sandbox_scope::writable_directories(&turn.extra_dirs)?;
         }
+        grant_git_dirs(&mut turn).await;
         let sandbox = if loopback_sandboxed(&turn) {
             let helpers = self.loopback_helpers(std::env::var_os("PATH").as_deref())?;
             Some(

@@ -306,7 +306,7 @@ async fn sandbox_git_dir(turn: &EngineTurn) -> Option<PathBuf> {
     if !sandboxed(turn) {
         return None;
     }
-    git_dir::outside_common_dir(&turn.cwd).await
+    crate::git_dir::outside_common_dir(&turn.cwd).await
 }
 
 /// Claude Code compacts this many tokens below `CLAUDE_CODE_AUTO_COMPACT_WINDOW`
@@ -495,7 +495,6 @@ impl ClaudeCodeEngine {
     }
 }
 
-mod git_dir;
 mod input;
 mod ownership;
 mod telemetry;
