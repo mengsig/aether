@@ -4,7 +4,13 @@ What each release of Aether brings, newest first. Aether follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The section of a
 release is also the text of its GitHub release.
 
-## Unreleased
+## 1.5.2
+
+Released YYYY-MM-DD. A sandboxed Codex turn can commit again, completed
+workers can be revived in the same session, long runs keep more of their tool
+evidence through compaction, and the TUI marks posted notices and new entries.
+The workspace and Python and TypeScript clients are 1.5.2. The wire protocol
+is still version 26, as in 1.5.1.
 
 ### Added
 
@@ -16,6 +22,20 @@ release is also the text of its GitHub release.
   16 KiB, or blank, the create is refused. Feature `child_preamble`; the Rust
   client refuses either field, in `create_agent` or a spawn schedule's
   config, to a daemon that does not announce it.
+- **Compaction keeps evidence from tool results.** A checkpoint now carries
+  bounded diagnostics, exit statuses, source locations and pointers to the
+  full output of folded tool results, so later turns can recover verified
+  facts without rerunning the tool.
+- **Reasoning carries across turns on the Responses API.** Opaque reasoning
+  items stay with the model and provider that produced them and are replayed
+  on later requests, never shown in snapshots or diagnostics.
+- **The TUI marks posted notices and new entries.** Notices (outcomes,
+  decisions, blockers, gates, merges, command results, messages) sit under
+  their own dashed header. A `── N new ──` divider marks entries that arrived
+  while you were away, and the footer shows `N new ↓` while you are scrolled
+  up.
+- **The release bench can compare the direct API adapters** with the
+  CLI-backed runs on the same paired tasks.
 
 ### Changed
 
@@ -43,6 +63,14 @@ release is also the text of its GitHub release.
 
 ### Fixed
 
+- **Provider cache prefixes stay stable.** Stable assignment and checkpoint
+  text now comes before live state, and tool order is deterministic, so turn
+  counters and inbox updates no longer invalidate the cached prefix. OpenAI
+  cache capabilities and receipts are honored.
+- **`grep` and `glob` previews are bounded while collecting.** Huge lines or
+  match sets no longer use unbounded memory, result locations and glob order
+  are kept, and a cancelled search stops walking and reading ignore files.
+- **Offline sandbox helpers are found on the daemon's `PATH`.**
 - **A sandboxed Codex turn can commit.** Codex keeps every Git directory
   read-only, even inside its writable roots, so `git add` failed with
   `index.lock: Read-only file system` in a plain checkout and in a linked
@@ -52,7 +80,7 @@ release is also the text of its GitHub release.
   (`--git-common-dir`) as writable roots. A workspace in no repository gets
   neither, and a Git directory that holds the workspace is never added.
 
-- **Wait cycles are found over every wait at once (#507).** A parent waiting
+- **Wait cycles are found over every wait at once.** A parent waiting
   on any one of several children (`any`, `at_least`) that each wait for its
   message is now woken and refused like one waiting on all of them, with a
   notice naming every child. A native `wait_for` beside a running background
