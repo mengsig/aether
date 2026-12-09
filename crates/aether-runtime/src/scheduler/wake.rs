@@ -13,6 +13,7 @@ use aether_core::{
     task::TaskStatusKind,
 };
 use aether_store::{Commit, EventFilter, Mutation};
+use std::collections::BTreeSet;
 
 /// Whether an unconsumed person message should lift this block right now
 /// (VISION §3.6 limit 1). A dependency gate and an orphaned lease wait yield;
@@ -70,12 +71,18 @@ pub(super) fn wake_reason(condition: &WaitCondition, oracle: &RuntimeOracle<'_>)
 }
 
 /// Inbox items that should reach a waiting agent now: words from a person or
-/// from this agent's own supervisor, a question from a descendant that waits
-/// on this agent's answer, or a child that failed or was cancelled and will
-/// never report success. Any other agent's message - a child's report, a
-/// sibling, an unrelated agent - waits until the condition is satisfied.
-pub(crate) fn urgent_inbox(runtime: &Runtime, agent: &Agent) -> Result<Option<String>> {
+/// from this agent's own supervisor, any message from the agent owning a task
+/// `awaiting` waits on, a question from a descendant that waits on this
+/// agent's answer, or a child that failed or was cancelled and will never
+/// report success. Any other agent's message - a sibling, an unrelated agent -
+/// waits until the condition is satisfied.
+pub(crate) fn urgent_inbox(
+    runtime: &Runtime,
+    agent: &Agent,
+    awaiting: Option<&WaitCondition>,
+) -> Result<Option<String>> {
     let items = runtime.store.inbox(agent.id, agent.inbox_cursor)?;
+    let mut owners: Option<BTreeSet<AgentId>> = None;
     for item in items
         .iter()
         .filter(|item| !settlement_in_flight(runtime, &item.kind))
@@ -83,8 +90,42 @@ pub(crate) fn urgent_inbox(runtime: &Runtime, agent: &Agent) -> Result<Option<St
         if let Some(reason) = urgent_item(runtime, agent, &item.kind)? {
             return Ok(Some(reason));
         }
+        let InboxKind::Message {
+            from: Actor::Agent { id },
+            ..
+        } = &item.kind
+        else {
+            continue;
+        };
+        let Some(condition) = awaiting else {
+            continue;
+        };
+        if owners.is_none() {
+            owners = Some(awaited_owners(runtime, condition)?);
+        }
+        if owners.as_ref().is_some_and(|owners| owners.contains(id)) {
+            debug_assert_ne!(*id, agent.id, "a wait on one's own task is refused");
+            return Ok(Some(format!(
+                "message from {id}, whose task you are waiting on"
+            )));
+        }
     }
     Ok(None)
+}
+
+/// The owners of the open tasks `condition` waits on.
+fn awaited_owners(runtime: &Runtime, condition: &WaitCondition) -> Result<BTreeSet<AgentId>> {
+    let mut owners = BTreeSet::new();
+    for id in condition.task_ids() {
+        let Some(task) = runtime.store.task(id)? else {
+            continue;
+        };
+        if let Some(owner) = task.owner.filter(|_| !task.status.is_terminal()) {
+            owners.insert(owner);
+        }
+    }
+    debug_assert!(owners.len() <= condition.task_ids().len());
+    Ok(owners)
 }
 
 fn urgent_item(runtime: &Runtime, agent: &Agent, kind: &InboxKind) -> Result<Option<String>> {
@@ -129,10 +170,10 @@ fn awaits_reply(runtime: &Runtime, recipient: AgentId, sender: AgentId) -> Resul
         return Ok(false);
     }
     let natively = runtime
-        .native_message_waits
+        .native_waits
         .lock()
-        .get(&sender)
-        .is_some_and(|senders| senders.contains(&recipient));
+        .senders(sender)
+        .contains(&recipient);
     if !natively && !parked_on_reply(runtime, recipient, sender)? {
         return Ok(false);
     }

@@ -74,6 +74,8 @@ pub enum Hook {
     RepositoryResolved,
     /// The fleet's usage total, which only `status` reads.
     FleetUsage,
+    /// Every inbox read once `fail_inbox_reads` is called.
+    InboxRead,
 }
 
 /// A write a concurrent actor makes, run against the underlying store.
@@ -116,6 +118,27 @@ impl CommitsMidPass {
 
     pub fn arm(&self, write: Armed) {
         *self.armed.lock().expect("armed") = Some(write);
+    }
+
+    /// From now on every inbox read returns an error.
+    pub fn fail_inbox_reads(&self) {
+        assert_eq!(self.hook, Hook::InboxRead);
+        self.fail_next_read
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// From now on every task read returns an error.
+    pub fn fail_task_reads(&self) {
+        assert_eq!(self.hook, Hook::TaskRead);
+        self.fail_next_read
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// End the read failures `fail_inbox_reads` or `fail_task_reads` began.
+    pub fn heal_reads(&self) {
+        assert!(matches!(self.hook, Hook::InboxRead | Hook::TaskRead));
+        self.fail_next_read
+            .store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Whether an armed read failure actually fired.
@@ -436,6 +459,17 @@ impl Store for CommitsMidPass {
         Ok(agent)
     }
     fn task(&self, id: TaskId) -> Result<Option<Task>> {
+        if self.hook == Hook::TaskRead
+            && self
+                .fail_next_read
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            self.read_failed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            return Err(aether_store::StoreError::Corrupt(
+                "simulated task read failure".into(),
+            ));
+        }
         let task = self.inner.task(id)?;
         self.fire(Hook::TaskRead)?;
         Ok(task)
@@ -454,6 +488,17 @@ impl Store for CommitsMidPass {
         Ok(tasks)
     }
     fn inbox(&self, agent: AgentId, after: u64) -> Result<Vec<InboxItem>> {
+        if self.hook == Hook::InboxRead
+            && self
+                .fail_next_read
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            self.read_failed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            return Err(aether_store::StoreError::Corrupt(
+                "simulated inbox read failure".into(),
+            ));
+        }
         self.inner.inbox(agent, after)
     }
     fn lease(&self, agent: AgentId) -> Result<Option<Lease>> {

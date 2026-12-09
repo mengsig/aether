@@ -40,8 +40,14 @@ pub(crate) fn validate_wait(
     if let Some(refusal) = self_wait_refusal(ctx, condition) {
         return Ok(Some(refusal));
     }
+    if let Some(refusal) = ancestor_task_refusal(runtime, ctx, condition)? {
+        return Ok(Some(refusal));
+    }
     if let Some(refusal) = silent_sender_refusal(runtime, ctx, condition)? {
         return Ok(Some(refusal));
+    }
+    if let Some(refusal) = crate::wait::cycle_closed_by(runtime, &ctx.agent, condition)? {
+        return Ok(Some(ToolOutcome::error(refusal)));
     }
     for id in condition.task_ids() {
         let found = runtime.store.task(id)?;
@@ -105,6 +111,40 @@ fn self_wait_refusal(ctx: &TurnCtx, condition: &WaitCondition) -> Option<ToolOut
         )));
     }
     None
+}
+
+/// An ancestor's task waits on the caller's own work, so it cannot finish
+/// while the caller waits on it: refuse that at once, naming whose it is.
+fn ancestor_task_refusal(
+    runtime: &Runtime,
+    ctx: &TurnCtx,
+    condition: &WaitCondition,
+) -> Result<Option<ToolOutcome>> {
+    for id in condition.task_ids() {
+        let Some(owner) = runtime.store.task(id)?.and_then(|task| task.owner) else {
+            continue;
+        };
+        if owner == ctx.agent.id || !runtime.store.is_descendant(owner, ctx.agent.id)? {
+            continue;
+        }
+        debug_assert_ne!(
+            Some(id),
+            ctx.agent.current_task,
+            "own task is refused first"
+        );
+        let whose = if ctx.agent.parent == Some(owner) {
+            "your parent"
+        } else {
+            "your ancestor"
+        };
+        return Ok(Some(ToolOutcome::error(format!(
+            "wait_for.tasks contains `{id}`, the task of {whose} `{owner}`: it waits on your \
+             work, so it cannot finish while you wait on it. Finish your own task with \
+             `complete_task` (or `fail_task`), or ask `{owner}` with send_message and then \
+             wait_for message_from it."
+        ))));
+    }
+    Ok(None)
 }
 
 /// A `message_from` naming an agent that can never send - unknown, never

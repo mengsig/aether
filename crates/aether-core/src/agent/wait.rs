@@ -125,6 +125,20 @@ impl WaitCondition {
         }
     }
 
+    /// Whether the wait could still end without the leaves `blocked` names
+    /// and without a deadline: every other leaf is assumed to happen.
+    pub fn could_end_without(&self, blocked: &dyn Fn(&WaitCondition) -> bool) -> bool {
+        match self {
+            Self::Deadline { .. } => false,
+            Self::Any { of } => of.iter().any(|c| c.could_end_without(blocked)),
+            Self::All { of } => of.iter().all(|c| c.could_end_without(blocked)),
+            Self::AtLeast { n, of } => {
+                of.iter().filter(|c| c.could_end_without(blocked)).count() >= *n
+            }
+            leaf => !blocked(leaf),
+        }
+    }
+
     /// Every task id referenced anywhere in the expression.
     pub fn task_ids(&self) -> BTreeSet<TaskId> {
         let mut out = BTreeSet::new();

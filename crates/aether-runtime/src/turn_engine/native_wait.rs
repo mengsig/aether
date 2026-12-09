@@ -9,6 +9,7 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use super::{Next, Result, Runtime, Steering, ToolEffects, TurnCtx, record_consumed};
+use crate::wait::{NativeEntry, Wakes};
 
 /// How long a Codex wait with no job reported yet holds off deciding, so a
 /// command started in the same tool batch can report its start first.
@@ -97,37 +98,38 @@ pub(super) struct NativeWait {
     /// Why a `wait_for` already ended (its job or deadline); it is answered
     /// at the driver loop's next pass, once the turn is back on a slot.
     ended: Option<String>,
-    _awaiting: AwaitedSenders,
+    published: Published,
 }
 
-/// Publishes the senders a native wait expects a message from while it is
-/// pending, so a waiting ancestor hears this agent's question at once.
-struct AwaitedSenders {
+/// Publishes a pending native wait, so a waiting ancestor hears this agent's
+/// question at once and the scheduler can find a wait cycle through it.
+struct Published {
     runtime: std::sync::Weak<Runtime>,
     agent: AgentId,
+    serial: u64,
 }
 
-impl AwaitedSenders {
-    fn register(runtime: &Arc<Runtime>, agent: AgentId, condition: &WaitCondition) -> Self {
-        let senders = condition.message_senders();
-        let mut waits = runtime.native_message_waits.lock();
-        debug_assert!(!waits.contains_key(&agent), "one native wait per agent");
-        if senders.is_empty() {
-            waits.remove(&agent);
-        } else {
-            waits.insert(agent, senders);
-        }
+impl Published {
+    fn register(runtime: &Arc<Runtime>, agent: AgentId, entry: NativeEntry) -> Self {
+        let serial = runtime.native_waits.lock().register(agent, entry);
+        debug_assert!(serial > 0, "serials start at one");
         Self {
             runtime: Arc::downgrade(runtime),
             agent,
+            serial,
         }
+    }
+
+    /// The wait-cycle notice the scheduler found for this wait.
+    fn cycle_notice(&self, runtime: &Runtime) -> Option<String> {
+        runtime.native_waits.lock().notice(self.agent, self.serial)
     }
 }
 
-impl Drop for AwaitedSenders {
+impl Drop for Published {
     fn drop(&mut self) {
         if let Some(runtime) = self.runtime.upgrade() {
-            runtime.native_message_waits.lock().remove(&self.agent);
+            runtime.native_waits.lock().remove(self.agent, self.serial);
         }
     }
 }
@@ -140,8 +142,23 @@ impl NativeWait {
         reply: oneshot::Sender<(String, bool)>,
         input: Value,
     ) -> Self {
+        Self::published(runtime, condition, ctx, (reply, input), Wakes::OnAnyItem)
+    }
+
+    fn published(
+        runtime: &Arc<Runtime>,
+        condition: WaitCondition,
+        ctx: &TurnCtx,
+        (reply, input): (oneshot::Sender<(String, bool)>, Value),
+        wakes: Wakes,
+    ) -> Self {
+        let entry = NativeEntry {
+            condition: condition.clone(),
+            inbox_cursor: ctx.agent.inbox_cursor,
+            wakes,
+        };
         Self {
-            _awaiting: AwaitedSenders::register(runtime, ctx.agent.id, &condition),
+            published: Published::register(runtime, ctx.agent.id, entry),
             condition,
             inbox_cursor: ctx.agent.inbox_cursor,
             input,
@@ -178,7 +195,7 @@ impl NativeWait {
             asked_at_inbox >= ctx.agent.inbox_cursor,
             "the inbox only grows"
         );
-        let mut wait = Self::new(runtime, condition, ctx, reply, input);
+        let mut wait = Self::published(runtime, condition, ctx, (reply, input), Wakes::Urgently);
         wait.held = Some(Held {
             tool: tool.to_owned(),
             content,
@@ -228,6 +245,9 @@ impl NativeWait {
         if let Some(why) = &self.ended {
             return Ok(Some(why.clone()));
         }
+        if let Some(notice) = self.published.cycle_notice(runtime) {
+            return Ok(Some(notice));
+        }
         let Some(held) = &self.held else {
             let oracle = crate::wait::RuntimeOracle {
                 runtime,
@@ -264,7 +284,7 @@ impl NativeWait {
         }
         let mut unheard = ctx.agent.clone();
         unheard.inbox_cursor = since.max(handed_up_to);
-        crate::scheduler::urgent_inbox(runtime, &unheard)
+        crate::scheduler::urgent_inbox(runtime, &unheard, Some(&self.condition))
     }
 
     /// A tracked job finished. A `wait_for` ends on it; a held wait only

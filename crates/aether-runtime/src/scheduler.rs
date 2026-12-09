@@ -8,12 +8,13 @@
 //! children it is supervising cannot make it deaf.
 
 use crate::{Result, Runtime, RuntimeError, problems::Subject, wait::RuntimeOracle};
+use aether_core::id::AgentId;
 use aether_core::{
     agent::{Agent, AgentStatus, BlockReason},
     time::now,
 };
 use aether_store::AgentFilter;
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 mod budgets;
 mod dependencies;
@@ -237,6 +238,11 @@ fn pass(runtime: &Arc<Runtime>, faults: &mut Faults) -> Result<()> {
     let mut ready: Vec<Runnable> = Vec::new();
     let at = now();
     let canaries = due_canaries(runtime, &live, at);
+    let mut cycles = HashMap::new();
+    isolated(runtime, faults, "detect wait cycles", || {
+        cycles = crate::wait::detect_cycles(runtime, &live)?;
+        Ok(())
+    });
     for agent in live {
         // VISION §3.8: a paused agent receives no turns; its inbox fills.
         if agent.paused
@@ -247,7 +253,7 @@ fn pass(runtime: &Arc<Runtime>, faults: &mut Faults) -> Result<()> {
             continue;
         }
         let id = agent.id;
-        let result = record_work(|| prepare_agent(runtime, agent, &canaries));
+        let result = record_work(|| prepare_agent(runtime, agent, &canaries, &cycles));
         match result {
             Ok(candidate) => {
                 runtime.clear_problem(&format!("scheduler.agent.{id}"));
@@ -301,7 +307,8 @@ fn record_work<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
 fn prepare_agent(
     runtime: &Arc<Runtime>,
     agent: Agent,
-    canaries: &std::collections::HashMap<String, aether_core::id::AgentId>,
+    canaries: &HashMap<String, AgentId>,
+    cycles: &HashMap<AgentId, String>,
 ) -> Result<Option<Runnable>> {
     let Some(agent) = crate::secondary_routes::route_before_turn(runtime, agent)? else {
         return Ok(None);
@@ -338,7 +345,10 @@ fn prepare_agent(
             }
             woken?
         }
-        AgentStatus::Waiting { .. } => wake_waiting(runtime, agent)?,
+        AgentStatus::Waiting { .. } => {
+            let cycle = cycles.get(&agent.id).cloned();
+            wake_waiting(runtime, agent, cycle)?
+        }
         AgentStatus::Ready => {
             if has_work(runtime, &agent)? {
                 Some(agent)
@@ -356,7 +366,9 @@ fn prepare_agent(
     Ok(None)
 }
 
-fn wake_waiting(runtime: &Runtime, agent: Agent) -> Result<Option<Agent>> {
+/// Wake a parked agent whose condition holds, whom an urgent item reaches,
+/// or whose wait is part of a wait `cycle` (the notice that ends it).
+fn wake_waiting(runtime: &Runtime, agent: Agent, cycle: Option<String>) -> Result<Option<Agent>> {
     let AgentStatus::Waiting { condition } = &agent.status else {
         return Ok(None);
     };
@@ -371,13 +383,20 @@ fn wake_waiting(runtime: &Runtime, agent: Agent) -> Result<Option<Agent>> {
             let note = satisfied_wait_note(runtime, &agent, condition, &oracle)?;
             wake(runtime, agent, reason, None, note)?
         } else if !condition.involves_approval()
-            && let Some(reason) = urgent_inbox(runtime, &agent)?
+            && let Some(reason) = urgent_inbox(runtime, &agent, Some(condition))?
         {
             // Sleeping never means deaf: a person, this agent's own
             // parent, or a failure gets through, and the wait is
             // restored after the turn.
             let interrupted = condition.clone();
             wake(runtime, agent, reason, Some(interrupted), None)?
+        } else if let Some(notice) = cycle {
+            // Ended, not interrupted: restoring it would rebuild the cycle.
+            debug_assert!(
+                !condition.involves_approval(),
+                "approval waits are never in a cycle"
+            );
+            wake(runtime, agent, "wait cycle".to_owned(), None, Some(notice))?
         } else {
             None
         }

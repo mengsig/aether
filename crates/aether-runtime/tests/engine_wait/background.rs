@@ -792,8 +792,10 @@ async fn a_native_waiting_childs_question_reaches_its_held_parent() {
     let child_wait = hold(&h, &child_turn, "wait_for", json!({"message_from": parent})).await;
 
     let woken = reply_of(parent_wait).await;
+    // Sent before the child's wait starts, it wakes the parent as a message from
+    // the owner of the awaited task; sent after, as a question.
     assert!(
-        woken.contains("question from") && woken.contains("sqlite or postgres?"),
+        woken.contains(&format!("from {child}")) && woken.contains("sqlite or postgres?"),
         "{woken}"
     );
     let (answered, is_error) = call(
