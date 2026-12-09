@@ -324,12 +324,8 @@ Each engine run gets the agent's own temp directory (see
   to the workspace-write sandbox's writable roots, as are the workspace's own
   Git directory (`git rev-parse --absolute-git-dir`) and its shared one
   (`--git-common-dir`): Codex keeps a Git directory read-only unless it is
-  named, even inside the workspace, so a commit fails without them. They are
-  added only when they provably belong to the checkout holding the workspace
-  (not one `core.worktree` places elsewhere): its own `.git`
-  directory, or a linked worktree's `<common>/worktrees/<name>` whose `gitdir`
-  file names the checkout's `.git` back. A Git directory that holds the
-  workspace, a submodule's, or a `--separate-git-dir` checkout's is not added.
+  named, even inside the workspace, so a commit fails without them. A Git
+  directory that holds the workspace is never added.
 - **Container backends** keep the container's own `/tmp`.
 
 ## Antigravity (agy)
