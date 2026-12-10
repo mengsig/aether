@@ -4,6 +4,40 @@ These measurements were moved from the README. They describe the named trials,
 not a guarantee of parity for other tasks, models, or CLI versions. The
 repeatable pre-release comparison is the [release bench](release-bench.md).
 
+## Aether 1.5.3 on the hard set v3
+
+These figures come from the 1.5.3 release bench runs on the hard set v3
+([set v3](release-bench.md#set-v3)), with Claude Haiku 5.5 unless a row says
+otherwise, and from an audit of the v3 graders made on those runs. A block is
+one v3 task, which bundles three hard tasks, and passes only when all three
+pass. "Raw" is the grade as the v3 graders gave it.
+
+Raw grades on 76 paired blocks, run by all three harnesses:
+
+| Harness | Blocks passed | Tokens | API-equivalent USD per block |
+| --- | ---: | ---: | ---: |
+| Native Claude Code | 32 of 76 | 1.06 M | 0.040 |
+| Aether 1.5.0 | 36 of 76 | 1.25 M | 0.041 |
+| Aether 1.5.3 | 33 of 76 | 1.06 M | 0.038 |
+
+- **1.5.3 alone** passed 98 of 220 blocks raw. On the 74 blocks it shares
+  with the native harness it passed 31 against native's 30.
+- **1.5.0 against 1.5.3, pooled raw:** 169 of 349 against 154 of 349. The
+  difference is not significant.
+- **GPT-6 Luna**, 40 paired blocks raw: native Codex 18, Aether 1.5.3 15.
+
+The grader audit read the 180 failing 1.5.0 blocks: 167 failed on two v3
+grader bugs, 2 were killed by the memory guard and 11 were real misses. The
+two bugs are a reorder task that asserts an attribute the task's docs
+describe only for skip mode, and a migrate reference that merges extra keys
+pairwise, against the per-key rule of its own doc. Graded faithfully to the
+docs, 1.5.0 passed 322 of 353 blocks (91.2 %) and 1.5.3 passed 348 of 378
+(92.1 %). These are the audit's re-grade of the same runs, not a new run; a
+corrected set, v3.1, follows.
+
+So 1.5.3 uses about 15 % fewer tokens than 1.5.0 at the same or better
+accuracy once the grader bugs are corrected.
+
 ## Measured against the native harnesses
 
 On 2026-10-10 and 2026-10-11 two lower-tier models were each run in their

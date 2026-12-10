@@ -202,15 +202,9 @@ recording and speech are off by default.
 
 Closing the TUI (`/quit`, Ctrl+D on an empty composer, or Ctrl+C once there is
 nothing left to close or interrupt) disconnects the client and leaves agents
-running. `aether stop` asks the daemon to shut down and interrupt its attached
-processes. It waits for a local daemon to exit and returns as soon as a remote
-daemon accepts the request. The command has `--timeout` seconds (10 by
-default) for all steps and exits with code 124 if it reaches that deadline.
-Use `--timeout 0` to allow 10 seconds for acceptance and skip waiting for
-local exit. It exits with code 1 if a local daemon exited but its stop left
-agent processes or unsynced writes behind. Run `aether doctor` in that case.
-The next start retries interrupted turns whose tools are safe to retry. In a
-tree started from the TUI, turns with
+running. `aether stop` stops the daemon and
+interrupts its attached processes. The next start retries interrupted turns
+whose tools are safe to retry. In a tree started from the TUI, turns with
 uncertain tool effects wait for inspection and `aether resume AGENT_ID`. A
 headless agent, such as one an orchestrator or `aether run` started, resumes
 on its own on Linux and is told to check the state before repeating those calls. These
@@ -404,11 +398,7 @@ before stopping it and report it.
 `aether wake AGENT_ID` restarts a failed agent. The failure the operator reads
 ends with what to run (`aether doctor`, `aether diagnose`); the agent is told
 only the cause and to retry its work, and its woken turn takes the next turn
-number. The same command wakes a completed worker in its existing
-conversation. Its task result stands, and what it handed to an ancestor
-stays with that ancestor. A parent or task creator can also resume an
-implicitly completed worker by sending it a message. The operator can
-raise a limit with `aether set` before waking a worker that reached it.
+number.
 
 Run exports preserve evidence; imports do not automatically restart work.
 `aether task --owner AGENT_ID` requires a live agent without a current task.

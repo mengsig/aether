@@ -323,27 +323,6 @@ effective `compaction.threshold_tokens`. An older daemon ignores the field
 and the agent compacts at its model's threshold, so check the feature first;
 the Rust client refuses such a create itself.
 
-`child_preamble` means `create_agent` accepts `config.child_preamble`: text
-every child that agent delegates is shown, verbatim, before its own
-instructions, between the lines `--- Preamble set for every delegated agent in
-this tree ---` and `--- End of preamble ---`. A host uses it to give every
-delegated agent the same context from its first turn, such as the request a
-stage serves. Children inherit the field, whether delegated or created by a
-host under a parent, so grandchildren and deeper descendants get the same
-preamble; an agent created with its own `child_preamble` passes that one on
-instead. It is set at creation only and must not be blank or longer than
-16 KiB (`MAX_CHILD_PREAMBLE_BYTES`); a longer one refuses the create.
-
-A delegated child holds the preamble it was given in
-`config.inherited_preamble`, apart from `config.instructions`, and its prompt
-composes the two each turn, so an `update_agent` that replaces its
-instructions keeps the preamble. `create_agent` accepts `inherited_preamble`
-under the same bounds. `get_agent` returns both fields in `config`. An older
-daemon ignores both and children start without the preamble, so check the
-feature first; the Rust client refuses a `create_agent`, or a
-`create_schedule` whose `spawn.config` names either field, to a daemon that
-does not announce it, whether through a typed helper or `Client::request`.
-
 `remote_mounts` means `configure_remote` accepts `settings.mounts` (see
 [remote settings](remote.md#runtime-settings-remotesettings)). An older
 daemon drops the field and saves no mounts; the Rust client refuses such a

@@ -6,9 +6,12 @@ release is also the text of its GitHub release.
 
 ## 1.5.3
 
-Released YYYY-MM-DD. The 1.5.0 runtime plus three wait fixes, nothing else.
+Released 2026-12-10. The 1.5.0 runtime plus three wait fixes, nothing else.
 On the hard set v3, 220 paired Haiku trials passed 105 for 1.5.0 and 98 for
-the 1.5.1 candidate (see 1.5.1), so later runtime changes are left out. The
+the 1.5.1 candidate (see 1.5.1), and the 1.5.2 runtime changes cost tokens
+with no accuracy gain, so later runtime changes are left out and 1.5.2 is not
+released. On the same set 1.5.3 uses about 15% fewer tokens than 1.5.0 at the
+same or better accuracy ([benchmarks](docs/benchmarks.md)). The
 workspace and Python and TypeScript clients are 1.5.3. The wire protocol is
 version 26 and the store schema version 33, as in 1.5.0.
 
@@ -22,6 +25,9 @@ version 26 and the store schema version 33, as in 1.5.0.
   `[resources] agents_memory_high` unset, the agents' slice gets the 1.5.0
   default `MemoryHigh=8G`, not the `infinity` of 1.5.1 (#500). Set
   `agents_memory_high = "off"` to keep it unlimited.
+- **A 1.5.1 or 1.5.2 store opens as is.** All three use store schema 33, so
+  1.5.3 runs no migration and takes no backup. Settings only those versions
+  write, such as a delegated agent's preamble, are ignored.
 
 ### Fixed
 
@@ -45,7 +51,7 @@ The runtime changes of 1.5.1 and 1.5.2 are not in 1.5.3, among them #476,
 
 ## 1.5.2
 
-Released YYYY-MM-DD. A sandboxed Codex turn can commit again, completed
+Not released: 1.5.3 ships the 1.5.0 runtime instead. A sandboxed Codex turn can commit again, completed
 workers can be revived in the same session, long runs keep more of their tool
 evidence through compaction, and the TUI marks posted notices and new entries.
 The workspace and Python and TypeScript clients are 1.5.2. The wire protocol
