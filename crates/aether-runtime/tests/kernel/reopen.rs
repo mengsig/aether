@@ -4,7 +4,7 @@ use super::*;
 use aether_core::inbox::InboxKind;
 use aether_core::task::{Task, TaskStatus};
 
-async fn only_child(h: &Harness, parent: AgentId) -> Agent {
+pub(super) async fn only_child(h: &Harness, parent: AgentId) -> Agent {
     let children = || {
         h.store
             .agents(&AgentFilter {
@@ -20,7 +20,7 @@ async fn only_child(h: &Harness, parent: AgentId) -> Agent {
     found.pop().expect("child")
 }
 
-fn owned_tasks(h: &Harness, owner: AgentId) -> Vec<Task> {
+pub(super) fn owned_tasks(h: &Harness, owner: AgentId) -> Vec<Task> {
     let mut tasks = h
         .store
         .tasks(&TaskFilter {
@@ -44,7 +44,7 @@ fn resumed_reasons(h: &Harness, id: AgentId) -> Vec<String> {
         .collect()
 }
 
-fn tool_errors(h: &Harness, id: AgentId) -> Vec<String> {
+pub(super) fn tool_errors(h: &Harness, id: AgentId) -> Vec<String> {
     h.store
         .events(0, 10_000, &EventFilter::for_agent(id))
         .expect("events")

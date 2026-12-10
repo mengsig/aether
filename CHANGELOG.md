@@ -24,15 +24,26 @@ replaces #513 and #515. The workspace and Python and TypeScript clients are
   conversation. The old result stands, the new result goes to the old
   task's creator, and the creator can `wait_for` the new task.
 - **`[retention] resume_window_days`, 30 by default.** Within it a wake
-  resumes the agent's own session, and run history is kept at least that
-  long. Past it the wake starts a new session from the checkpoint and tells
+  resumes the agent's own session. Run history is kept `completed_run_days`
+  beyond it; engine sessions and the workspaces of agents that can still be
+  woken are kept at least as long as it. Past it the wake starts a new session from the checkpoint and tells
   the agent so. `0` always resumes from the checkpoint.
 
 ### Changed
 
 - **`complete_task` is refused while the agent has live children**, naming
   them, unless it passes `cancel_children: true`. `fail_task` still ends the
-  task. Long-lived agents are exempt.
+  task. Long-lived agents are not exempt, and a refused completion cancels
+  nothing.
+- **A text-only end with live children** is told once that its text reached
+  none of them; the next text-only end, or one on the last allowed turn,
+  completes the task.
+- **`aether update` accepts completed agents**, so a worker that reached a
+  limit can be raised before it is reopened.
+- **Waking is narrower than reopening.** An explicit wake comes from the
+  parent or a person; a bare wake of a failed agent opens no new task, as in
+  1.5.3. The Python and TypeScript clients refuse a wake message to a daemon
+  that does not announce `wake_message`.
 - **A child's message to its parent wakes the parent in any `wait_for`**,
   including a wait on a sibling's task or on a message from another agent.
 - **A text-only end is marked.** The result carries

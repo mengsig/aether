@@ -196,16 +196,19 @@ async fn a_finished_run_inside_the_resume_window_outlives_its_retention_days() {
     let store = Arc::new(SqliteStore::open_in_memory().unwrap());
     let (runtime, agent, _dir) = fixture_on(store, 7, 30, false).await;
     let at = now();
-    assert_eq!(runtime.history_days(), 30);
+    assert_eq!(runtime.history_days(), 37);
     // Ended 14 days ago: past the 7 retention days, inside the 30-day window.
     assert_eq!(runtime.sweep_run_history_at(at).unwrap().expired_runs, 0);
     assert!(runtime.store.agent(agent.id).unwrap().is_some());
     let preview = runtime.preview_retention_at(at).unwrap();
-    assert_eq!(preview.history_before, at - chrono::Duration::days(30));
-    let past_window = at + chrono::Duration::days(17);
+    assert_eq!(preview.history_before, at - chrono::Duration::days(37));
+    // Past the window a wake starts cold from this history: kept 7 more days.
+    let cold = at + chrono::Duration::days(20);
+    assert_eq!(runtime.sweep_run_history_at(cold).unwrap().expired_runs, 0);
+    let past_both = at + chrono::Duration::days(24);
     assert_eq!(
         runtime
-            .sweep_run_history_at(past_window)
+            .sweep_run_history_at(past_both)
             .unwrap()
             .expired_runs,
         1

@@ -20,7 +20,7 @@ pub struct HistorySweep {
 }
 
 impl Runtime {
-    /// Days finished-run history is kept; never shorter than the resume window.
+    /// Days finished-run history is kept: the configured days past the resume window.
     pub(crate) fn history_days(&self) -> u16 {
         let config = self.models.config();
         let configured = config

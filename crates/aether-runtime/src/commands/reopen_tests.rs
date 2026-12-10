@@ -276,3 +276,224 @@ async fn a_wake_racing_a_cancellation_or_expiry_is_refused_loudly() {
         .expect_err("a cancelled agent stays cancelled");
     assert!(err.to_string().contains("cancelled"), "{err}");
 }
+
+fn upsert(runtime: &Runtime, agent: Agent) {
+    runtime
+        .apply(Commit::new().mutate(Mutation::UpsertAgent(agent)))
+        .unwrap();
+}
+
+/// An explicit wake comes from the parent or a person; a peer's message
+/// still reopens a completed agent, but a peer's bare wake does not.
+#[tokio::test]
+async fn a_peer_reopens_a_completed_agent_by_message_but_does_not_wake_it() {
+    let (runtime, _dir) = runtime().await;
+    let parent = create(&runtime, None);
+    let child = create(&runtime, Some(parent.id));
+    let peer = create(&runtime, Some(parent.id));
+    end(&runtime, child.id, completed(), 1);
+    let before = runtime.store.agent(child.id).unwrap().unwrap();
+    let err = runtime
+        .wake_agent(child.id, Actor::agent(peer.id))
+        .expect_err("a peer's wake is refused");
+    assert!(
+        err.to_string().contains("only its parent or a person"),
+        "{err}"
+    );
+    assert_eq!(runtime.store.agent(child.id).unwrap().unwrap(), before);
+    let sent = runtime
+        .send_message_reopening(
+            child.id,
+            vec![ContentBlock::text("one more chart")],
+            Actor::agent(peer.id),
+        )
+        .expect("a peer's message reopens");
+    assert!(sent.reopened);
+}
+
+/// A bare wake of a failed agent opens no task, as in 1.5.3; with a message
+/// the message is the new task, and a taskless agent's task reports to the waker.
+#[tokio::test]
+async fn a_failed_agent_gets_a_new_task_only_when_woken_with_a_message() {
+    let (runtime, _dir) = runtime().await;
+    let agent = create(&runtime, None);
+    end(&runtime, agent.id, failed(), 1);
+    let woken = runtime
+        .wake_agent_with(agent.id, Actor::user(), None)
+        .expect("woken");
+    assert_eq!(woken.task, None, "a bare wake opens no task");
+    assert_eq!(
+        woken.agent.current_task, None,
+        "its failed task's slot is free"
+    );
+    assert_eq!(woken.agent.status.kind(), AgentStatusKind::Ready);
+
+    let taskless = create(&runtime, None);
+    end(&runtime, taskless.id, failed(), 1);
+    let mut stored = runtime.store.agent(taskless.id).unwrap().unwrap();
+    stored.current_task = None;
+    upsert(&runtime, stored);
+    let woken = runtime
+        .wake_agent_with(taskless.id, Actor::user(), Some("retry the import".into()))
+        .expect("woken");
+    let task = runtime
+        .store
+        .task(woken.task.expect("the message opens a task"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(task.objective, "retry the import");
+    assert_eq!(task.creator, Actor::user());
+    assert_eq!(woken.agent.current_task, Some(task.id));
+}
+
+/// A reopened child is held by a subtree pause over its parent and counts
+/// toward the parent's `max_parallel`, as a new child would.
+#[tokio::test]
+async fn a_reopened_child_keeps_its_parents_pause_and_parallel_limit() {
+    let (runtime, _dir) = runtime().await;
+    let parent = create(&runtime, None);
+    let child = create(&runtime, Some(parent.id));
+    end(&runtime, child.id, completed(), 1);
+    runtime
+        .pause_agent(parent.id, true, Actor::user())
+        .expect("pause");
+    let woken = runtime
+        .wake_agent(child.id, Actor::user())
+        .expect("reopened");
+    assert!(woken.paused, "the subtree pause holds it");
+    assert_eq!(woken.paused_via, Some(parent.id));
+
+    let busy = create(&runtime, Some(parent.id));
+    let done = create(&runtime, Some(parent.id));
+    end(&runtime, done.id, completed(), 1);
+    let mut limited = runtime.store.agent(parent.id).unwrap().unwrap();
+    limited.config.delegation_policy = Some(aether_core::delegation::DelegationPolicy {
+        max_parallel: Some(2),
+        ..Default::default()
+    });
+    upsert(&runtime, limited);
+    assert!(
+        !runtime
+            .store
+            .agent(busy.id)
+            .unwrap()
+            .unwrap()
+            .status
+            .is_terminal()
+    );
+    let err = runtime
+        .wake_agent(done.id, Actor::user())
+        .expect_err("the parent is at its limit");
+    assert_eq!(
+        runtime.store.agent(done.id).unwrap().unwrap().status.kind(),
+        AgentStatusKind::Completed,
+        "{err}"
+    );
+}
+
+/// A person may reopen a child whose parent ended; nobody reopens one while
+/// its parent's task has settled but the parent has not yet ended.
+#[tokio::test]
+async fn a_person_reopens_under_an_ended_parent_but_not_a_finishing_one() {
+    let (runtime, _dir) = runtime().await;
+    let parent = create(&runtime, None);
+    let child = create(&runtime, Some(parent.id));
+    end(&runtime, child.id, completed(), 1);
+
+    let mut finishing = runtime.store.agent(parent.id).unwrap().unwrap();
+    let mut task = runtime
+        .store
+        .task(finishing.current_task.unwrap())
+        .unwrap()
+        .unwrap();
+    task.transition(TaskStatus::Active, now()).unwrap();
+    task.transition(
+        TaskStatus::Completed {
+            result: TaskResult::summary("done"),
+        },
+        now(),
+    )
+    .unwrap();
+    runtime
+        .apply(Commit::new().mutate(Mutation::UpsertTask(task)))
+        .unwrap();
+    let err = runtime
+        .wake_agent(child.id, Actor::user())
+        .expect_err("the parent is finishing");
+    assert!(err.to_string().contains("is finishing its task"), "{err}");
+
+    finishing.status = completed();
+    upsert(&runtime, finishing);
+    let woken = runtime
+        .wake_agent(child.id, Actor::user())
+        .expect("a person reopens under an ended parent");
+    assert_eq!(woken.status.kind(), AgentStatusKind::Ready);
+}
+
+/// The cold-start note quotes at most `NOTE_QUOTE_CHARS` of the last summary.
+#[tokio::test]
+async fn a_cold_start_note_quotes_a_bounded_summary() {
+    let (runtime, _dir) = runtime().await;
+    let agent = create(&runtime, None);
+    let long = "chart ".repeat(2_000);
+    end(
+        &runtime,
+        agent.id,
+        AgentStatus::Completed {
+            summary: Some(long.clone()),
+        },
+        40,
+    );
+    runtime.wake_agent(agent.id, Actor::user()).expect("woken");
+    let note = wake_notes(&runtime, agent.id).pop().expect("a note");
+    assert!(note.contains("Your last summary: chart chart"), "{note}");
+    assert!(note.len() < 2 * super::NOTE_QUOTE_CHARS, "{}", note.len());
+}
+
+/// A completed worker that reached a limit can be raised before reopening.
+#[tokio::test]
+async fn a_completed_agent_accepts_an_update() {
+    let (runtime, _dir) = runtime().await;
+    let agent = create(&runtime, None);
+    end(&runtime, agent.id, completed(), 1);
+    let updated = runtime
+        .update_agent(
+            agent.id,
+            crate::commands::AgentUpdate {
+                max_turns: Some(80),
+                ..Default::default()
+            },
+            Actor::user(),
+        )
+        .expect("a completed agent is updated");
+    assert_eq!(updated.config.max_turns, Some(80));
+    assert_eq!(updated.status.kind(), AgentStatusKind::Completed);
+}
+
+/// What it handed to an ancestor would stop at its next end: refused while
+/// any of it runs, allowed once it stopped.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_wake_is_refused_while_processes_it_handed_up_still_run() {
+    let (runtime, _dir) = runtime().await;
+    let parent = create(&runtime, None);
+    let child = create(&runtime, Some(parent.id));
+    end(&runtime, child.id, completed(), 1);
+    runtime.handed_to.lock().insert(child.id, parent.id);
+    let mut process = std::process::Command::new("sleep")
+        .arg("30")
+        .env(aether_core::agent::PROCESS_AGENT_ENV, child.id.to_string())
+        .spawn()
+        .expect("sleep");
+    let err = runtime
+        .wake_agent(child.id, Actor::user())
+        .expect_err("its handed process still runs");
+    process.kill().expect("kill");
+    process.wait().expect("reaped");
+    let text = err.to_string();
+    assert!(text.contains(&process.id().to_string()), "{text}");
+    assert!(text.contains(&parent.id.to_string()), "{text}");
+    runtime
+        .wake_agent(child.id, Actor::user())
+        .expect("nothing it handed up runs now");
+}

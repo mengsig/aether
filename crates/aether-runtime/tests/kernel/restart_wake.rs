@@ -306,7 +306,7 @@ async fn a_wake_is_refused_where_a_restart_carried_the_agent_on() {
 async fn a_wake_lifts_the_archive_it_finds() {
     let h = harness(vec![
         ScriptedClient::tool_call("fail_task", json!({"error": "the index is corrupt"})),
-        ScriptedClient::tool_call("complete_task", json!({"summary": "back"})),
+        ScriptedClient::text("Back."),
     ])
     .await;
     let (agent, _) = h
@@ -324,10 +324,12 @@ async fn a_wake_lifts_the_archive_it_finds() {
     let woken = h.runtime.wake_agent(agent.id, Actor::user()).expect("wake");
     assert!(!woken.archived);
     assert!(woken.is_live());
-    h.wait_until(agent.id, |s| s.kind() == AgentStatusKind::Completed)
+    let status = h
+        .wait_until(agent.id, |s| s.kind() == AgentStatusKind::Waiting)
         .await;
+    assert!(!status.is_terminal(), "{status:?}");
     let stored = h.store.agent(agent.id).expect("agent").expect("exists");
-    assert!(!stored.archived, "the wake's unarchive stands");
+    assert!(!stored.archived, "a live agent is never archived");
     let archive_events = types(h.store.as_ref(), agent.id)
         .into_iter()
         .filter(|t| t == "agent.archived")

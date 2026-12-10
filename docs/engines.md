@@ -20,7 +20,7 @@ are enabled globally; task instructions and Aether orchestration tools remain
 available.
 
 A one-shot agent that ends a turn in nonblank text with its task still
-active, and no live children, completes the task with that text. A native
+active completes the task with that text. A native
 engine has already ended its own tool loop, so its task completes at once.
 An API agent is first reminded once, in the same conversation, to call
 `complete_task` or `fail_task`; a second text-only answer completes the
@@ -29,22 +29,29 @@ task, as does a first one on the last allowed turn. The result carries
 1.5.1 and 1.5.2 records), `aether tasks` stars it, and the creator's inbox
 event names the agent, the task and the last message, with a hint to
 `send_message` the agent to resume it. While the agent's children still run,
-a text-only end waits for their reports instead.
+its first text-only end on a task is told once that its text reached none of
+them; the next one completes the task. The creator and, if different, the
+live parent are both told.
 
 The worker then reaches its terminal `Completed` state. A `send_message` to
 it from any agent, or `aether wake AGENT_ID [MESSAGE]` from its parent or a
 person, reopens it in the same conversation on a new task; the old task
 keeps its result, and the new task's result goes to the old task's creator,
-who can `wait_for` it. A failed agent is woken the same way, but only by its
-parent or a person; its failed task stays failed. Past the resume window
+who can `wait_for` it; a live parent other than the creator is told too. An
+explicit wake, and any wake of a failed agent, comes only from its parent or
+a person; a failed task stays failed. A bare wake of a failed agent with no
+message resumes it without a new task, as in 1.5.3. Past the resume window
 (`[retention] resume_window_days`, 30 days by default) the wake starts a new
 session rebuilt from the agent's checkpoint and history, and tells the agent
 so. The worker takes its next turn in a new process generation. Processes it
-already handed to an ancestor stay with the ancestor.
+handed to an ancestor stay with the ancestor, and the wake is refused while
+any of them still run, since the worker's next end would stop them. The
+reopened worker keeps its parent's pause and counts toward the parent's
+`max_parallel`. A person may reopen a worker whose parent already ended.
 
 A parent's `complete_task` is refused while it has live children, naming
 them, unless it passes `cancel_children: true`; `fail_task` still ends it.
-Long-lived agents are exempt. Aether uses the task's state without
+Long-lived agents are not exempt. A refused completion cancels nothing. Aether uses the task's state without
 interpreting the prose. An outstanding wait takes precedence, and long-lived
 agents return to waiting for input with their task open. Blank or unanswered
 turns retain bounded recovery.

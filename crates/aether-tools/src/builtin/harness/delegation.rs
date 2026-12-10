@@ -300,7 +300,8 @@ impl Tool for SendMessage {
              Set `subtree` to broadcast the same message to the recipient and every live agent beneath it. \
              A message to your own child, or to an agent waiting on your task, also interrupts its wait \
              (except an approval wait); a message to any other agent waits until its condition is satisfied, \
-             unless you then wait_for message_from that ancestor: a question it must answer reaches it at once.",
+             unless you then wait_for message_from that ancestor: a question it must answer reaches it at once. \
+             A message to a completed agent reopens it on a new task.",
             json!({
                 "type": "object",
                 "properties": {

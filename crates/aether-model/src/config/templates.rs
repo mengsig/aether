@@ -138,7 +138,7 @@ pub const CONFIG_TEMPLATE: &str = r#"# Aether configuration. Every setting is op
 # [retention]
 # completed_run_days = 7  # positive days; 0 is invalid
 # resume_window_days = 30 # wake or reopen a finished agent in its own session;
-#                         # its history is kept at least this long; 0 resumes cold
+#                         # history is kept completed_run_days past it; 0 resumes cold
 
 # On launch `aether` looks for a newer release (cached for a day, silent offline)
 # and asks before updating. Set false to stop looking.

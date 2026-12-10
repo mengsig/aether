@@ -25,6 +25,11 @@ fn load(runtime: &Runtime) -> Result<Pending> {
     }
 }
 
+/// The agents whose own cancellation is requested and not yet complete.
+pub(crate) fn requested(runtime: &Runtime) -> Result<HashSet<AgentId>> {
+    Ok(load(runtime)?.into_keys().collect())
+}
+
 fn mutation(pending: &Pending) -> Result<Mutation> {
     let value = serde_json::to_string(pending)
         .map_err(|error| RuntimeError::Internal(format!("encode cancellation journal: {error}")))?;

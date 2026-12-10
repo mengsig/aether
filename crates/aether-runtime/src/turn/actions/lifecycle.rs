@@ -76,45 +76,42 @@ fn foreign_artifacts_refusal(
     ))))
 }
 
-/// The caller's direct children that have not ended.
+/// The caller's direct children that have not ended and are not being
+/// cancelled: a requested cancellation settles a child as far as its parent goes.
 pub(crate) fn live_children(runtime: &Runtime, parent: AgentId) -> Result<Vec<AgentId>> {
     let children = runtime.store.agents(&aether_store::AgentFilter {
         parent: Some(parent),
         ..Default::default()
     })?;
     debug_assert!(children.iter().all(|child| child.parent == Some(parent)));
+    let cancelling = crate::cancellation::requested(runtime)?;
     Ok(children
         .into_iter()
-        .filter(|child| !child.status.is_terminal())
+        .filter(|child| !child.status.is_terminal() && !cancelling.contains(&child.id))
         .map(|child| child.id)
         .collect())
 }
 
-/// Refuses completion while children run, or cancels them first when asked.
-/// A long_lived agent only parks on settling, so its children are left alone.
-fn settle_children(
-    runtime: &Arc<Runtime>,
-    ctx: &TurnCtx,
-    cancel_children: bool,
-) -> Result<Option<ToolOutcome>> {
-    if ctx.agent.config.long_lived {
-        return Ok(None);
-    }
-    let live = live_children(runtime, ctx.agent.id)?;
+/// Refuses completion while children are live, naming them. Checked again
+/// under the completion's hold, so a child created or reopened meanwhile counts.
+fn live_children_refusal(runtime: &Runtime, parent: AgentId) -> Result<Option<ToolOutcome>> {
+    let live = live_children(runtime, parent)?;
     if live.is_empty() {
         return Ok(None);
     }
-    if !cancel_children {
-        let names = live.iter().map(ToString::to_string).collect::<Vec<_>>();
-        return Ok(Some(ToolOutcome::error(format!(
-            "complete_task refused: live children {}. Wait for them, cancel them, or pass \
-             cancel_children: true.",
-            names.join(", ")
-        ))));
-    }
-    // A child mid-turn is cancelled cooperatively: its request is durable
-    // now, while its turn may still be winding down.
-    for child in live {
+    debug_assert!(!live.contains(&parent), "an agent is not its own child");
+    let names = live.iter().map(ToString::to_string).collect::<Vec<_>>();
+    Ok(Some(ToolOutcome::error(format!(
+        "complete_task refused: live children {}. Wait for them, cancel them, or pass \
+         cancel_children: true.",
+        names.join(", ")
+    ))))
+}
+
+/// Cancels the caller's live children, as `cancel_children` asks. A child
+/// mid-turn is cancelled cooperatively: its request is durable once this returns.
+fn cancel_live_children(runtime: &Arc<Runtime>, ctx: &TurnCtx) -> Result<()> {
+    for child in live_children(runtime, ctx.agent.id)? {
         debug_assert_ne!(child, ctx.agent.id, "an agent is not its own child");
         runtime.cancel_agent(
             child,
@@ -122,7 +119,28 @@ fn settle_children(
             ctx.base_actor.clone(),
         )?;
     }
-    Ok(None)
+    Ok(())
+}
+
+const COMPLETE_VERB: SettleVerb = SettleVerb {
+    imperative: "complete",
+    past: "completed",
+    no_task: NO_ACTIVE_TASK_TO_COMPLETE,
+};
+
+/// Why `complete_task` cannot settle the caller's task, before any child is
+/// cancelled for it: a refused completion cancels nothing.
+fn completion_refusal(
+    runtime: &Arc<Runtime>,
+    ctx: &TurnCtx,
+    effects: &ToolEffects,
+    artifacts: &[ArtifactId],
+) -> Result<Option<ToolOutcome>> {
+    if let Some(refusal) = foreign_artifacts_refusal(runtime, ctx, artifacts)? {
+        return Ok(Some(refusal));
+    }
+    let hold = runtime.hold();
+    Ok(open_task(runtime, ctx, effects, &hold, COMPLETE_VERB)?.err())
 }
 
 fn complete_task(
@@ -134,27 +152,20 @@ fn complete_task(
     structured: Option<serde_json::Value>,
     cancel_children: bool,
 ) -> Result<ToolOutcome> {
-    if let Some(refusal) = foreign_artifacts_refusal(runtime, ctx, &artifacts)? {
+    if let Some(refusal) = completion_refusal(runtime, ctx, effects, &artifacts)? {
         return Ok(refusal);
     }
-    if let Some(refusal) = settle_children(runtime, ctx, cancel_children)? {
-        return Ok(refusal);
+    if cancel_children {
+        cancel_live_children(runtime, ctx)?;
     }
     let hold = runtime.hold();
-    let mut task = match open_task(
-        runtime,
-        ctx,
-        effects,
-        &hold,
-        SettleVerb {
-            imperative: "complete",
-            past: "completed",
-            no_task: NO_ACTIVE_TASK_TO_COMPLETE,
-        },
-    )? {
+    let mut task = match open_task(runtime, ctx, effects, &hold, COMPLETE_VERB)? {
         Ok(task) => task,
         Err(refusal) => return Ok(refusal),
     };
+    if let Some(refusal) = live_children_refusal(runtime, ctx.agent.id)? {
+        return Ok(refusal);
+    }
     let result = TaskResult {
         summary,
         artifacts,

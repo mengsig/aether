@@ -64,7 +64,11 @@ impl Runtime {
                     .ok_or(RuntimeError::SweepBusy)?,
             )
         };
-        let config = &self.models.config().storage;
+        let models_config = self.models.config();
+        let config = &models_config.storage;
+        let session_days = models_config
+            .retention
+            .session_days(config.days(config.engine_sessions_days));
         let grace = Duration::from_secs(u64::from(config.workspace_grace_seconds));
         let workspaces = if config.days(config.workspaces_days) == 0 {
             json!({"disabled": true, "reason": "workspace cleanup disabled"})
@@ -77,7 +81,7 @@ impl Runtime {
         let mut report = json!({
             "at": aether_core::time::now(), "dry_run": dry_run,
             "workspaces": workspaces,
-            "engine_sessions": self.gc_engine_sessions(config.days(config.engine_sessions_days), SystemTime::now(), dry_run)?,
+            "engine_sessions": self.gc_engine_sessions(session_days, SystemTime::now(), dry_run)?,
             "artifacts": {"policy": "existing payload retention; storage.artifacts_days overrides age",
                 "retention_days": self.config.retention.max_age_days, "max_total_bytes": self.config.retention.max_total_bytes},
             "event_history": {"policy": "existing completed-run retention; storage.event_history_days overrides age",

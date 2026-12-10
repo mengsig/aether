@@ -1740,7 +1740,9 @@ unkeyed, chunked sweep over a long history.
 The remaining convergent commands do not accept keys: `wake`, `compact`,
 `pin_memory`, `forget_memory`, `restore_memory`, `subscribe_push` and
 `unsubscribe_push`. A resend may answer `invalid_transition`; read the target
-state before deciding whether another action is needed.
+state before deciding whether another action is needed. A `wake` resent
+after the woken work has already ended again wakes the agent again, on a new
+task if it had completed: read its state first.
 
 ### Client state
 

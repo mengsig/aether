@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { createServer, type Server, type Socket } from "node:net";
 
 import { AetherClient, AetherError, MAX_QUEUED_SUBSCRIPTION_FRAMES, SubscriptionLaggedError } from "../src/client.ts";
-import { ping, subscribe } from "../src/protocol.ts";
+import { ping, subscribe, wake } from "../src/protocol.ts";
 
 /** A stub daemon: answers the hello with a welcome, then lets the test write
  * whatever raw line it wants onto the same connection. */
@@ -101,6 +101,18 @@ test("an unserializable command leaves no pending request", async () => {
     const circular: { cmd: "ping"; self?: unknown } = { cmd: "ping" };
     circular.self = circular;
     await assert.rejects(() => client.request(circular), /circular/i);
+    assert.equal((client as unknown as { pending: Map<number, unknown> }).pending.size, 0);
+  } finally {
+    client.close();
+    await daemon.close();
+  }
+});
+
+test("a wake message is refused to a daemon that does not announce wake_message", async () => {
+  const daemon = await stubDaemon();
+  const client = await AetherClient.connectTcp("127.0.0.1", daemon.port, "test-token");
+  try {
+    await assert.rejects(() => client.request(wake({ agent: "agt_x", message: "retry" })), /wake_message/);
     assert.equal((client as unknown as { pending: Map<number, unknown> }).pending.size, 0);
   } finally {
     client.close();

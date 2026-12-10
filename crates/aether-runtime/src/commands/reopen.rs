@@ -12,6 +12,8 @@ use aether_store::{Commit, Mutation};
 
 /// How much of the waking message becomes the new task's objective.
 const OBJECTIVE_CHARS: usize = 300;
+/// How much of an earlier summary or failure a wake note repeats.
+const NOTE_QUOTE_CHARS: usize = 500;
 
 /// An agent brought back by a wake or a message, and the task it now has.
 #[derive(Debug, Clone)]
@@ -21,17 +23,25 @@ pub struct Reopened {
     pub task: Option<TaskId>,
 }
 
-/// Who may bring back an ended agent: a person or its parent wakes a Failed
-/// one, and anyone who may message it reopens a Completed one.
-pub(crate) fn may_reopen(agent: &Agent, by: &Actor) -> bool {
-    let person_or_parent = match by {
+/// Who may wake an ended agent explicitly: a person or its parent.
+fn may_wake(agent: &Agent, by: &Actor) -> bool {
+    match by {
         Actor::User { .. } | Actor::Client { .. } => true,
         Actor::Agent { id } => agent.parent == Some(*id),
         _ => false,
-    };
+    }
+}
+
+fn is_person(by: &Actor) -> bool {
+    matches!(by, Actor::User { .. } | Actor::Client { .. })
+}
+
+/// Whose message brings back an ended agent: a person's or its parent's
+/// wakes a Failed one, and any agent's also reopens a Completed one.
+pub(crate) fn may_reopen(agent: &Agent, by: &Actor) -> bool {
     match agent.status {
-        AgentStatus::Failed { .. } => person_or_parent,
-        AgentStatus::Completed { .. } => person_or_parent || matches!(by, Actor::Agent { .. }),
+        AgentStatus::Failed { .. } => may_wake(agent, by),
+        AgentStatus::Completed { .. } => may_wake(agent, by) || matches!(by, Actor::Agent { .. }),
         _ => false,
     }
 }
@@ -68,7 +78,7 @@ impl Runtime {
                 agent.status.kind()
             )));
         }
-        if !may_reopen(&agent, &by) {
+        if !may_wake(&agent, &by) {
             return Err(RuntimeError::Invalid(format!(
                 "agent {id} is {}; only its parent or a person can wake it",
                 agent.status.kind()
@@ -104,14 +114,11 @@ impl Runtime {
             ),
             "only a failed or completed agent is reopened"
         );
-        self.refuse_unwakeable(hold, &agent)?;
+        self.refuse_unwakeable(hold, &agent, by)?;
         let at = now();
         let ended_at = agent.status_since.unwrap_or(agent.updated_at);
         let ended_task = self.ended_task(&agent)?;
-        let task = match &ended_task {
-            Some(old) => Some(self.follow_up_task(hold, commit, &mut agent, old, by, message)?),
-            None => None,
-        };
+        let task = self.next_task(hold, commit, &mut agent, ended_task.as_ref(), by, message)?;
         let (id, parent, run) = (agent.id, agent.parent, agent.run);
         let base = |kind: EventKind| {
             EventDraft::new(by.clone(), kind)
@@ -129,8 +136,10 @@ impl Runtime {
             note.push(' ');
             note.push_str(&cold);
         }
-        agent.paused = false;
-        agent.paused_via = None;
+        // A subtree pause over its parent holds it again, as it holds a new child.
+        let held_via = self.inherited_pause(&agent)?;
+        agent.paused = held_via.is_some();
+        agent.paused_via = held_via;
         agent.resume_wait = None;
         agent.transition(AgentStatus::Ready, at)?;
         commit.push_event(base(EventKind::AgentResumed {
@@ -164,27 +173,56 @@ impl Runtime {
         Ok(task.status.is_terminal().then_some(task))
     }
 
-    /// A new task for `agent` after `old`, reporting where `old` reported, so
-    /// the parent that delegated it hears the follow-up's result too.
+    /// The task a reopened agent works on. A Completed agent, or one woken
+    /// with a message, gets a new one; a bare wake of a Failed agent keeps
+    /// 1.5.3's taskless retry: the slot is cleared so a host can assign one.
+    fn next_task(
+        &self,
+        hold: &CommitHold<'_>,
+        commit: &mut Commit,
+        agent: &mut Agent,
+        ended: Option<&Task>,
+        by: &Actor,
+        message: Option<&str>,
+    ) -> Result<Option<TaskId>> {
+        let message = message.map(str::trim).filter(|m| !m.is_empty());
+        let completed = matches!(agent.status, AgentStatus::Completed { .. });
+        let objective = match (message, ended) {
+            (Some(text), _) => aether_model::http::truncate(text, OBJECTIVE_CHARS),
+            (None, Some(old)) if completed => old.objective.clone(),
+            (None, _) => {
+                if ended.is_some() {
+                    agent.current_task = None;
+                }
+                return Ok(None);
+            }
+        };
+        let task = self.follow_up_task(hold, commit, agent, ended, by, objective)?;
+        debug_assert_eq!(agent.current_task, Some(task));
+        Ok(Some(task))
+    }
+
+    /// A new task for `agent`, reporting where its ended task `old` reported,
+    /// or to `by` when it had none, so whoever delegated it hears the result.
     fn follow_up_task(
         &self,
         hold: &CommitHold<'_>,
         commit: &mut Commit,
         agent: &mut Agent,
-        old: &Task,
+        old: Option<&Task>,
         by: &Actor,
-        message: Option<&str>,
+        objective: String,
     ) -> Result<TaskId> {
-        assert!(old.status.is_terminal(), "a follow-up comes after an end");
+        assert!(!objective.trim().is_empty(), "a follow-up has an objective");
         let at = now();
-        let objective = match message.map(str::trim).filter(|m| !m.is_empty()) {
-            Some(text) => aether_model::http::truncate(text, OBJECTIVE_CHARS),
-            None => old.objective.clone(),
-        };
-        let mut task = Task::new(objective, old.creator.clone(), agent.run, at);
-        task.parent_task = old.parent_task;
-        task.priority = old.priority;
-        task.references = old.references.clone();
+        let creator = old.map_or_else(|| by.clone(), |old| old.creator.clone());
+        let mut task = Task::new(objective, creator, agent.run, at);
+        if let Some(old) = old {
+            assert!(old.status.is_terminal(), "a follow-up comes after an end");
+            task.parent_task = old.parent_task;
+            task.priority = old.priority;
+            task.references = old.references.clone();
+        }
         task.owner = Some(agent.id);
         task.transition(TaskStatus::Assigned, at)?;
         let draft = |kind: EventKind| {
@@ -202,46 +240,81 @@ impl Runtime {
         commit.push_event(draft(EventKind::TaskAssigned { owner: agent.id }));
         commit.push_mutation(Mutation::UpsertTask(task.clone()));
         agent.current_task = Some(task.id);
-        self.tell_creator(hold, commit, agent.id, &task, by)?;
-        debug_assert_ne!(task.id, old.id);
+        self.tell_overseers(hold, commit, agent, &task, by)?;
+        debug_assert!(old.is_none_or(|old| old.id != task.id));
         Ok(task.id)
     }
 
-    /// The live agent the follow-up reports to learns of it, unless it asked.
-    fn tell_creator(
+    /// The live creator agent the follow-up reports to, and the live parent,
+    /// learn of it, unless it was they who asked.
+    fn tell_overseers(
         &self,
         hold: &CommitHold<'_>,
         commit: &mut Commit,
-        agent: AgentId,
+        agent: &Agent,
         task: &Task,
         by: &Actor,
     ) -> Result<()> {
-        let Actor::Agent { id: creator } = task.creator else {
-            return Ok(());
+        let creator = match task.creator {
+            Actor::Agent { id } => Some(id),
+            _ => None,
         };
-        if matches!(by, Actor::Agent { id } if *id == creator) {
-            return Ok(());
+        let mut told = Vec::with_capacity(2);
+        for overseer in [creator, agent.parent].into_iter().flatten() {
+            if told.contains(&overseer) || matches!(by, Actor::Agent { id } if *id == overseer) {
+                continue;
+            }
+            told.push(overseer);
+            let Some(overseer) = self.live_overseer(overseer)? else {
+                continue;
+            };
+            debug_assert_ne!(overseer.id, agent.id);
+            let reason = if creator == Some(overseer.id) {
+                format!(
+                    "{} was reopened on task {}; its result comes to you.",
+                    agent.id, task.id
+                )
+            } else {
+                format!("Your child {} was reopened on task {}.", agent.id, task.id)
+            };
+            self.push_inbox(
+                hold,
+                commit,
+                &overseer,
+                InboxKind::Wake { reason },
+                by.clone(),
+            )?;
         }
-        let Some(creator) = self
-            .store
-            .agent(creator)?
-            .filter(|a| !a.status.is_terminal())
-        else {
-            return Ok(());
-        };
-        debug_assert_ne!(creator.id, agent);
-        let reason = format!(
-            "{agent} was reopened on task {}; its result comes to you.",
-            task.id
-        );
-        self.push_inbox(
-            hold,
-            commit,
-            &creator,
-            InboxKind::Wake { reason },
-            by.clone(),
-        )?;
         Ok(())
+    }
+
+    fn live_overseer(&self, id: AgentId) -> Result<Option<Agent>> {
+        Ok(self.store.agent(id)?.filter(|a| !a.status.is_terminal()))
+    }
+
+    /// The subtree pause a reopened agent falls under: its live parent's.
+    fn inherited_pause(&self, agent: &Agent) -> Result<Option<AgentId>> {
+        let Some(parent) = agent.parent else {
+            return Ok(None);
+        };
+        let via = self.live_overseer(parent)?.and_then(|p| p.paused_via);
+        debug_assert!(via != Some(agent.id), "its own pause is never inherited");
+        Ok(via)
+    }
+
+    /// Whether a wake would still resume `agent` in its own session: it ended
+    /// Completed or Failed inside the resume window, with no successor.
+    pub(crate) fn resumable(&self, agent: &Agent, at: Timestamp) -> bool {
+        let reopenable = matches!(
+            agent.status,
+            AgentStatus::Completed { .. } | AgentStatus::Failed { .. }
+        );
+        if !reopenable || agent.restarted_as.is_some() {
+            return false;
+        }
+        let window = self.models.config().retention.resume_window_days;
+        let ended_at = agent.status_since.unwrap_or(agent.updated_at);
+        (at - ended_at).num_days() < i64::from(window)
     }
 
     /// Past the resume window the engine session is dropped: the next turn
@@ -261,7 +334,12 @@ impl Runtime {
         agent.engine_session = None;
         agent.engine_sent = None;
         let last = match ended {
-            AgentStatus::Completed { summary: Some(s) } => format!(" Your last summary: {s}"),
+            AgentStatus::Completed { summary: Some(s) } => {
+                format!(
+                    " Your last summary: {}",
+                    aether_model::http::truncate(s, NOTE_QUOTE_CHARS)
+                )
+            }
             _ => String::new(),
         };
         Some(format!(
@@ -273,11 +351,11 @@ impl Runtime {
     /// Why an ended agent cannot be brought back right now, if it cannot.
     /// Each refusal names what to do instead; none of them is a wake that
     /// would only be undone by the next scheduler tick.
-    fn refuse_unwakeable(&self, hold: &CommitHold<'_>, agent: &Agent) -> Result<()> {
+    fn refuse_unwakeable(&self, hold: &CommitHold<'_>, agent: &Agent, by: &Actor) -> Result<()> {
         let id = agent.id;
         if self.sched.lock().running.contains_key(&id) {
             return Err(RuntimeError::Invalid(format!(
-                "agent {id}'s last turn is still winding down; wake it again in a moment"
+                "agent {id}'s last turn is still winding down; try again in a moment"
             )));
         }
         if let Some(successor) = agent.restarted_as {
@@ -290,8 +368,79 @@ impl Runtime {
         crate::cancellation::check_parent(self, hold, id)?;
         self.refuse_collected_workspace(agent)?;
         self.models.resolve(&agent.model)?;
-        self.check_recovery_parent(agent)?;
+        self.check_reopen_parent(agent, by)?;
+        self.refuse_handed_processes(agent)?;
         self.refuse_spent_limits(agent)
+    }
+
+    /// A live parent must still admit the child: scope, approvals and its
+    /// `max_parallel`. A person may also reopen it under a parent that
+    /// completed or failed; a cancelled parent's subtree stays ended.
+    fn check_reopen_parent(&self, agent: &Agent, by: &Actor) -> Result<()> {
+        let Some(parent_id) = agent.parent else {
+            return Ok(());
+        };
+        let parent = self
+            .store
+            .agent(parent_id)?
+            .ok_or_else(|| RuntimeError::NotFound(parent_id.to_string()))?;
+        let ended_quietly = matches!(
+            parent.status,
+            AgentStatus::Completed { .. } | AgentStatus::Failed { .. }
+        );
+        if ended_quietly && is_person(by) {
+            return match self.ancestor_approval_refusal(agent)? {
+                Some(refusal) => Err(RuntimeError::Invalid(refusal)),
+                None => Ok(()),
+            };
+        }
+        self.check_recovery_parent(agent)?;
+        debug_assert!(!parent.status.is_terminal());
+        // Its task settled, a one-shot parent is about to end: a child
+        // reopened now would outlive the check its completion made.
+        if !parent.config.long_lived && self.task_settled(&parent)? {
+            return Err(RuntimeError::Invalid(format!(
+                "agent {}'s parent {parent_id} is finishing its task; try again in a moment",
+                agent.id
+            )));
+        }
+        match self.parallel_refusal(&parent, agent.role.as_str())? {
+            Some(refusal) => Err(RuntimeError::Invalid(refusal)),
+            None => Ok(()),
+        }
+    }
+
+    fn task_settled(&self, agent: &Agent) -> Result<bool> {
+        let Some(id) = agent.current_task else {
+            return Ok(false);
+        };
+        Ok(self
+            .store
+            .task(id)?
+            .is_some_and(|task| task.status.is_terminal()))
+    }
+
+    /// What it handed to an ancestor at its end carries its tag, so its next
+    /// end would stop it: refused while any of it still runs.
+    fn refuse_handed_processes(&self, agent: &Agent) -> Result<()> {
+        let Some(holder) = self.handed_to.lock().get(&agent.id).copied() else {
+            return Ok(());
+        };
+        debug_assert_ne!(holder, agent.id, "nothing is handed to itself");
+        let pids = aether_engine::reap::tagged_pids(agent.id);
+        if pids.is_empty() {
+            return Ok(());
+        }
+        let pids = pids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        Err(RuntimeError::Invalid(format!(
+            "agent {} handed running processes ({pids}) to {holder}, and they would stop with it; \
+             stop them first",
+            agent.id
+        )))
     }
 
     /// A limit that already stopped it would stop it again on the next tick:
@@ -372,7 +521,8 @@ fn wake_note(error: &str, who: &str, on: &str) -> String {
         .filter_map(|advice| error.find(advice))
         .min()
         .unwrap_or(error.len());
-    let cause = error[..cut].trim_end_matches(['.', ' ']);
+    let cause =
+        aether_model::http::truncate(error[..cut].trim_end_matches(['.', ' ']), NOTE_QUOTE_CHARS);
     format!(
         "Your previous turn failed: {cause}. {who} woke you{on}: retry the work you were \
          doing, from your history and any newer messages. The failed task stays failed."

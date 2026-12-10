@@ -287,8 +287,8 @@ impl Client {
         }
     }
 
-    /// Bring a failed agent back in place, keeping its history and context.
-    /// Returns the agent, now Ready.
+    /// Bring a failed agent back in place, or reopen a completed one on a
+    /// new task, keeping its history and context. Returns the agent, now Ready.
     pub async fn wake(&self, agent: AgentId) -> Result<Agent> {
         self.wake_with(agent, None).await
     }

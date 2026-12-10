@@ -53,12 +53,16 @@ impl Runtime {
             .store
             .agent(id)?
             .ok_or_else(|| RuntimeError::NotFound(id.to_string()))?;
-        // A Failed agent may be patched: raising the limit that stopped it
-        // is how a person prepares `wake_agent`. Not one a restart already
-        // carried on from: that row never runs again, its successor does.
-        if agent.status.is_terminal() && agent.status.kind() != AgentStatusKind::Failed {
+        // A Failed or Completed agent may be patched: raising the limit that
+        // stopped it is how a person prepares `wake_agent`. Not one a restart
+        // already carried on from: that row never runs again, its successor does.
+        let wakeable = matches!(
+            agent.status.kind(),
+            AgentStatusKind::Failed | AgentStatusKind::Completed
+        );
+        if agent.status.is_terminal() && !wakeable {
             return Err(RuntimeError::Invalid(format!(
-                "agent {id} is {}; only live or failed agents can be updated or renamed",
+                "agent {id} is {}; only live, failed or completed agents can be updated or renamed",
                 agent.status.kind()
             )));
         }
