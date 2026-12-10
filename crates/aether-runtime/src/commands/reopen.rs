@@ -382,6 +382,7 @@ impl Runtime {
         // Its own pending cancellation, or an ancestor's, would cancel it
         // again as soon as the subtree walk repeats.
         crate::cancellation::check_parent(self, hold, id)?;
+        self.refuse_stale_stamp(agent)?;
         self.refuse_collected_workspace(agent)?;
         self.models.resolve(&agent.model)?;
         self.check_reopen_parent(agent)?;

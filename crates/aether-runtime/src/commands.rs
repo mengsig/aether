@@ -16,6 +16,7 @@ mod archive;
 mod creation;
 mod messaging;
 mod pause;
+mod pause_history;
 mod pause_upgrade;
 mod questions;
 mod recovery;
