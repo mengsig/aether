@@ -51,12 +51,15 @@ replaces #513 and #515. The workspace and Python and TypeScript clients are
   resume covers it, with the store's writer epoch; an open that finds the
   event log advanced by an older release, which does not record its writes,
   starts a new epoch. An agent without a mark of the current epoch, as one an
-  older daemon ended or passed by, fails safe: a wake holds it under the
-  nearest of itself and its ancestors whose subtree pause a live, completed or
-  failed agent of its tree still records, so it never runs while a live agent
-  there is held by a pause rooted above it. Such a hold can outlast a pause an
-  older daemon lifted; one `aether resume ROOT --subtree` clears it. Nothing
-  is migrated and no start reads the event history for it. A wake that comes
+  older daemon ended or passed by, fails safe: its nearest live ancestor's
+  subtree stamp settles the pauses rooted at or above that ancestor, and below
+  it a wake holds the agent under the nearest of its ancestors whose subtree
+  pause a live, completed or failed agent of its tree still records, or of
+  itself if its own stamp does. With none, a row of the tree that does not
+  decode holds it under its parent. So it never runs while a live agent there
+  is held by a pause rooted above it. Such a hold can outlast a pause an older
+  daemon lifted; one `aether resume ROOT --subtree` clears it. Nothing is
+  migrated and no start reads the event history for it. A wake that comes
   back paused names the agent whose pause holds it and how to lift it.
 - **A text-only end with live children** is told once that its text reached
   none of them; the next text-only end, or one on the last allowed turn,
