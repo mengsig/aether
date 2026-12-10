@@ -27,10 +27,11 @@ from evals.terminal_bench.common import (
     command,
     file_lock,
     host_env,
+    tool_versions,
 )
 from evals.terminal_bench.secrets import TOKEN_ENV, OAuth, read_oauth, scan_directory
 from evals.terminal_bench.source import image_id
-from evals.terminal_bench.treatment import HAIKU
+from evals.terminal_bench.treatment import ASTRA, HAIKU
 from evals.terminal_bench.worker import pass_flag, valid_ctrf
 
 ENV_TOKEN = "sk-ant-oat01-synthetic-environment-credential"
@@ -108,6 +109,44 @@ def test_run_lock_blocks_new_owner(tmp_path):
             assert fd >= 0
 
     asyncio.run(check())
+
+
+def test_frontier_codex_bundle_freezes_the_pinned_code_mode_host(tmp_path, monkeypatch):
+    versions = tool_versions(ASTRA)
+    executables = {name: tmp_path / name for name in versions}
+    for executable in executables.values():
+        executable.touch()
+    python = tmp_path / "bin" / "python3.12"
+    python.parent.mkdir()
+    python.touch()
+
+    def command_version(program, *args):
+        if program == "uv":
+            assert args == ("python", "find", "--managed-python", "3.12")
+            return str(python)
+        path = Path(program)
+        return "Python 3.12.0" if path == python else versions[path.name]
+
+    monkeypatch.setattr(driver.shutil, "which", lambda name: str(executables[name]))
+    monkeypatch.setattr(driver, "command", command_version)
+    monkeypatch.setattr(driver, "CACHE", tmp_path / "cache")
+    host_name = driver.CODEX_CODE_MODE_HOST
+    host = executables["codex"].with_name(host_name)
+    with pytest.raises(PilotError, match="pinned Codex package"):
+        driver.toolchain(ASTRA, executables["aether"])
+
+    host.write_bytes(b"pinned host")
+    host.chmod(0o755)
+    binaries, _ = driver.toolchain(ASTRA, executables["aether"])
+    assert binaries[host_name] == {"source": host, "sha256": driver.file_hash(host)}
+    bundled = driver.bundle_tools(binaries) / "engines" / host_name
+    assert bundled.read_bytes() == b"pinned host"
+    assert os.access(bundled, os.X_OK)
+    assert bundled.with_name("codex").is_file()
+
+    host.write_bytes(b"changed host")
+    with pytest.raises(PilotError, match="changed during toolchain resolution"):
+        driver.bundle_tools(binaries)
 
 
 def make_probe_bundle(path):

@@ -160,6 +160,10 @@ Prepare and smoke one model using the absolute path to
 `target/x86_64-unknown-linux-musl/release/aether` under the configured Cargo
 target directory.
 
+For Astra, put the pinned Codex 0.175.0 standalone package's `bin` directory
+first on `PATH`. The harness bundles `codex-code-mode-host` from beside
+`codex` so the stock arms can execute code-mode tool calls.
+
 ```sh
 uv run --project evals/terminal_bench --locked python -m evals.terminal_bench.driver prepare --model opus --smoke
 uv run --project evals/terminal_bench --locked python -m evals.terminal_bench.driver run --run-id opus-smoke --model opus --smoke --n-concurrent 1 --aether-binary /ABS/PATH/aether --capture-wire

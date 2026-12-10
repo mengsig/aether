@@ -41,6 +41,8 @@ from .secrets import codex_oauth, open_codex_auth, read_oauth, redact, scan_dire
 from .source import prepare, prepared_images
 from .treatment import HAIKU, LUNA, TREATMENTS
 
+CODEX_CODE_MODE_HOST = "codex-code-mode-host"
+
 
 def file_hash(path):
     with path.open("rb") as f:
@@ -74,6 +76,12 @@ def toolchain(treatment=HAIKU, aether_binary=None):
             "version": version,
             "sha256": file_hash(path),
         }
+    if treatment.cli == LUNA.cli and treatment.effort == "high":
+        host = binaries[treatment.cli]["source"].with_name(CODEX_CODE_MODE_HOST)
+        if not host.is_file() or not os.access(host, os.X_OK):
+            raise PilotError(f"The pinned Codex package must provide executable {host}")
+        binaries[CODEX_CODE_MODE_HOST] = {"source": host, "sha256": file_hash(host)}
+
     exe = Path(command("uv", "python", "find", "--managed-python", "3.12")).resolve(
         strict=True
     )
@@ -89,7 +97,10 @@ def toolchain(treatment=HAIKU, aether_binary=None):
 def bundle_tools(binaries):
     sdk = HERE.parents[1] / "clients" / "python" / "aether"
     (engine,) = set(binaries) & {HAIKU.cli, LUNA.cli}
-    assert {engine, "aether", "archon"} == binaries.keys()
+    required = {engine, "aether", "archon"}
+    assert required <= binaries.keys() <= required | {CODEX_CODE_MODE_HOST}
+    host = binaries.get(CODEX_CODE_MODE_HOST)
+    assert host is None or engine == LUNA.cli
     files = {
         Path("inside.py"): HERE / "inside.py",
         Path("common.py"): HERE / "common.py",
@@ -113,8 +124,13 @@ def bundle_tools(binaries):
             for path in sdk.rglob("*.py")
         },
     }
+    host_path = Path("engines") / CODEX_CODE_MODE_HOST
+    if host is not None:
+        files[host_path] = host["source"]
     assert sdk.is_dir() and Path("clients/python/aether/client.py") in files
     hashes = {str(name): file_hash(source) for name, source in files.items()}
+    if host is not None and hashes[str(host_path)] != host["sha256"]:
+        raise PilotError("Codex code-mode host changed during toolchain resolution")
     bundle = (
         CACHE
         / "tools"
