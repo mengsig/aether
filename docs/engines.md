@@ -49,8 +49,9 @@ any of them still run, since the worker's next end would stop them. The
 reopened worker keeps its parent's pause and counts toward the parent's
 `max_parallel`. A worker whose parent already ended can still be woken by a
 person, or reopened by a message, within the scope of each ended ancestor
-and of its nearest live one. It takes a subtree pause still rooted at an
-ended ancestor, or else its nearest live ancestor's.
+and of its nearest live one. It takes a subtree pause rooted at an ended
+ancestor while that pause still holds a live agent, or else its nearest
+live ancestor's.
 
 A parent's `complete_task` is refused while it has live children, naming
 them, unless it passes `cancel_children: true`; `fail_task` still ends it.

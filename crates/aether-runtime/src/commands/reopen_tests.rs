@@ -750,3 +750,45 @@ async fn a_reopened_child_falls_under_a_pause_rooted_at_its_ended_parent() {
     let row = runtime.store.agent(child.id).unwrap().unwrap();
     assert!(!row.paused && row.paused_via.is_none());
 }
+
+/// root > parent > {completed child, live sibling}; the parent's subtree is
+/// paused, then the parent fails. Returns (root, child, sibling).
+fn ended_pause_root(runtime: &Runtime) -> (AgentId, AgentId, AgentId) {
+    let root = create(runtime, None);
+    let parent = create(runtime, Some(root.id));
+    let child = create(runtime, Some(parent.id));
+    let sibling = create(runtime, Some(parent.id));
+    end(runtime, child.id, completed(), 1);
+    runtime
+        .pause_agent(parent.id, true, Actor::user())
+        .expect("pause the parent's subtree");
+    end(runtime, parent.id, failed(), 0);
+    let held = runtime.store.agent(sibling.id).unwrap().unwrap();
+    assert_eq!(held.paused_via, Some(parent.id));
+    (root.id, child.id, sibling.id)
+}
+
+/// A resume or a newer pause from above the ended root supersedes its stamp:
+/// the reopened child follows what now holds its live sibling.
+#[tokio::test]
+async fn a_resume_or_pause_from_above_overrides_an_ended_parents_pause() {
+    let (runtime, _dir) = runtime().await;
+    let (root, child, sibling) = ended_pause_root(&runtime);
+    runtime
+        .resume_agent(root, true, Actor::user())
+        .expect("resume the whole tree");
+    assert!(!runtime.store.agent(sibling).unwrap().unwrap().paused);
+    let woken = runtime.wake_agent(child, Actor::user()).expect("reopened");
+    assert!(!woken.paused && woken.paused_via.is_none(), "{woken:?}");
+
+    let (runtime, _dir) = self::runtime().await;
+    let (root, child, sibling) = ended_pause_root(&runtime);
+    runtime
+        .pause_agent(root, true, Actor::user())
+        .expect("pause the whole tree");
+    let held = runtime.store.agent(sibling).unwrap().unwrap();
+    assert_eq!(held.paused_via, Some(root));
+    let woken = runtime.wake_agent(child, Actor::user()).expect("reopened");
+    assert!(woken.paused);
+    assert_eq!(woken.paused_via, Some(root), "held like its sibling");
+}

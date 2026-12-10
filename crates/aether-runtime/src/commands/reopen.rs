@@ -315,8 +315,8 @@ impl Runtime {
     }
 
     /// The subtree pause a reopened agent falls under: one rooted at an
-    /// ended ancestor that still holds its subtree, else its nearest live
-    /// ancestor's, since a subtree pause stamps only live agents.
+    /// ended ancestor that still holds a live agent below it, else its
+    /// nearest live ancestor's, since a subtree pause stamps only live agents.
     fn inherited_pause(&self, agent: &Agent) -> Result<Option<AgentId>> {
         let mut seen = std::collections::HashSet::from([agent.id]);
         let mut cursor = agent.parent;
@@ -329,13 +329,22 @@ impl Runtime {
                 debug_assert!(ancestor.paused_via != Some(agent.id));
                 return Ok(ancestor.paused_via);
             }
-            // A subtree resume of an ended root still lifts what it stamped.
-            if ancestor.paused_via == Some(id) {
+            if ancestor.paused_via == Some(id) && self.pause_still_holds(id)? {
                 return Ok(Some(id));
             }
             cursor = ancestor.parent;
         }
         Ok(None)
+    }
+
+    /// Whether the subtree pause rooted at ended `root` still holds a live
+    /// agent. A resume from above clears those but leaves the root's own stamp.
+    fn pause_still_holds(&self, root: AgentId) -> Result<bool> {
+        let subtree = self.store.subtree_agents(root)?;
+        debug_assert!(subtree.iter().any(|agent| agent.id == root));
+        Ok(subtree.iter().any(|agent| {
+            agent.id != root && !agent.status.is_terminal() && agent.paused_via == Some(root)
+        }))
     }
 
     /// Whether a wake would still resume `agent` in its own session: it ended
