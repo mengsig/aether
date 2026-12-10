@@ -1,6 +1,7 @@
 """Re-grading saved trials with a corrected set: workspaces, saved diffs, kept harness outcomes, no agent run."""
 import errno
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -10,7 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from release_bench_evidence import diff_text
-from release_bench_regrade import regrade_row, regraded, same_tasks, saved_workspace, summarize
+from release_bench_regrade import regrade_row, regraded, run_digests, same_tasks, saved_workspace, summarize
 from release_bench_tasks import load_set, materialize, write_set
 
 TOOL = Path(__file__).resolve().parent / "release_bench_regrade.py"
@@ -119,16 +120,17 @@ class RegradeToolTests(unittest.TestCase):
         self.assertIn("| haiku/new | 4 | 1 | 0 | 0 | 0 | 0 | 1 | 3 |", table)
 
     def test_a_damaged_result_json_falls_back_to_the_saved_diff(self):
+        # The tool runs inside a failing workspace: grading its cwd instead of the saved diff would fail rows.
+        decoy = self.root / "decoy"
+        materialize({**SPEC, "hidden": BUGGY}, decoy)
         damaged = ["{not json", "[]", json.dumps({"workspace": ""}), json.dumps({"workspace": "pkg"}),
-                   json.dumps({"workspace": "/" + "x" * 300}), json.dumps({"workspace": 7})]
+                   json.dumps({"workspace": "/" + "x" * 300}), json.dumps({"workspace": 7}),
+                   json.dumps({"workspace": str(decoy)}), json.dumps({"workspace": str(self.root)})]
         rows = []
         for repeat, text in enumerate(damaged):
             trial_dir = self.trial(repeat, CLEAN)
             (trial_dir / "result.json").write_text(text)
             rows.append(row(trial_dir, repeat))
-        # The tool runs inside a failing workspace: grading its cwd instead of the saved diff would fail rows.
-        decoy = self.root / "decoy"
-        materialize({**SPEC, "hidden": BUGGY}, decoy)
         for flags in ((), ("--from-diff",)):
             with self.subTest(flags=flags):
                 (self.root / "out.jsonl").unlink(missing_ok=True)
@@ -155,6 +157,51 @@ class RegradeToolTests(unittest.TestCase):
             self.assertIsNone(saved_workspace(trial_dir))
             new = regrade_row(row(trial_dir, 0), source, target, ("v1", "v1.1"), False)
         self.assertEqual((new["regrade_source"], new["passed"], new["infra_error"]), ("diff", True, None))
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads a mode-000 directory")
+    def test_a_saved_workspace_that_cannot_be_copied_falls_back_to_the_saved_diff(self):
+        good, trial_dir = self.trial(0, CLEAN), self.trial(1, CLEAN)
+        locked = Path(json.loads((trial_dir / "result.json").read_text())["workspace"]) / "pkg"
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o755)
+        done = self.invoke([row(good, 0), row(trial_dir, 1)], cwd=self.root)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("could not be copied", done.stderr)
+        out = [json.loads(line) for line in (self.root / "out.jsonl").read_text().splitlines()]
+        self.assertEqual([(item["regrade_source"], item["passed"], item["infra_error"]) for item in out],
+                         [("workspace", True, None), ("diff", True, None)])
+
+    def test_an_unreadable_absolute_trial_dir_is_an_infra_row_not_a_batch_stop(self):
+        good = self.trial(0, CLEAN)
+        self.config("v1")
+        overlong = self.root / ("x" * 300) / "trials" / "t1"
+        rows = [row(good, 0), row(overlong, 1)]
+        out, _ = self.run_tool(rows, cwd=self.root)
+        self.assertEqual([item["passed"] for item in out], [True, False])
+        self.assertTrue(out[1]["infra_error"].startswith("regrade: "), out[1]["infra_error"])
+        real_is_dir = Path.is_dir
+
+        def is_dir(path, *args, **kwargs):
+            if str(path).startswith(str(self.root / ("x" * 300))):
+                raise OSError(errno.ENAMETOOLONG, "File name too long", str(path))
+            return real_is_dir(path, *args, **kwargs)
+
+        with mock.patch("pathlib.Path.is_dir", is_dir):
+            self.assertEqual(list(run_digests(rows)), [self.root / "run"], "the unreadable run is left out")
+
+    def test_a_failed_rebuild_or_grader_start_is_an_infra_row(self):
+        trial_dir = self.trial(0, CLEAN)
+        _, v1 = load_set(self.root / "v1")
+        _, v1_1 = load_set(self.root / "v1.1")
+        source, target = {spec["id"]: spec for spec in v1}, {spec["id"]: spec for spec in v1_1}
+        failures = [("release_bench_regrade.materialize", RuntimeError("git init failed")),
+                    ("release_bench_regrade.grade", OSError(errno.ENOMEM, "Cannot allocate memory"))]
+        for target_name, error in failures:
+            with self.subTest(patched=target_name), mock.patch(target_name, side_effect=error):
+                new = regrade_row(row(trial_dir, 0), source, target, ("v1", "v1.1"), True)
+                self.assertFalse(new["passed"])
+                self.assertTrue(new["infra_error"].startswith("regrade: "), new["infra_error"])
+                self.assertIn(str(error.args[-1]), new["infra_error"])
 
     def test_a_row_that_cannot_be_recovered_never_stops_the_batch(self):
         good = self.trial(0, CLEAN)

@@ -69,15 +69,22 @@ def usable_trial_dir(row):
 
 
 def run_digests(rows):
-    """{run directory: the set digest its config.json records, or None when it has no config.json}.
+    """{readable run directory: the set digest its config.json records, or None when it has no config.json}.
 
-    A config.json whose digest is empty, null or not a SHA-256 is refused, never read as a missing one."""
+    A config.json whose digest is empty, null or not a SHA-256 is refused, never read as a missing one.
+    A run directory that is gone or cannot be stat'd is left out: its rows become infra rows when graded."""
     digests = {}
     trial_dirs = [usable_trial_dir(row) for row in rows]
     for run_dir in sorted({trial_dir.parent.parent for trial_dir in trial_dirs if trial_dir is not None}):
         config = run_dir / "config.json"
         try:
-            present = config.is_file()
+            readable = run_dir.is_dir()
+            present = readable and config.is_file()
+        except OSError:
+            continue  # Such as ENAMETOOLONG: nothing of this run can be read, so final_workspace fails its rows.
+        if not readable:
+            continue
+        try:
             digest = json.loads(config.read_text())["set"]["sha256"] if present else None
         except (OSError, ValueError, KeyError, TypeError) as error:
             raise SystemExit(f"{config} names no set digest ({error}); fix or move it") from error
@@ -102,7 +109,7 @@ def source_set(rows, from_set):
         return directory
     missing = [str(run_dir) for run_dir, digest in digests.items() if digest is None]
     if missing or not digests:
-        where = f"{missing[0]}/config.json is missing" if missing else "no row names a trial directory"
+        where = f"{missing[0]}/config.json is missing" if missing else "no row names a readable run directory"
         raise SystemExit(f"{where}; name the trials' set with --from-set")
     if len(known) != 1:
         raise SystemExit(f"the rows ran on {len(known)} different sets; re-grade them one set at a time")
@@ -150,15 +157,17 @@ def rebuild_from_diff(trial_dir, spec, workspace):
 def saved_workspace(trial_dir):
     """The workspace path the trial's result.json names, or None when it names none a re-grade can use.
 
-    Unusable: "", a relative path (it would copy the tool's own cwd), a missing one, or one is_dir raises on."""
+    Unusable: "", a relative path, a missing one, one is_dir raises on, or the tool's own cwd or a parent of it."""
     assert Path(trial_dir).is_absolute(), "callers pass usable_trial_dir()"
     result_path = Path(trial_dir, "result.json")
     try:
         saved = json.loads(result_path.read_text()).get("workspace") if result_path.is_file() else None
-        usable = isinstance(saved, str) and Path(saved).is_absolute() and Path(saved).is_dir()
-    except (OSError, ValueError, AttributeError):
+        if not (isinstance(saved, str) and Path(saved).is_absolute() and Path(saved).is_dir()):
+            return None
+        saved, cwd = Path(saved).resolve(), Path.cwd().resolve()
+    except (OSError, ValueError, AttributeError, RuntimeError):
         return None  # A damaged result.json leaves the saved diff, which rebuild_from_diff checks.
-    return Path(saved) if usable else None
+    return None if cwd == saved or saved in cwd.parents else saved
 
 
 def final_workspace(row, spec, scratch, from_diff):
@@ -170,15 +179,31 @@ def final_workspace(row, spec, scratch, from_diff):
         raise RegradeError(f"the row names no absolute trial_dir: {row.get('trial_dir')!r}")
     saved = None if from_diff else saved_workspace(trial_dir)
     try:
-        if saved is not None:
-            # A copy keeps the saved evidence untouched; stale bytecode is left behind like in a rebuild.
-            shutil.copytree(saved, target, symlinks=True, ignore=shutil.ignore_patterns("__pycache__", ".git"))
+        copy_error = copy_saved(saved, target) if saved is not None else None
+        if saved is not None and copy_error is None:
             return target, "workspace"
+        if copy_error is not None:
+            print(f"{trial_dir}: {saved} could not be copied ({copy_error}); using the saved diff", file=sys.stderr)
         return rebuild_from_diff(trial_dir, spec, target), "diff"
     except RegradeError:
         raise
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         raise RegradeError(f"recovering the workspace failed: {type(error).__name__}: {error}") from error
+
+
+def copy_saved(saved, target):
+    """Copy the saved workspace to `target`: None, or why it could not be copied whole (`target` then gone)."""
+    assert saved.is_absolute() and not target.exists(), "a fresh copy of an absolute workspace"
+    try:
+        # A copy keeps the saved evidence untouched; stale bytecode is left behind like in a rebuild.
+        shutil.copytree(saved, target, symlinks=True, ignore=shutil.ignore_patterns("__pycache__", ".git"))
+        return None
+    except OSError as error:
+        copy_error = f"{type(error).__name__}: {str(error)[:300]}"  # Such as an unreadable file.
+    if target.exists():
+        shutil.rmtree(target)
+    assert not target.exists(), "a failed copy leaves nothing for the rebuild to trip on"
+    return copy_error
 
 
 def regraded(row, grade_result, source_version, target_version, how):

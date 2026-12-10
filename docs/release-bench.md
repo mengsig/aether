@@ -819,10 +819,11 @@ corrected Haiku numbers. A results row names its set in `set`.
 agent. A trial directory keeps no workspace: the tool copies the one its
 `result.json` names under the run's work root, or rebuilds it from the task's
 starter and `evidence/diff.patch` (`--from-diff` forces that). A damaged
-`result.json`, or a `workspace` that is empty, relative, missing or unreadable,
-falls back to the diff, never to the tool's own directory. A diff truncated at
-64 KiB, a deleted trial directory or a row without an absolute `trial_dir`
-makes that row an infra error; the other rows are still graded. The tool
+`result.json`, or a `workspace` that is empty, relative, missing, unreadable,
+the tool's own directory (or a parent of it) or cannot be copied whole, falls
+back to the diff. A diff truncated at 64 KiB, a deleted or unreadable trial
+directory or a row without an absolute `trial_dir` makes that row an infra
+error; the other rows are still graded. The tool
 writes only new files. It refuses, before writing anything, an empty
 `--from-set`, one that contradicts a run's `config.json`, and a `config.json`
 whose set digest is empty, null or not a SHA-256. Each row keeps its arm,
