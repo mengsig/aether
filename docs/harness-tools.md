@@ -187,11 +187,11 @@ away the way to ask.
 A delegated agent asks its parent with `send_message` to the parent, then
 `wait_for(message_from=<parent>)`. A message from a descendant that is waiting
 on a reply from the recipient reaches the recipient at once, and so does any
-message from the agent owning a task the recipient waits on; the interrupted
-wait is restored after its turn. Any other message from a child waits until the
-parent's condition is met. This holds for a parked wait and for one an engine
-holds inside its turn for live background jobs; a held wait that ends before
-the answer says so.
+message from the agent owning a task the recipient waits on. Any other message
+from a child waits until the parent's condition is met. This holds for a parked
+wait and for one an engine holds inside its turn for live background jobs. An
+interrupted parked wait is restored after its turn; a held wait such a message
+ends is not restored, and its reply says that the wait ended.
 
 `wait_for` refuses at once a wait on the caller's own task or on an ancestor's
 task, which cannot finish while the caller waits. A child may wait for a
