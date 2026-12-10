@@ -1,0 +1,245 @@
+"""An isolated Harbor trial. The driver's pipe is also its lifetime signal."""
+
+import argparse
+import asyncio
+import contextlib
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from harbor.models.trial.config import (
+    AgentConfig,
+    EnvironmentConfig,
+    TaskConfig,
+    TrialConfig,
+)
+from harbor.trial.hooks import TrialEvent
+from harbor.trial.trial import Trial
+
+from .adapter import MOUNT, PYTHON_MOUNT, InstalledArm, clear_project
+from .common import ARMS, CACHE, MODEL, PilotError, atomic_json, choose_tasks
+from .secrets import OAUTH, OAuth, safe_text
+from .source import unpack_task
+
+CLASS = {
+    "AgentTimeoutError": "agent",
+    "AgentSetupTimeoutError": "harness",
+    "ContainerUnavailable": "infra",
+    "EnvironmentStartTimeoutError": "infra",
+    "HealthcheckError": "infra",
+    "VerifierTimeoutError": "infra",
+    "RewardFileNotFoundError": "infra",
+    "RewardFileEmptyError": "infra",
+    "VerifierOutputParseError": "infra",
+}
+PREFIX = re.compile(r"tb2-[0-9a-f]{20}")
+
+
+def trial_name(prefix, task, arm):
+    assert PREFIX.fullmatch(prefix)
+    assert arm in ARMS
+    return f"{prefix}-{arm}-{task.replace('.', '-')}"
+
+
+def cleanup(name):
+    # All current dataset tasks use the shared Harbor verifier environment.
+    clear_project(f"{name}__env")
+
+
+def trial_config(task_dir, name, scratch, bundle, python):
+    overlay = scratch / "compose.json"
+    atomic_json(
+        overlay,
+        {"services": {"main": {"logging": {"driver": "none"}, "pull_policy": "never"}}},
+    )
+    mounts = [
+        {"type": "bind", "source": str(bundle), "target": MOUNT, "read_only": True},
+        {
+            "type": "bind",
+            "source": str(python),
+            "target": PYTHON_MOUNT,
+            "read_only": True,
+        },
+    ]
+    return TrialConfig(
+        task=TaskConfig(path=task_dir),
+        trial_name=name,
+        trials_dir=scratch / "harbor",
+        agent=AgentConfig(
+            import_path=InstalledArm.import_path(),
+            model_name=MODEL,
+            skip_model_parsing=True,
+        ),
+        environment=EnvironmentConfig(
+            import_path="evals.terminal_bench.adapter:AdmittedDocker",
+            mounts=mounts,
+            extra_docker_compose=[overlay],
+            delete=True,
+        ),
+    )
+
+
+def summarize(task, result, started, oauth, verified):
+    assert result.finished_at is not None
+    assert result.step_results is None, "Terminal-Bench 2.0 has only single-step tasks"
+    meta = (
+        result.agent_result.metadata
+        if result.agent_result and result.agent_result.metadata
+        else {}
+    )
+    reward = (
+        (result.verifier_result.rewards or {}).get("reward")
+        if result.verifier_result
+        else None
+    )
+    error_class = meta.get("error_class")
+    detail = meta.get("detail") or ""
+    if error := result.exception_info:
+        error_class = CLASS.get(error.exception_type, "harness")
+        detail = f"{error.exception_type}: {error.exception_message}"
+    if reward is not None and not verified:
+        error_class = "infra"
+        detail = "Verifier wrote a reward without a pytest report"
+        reward = None
+    if reward is None and error_class is None:
+        error_class, detail = "harness", "Harbor returned no reward or error"
+    return {
+        "task": task,
+        "passed": reward == 1
+        if reward is not None
+        else (False if error_class == "agent" else None),
+        "reward": reward,
+        "seconds": round(time.monotonic() - started, 3),
+        "tokens": meta.get("tokens"),
+        "cost": meta.get("cost"),
+        "error_class": error_class,
+        "detail": oauth.redact(detail)[:800] or None,
+    }
+
+
+async def run_harbor(args, oauth, manifest, scratch):
+    name = trial_name(manifest["prefix"], args.task, args.arm)
+    output = CACHE / "runs" / args.run_id / args.arm / "trials" / args.task
+    output.mkdir(parents=True, exist_ok=True)
+    started = time.monotonic()
+    task_dir = unpack_task(args.task, scratch / "task-source")
+    config = trial_config(
+        task_dir,
+        name,
+        scratch,
+        Path(manifest["bundle"]),
+        Path(manifest["python"]["path"]),
+    )
+    trial = await Trial.create(config)
+    assert isinstance(trial.agent, InstalledArm)
+    assert not trial.task.has_steps
+    timeout = trial.task.config.agent.timeout_sec
+    image = manifest["images"][args.task]["id"]
+    trial.agent.configure(
+        args.arm, oauth, image, timeout, output, task_dir / "instruction.md"
+    )
+
+    async def notify_start(event):
+        assert event.event == TrialEvent.AGENT_START
+        print("START", flush=True)
+
+    trial.add_hook(TrialEvent.AGENT_START, notify_start)
+    result = await trial.run()
+    started = getattr(trial.agent_environment, "admitted_at", started)
+    if result.exception_info:
+        trial.agent.save("harbor-error.log", result.exception_info.exception_traceback)
+    if (
+        trial.paths.test_stdout_path.is_file()
+        and not trial.paths.test_stdout_path.is_symlink()
+    ):
+        trial.agent.save("verifier.log", safe_text(trial.paths.test_stdout_path))
+    ctrf = trial.paths.verifier_dir / "ctrf.json"
+    verified = ctrf.is_file() and not ctrf.is_symlink()
+    if verified:
+        trial.agent.save("verifier-ctrf.json", safe_text(ctrf))
+    return summarize(args.task, result, started, oauth, verified)
+
+
+async def watch_driver(task):
+    loop = asyncio.get_running_loop()
+    eof = loop.create_future()
+    fd = sys.stdin.fileno()
+
+    def read():
+        if os.read(fd, 4096) == b"" and not eof.done():
+            eof.set_result(None)
+
+    loop.add_reader(fd, read)
+    try:
+        await eof
+        task.cancel()
+    finally:
+        loop.remove_reader(fd)
+
+
+async def supervised(args, oauth, manifest):
+    name = trial_name(manifest["prefix"], args.task, args.arm)
+    scratch = Path("/dev/shm") / f"aether-{os.getuid()}-{name}"
+    if scratch.exists():
+        shutil.rmtree(scratch)
+    scratch.mkdir(mode=0o700)
+    # Harbor's transient logs, configs and compose files have no persistent destination.
+    tempfile.tempdir = str(scratch)
+    task = asyncio.create_task(run_harbor(args, oauth, manifest, scratch))
+    watcher = asyncio.create_task(watch_driver(task))
+    try:
+        return await task
+    finally:
+        watcher.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await watcher
+        try:
+            cleanup(name)
+        finally:
+            shutil.rmtree(scratch)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("run_id")
+    parser.add_argument("arm", choices=ARMS)
+    parser.add_argument("task")
+    args = parser.parse_args()
+    choose_tasks([args.task])
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", args.run_id):
+        raise PilotError("Invalid run ID")
+    manifest = json.loads((CACHE / "runs" / args.run_id / "manifest.json").read_text())
+    if args.task not in manifest["tasks"]:
+        raise PilotError("Task is not in the frozen run manifest")
+    # os.read in the watcher sees EOF on driver exit, including SIGKILL.
+    access, values = json.loads(sys.stdin.buffer.readline(128 * 1024))
+    oauth = OAuth(access, tuple(values))
+    try:
+        row = asyncio.run(supervised(args, oauth, manifest))
+        data = oauth.redact(json.dumps(row, allow_nan=False))
+        oauth.verify(data)
+        print(data)
+    except asyncio.CancelledError:
+        return 130
+    except Exception as error:  # noqa: BLE001 - redact failures before the worker exits
+        # The only stderr boundary. Unknown worker failures stay visible to the driver.
+        message = oauth.redact(f"{type(error).__name__}: {error}")
+        oauth.verify(message)
+        print(message, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (OSError, TypeError, ValueError, PilotError) as error:
+        print(
+            OAUTH.sub("[redacted]", f"{type(error).__name__}: {error}"), file=sys.stderr
+        )
+        raise SystemExit(1) from None

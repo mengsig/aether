@@ -1,0 +1,253 @@
+import io
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+from evals.terminal_bench import inside
+
+TOKEN = "sk-ant-oat01-SYNTHETIC1234567890000000"
+PROMPT = b"  Fix this thing.\n\n"
+
+
+class InsideTest(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.bin = root / "bin"
+        self.bin.mkdir()
+        self.logs = root / "logs"
+        self.instruction = root / "task.md"
+        self.instruction.write_bytes(PROMPT)
+        self.workspace = root / "workspace"
+        self.workspace.mkdir()
+        previous = Path.cwd()
+        os.chdir(self.workspace)
+        self.addCleanup(os.chdir, previous)
+        self.enterContext(patch.object(inside, "BIN", self.bin))
+        self.enterContext(patch.object(inside, "LOG_DIR", self.logs))
+
+    def launcher(self, arm="native", token=TOKEN, timeout="3"):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            inside.main(
+                [arm, str(self.instruction), timeout],
+                io.BytesIO((token + "\n").encode()),
+            )
+        self.assertEqual(len(out.getvalue().splitlines()), 1)
+        self.assertNotIn(TOKEN, out.getvalue())
+        return json.loads(out.getvalue())
+
+    def fake(self, name, script):
+        path = self.bin / name
+        path.write_text(f"#!{sys.executable}\n{script}", encoding="utf-8")
+        path.chmod(0o700)
+
+    def trial(self):
+        self.logs.mkdir()
+        state = self.workspace.parent / "state"
+        state.mkdir()
+        env = inside.child_environment(state, os.environ)
+        return inside.Trial(
+            self.workspace, self.instruction, 3, state, self.logs, env, TOKEN
+        )
+
+    def test_native_gets_exact_prompt_isolated_env_and_reports_usage(self):
+        self.fake(
+            "claude",
+            f"""
+import json, os, sys
+from pathlib import Path
+secret = os.environ["CLAUDE_CODE_OAUTH_TOKEN"]
+assert secret.startswith("sk-ant-oat01-") and secret not in " ".join(sys.argv)
+assert sys.stdin.buffer.read() == {PROMPT!r} and Path.cwd() == Path({str(self.workspace)!r})
+assert os.environ["IS_SANDBOX"] == "1" and os.environ["AETHER_ENGINE_SCOPE"] == "0"
+assert Path(os.environ["HOME"]).parent == Path(os.environ["XDG_RUNTIME_DIR"]).parent
+assert os.environ["PATH"].split(":")[1] == "/image-tools"
+assert not set(os.environ) & {{"ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "AETHER_SOCKET", "ARCHON_SOCKET"}}
+assert sys.argv[sys.argv.index("--model") + 1] == "claude-haiku-5-5"
+assert sys.argv[sys.argv.index("--effort") + 1] == "low"
+print(secret, file=sys.stderr)
+print(json.dumps({{"type": "result", "subtype": "success", "result": secret, "total_cost_usd": 0.15,
+                   "usage": {{"input_tokens": 1}},
+                   "modelUsage": {{"haiku": {{"inputTokens": 1, "outputTokens": 2, "cacheReadInputTokens": 3}},
+                                   "helper": {{"inputTokens": 4, "outputTokens": 5}}}}}}))
+""",
+        )
+        with patch.dict(
+            os.environ,
+            PATH="/image-tools:/usr/bin:/bin",
+            HOME="/fake-host-home",
+            ANTHROPIC_API_KEY="synthetic",
+            ANTHROPIC_BASE_URL="https://example.invalid",
+            AETHER_SOCKET="/fake-aether.sock",
+            ARCHON_SOCKET="/fake-archon.sock",
+            CLAUDE_CODE_OAUTH_TOKEN="synthetic_inherited_token",
+        ):
+            self.assertEqual(
+                self.launcher(),
+                {"tokens": 15, "cost": 0.15, "error_class": None, "detail": None},
+            )
+        self.assertEqual(
+            {path.name for path in self.logs.iterdir()}, {"trajectory.jsonl", "cli.log"}
+        )
+        for path in self.logs.iterdir():
+            text = path.read_text()
+            self.assertNotIn(TOKEN, text)
+            self.assertIn("[REDACTED]", text)
+
+    def test_bad_token_and_timeout_return_classified_results(self):
+        result = self.launcher(token="sk-ant-api03-not-an-oauth-token")
+        self.assertEqual(result["error_class"], "infra")
+        self.assertFalse(self.logs.exists())
+        self.assertEqual(self.launcher(timeout="nan")["error_class"], "harness")
+
+    def test_native_timeout_kills_the_process_group(self):
+        self.fake(
+            "claude",
+            """
+import os, time
+from pathlib import Path
+Path("pid").write_text(str(os.getpid()))
+time.sleep(30)
+""",
+        )
+        result = self.launcher(timeout="0.5")
+        self.assertEqual(result["error_class"], "agent")
+        self.assertEqual(result["detail"], "Claude timed out")
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int((self.workspace / "pid").read_text()), 0)
+
+    def test_native_provider_error_is_infra(self):
+        self.fake(
+            "claude",
+            """
+import json, sys
+print(json.dumps({"type": "result", "subtype": "success", "is_error": True,
+                  "result": "API Error: 429 rate_limit_error"}))
+sys.exit(1)
+""",
+        )
+        self.assertEqual(self.launcher()["error_class"], "infra")
+
+    def test_private_aether_daemon_gets_token_but_control_cli_does_not(self):
+        self.fake(
+            "aether",
+            f"""
+import json, os, socket, sys
+from pathlib import Path
+address = os.environ["AETHER_SOCKET"]
+if sys.argv[1] == "daemon":
+    assert os.environ["CLAUDE_CODE_OAUTH_TOKEN"].startswith("sk-ant-oat01-")
+    with socket.socket(socket.AF_UNIX) as server:
+        server.bind(address)
+        server.listen()
+        while True:
+            with server.accept()[0] as peer:
+                if peer.recv(10) == b"stop":
+                    Path("stopped").touch()
+                    break
+    Path(address).unlink()
+else:
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in os.environ
+    if sys.argv[1] == "run":
+        assert Path(sys.argv[sys.argv.index("--file") + 1]).read_bytes() == {PROMPT!r}
+        assert sys.argv[sys.argv.index("--model") + 1] == "claude-code/claude-haiku-5-5"
+        print(json.dumps({{"outcome": "completed"}}))
+    elif sys.argv[1] == "stop":
+        with socket.socket(socket.AF_UNIX) as client:
+            client.connect(address)
+            client.sendall(b"stop")
+    else:
+        sys.exit(2)
+""",
+        )
+        self.assertIsNone(self.launcher("aether")["error_class"])
+        self.assertTrue((self.workspace / "stopped").exists())
+
+    def test_store_exports_events_and_counts_latest_agent_totals(self):
+        trial = self.trial()
+        database = trial.state / "aether.db"
+        with sqlite3.connect(database) as db:
+            db.execute(
+                "CREATE TABLE events(seq INTEGER PRIMARY KEY, agent_id TEXT, type TEXT, body TEXT)"
+            )
+            totals = [
+                ("root", {"input_tokens": 2, "output_tokens": 1}),
+                (
+                    "child",
+                    {"input_tokens": 7, "output_tokens": 1, "estimated_cost_usd": 0.25},
+                ),
+                (
+                    "root",
+                    {
+                        "input_tokens": 10,
+                        "output_tokens": 1,
+                        "cache_read_tokens": 3,
+                        "cost_usd": 0.5,
+                    },
+                ),
+            ]
+            for agent, total in totals:
+                event = {"kind": {"total": total}, "secret": TOKEN}
+                db.execute(
+                    "INSERT INTO events(agent_id, type, body) VALUES (?, ?, ?)",
+                    (agent, "agent.usage_updated", json.dumps(event)),
+                )
+        inside.store_usage(trial, database)
+        self.assertEqual((trial.tokens, trial.cost), (19, 0.75))
+        trajectory = (self.logs / "trajectory.jsonl").read_text()
+        self.assertEqual(len(trajectory.splitlines()), 3)
+        self.assertNotIn(TOKEN, trajectory)
+
+    def archon_branch(self, conflicting):
+        trial = self.trial()
+        shared = self.workspace / "shared"
+        shared.write_text("baseline\n")
+        branch = inside.prepare_repo(trial)
+        baseline = inside.git(trial, "rev-parse", "HEAD").stdout.strip()
+        worktree = trial.state / "worktree"
+        inside.git(trial, "worktree", "add", "-b", "archon/run", str(worktree))
+        name = "shared" if conflicting else "stage"
+        (worktree / name).write_text("from stage\n")
+        inside.git(trial, "-C", str(worktree), "add", name)
+        inside.git(trial, "-C", str(worktree), "commit", "-m", "Stage edit")
+        shared.write_text("absolute path edit\n")
+        return trial, branch, baseline, shared
+
+    def test_archon_grades_run_ref_with_absolute_path_edits(self):
+        trial, branch, baseline, shared = self.archon_branch(conflicting=False)
+        inside.materialize_run(trial, {"runs": [{"branch": "archon/run"}]}, baseline)
+        self.assertEqual(shared.read_text(), "absolute path edit\n")
+        self.assertEqual((self.workspace / "stage").read_text(), "from stage\n")
+        self.assertEqual(
+            inside.git(trial, "branch", "--show-current").stdout.strip(), branch
+        )
+
+    def test_archon_preserves_original_on_merge_conflict(self):
+        trial, _, baseline, shared = self.archon_branch(conflicting=True)
+        with self.assertRaises(inside.TrialError) as caught:
+            inside.materialize_run(
+                trial, {"runs": [{"branch": "archon/run"}]}, baseline
+            )
+        self.assertEqual(caught.exception.category, "agent")
+        self.assertEqual(shared.read_text(), "absolute path edit\n")
+        self.assertFalse(inside.dirty_repo(trial))
+
+    def test_programming_error_escapes_without_json_result(self):
+        def unexpected(_trial):
+            raise AssertionError("unexpected")
+
+        with (
+            patch.dict(inside.ARMS, native=unexpected),
+            self.assertRaisesRegex(AssertionError, "unexpected"),
+        ):
+            self.launcher()
+
+
+if __name__ == "__main__":
+    unittest.main()
