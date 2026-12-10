@@ -93,6 +93,7 @@ impl Fixture {
             resume_wait: None,
             restarted_from: None,
             restarted_as: None,
+            generation: 0,
             engine_alive: false,
             last_event_at: None,
             config: AgentConfig::default(),
@@ -193,26 +194,6 @@ async fn gc_removes_only_provably_orphaned_snapshot_references() {
             !git(&f.source, &["for-each-ref", kept]).is_empty(),
             "{kept}"
         );
-    }
-}
-
-/// A wake inside the resume window resumes the owner in this workspace.
-#[tokio::test]
-async fn an_owner_inside_the_resume_window_keeps_its_workspace() {
-    let f = fixture().await;
-    for status in [
-        AgentStatus::Completed { summary: None },
-        AgentStatus::Failed {
-            error: "the disk filled".into(),
-        },
-    ] {
-        let mut agent = f.owner(status);
-        agent.updated_at = aether_core::time::now() - chrono::Duration::days(29);
-        f.store(agent.clone());
-        assert!(f.runtime.resumable(&agent, aether_core::time::now()));
-        f.assert_kept("live or resumable");
-        agent.status = AgentStatus::Cancelled { reason: None };
-        f.store(agent);
     }
 }
 
@@ -658,8 +639,6 @@ async fn recent_final_owner_and_quarantined_resources_prevent_collection() {
     let f = fixture().await;
     let mut agent = f.owner(AgentStatus::Completed { summary: None });
     agent.updated_at = aether_core::time::now();
-    // Ended past the resume window, so only the grace period keeps it.
-    agent.status_since = Some(agent.created_at);
     f.store(agent.clone());
     let report = f
         .runtime

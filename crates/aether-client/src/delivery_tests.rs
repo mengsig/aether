@@ -16,7 +16,6 @@ fn commands() -> Vec<Command> {
         json!({"cmd":"trigger", "agent":agent, "source":"test"}),
         json!({"cmd":"create_schedule", "spec": {"name":"timer", "target":agent, "recurrence":{"kind":"interval", "seconds":60}, "missed":"skip", "busy":"skip", "payload":null, "max_deliveries":null}}),
         json!({"cmd":"restart", "agent":agent}),
-        json!({"cmd":"wake", "agent":agent}),
         json!({"cmd":"resolve_approval", "id":approval, "decision":"approved"}),
         json!({"cmd":"cancel", "agent":agent}),
         json!({"cmd":"interrupt", "agent":agent}),
@@ -165,34 +164,4 @@ async fn a_message_with_images_is_not_sent_to_a_host_that_would_drop_them() {
     current.daemon_protocol_version = Some(aether_protocol::PROTOCOL_VERSION);
     client.welcome = Some(current);
     assert!(client.check_images_supported(&send(vec![image])).is_ok());
-}
-
-/// The SSH auto-key on `wake` is dropped only for a host that does not
-/// announce `wake_key`; an explicit key there is refused unsent.
-#[tokio::test]
-async fn a_wake_is_auto_keyed_only_for_a_host_announcing_wake_key() {
-    let (transport, _peer) = Transport::memory(4);
-    let mut client = Client::from_transport(transport);
-    let (cancel, _cancelled) = tokio::sync::oneshot::channel();
-    client.carrier = Some(std::sync::Arc::new(crate::ssh::Carrier::test_carrier(
-        cancel,
-    )));
-    let agent = aether_core::id::AgentId::new();
-    let wake = |key: Option<&str>| Command::Wake {
-        agent,
-        message: None,
-        idempotency_key: key.map(str::to_owned),
-    };
-    client.welcome = Some(crate::tests::welcome());
-    let mut bare = wake(None);
-    let keyed = client.prepare_remote_command(&mut bare).expect("prepare");
-    assert!(!keyed && bare.keyed_request().is_none(), "{bare:?}");
-    assert!(client.check_introduced(&wake(Some("k"))).is_err());
-
-    let mut welcome = crate::tests::welcome();
-    welcome.features = vec![aether_protocol::features::WAKE_KEY.into()];
-    client.welcome = Some(welcome);
-    let mut bare = wake(None);
-    let keyed = client.prepare_remote_command(&mut bare).expect("prepare");
-    assert!(keyed && bare.keyed_request().is_some(), "{bare:?}");
 }

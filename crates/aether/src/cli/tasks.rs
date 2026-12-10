@@ -13,31 +13,17 @@ pub async fn tasks(socket: impl Into<aether_client::Endpoint>, json: bool) -> an
         "{:<32} {:<10} {:<32} {:<10} objective",
         "id", "status", "owner", "waits on"
     );
-    let mut marked = false;
     for t in rows {
         println!(
             "{:<32} {:<10} {:<32} {:<10} {}",
             t.id.to_string(),
-            status_label(&t.status),
+            t.status.kind().as_str(),
             t.owner.map(|o| o.to_string()).unwrap_or_default(),
             t.dependencies.len(),
             short(&t.objective, 80)
         );
-        marked |= t.status.ended_without_completion();
-    }
-    if marked {
-        println!("* ended without complete_task: the agent's last message is the result");
     }
     Ok(())
-}
-
-/// A task's status word, starred when its text-only end completed it.
-fn status_label(status: &aether_core::task::TaskStatus) -> String {
-    let word = status.kind().as_str();
-    if status.ended_without_completion() {
-        return format!("{word}*");
-    }
-    word.to_owned()
 }
 
 /// Create a task, optionally owned by an agent and gated on other tasks.
@@ -161,26 +147,4 @@ fn message_summary(content: &[ContentBlock]) -> String {
         })
         .collect();
     parts.join(" ")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::status_label;
-    use aether_core::task::{TaskResult, TaskStatus};
-
-    #[test]
-    fn a_text_only_completion_is_starred_in_the_task_list() {
-        let plain = TaskStatus::Completed {
-            result: TaskResult::summary("done"),
-        };
-        let text_only = TaskStatus::Completed {
-            result: TaskResult {
-                ended_without_completion: true,
-                ..TaskResult::summary("done")
-            },
-        };
-        assert_eq!(status_label(&plain), "completed");
-        assert_eq!(status_label(&text_only), "completed*");
-        assert_eq!(status_label(&TaskStatus::Active), "active");
-    }
 }

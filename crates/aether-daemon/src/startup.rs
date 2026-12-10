@@ -2,6 +2,10 @@
 
 use std::time::{Duration, Instant};
 
+mod progress;
+pub(crate) use progress::StartupProgress;
+pub use progress::append_startup_failure;
+
 #[derive(Debug)]
 pub(crate) struct StartupClock {
     started: Instant,

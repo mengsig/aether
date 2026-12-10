@@ -19,6 +19,7 @@ mod secrets;
 mod shutdown;
 mod startup;
 mod status_reads;
+pub mod stop_record;
 mod tree_reads;
 mod usage_breakdown;
 
@@ -37,6 +38,7 @@ use tokio_util::sync::CancellationToken;
 pub use instance_lock::{LockBusy, socket_lock_is_held, write_private_file};
 pub use listen::{ConnectionPolicy, TcpListen};
 pub use projections::build_tree;
+pub use startup::append_startup_failure;
 
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
@@ -128,20 +130,24 @@ fn storage_artifact_policy(
 /// relative default would resolve inside each agent's workspace, so none.
 /// Agents whose turn the previous daemon left in flight: marked running, or
 /// holding its lease. What their engines still run is stopped at the start.
-fn interrupted_agents(
+fn interrupted_runs(
     store: &dyn aether_store::Store,
-) -> anyhow::Result<std::collections::HashSet<aether_core::id::AgentId>> {
+) -> anyhow::Result<std::collections::HashSet<aether_core::agent::ProcessOwner>> {
     let running = aether_store::AgentFilter {
         statuses: vec![aether_core::agent::AgentStatusKind::Running],
         ..Default::default()
     };
-    let mut agents: std::collections::HashSet<_> = store
-        .leases()?
+    let mut runs: std::collections::HashSet<_> = store
+        .agents(&running)?
         .into_iter()
-        .map(|lease| lease.agent_id)
+        .map(|agent| agent.process_owner())
         .collect();
-    agents.extend(store.agents(&running)?.into_iter().map(|agent| agent.id));
-    Ok(agents)
+    for lease in store.leases()? {
+        if let Some(agent) = store.agent(lease.agent_id)? {
+            runs.insert(agent.process_owner());
+        }
+    }
+    Ok(runs)
 }
 
 fn build_cache_root(configured: Option<&Path>, store_path: &Path) -> Option<PathBuf> {
@@ -208,11 +214,16 @@ pub async fn run(config: DaemonConfig, shutdown: CancellationToken) -> anyhow::R
     let socket_lock = Arc::new(instance_lock::InstanceLock::for_socket(&config.socket)?);
     // Pin the same target as the lock: a configured directory alias can change later.
     let socket = socket_lock.target();
+    let mut progress = startup::StartupProgress::start(socket);
     let (socket_address, socket_alias) = pinned_socket_address(socket)?;
     remove_stale_socket(socket, &socket_address).await?;
+    if let Err(error) = stop_record::clear_stale(socket) {
+        tracing::warn!(%error, "cannot remove stale daemon stop records");
+    }
     let pid_path = aether_protocol::paths::pid_path_for(socket);
     instance_lock::check_private_file_replacement(&pid_path)?;
     clock.finished("preflight");
+    progress.phase("config", None);
     let config_dir = aether_model::config::config_dir(config.config_dir.clone());
     match aether_model::config::ensure_templates(&config_dir) {
         Ok(written) => {
@@ -356,11 +367,18 @@ pub async fn run(config: DaemonConfig, shutdown: CancellationToken) -> anyhow::R
         .github_watcher
         .review_sweep_prs()
         .map_err(config_error)?;
+    progress.phase("opening_store", None);
     let store_path = instance.prepare_store()?;
     crash::report_previous(&store_path);
     crash::begin_run(&store_path);
-    let store = Arc::new(SqliteStore::open(&store_path)?);
+    let store = Arc::new(SqliteStore::open_exclusive_with_progress(
+        &store_path,
+        |phase| {
+            progress.store(phase);
+        },
+    )?);
     clock.finished("store");
+    progress.phase("recovering", None);
     let instance_id = aether_store::Store::instance_id(store.as_ref())?;
     push_config.instance_id.clone_from(&instance_id);
 
@@ -369,7 +387,10 @@ pub async fn run(config: DaemonConfig, shutdown: CancellationToken) -> anyhow::R
     let (mcp_tx, mcp_rx) = tokio::sync::mpsc::unbounded_channel();
     let builtins = tool_registry(models.config(), models.registry(), tcp.as_ref());
     let mut unstopped_calls = match builtins.background() {
-        Some(background) => background.recover_host_jobs(&store_path)?,
+        Some(background) => {
+            let retained = Runtime::retained_background_origins(store.as_ref())?;
+            background.recover_host_jobs_preserving(&store_path, |run| retained.contains(&run))?
+        }
         None => Default::default(),
     };
     let mcp = McpManager::with_background(
@@ -384,7 +405,7 @@ pub async fn run(config: DaemonConfig, shutdown: CancellationToken) -> anyhow::R
     let mut engine_registry = store_path.clone().into_os_string();
     engine_registry.push(".engines");
     let engine_registry = std::path::PathBuf::from(engine_registry);
-    let interrupted = interrupted_agents(store.as_ref())?;
+    let interrupted = interrupted_runs(store.as_ref())?;
     let reaped = aether_engine::orphans::init(&engine_registry, &interrupted)
         .map_err(|error| anyhow::anyhow!("preparing {}: {error}", engine_registry.display()))?;
     if !reaped.is_empty() {
@@ -396,13 +417,15 @@ pub async fn run(config: DaemonConfig, shutdown: CancellationToken) -> anyhow::R
         &instance_id,
     )?;
     clock.finished("config");
+    progress.phase("containers", None);
     // Before any turn can start a container of its own, and before a resumed
     // turn can race one its interrupted call left running.
     if !aether_tools::exec::sweep_orphan_containers(&instance_id).await {
         // Any of them may have run its call in a container still running.
-        unstopped_calls.extend(interrupted.iter().copied());
+        unstopped_calls.extend(interrupted.iter().map(|run| run.agent));
     }
     clock.finished("containers");
+    progress.phase("runtime", None);
     let runtime = Runtime::start(
         RuntimeConfig {
             holder: format!("aetherd-{}-{}", instance_id, std::process::id()),
@@ -470,6 +493,7 @@ pub async fn run(config: DaemonConfig, shutdown: CancellationToken) -> anyhow::R
     )
     .await?;
     clock.finished("runtime");
+    progress.phase("binding", None);
 
     let mut connections = tokio::task::JoinSet::new();
     let mut socket_published = None;
@@ -526,6 +550,7 @@ pub async fn run(config: DaemonConfig, shutdown: CancellationToken) -> anyhow::R
 
         background::github(&mut connections, &runtime, &shutdown);
         clock.finished("serving");
+        progress.listening();
         loop {
             tokio::select! {
                 accepted = listener.accept() => match accepted {
@@ -571,9 +596,31 @@ pub async fn run(config: DaemonConfig, shutdown: CancellationToken) -> anyhow::R
         bridge,
         store_path,
         clear_crash_marker: result.is_ok() && matches!(store_sync, Ok(true)),
+        problems: stop_problems(stopped, drained, &store_sync),
     };
     let cleanup_result = shutdown::cleanup(cleanup, locks).await;
     result.and(store_sync.map(|_| ())).and(cleanup_result)
+}
+
+/// What the shutdown phases before cleanup left unfinished, for the stop
+/// record that cleanup writes last.
+fn stop_problems(stopped: bool, drained: bool, store_sync: &anyhow::Result<bool>) -> Vec<String> {
+    let mut problems = Vec::new();
+    if !stopped {
+        problems.push("the runtime or its agents' processes did not stop within the shutdown deadline; the daemon log names what survived".to_owned());
+    }
+    if !drained {
+        problems.push("client connections did not close within the shutdown deadline".to_owned());
+    }
+    match store_sync {
+        Ok(true) => {}
+        Ok(false) => problems.push(
+            "the final store sync was skipped or timed out; recent writes stay in the WAL"
+                .to_owned(),
+        ),
+        Err(error) => problems.push(format!("the final store sync failed: {error:#}")),
+    }
+    problems
 }
 
 /// A valid configured alias can resolve to a target longer than `sun_path`.

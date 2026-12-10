@@ -263,10 +263,6 @@ mod questions;
 mod recovery_limits;
 #[path = "kernel/recovery_support.rs"]
 mod recovery_support;
-#[path = "kernel/reopen.rs"]
-mod reopen;
-#[path = "kernel/reopen_completion.rs"]
-mod reopen_completion;
 #[path = "kernel/repository_alias.rs"]
 mod repository_alias;
 #[path = "kernel/repository_alias_races.rs"]
@@ -291,6 +287,8 @@ mod scheduling_support;
 mod server_compaction;
 #[path = "kernel/shell_leases.rs"]
 mod shell_leases;
+#[path = "kernel/shutdown_grace.rs"]
+mod shutdown_grace;
 #[path = "kernel/shutdown_recovery.rs"]
 mod shutdown_recovery;
 #[path = "kernel/snapshot_reconstruction.rs"]

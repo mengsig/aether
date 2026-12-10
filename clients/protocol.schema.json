@@ -216,6 +216,12 @@
           },
           "type": "array"
         },
+        "generation": {
+          "description": "How many completions this agent was woken past. Each wake after a\ncompletion starts a new run: what the completed run left running stays\nwith whoever its end handed it to.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
         "id": {
           "$ref": "#/$defs/AgentId"
         },
@@ -404,6 +410,13 @@
             "null"
           ]
         },
+        "child_preamble": {
+          "description": "Text prepended, delimited, to the instructions of every child this\nagent delegates. Children inherit it, so it reaches every descendant.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "compaction_tokens": {
           "description": "Context size at which this agent compacts, in place of its model's\nthreshold and never above the window. Never inherited by a child.",
           "format": "uint32",
@@ -447,7 +460,7 @@
               "type": "null"
             }
           ],
-          "description": "Which children this agent may delegate to; absent bounds a child only\nby this agent's tier. Never inherited by a child."
+          "description": "Explicit limits on this agent's delegation. Never inherited by a child."
         },
         "effort": {
           "anyOf": [
@@ -462,6 +475,13 @@
         "host_context": {
           "$ref": "#/$defs/HostContext",
           "description": "Engine-native host setup the session loads; omitted on the wire when full."
+        },
+        "inherited_preamble": {
+          "description": "The `child_preamble` of the agent that delegated this one. Kept apart\nfrom `instructions`, so updating those keeps it; prompts show it first.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "instructions": {
           "description": "Role- or task-specific instructions layered under the harness policy.",
@@ -2051,6 +2071,9 @@
         "provenance": {
           "$ref": "#/$defs/CheckpointProvenance"
         },
+        "tool_evidence": {
+          "$ref": "#/$defs/ToolEvidence"
+        },
         "version": {
           "format": "uint32",
           "minimum": 0,
@@ -3011,7 +3034,7 @@
           "type": "object"
         },
         {
-          "description": "Bring a failed agent back in place, with its history and context:\nit becomes Ready and reachable again under the same id. Additive in\nprotocol 8; older daemons refuse the tag as unknown. From 1.5.4 a\ncompleted agent is reopened too, on a new task.",
+          "description": "Bring a failed agent back in place, with its history and context:\nit becomes Ready and reachable again under the same id. Additive in\nprotocol 8; older daemons refuse the tag as unknown.",
           "properties": {
             "agent": {
               "$ref": "#/$defs/AgentId"
@@ -3019,20 +3042,6 @@
             "cmd": {
               "const": "wake",
               "type": "string"
-            },
-            "idempotency_key": {
-              "description": "Makes the wake retryable; see [`CreateAgent::idempotency_key`].\nAnnounced by [`features::WAKE_KEY`](crate::features::WAKE_KEY).",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "message": {
-              "description": "Delivered with the wake, and the new task's objective. Announced by\n[`features::WAKE_MESSAGE`](crate::features::WAKE_MESSAGE).",
-              "type": [
-                "string",
-                "null"
-              ]
             }
           },
           "required": [
@@ -5904,17 +5913,17 @@
               "type": "null"
             }
           ],
-          "description": "The tier a worker starts from when the lead has no better reason."
+          "description": "Suggested worker tier. With no `workers`, this sets the tier ceiling."
         },
         "exempt_models": {
-          "description": "The models an exempt-role child may use regardless of tier: the\norchestrator's own plan for those roles (Archon's `<stage>.review`).",
+          "description": "Allowed models for exempt roles. An empty list permits any model.",
           "items": {
             "$ref": "#/$defs/ModelRef"
           },
           "type": "array"
         },
         "exempt_roles": {
-          "description": "Child roles the policy does not bound (list, effort, parallel limit),\nsuch as `reviewer`. Such a child still may not be above the parent's\ntier unless its model is in `exempt_models`.",
+          "description": "Child roles exempt from worker model, effort, and parallel limits.",
           "items": {
             "type": "string"
           },
@@ -5945,7 +5954,7 @@
           "type": "boolean"
         },
         "workers": {
-          "description": "Allowed children. Empty: any model at or below `default_tier`, or\nwithout that, any model not above the delegating agent's tier.",
+          "description": "Allowed workers. Empty permits any model, subject to `default_tier`.",
           "items": {
             "$ref": "#/$defs/WorkerChoice"
           },
@@ -6432,6 +6441,13 @@
           "minimum": 0,
           "type": [
             "integer",
+            "null"
+          ]
+        },
+        "managed_by": {
+          "description": "Set only on a hello refused over the local socket: the launcher\n(`AETHER_MANAGED_BY`) supervising the daemon, so the client can name\nthe right restart even though no `Welcome` was sent.",
+          "type": [
+            "string",
             "null"
           ]
         },
@@ -9561,17 +9577,6 @@
       "oneOf": [
         {
           "properties": {
-            "agent": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/AgentId"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "The agent that owned the task, so the recipient can reach it."
-            },
             "kind": {
               "const": "task_completed",
               "type": "string"
@@ -17062,8 +17067,8 @@
           },
           "type": "array"
         },
-        "ended_without_completion": {
-          "description": "The agent's turn ended in plain text without `complete_task`, and that\ntext became the result. Read as `implicit` from 1.5.1 and 1.5.2 rows.",
+        "implicit": {
+          "description": "The agent's final prose answer was recorded as the result without a\nsuccessful `complete_task` call.",
           "type": "boolean"
         },
         "structured": true,
@@ -17348,6 +17353,97 @@
       "description": "A call_ prefixed ULID.",
       "pattern": "^call_[0-9A-HJKMNP-TV-Z]{26}$",
       "type": "string"
+    },
+    "ToolEvidence": {
+      "description": "Tool results extracted from folded history by the harness.",
+      "properties": {
+        "omitted_results": {
+          "description": "Results left out across all folds when the evidence budget filled.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "results": {
+          "items": {
+            "$ref": "#/$defs/ToolEvidenceRecord"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "results",
+        "omitted_results"
+      ],
+      "type": "object"
+    },
+    "ToolEvidenceRecord": {
+      "description": "Bounded excerpts and retrieval metadata for one recorded tool result.",
+      "properties": {
+        "arguments_preview": {
+          "description": "UTF-8 prefix of the call's JSON arguments.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "artifact": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ArtifactId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "block_index": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "exit_code": {
+          "description": "Present when the tool recorded a numeric process exit code.",
+          "format": "int32",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "is_error": {
+          "type": "boolean"
+        },
+        "key_lines": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "output_log": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "result_seq": {
+          "description": "Sequence and content index of the result in the original event log.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tool": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "result_seq",
+        "block_index",
+        "is_error",
+        "key_lines"
+      ],
+      "type": "object"
     },
     "ToolExposure": {
       "description": "Which registered tools an agent may see.",
@@ -18600,6 +18696,13 @@
         },
         "instance_id": {
           "type": "string"
+        },
+        "managed_by": {
+          "description": "The launcher that supervises this daemon (`AETHER_MANAGED_BY`), so a\nclient can name the restart that process owns. Absent when unmanaged\nor from a daemon built before the field.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "min_protocol_version": {
           "description": "Oldest version the daemon still serves.",

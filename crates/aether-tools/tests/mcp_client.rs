@@ -40,6 +40,7 @@ impl ArtifactSink for UnusedSink {
 fn ctx() -> ToolContext {
     ToolContext {
         agent_id: AgentId::new(),
+        generation: 0,
         task_id: None,
         instance_id: "test-instance".into(),
         scope: Scope::default(),

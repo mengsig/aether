@@ -8,10 +8,8 @@ use aether_protocol::{
 
 impl Client {
     /// A daemon that cannot derive a repository from `repository_root` would
-    /// create the agent under its workspace's repository instead, and one
-    /// without `build_cache` would build elsewhere, and one without
-    /// `compaction_tokens` would compact at the model's threshold, so all are
-    /// refused here.
+    /// create the agent under its workspace's repository instead, so that is
+    /// refused here; [`Client::request`] refuses config fields the same way.
     pub async fn create_agent(&self, req: CreateAgent) -> Result<Agent> {
         let supports = |wanted: &str| {
             self.welcome()
@@ -20,21 +18,6 @@ impl Client {
         if req.repository_root.is_some() && !supports(aether_protocol::features::REPOSITORY_ROOT) {
             return Err(ClientError::Incompatible(
                 "daemon cannot derive a repository from repository_root; update Aether".into(),
-            ));
-        }
-        let names_cache = req.config.as_ref().is_some_and(|c| c.build_cache.is_some());
-        if names_cache && !supports(aether_protocol::features::BUILD_CACHE) {
-            return Err(ClientError::Incompatible(
-                "daemon cannot set an agent's build_cache; update Aether".into(),
-            ));
-        }
-        let names_threshold = req
-            .config
-            .as_ref()
-            .is_some_and(|c| c.compaction_tokens.is_some());
-        if names_threshold && !supports(aether_protocol::features::COMPACTION_TOKENS) {
-            return Err(ClientError::Incompatible(
-                "daemon cannot set an agent's compaction_tokens; update Aether".into(),
             ));
         }
         match self.request(Command::CreateAgent(req)).await? {
@@ -287,33 +270,10 @@ impl Client {
         }
     }
 
-    /// Bring a failed agent back in place, or reopen a completed one on a
-    /// new task, keeping its history and context. Returns the agent, now Ready.
+    /// Bring a failed agent back in place, keeping its history and context.
+    /// Returns the agent, now Ready.
     pub async fn wake(&self, agent: AgentId) -> Result<Agent> {
-        self.wake_with(agent, None).await
-    }
-
-    /// Wake a failed agent or reopen a completed one, with `message` as its
-    /// next input and new task. A message needs a daemon serving `wake_message`.
-    pub async fn wake_with(&self, agent: AgentId, message: Option<String>) -> Result<Agent> {
-        self.wake_keyed(agent, message, None).await
-    }
-
-    /// [`Self::wake_with`] under `idempotency_key`: a retry with the same key
-    /// and message returns the first wake's agent and opens no second task.
-    /// A key needs a daemon serving `wake_key`.
-    pub async fn wake_keyed(
-        &self,
-        agent: AgentId,
-        message: Option<String>,
-        idempotency_key: Option<String>,
-    ) -> Result<Agent> {
-        let command = Command::Wake {
-            agent,
-            message,
-            idempotency_key,
-        };
-        match self.request(command).await? {
+        match self.request(Command::Wake { agent }).await? {
             Reply::Agent(a) => Ok(a),
             other => Err(unexpected("agent", &other)),
         }

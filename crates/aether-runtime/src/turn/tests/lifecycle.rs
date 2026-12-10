@@ -415,7 +415,6 @@ fn admits_after_park_settles_only_for_long_lived_agents() {
         summary: "done".into(),
         artifacts: Vec::new(),
         structured: None,
-        cancel_children: false,
     };
     let fail = HarnessAction::FailTask {
         error: "nope".into(),

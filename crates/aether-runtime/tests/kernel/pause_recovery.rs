@@ -225,13 +225,12 @@ async fn pausing_a_subtree_reaches_every_agent_beneath_it() {
 
 /// A paused root's turn in flight still finishes, and ending does not take
 /// its subtree's pause with it: the subtree resume lifts it from the ended
-/// root, whose own stale marker goes too. It fails: with a live child,
-/// `complete_task` would be refused.
+/// root, whose own stale marker goes too.
 #[tokio::test]
 async fn a_subtree_resume_works_from_a_root_that_ended_while_paused() {
     let h = harness(vec![ScriptedClient::tool_call(
-        "fail_task",
-        json!({"error": "stopped"}),
+        "complete_task",
+        json!({"summary": "done"}),
     )])
     .await;
     let gate = h.client.hold_response_at(1);
@@ -251,7 +250,7 @@ async fn a_subtree_resume_works_from_a_root_that_ended_while_paused() {
         .expect("pause subtree");
     gate.cancel();
     let status = h.wait_until(root.id, |s| s.is_terminal()).await;
-    assert_eq!(status.kind(), AgentStatusKind::Failed);
+    assert_eq!(status.kind(), AgentStatusKind::Completed);
     assert!(paused(h.store.as_ref(), root.id));
     assert!(paused(h.store.as_ref(), child.id));
 
@@ -266,7 +265,7 @@ async fn a_subtree_resume_works_from_a_root_that_ended_while_paused() {
     }
     assert_eq!(
         h.store.agent(root.id).expect("a").expect("e").status.kind(),
-        AgentStatusKind::Failed,
+        AgentStatusKind::Completed,
         "lifting the marker does not revive the root"
     );
 }

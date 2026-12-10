@@ -16,9 +16,6 @@ pub enum InboxKind {
     TaskCompleted {
         task: TaskId,
         result: TaskResult,
-        /// The agent that owned the task, so the recipient can reach it.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        agent: Option<AgentId>,
     },
     TaskFailed {
         task: TaskId,

@@ -54,8 +54,8 @@ struct AdapterUnderTest {
 /// The adapter for a protocol, or `None` for an engine the runtime drives
 /// through a CLI rather than an HTTP adapter.
 fn under_test(protocol: Protocol) -> Option<AdapterUnderTest> {
-    fn empty_array() -> Value {
-        json!([])
+    fn encrypted_reasoning() -> Value {
+        json!(["reasoning.encrypted_content"])
     }
     fn no_store() -> Value {
         json!(false)
@@ -86,10 +86,11 @@ fn under_test(protocol: Protocol) -> Option<AdapterUnderTest> {
             "/responses",
             "authorization",
             Some(4),
-            &[("store", no_store as fn() -> Value)][..],
+            &[
+                ("store", no_store as fn() -> Value),
+                ("include", encrypted_reasoning as fn() -> Value),
+            ][..],
         ),
-        // The Codex backend answers only for its own account scope and
-        // rejects a stored response; `include: []` is the narrowing.
         Protocol::OpenaiCodexResponses => (
             "openai-codex-responses/1",
             "openai-responses",
@@ -98,7 +99,7 @@ fn under_test(protocol: Protocol) -> Option<AdapterUnderTest> {
             Some(4),
             &[
                 ("store", no_store as fn() -> Value),
-                ("include", empty_array as fn() -> Value),
+                ("include", encrypted_reasoning as fn() -> Value),
             ][..],
         ),
         Protocol::ClaudeCode | Protocol::Codex | Protocol::Antigravity => return None,

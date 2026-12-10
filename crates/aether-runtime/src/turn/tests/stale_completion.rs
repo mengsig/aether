@@ -128,7 +128,6 @@ async fn complete_task_preserves_budget_termination() {
             summary: "late completion".into(),
             artifacts: vec![],
             structured: None,
-            cancel_children: false,
         },
         &mut ToolEffects::default(),
         false,

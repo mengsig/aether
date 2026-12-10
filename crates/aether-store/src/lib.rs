@@ -34,7 +34,7 @@ use aether_core::inbox::InboxItem;
 use aether_core::lease::Lease;
 use aether_core::memory::{MemoryKind, MemoryRecord, MemoryRecorder, MemoryScope};
 use aether_core::memory_admission::MemoryAdmission;
-use aether_core::model::{Message, ModelRef};
+use aether_core::model::{Message, ModelRef, ResponsesReasoningItem};
 use aether_core::notification::{Notification, NotificationState};
 use aether_core::repository::{RepositoryAlias, RepositoryAliasCounts};
 use aether_core::schedule::{Schedule, ScheduleOccurrence};
@@ -45,13 +45,10 @@ use aether_core::tool::ApprovalRequest;
 
 use aether_core::memory_feedback::{FeedbackTally, MemoryFeedback};
 
-pub use migration_backup::backup_database;
+pub use migration_backup::{StoreOpenProgress, backup_database};
 pub use schema::SCHEMA_VERSION;
 pub use sqlite::usage_totals::register as register_sql_functions;
-pub use sqlite::{
-    HistoryScreen, PAUSE_STAMP_KEPT_META_PREFIX, PushSubscriptionRow, RunExpiry, SqliteStore,
-    WRITER_EPOCH_META,
-};
+pub use sqlite::{HistoryScreen, PushSubscriptionRow, RunExpiry, SqliteStore};
 pub use tree_query::{
     TREE_PAGE_MAX, TreePage, TreeQuery, TreeUsage, UsageNode, tree_page_of, tree_usages_of,
 };
@@ -205,7 +202,15 @@ pub enum Mutation {
     SetLease(Lease),
     ClearLease(AgentId),
     PutSnapshot(InvocationSnapshot),
+    PutResponsesSnapshot {
+        snapshot: InvocationSnapshot,
+        resolved_model: String,
+    },
     PutInvocation(Invocation),
+    PutInvocationWithReasoning {
+        invocation: Invocation,
+        reasoning: InvocationReasoning,
+    },
     PutCheckpoint(Checkpoint),
     PutApproval(ApprovalRequest),
     /// Insert or replace a remembered approval decision. Revoking one is a
@@ -239,6 +244,9 @@ pub enum Mutation {
     SetMeta {
         key: String,
         value: String,
+    },
+    DeleteMeta {
+        key: String,
     },
     /// Insert a paired device, or replace its record and revocation. Never
     /// moves `last_seen_at`: that belongs to [`Mutation::TouchDevice`].
@@ -614,6 +622,39 @@ pub struct RepositoryAliasMove {
     pub events: Vec<Event>,
 }
 
+/// Private Responses replay state attached to a successful invocation.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct InvocationReasoning {
+    pub snapshot_seq: u64,
+    pub model: ModelRef,
+    pub adapter: String,
+    /// Each position is a count of the visible content blocks before the item.
+    #[serde(deserialize_with = "read_reasoning_items")]
+    pub items: Vec<(usize, ResponsesReasoningItem)>,
+}
+
+// Older rows can contain unfinished items that were accepted at write time.
+fn read_reasoning_items<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<(usize, ResponsesReasoningItem)>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    let items = Vec::<(usize, serde_json::Value)>::deserialize(deserializer)?;
+    items
+        .into_iter()
+        .filter(|(_, item)| {
+            item["type"] != "reasoning" || !ResponsesReasoningItem::has_unfinished_status(item)
+        })
+        .map(|(at, item)| {
+            ResponsesReasoningItem::new(item)
+                .map(|item| (at, item))
+                .ok_or_else(|| serde::de::Error::custom("invalid stored Responses reasoning item"))
+        })
+        .collect()
+}
+
 /// One transcript entry rebuilt from the `agent.message` events.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TranscriptEntry {
@@ -932,6 +973,16 @@ pub trait Store: Send + Sync {
     }
     fn invocation(&self, id: InvocationId) -> Result<Option<Invocation>>;
     fn invocations_for_agent(&self, agent: AgentId) -> Result<Vec<Invocation>>;
+    /// Private reasoning for retained transcript invocations since the last model switch.
+    /// Required, so a wrapping store cannot silently turn replay off.
+    fn invocation_reasoning(
+        &self,
+        agent: AgentId,
+        link: &ModelRef,
+        resolved_model: &str,
+        adapter: &str,
+        invocations: &[InvocationId],
+    ) -> Result<Vec<(InvocationId, InvocationReasoning)>>;
 
     fn checkpoint(&self, id: CheckpointId) -> Result<Option<Checkpoint>>;
     fn latest_checkpoint(&self, agent: AgentId) -> Result<Option<Checkpoint>>;
@@ -1136,6 +1187,9 @@ pub trait Store: Send + Sync {
     fn metas(&self, keys: &[String]) -> Result<Vec<Option<String>>> {
         keys.iter().map(|key| self.meta(key)).collect()
     }
+    /// Each meta key that starts with `prefix`, with its value, in key order
+    /// and from one snapshot.
+    fn metas_with_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>>;
     /// Stable id of this store, minted on first open.
     fn instance_id(&self) -> Result<String>;
 }

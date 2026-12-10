@@ -137,6 +137,7 @@ fn result(id: &str) -> EngineEvent {
         tool_use_id: id.into(),
         content: "done".into(),
         is_error: false,
+        exit_code: None,
     }
 }
 

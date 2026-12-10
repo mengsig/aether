@@ -25,11 +25,6 @@ fn load(runtime: &Runtime) -> Result<Pending> {
     }
 }
 
-/// The agents whose own cancellation is requested and not yet complete.
-pub(crate) fn requested(runtime: &Runtime) -> Result<HashSet<AgentId>> {
-    Ok(load(runtime)?.into_keys().collect())
-}
-
 fn mutation(pending: &Pending) -> Result<Mutation> {
     let value = serde_json::to_string(pending)
         .map_err(|error| RuntimeError::Internal(format!("encode cancellation journal: {error}")))?;
@@ -55,56 +50,37 @@ pub(crate) fn request(
 /// transition and its subtree cancellation to become durable together.
 pub(crate) fn prepare(
     runtime: &Runtime,
-    hold: &CommitHold<'_>,
+    _hold: &CommitHold<'_>,
     id: AgentId,
     reason: Option<String>,
     by: Actor,
 ) -> Result<Commit> {
-    prepare_all(runtime, hold, &[id], reason, by)
-}
-
-/// [`prepare`] for several agents in one journal write, so the requests can
-/// join another commit (a parent's completion) and become durable with it.
-pub(crate) fn prepare_all(
-    runtime: &Runtime,
-    _hold: &CommitHold<'_>,
-    ids: &[AgentId],
-    reason: Option<String>,
-    by: Actor,
-) -> Result<Commit> {
+    let agent = runtime
+        .store
+        .agent(id)?
+        .ok_or_else(|| RuntimeError::NotFound(id.to_string()))?;
     let mut pending = load(runtime)?;
-    let before = pending.len();
-    let mut commit = Commit::new();
-    for &id in ids {
-        let agent = runtime
-            .store
-            .agent(id)?
-            .ok_or_else(|| RuntimeError::NotFound(id.to_string()))?;
-        if pending.contains_key(&id) {
-            continue;
-        }
-        let request = CancelRequest {
+    if pending.contains_key(&id) {
+        return Ok(Commit::new());
+    }
+    pending.insert(
+        id,
+        CancelRequest {
             by: by.clone(),
             reason: reason.clone(),
-        };
-        pending.insert(id, request);
-        commit.push_event(
-            EventDraft::new(
-                by.clone(),
-                EventKind::Custom {
-                    name: "cancellation.requested".into(),
-                    payload: json!({"reason": reason}),
-                },
-            )
-            .agent(id)
-            .run(agent.run),
-        );
-    }
-    debug_assert_eq!(pending.len() - before, commit.events.len());
-    if pending.len() > before {
-        commit.push_mutation(mutation(&pending)?);
-    }
-    Ok(commit)
+        },
+    );
+    Ok(Commit::new().mutate(mutation(&pending)?).event(
+        EventDraft::new(
+            by,
+            EventKind::Custom {
+                name: "cancellation.requested".into(),
+                payload: json!({"reason": reason}),
+            },
+        )
+        .agent(id)
+        .run(agent.run),
+    ))
 }
 
 /// Called under the same commit hold as child creation. No child can commit

@@ -509,6 +509,7 @@ mod tests {
             context: aether_engine::EngineLaunchContext {
                 run_id: aether_core::id::RunId::new(),
                 agent_id: aether_core::id::AgentId::new(),
+                generation: 0,
                 task_id: None,
                 spawns: Default::default(),
             },
@@ -726,6 +727,7 @@ mod tests {
                 context: aether_engine::EngineLaunchContext {
                     run_id: aether_core::id::RunId::new(),
                     agent_id: aether_core::id::AgentId::new(),
+                    generation: 0,
                     task_id: None,
                     spawns: Default::default(),
                 },

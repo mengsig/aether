@@ -152,23 +152,7 @@ async fn pausing_and_resuming_a_subtree_reads_only_that_subtree() {
         .map(|a| a.id)
         .collect();
     paused.sort();
-    // Completed and failed agents are stamped too, so a reopen resumes under
-    // the pause; a cancelled one is not.
-    let mut finished: Vec<AgentId> = all
-        .iter()
-        .filter(|a| fleet.subtree.contains(&a.id))
-        .filter(|a| {
-            matches!(
-                a.status,
-                AgentStatus::Completed { .. } | AgentStatus::Failed { .. }
-            )
-        })
-        .map(|a| a.id)
-        .collect();
-    assert_eq!(finished.len(), 2, "done, failed");
-    expected.append(&mut finished);
-    expected.sort();
-    assert_eq!(paused, expected, "exactly the subtree a wake could run");
+    assert_eq!(paused, expected, "exactly the live subtree is paused");
 
     store.take();
     h.runtime
@@ -283,60 +267,4 @@ async fn a_budgeted_turn_and_a_delegation_never_read_the_whole_fleet() {
         "the budget check"
     );
     assert!(reads.ancestry_calls >= 1, "the delegation advisory");
-}
-
-/// A restart reads no pause or resume events: a finished agent's pause is read
-/// from current state when it is woken, never replayed from the history.
-#[tokio::test]
-async fn a_restart_reads_no_pause_history() {
-    let store = counting_store();
-    let h = quiet_harness(&store).await;
-    let root = h
-        .runtime
-        .create_agent(idle_spec(), Actor::user())
-        .expect("root")
-        .0
-        .id;
-    let done = child(&h, root);
-    spend(&store, done, 0, |a| {
-        a.status = AgentStatus::Completed { summary: None }
-    });
-    h.runtime
-        .pause_agent(root, true, Actor::user())
-        .expect("pause");
-    h.runtime
-        .resume_agent(root, true, Actor::user())
-        .expect("resume");
-    h.runtime
-        .pause_agent(root, true, Actor::user())
-        .expect("pause");
-    // As the open after an older release's write leaves it: a new epoch, in
-    // which nothing kept the child's stamp.
-    let epoch = Mutation::SetMeta {
-        key: aether_store::WRITER_EPOCH_META.into(),
-        value: "after-an-older-release".into(),
-    };
-    store.commit(Commit::new().mutate(epoch)).expect("epoch");
-    store.take();
-
-    let restarted = quiet_harness(&store).await;
-
-    let reads = store.take();
-    let pause_history = ["agent.paused", "agent.resumed"];
-    let reads_pauses = |types: &Vec<String>| {
-        types.is_empty()
-            || types
-                .iter()
-                .any(|kind| pause_history.contains(&kind.as_str()))
-    };
-    assert!(
-        !reads.event_types.iter().any(reads_pauses),
-        "a start read every event type or pause history: {:?}",
-        reads.event_types
-    );
-    let woken = restarted
-        .runtime
-        .wake_agent(done, Actor::user())
-        .expect("woken");
-    assert_eq!((woken.paused, woken.paused_via), (true, Some(root)));
 }

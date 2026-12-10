@@ -657,12 +657,16 @@ mod tests {
         let mut status = fixture(at);
         let text = status_text(&status, &LocalInstall::default(), false, at).expect("renders");
         assert!(!text.contains("slice    "), "{text}");
-        status.agent_slice =
-            Some("aether-agents.slice CPUWeight=20 IOWeight=20 MemoryHigh=8G".into());
+        status.agent_slice = Some(
+            "aether-agents.slice CPUWeight=20 IOWeight=20 MemoryHigh=8G; \
+             MemoryHigh throttling (memory.events high increased by 15 to 11982200)"
+                .into(),
+        );
         let text = status_text(&status, &LocalInstall::default(), false, at).expect("renders");
         assert!(
             text.contains(
-                "\nslice    aether-agents.slice CPUWeight=20 IOWeight=20 MemoryHigh=8G\n"
+                "\nslice    aether-agents.slice CPUWeight=20 IOWeight=20 MemoryHigh=8G; \
+                 MemoryHigh throttling (memory.events high increased by 15 to 11982200)\n"
             ),
             "{text}"
         );

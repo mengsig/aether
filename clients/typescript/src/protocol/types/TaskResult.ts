@@ -10,7 +10,7 @@ import type {
  */
 export interface TaskResult {
   "artifacts"?: Array<ArtifactId>;
-  "ended_without_completion"?: boolean;
+  "implicit"?: boolean;
   "structured"?: unknown;
   "summary": string;
 }

@@ -143,6 +143,23 @@ async fn harness_over(
     extra_providers: &str,
     delegated_workspace_root: Option<std::path::PathBuf>,
 ) -> Harness {
+    harness_with_engines(
+        store,
+        max_concurrent_turns,
+        extra_providers,
+        delegated_workspace_root,
+        HashMap::new(),
+    )
+    .await
+}
+
+async fn harness_with_engines(
+    store: Option<Arc<dyn Store>>,
+    max_concurrent_turns: usize,
+    extra_providers: &str,
+    delegated_workspace_root: Option<std::path::PathBuf>,
+    mut engines: HashMap<EngineKind, Arc<dyn Engine>>,
+) -> Harness {
     let workspace = tempfile::tempdir().expect("tempdir");
     let workspace_root = workspace.path().canonicalize().expect("canonical");
     let config_dir = tempfile::tempdir().expect("config dir");
@@ -163,7 +180,6 @@ async fn harness_over(
         ready: ready_tx,
         gates: gates.clone(),
     });
-    let mut engines: HashMap<EngineKind, Arc<dyn Engine>> = HashMap::new();
     engines.insert(EngineKind::CLAUDE_CODE, engine);
     // The mock intentionally never exits on its own, so integration tests
     // shorten only its terminal receipt window before checking child status.
@@ -302,3 +318,7 @@ mod readers;
 
 #[path = "spawn/gating.rs"]
 mod gating;
+
+#[cfg(target_os = "linux")]
+#[path = "spawn/codex_workspace.rs"]
+mod codex_workspace;

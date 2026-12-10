@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use super::super::loopback;
 use crate::EngineError;
+use crate::offline::SandboxHelpers;
 use tokio_util::sync::CancellationToken;
 
 const READY: &str = "#!/bin/sh\necho ws://fake\nexec sleep 600\n";
@@ -20,6 +21,10 @@ fn fixture(script: &str) -> (tempfile::TempDir, PathBuf, String) {
     crate::test_script::write(&program, script);
     let program = program.to_str().unwrap().to_owned();
     (dir, cwd, program)
+}
+
+fn helpers() -> SandboxHelpers {
+    SandboxHelpers::resolve("Codex", std::env::var_os("PATH").as_deref()).unwrap()
 }
 
 /// Processes whose cwd is `cwd`, across mount namespaces.
@@ -50,6 +55,7 @@ async fn exec_server_exit_fails_closed_promptly_and_leaves_nothing() {
     let result = tokio::time::timeout(
         Duration::from_secs(15),
         loopback::start(
+            &helpers(),
             &program,
             &cwd,
             &[],
@@ -74,18 +80,23 @@ async fn exec_server_exit_fails_closed_promptly_and_leaves_nothing() {
 
 #[tokio::test]
 #[ignore = "needs bwrap and socat on PATH"]
-async fn dropping_the_sandbox_ends_the_namespace() {
+async fn sandbox_starts_without_inherited_path_and_ends_on_drop() {
     let (_dir, cwd, program) = fixture(READY);
-    let sandbox = loopback::start(
-        &program,
-        &cwd,
-        &[],
-        None,
-        &[],
-        None,
-        &CancellationToken::new(),
+    let sandbox = tokio::time::timeout(
+        Duration::from_secs(5),
+        loopback::start(
+            &helpers(),
+            &program,
+            &cwd,
+            &["PATH".into()],
+            None,
+            &[],
+            None,
+            &CancellationToken::new(),
+        ),
     )
     .await
+    .expect("sandbox startup must not hang")
     .unwrap_or_else(|e| panic!("sandbox did not start: {e}"));
     assert!(processes_in(&cwd).len() >= 4, "{:?}", processes_in(&cwd));
     drop(sandbox);
@@ -102,6 +113,7 @@ async fn the_exec_server_writes_to_the_agent_temp_dir() {
     let leaf = cwd.join("0123456789AB");
     std::fs::create_dir(&leaf).unwrap();
     let sandbox = loopback::start(
+        &helpers(),
         &program,
         &cwd,
         &[],
@@ -124,6 +136,7 @@ async fn the_exec_server_writes_to_the_agent_temp_dir() {
 async fn exec_server_death_mid_turn_is_reported() {
     let (_dir, cwd, program) = fixture(READY);
     let mut sandbox = loopback::start(
+        &helpers(),
         &program,
         &cwd,
         &[],
@@ -192,6 +205,7 @@ async fn parent_exit_fixture() {
     let cwd = PathBuf::from(cwd);
     let program = std::env::var("AETHER_LOOPBACK_FIXTURE_PROGRAM").unwrap();
     let _sandbox = loopback::start(
+        &helpers(),
         &program,
         &cwd,
         &[],
@@ -230,6 +244,7 @@ async fn seccomp_keeps_sockets_inside_the_namespace() {
         cwd.display()
     ));
     let result = loopback::start(
+        &helpers(),
         &program,
         &cwd,
         &[],
@@ -313,6 +328,7 @@ async fn headless_browser_renders_only_loopback_pages() {
         exe.display()
     ));
     let result = loopback::start(
+        &helpers(),
         &program,
         &cwd,
         &[],
@@ -549,12 +565,26 @@ async fn no_sandbox_starts_for_a_stopped_turn() {
     let launch = crate::EngineLaunchContext {
         run_id: aether_core::id::RunId::new(),
         agent_id: aether_core::id::AgentId::new(),
+        generation: 0,
         task_id: None,
         spawns: crate::SpawnGate::default(),
     };
     let cancel = CancellationToken::new();
     cancel.cancel();
-    let result = loopback::start(&program, &cwd, &[], None, &[], Some(&launch), &cancel).await;
+    let result = loopback::start(
+        &SandboxHelpers {
+            bwrap: PathBuf::from(&program),
+            socat: PathBuf::from(&program),
+        },
+        &program,
+        &cwd,
+        &[],
+        None,
+        &[],
+        Some(&launch),
+        &cancel,
+    )
+    .await;
     let Err(EngineError::Unsupported(reason)) = result else {
         panic!("a stopped turn started its sandbox");
     };

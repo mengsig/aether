@@ -17,7 +17,6 @@ import type {
  * Tagged by `kind`.
  */
 export interface InboxKindTaskCompleted {
-  "agent"?: AgentId | null;
   "kind": "task_completed";
   "result": TaskResult;
   "task": TaskId;

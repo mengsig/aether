@@ -81,7 +81,7 @@ async fn operator_rename_validates_and_preserves_agent_invariants() {
         )
         .unwrap_err();
     assert!(
-        err.to_string().contains("only live, failed or completed"),
+        err.to_string().contains("only live, failed, or completed"),
         "{err}"
     );
     assert_eq!(

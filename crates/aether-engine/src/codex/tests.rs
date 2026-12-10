@@ -628,7 +628,8 @@ fn parses_thread_items_and_usage() {
             EngineEvent::ToolResult {
                 tool_use_id: "i1".into(),
                 content: "a\nb\n\n[exit code 0]".into(),
-                is_error: false
+                is_error: false,
+                exit_code: Some(0),
             },
             EngineEvent::BackgroundTask {
                 id: "i1".into(),
@@ -1189,5 +1190,34 @@ fn an_mcp_tool_that_answers_with_an_error_is_a_failed_result() {
             ]
         ),
         "a plain result is a success"
+    );
+}
+
+/// An MCP call is announced when it starts, so the runtime knows it is open
+/// while it runs, and its completion carries only the result.
+#[test]
+fn an_mcp_tool_call_is_announced_at_its_start_and_settled_by_its_result() {
+    let mut st = ParseState::default();
+    let started = r#"{"type":"item.started","item":{"id":"m7","type":"mcp_tool_call","server":"docs","tool":"search","arguments":{"query":"park"},"status":"in_progress"}}"#;
+    let events = parse_line(started, &mut st);
+    assert!(
+        matches!(&events[..], [EngineEvent::Assistant { content, .. }]
+            if matches!(&content[..], [ContentBlock::ToolUse { id, name, input }]
+                if id == "m7" && name == "mcp__docs__search" && input["query"] == "park")),
+        "{events:?}"
+    );
+    assert!(
+        parse_line(started, &mut st).is_empty(),
+        "a repeated start announces the call twice"
+    );
+    let updated = started.replace("item.started", "item.updated");
+    assert!(parse_line(&updated, &mut st).is_empty());
+
+    let completed = r#"{"type":"item.completed","item":{"id":"m7","type":"mcp_tool_call","server":"docs","tool":"search","arguments":{"query":"park"},"result":{"content":[{"type":"text","text":"found"}]},"status":"completed"}}"#;
+    let events = parse_line(completed, &mut st);
+    assert!(
+        matches!(&events[..], [EngineEvent::ToolResult { tool_use_id, content, is_error: false, .. }]
+            if tool_use_id == "m7" && content.contains("found")),
+        "{events:?}"
     );
 }

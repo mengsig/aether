@@ -10,16 +10,16 @@ const TOOL_NAME: &str = "complete_task";
 /// The name an engine shows the tool under, through Aether's MCP server.
 const MCP_TOOL_NAME: &str = "mcp__aether__complete_task";
 
-/// `text`, the agent's last message as written, as the summary. An answer
-/// that is nothing but one JSON object, bare or fenced, also gives that object
-/// as the structured result; written as the tool's input, its `structured`.
+/// `text` as the summary. An answer that is nothing but one JSON object, bare
+/// or fenced, also gives that object as the structured result; written as the
+/// tool's own input (`summary` and `structured`), it gives those instead.
 pub(super) fn prose_result(text: String) -> TaskResult {
     debug_assert!(!text.trim().is_empty(), "a blank reply is never a result");
     let Some(object) = written_object(&text) else {
         return TaskResult::summary(text);
     };
     let (summary, structured) = match tool_input(&object) {
-        Some(structured) => (text, structured),
+        Some(input) => (input.summary.unwrap_or(text), input.structured),
         None => (text, object),
     };
     if Value::Object(structured.clone()).to_string().len() > MAX_STRUCTURED_BYTES {
@@ -31,7 +31,7 @@ pub(super) fn prose_result(text: String) -> TaskResult {
         // Ids written in prose are never checked against the caller's scope, so none attach.
         artifacts: Vec::new(),
         structured: Some(Value::Object(structured)),
-        ended_without_completion: false,
+        implicit: false,
     }
 }
 
@@ -76,10 +76,15 @@ fn unfenced(text: &str) -> &str {
     body.trim()
 }
 
+struct ToolInput {
+    summary: Option<String>,
+    structured: Map<String, Value>,
+}
+
 /// An object shaped as `complete_task`'s input: no other key than `summary`,
 /// `artifacts` and `structured`; `structured` an object, `summary` text and
-/// `artifacts` an array if present (never attached). Gives its `structured`.
-fn tool_input(object: &Map<String, Value>) -> Option<Map<String, Value>> {
+/// `artifacts` an array if present (never attached).
+fn tool_input(object: &Map<String, Value>) -> Option<ToolInput> {
     if !object
         .keys()
         .all(|key| matches!(key.as_str(), "summary" | "artifacts" | "structured"))
@@ -89,15 +94,18 @@ fn tool_input(object: &Map<String, Value>) -> Option<Map<String, Value>> {
     let Some(Value::Object(structured)) = object.get("structured") else {
         return None;
     };
-    match object.get("summary") {
-        None => {}
-        Some(Value::String(text)) if !text.trim().is_empty() => {}
+    let summary = match object.get("summary") {
+        None => None,
+        Some(Value::String(text)) if !text.trim().is_empty() => Some(text.clone()),
         Some(_) => return None,
-    }
+    };
     if !matches!(object.get("artifacts"), None | Some(Value::Array(_))) {
         return None;
     }
-    Some(structured.clone())
+    Some(ToolInput {
+        summary,
+        structured: structured.clone(),
+    })
 }
 
 #[cfg(test)]
@@ -140,7 +148,7 @@ mod tests {
     }
 
     #[test]
-    fn the_tool_input_written_out_gives_its_structured_and_keeps_the_text() {
+    fn the_tool_input_written_out_gives_its_summary_and_structured() {
         let structured = json!({"verdict": "fail", "findings": [{"blocking": true}]});
         let input = json!({"summary": "One blocking finding.", "structured": structured});
         for text in [
@@ -148,7 +156,7 @@ mod tests {
             json!({"complete_task": input}).to_string(),
         ] {
             let result = prose_result(text.clone());
-            assert_eq!(result.summary, text, "the last message is kept as written");
+            assert_eq!(result.summary, "One blocking finding.", "{text}");
             assert_eq!(result.structured.as_ref(), Some(&structured), "{text}");
         }
         // Only `structured`: the answer itself stays the summary.
@@ -165,7 +173,7 @@ mod tests {
             "structured": {"verdict": "pass"},
         });
         let result = prose_result(input.to_string());
-        assert_eq!(result.summary, input.to_string());
+        assert_eq!(result.summary, "done");
         assert!(result.artifacts.is_empty());
         assert_eq!(result.structured, Some(json!({"verdict": "pass"})));
     }

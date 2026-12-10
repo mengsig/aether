@@ -400,6 +400,7 @@ impl AcpState {
                 tool_use_id: id,
                 content: tool_output(update),
                 is_error: status == "failed",
+                exit_code: None,
             });
         }
         events

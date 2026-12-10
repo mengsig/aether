@@ -26,13 +26,7 @@ import warnings
 from . import protocol
 
 CLIENT_NAME = "aether-python"
-CLIENT_VERSION = "1.5.4"
-
-# Command fields an older daemon ignores, keyed to the feature that announces them.
-FEATURE_FIELDS = {
-    ("wake", "message"): "wake_message",
-    ("wake", "idempotency_key"): "wake_key",
-}
+CLIENT_VERSION = "1.5.2"
 
 # Longest accepted frame, matching the daemon's own cap.
 MAX_LINE = 64 * 1024 * 1024
@@ -358,25 +352,12 @@ class AetherClient:
             self.file.write(line.encode())
             self.file.flush()
 
-    def _refuse_unannounced(self, command):
-        """Raise for a field the daemon did not announce: an older one would
-        parse the command without it and silently drop it."""
-        for (cmd, field), feature in FEATURE_FIELDS.items():
-            if command.get("cmd") != cmd or command.get(field) is None:
-                continue
-            features = (getattr(self, "welcome", None) or {}).get("features") or []
-            if feature not in features:
-                raise ValueError(
-                    f"the daemon does not announce `{feature}`, so it would drop `{cmd}.{field}`"
-                )
-
     def request(self, command, timeout=DEFAULT_REQUEST_TIMEOUT):
         """Send one command and return its `Ok` payload, raising on refusal.
 
         Blocks until the reply arrives, the connection drops, or `timeout`
         seconds pass - `None` waits forever. Safe to call from several
         threads at once."""
-        self._refuse_unannounced(command)
         waiter = _Waiter()
         with self._state:
             if self._closed:

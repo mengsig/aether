@@ -560,8 +560,7 @@ async fn retention_preview_dispatch_returns_read_only_json() {
         )
         .unwrap();
     agent.status = AgentStatus::Completed { summary: None };
-    // Past the history kept for the 30-day resume window too.
-    agent.updated_at = now() - chrono::Duration::days(60);
+    agent.updated_at = now() - chrono::Duration::days(14);
     daemon
         .runtime
         .store()
@@ -676,7 +675,7 @@ async fn providers_reply_and_usage_tool_share_unknown_headroom() {
     else {
         panic!("providers reply");
     };
-    let tool = daemon.runtime.provider_usage();
+    let tool = daemon.runtime.provider_usage().unwrap();
     let enabled = tool["providers"].as_array().unwrap();
     assert_eq!(enabled.len(), rows.iter().filter(|row| row.enabled).count());
     for provider in rows.iter().filter(|row| row.enabled) {

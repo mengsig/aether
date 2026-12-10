@@ -15,8 +15,6 @@ impl Runtime {
     /// is held while its workers keep running is not paused in any useful
     /// sense. Only a subtree pause is inherited by children created under it
     /// (`paused_via` records its root); a plain pause holds the one agent.
-    /// It also stamps the finished descendants a wake may reopen, so they
-    /// resume under it; `changed` names only the live agents it moved.
     pub fn pause_agent(&self, root: AgentId, subtree: bool, by: Actor) -> Result<PauseOutcome> {
         self.pause_agent_keyed(root, subtree, by, None)
     }
@@ -34,17 +32,10 @@ impl Runtime {
         if let Some(receipt) = self.replay_receipt(&hold, submission.as_ref())? {
             return Ok(receipt);
         }
-        let (targets, finished) = if subtree {
-            self.live_agent(root, "pause target")?;
-            self.subtree_targets(root)?
-        } else {
-            (self.live_targets(root, false, "pause target")?, Vec::new())
-        };
-        debug_assert!(targets.iter().all(|a| !a.status.is_terminal()));
+        let targets = self.live_targets(root, subtree, "pause target")?;
         let ids: Vec<AgentId> = targets.iter().map(|a| a.id).collect();
         let at = now();
         let mut commit = Commit::new();
-        self.restamp_finished(&mut commit, finished, root, Some(root), &by)?;
         let mut changed = Vec::new();
         for mut agent in targets {
             // A subtree pause also stamps an agent already held on its own:
@@ -214,18 +205,36 @@ impl Runtime {
         if let Some(receipt) = self.replay_receipt(&hold, submission.as_ref())? {
             return Ok(receipt);
         }
-        let (targets, finished) = self.subtree_targets(root)?;
+        let targets = self.resume_targets(root)?;
         let at = now();
         let mut commit = Commit::new();
-        let restamped = self.restamp_finished(&mut commit, finished, root, None, &by)?
-            + self.keep_ended_root(&mut commit, &targets)?;
         let mut changed = Vec::new();
         let mut probing = BTreeSet::new();
         for mut agent in targets {
-            let Some(reason) = lift(&mut agent, at, &mut probing)? else {
+            // Waiting for a provider's allowance is not a judgement a person
+            // has to make per agent, unlike a wait or an inspection: the sweep
+            // makes every suspended descendant probe now.
+            if !agent.paused && !suspended(&agent) {
                 continue;
-            };
+            }
             let via = (agent.id != root).then_some(root);
+            // A paused agent is only unpaused, as before: it keeps the status
+            // it had, suspension included, and probes once it may run again.
+            let reason = if agent.paused {
+                agent.paused = false;
+                agent.paused_via = None;
+                agent.updated_at = at;
+                "unpaused by operator"
+            } else {
+                if let AgentStatus::Blocked {
+                    reason: BlockReason::Exhausted { model, .. },
+                } = &agent.status
+                {
+                    probing.insert(model.provider.clone());
+                }
+                agent.transition(AgentStatus::Ready, at)?;
+                "resumed by operator"
+            };
             commit.push_event(
                 EventDraft::new(
                     by.clone(),
@@ -240,7 +249,7 @@ impl Runtime {
             commit.push_mutation(Mutation::UpsertAgent(agent.clone()));
             changed.push(agent);
         }
-        if changed.is_empty() && restamped == 0 {
+        if changed.is_empty() {
             return Err(RuntimeError::Invalid(format!(
                 "nothing is paused or suspended in agent {root}'s subtree"
             )));
@@ -253,131 +262,30 @@ impl Runtime {
         Ok(changed)
     }
 
-    /// What a subtree pause or resume covers, root first, from one read: the
-    /// root and its live descendants, which it moves, and the finished
-    /// descendants a wake may reopen, which it only restamps. The root may
-    /// have ended since its subtree was paused: that pause is still its to lift.
-    fn subtree_targets(&self, root: AgentId) -> Result<(Vec<Agent>, Vec<Agent>)> {
+    /// The root and its live descendants. The root may have ended since its
+    /// subtree was paused: the pause it stamped below it is still its to lift.
+    fn resume_targets(&self, root: AgentId) -> Result<Vec<Agent>> {
         let agents = self.store.subtree_agents(root)?;
         let order = aether_core::agent::subtree_of(&agents, root);
         if order.is_empty() {
             return Err(RuntimeError::NotFound(root.to_string()));
         }
         let by_id: HashMap<AgentId, &Agent> = agents.iter().map(|a| (a.id, a)).collect();
-        let mut moved = Vec::new();
-        let mut finished = Vec::new();
-        for agent in order.iter().filter_map(|id| by_id.get(id).copied()) {
-            if agent.id == root || !agent.status.is_terminal() {
-                moved.push(agent.clone());
-            } else if super::reopen::ended_quietly(agent) {
-                finished.push(agent.clone());
-            }
-        }
-        debug_assert_eq!(moved.first().map(|a| a.id), Some(root));
-        debug_assert!(finished.iter().all(|a| a.status.is_terminal()));
-        Ok((moved, finished))
+        Ok(order
+            .iter()
+            .filter_map(|id| by_id.get(id).copied())
+            .filter(|a| a.id == root || !a.status.is_terminal())
+            .cloned()
+            .collect())
     }
 }
 
-impl Runtime {
-    /// Stamps the finished agents under a subtree pause rooted at `root`
-    /// (`via` is `Some(root)`), or clears them under its resume (`None`), and
-    /// marks each stamp kept. A reopened agent keeps its stamp, so it is held
-    /// as it would be had it stayed live. Returns how many it changed or newly
-    /// marked: one an older daemon ended may already hold the right stamp.
-    fn restamp_finished(
-        &self,
-        commit: &mut Commit,
-        finished: Vec<Agent>,
-        root: AgentId,
-        via: Option<AgentId>,
-        by: &Actor,
-    ) -> Result<usize> {
-        assert!(
-            via.is_none_or(|via| via == root),
-            "a pause stamps its own root"
-        );
-        let ids: Vec<AgentId> = finished.iter().map(|agent| agent.id).collect();
-        let fresh = self.keep_stamps(commit, &ids)?;
-        debug_assert_eq!(fresh.len(), finished.len(), "one mark per agent");
-        let mut changed = 0;
-        for (mut agent, newly_kept) in finished.into_iter().zip(fresh) {
-            debug_assert!(agent.id != root && agent.status.is_terminal());
-            if agent.paused == via.is_some() && agent.paused_via == via {
-                changed += usize::from(newly_kept);
-                continue;
-            }
-            agent.paused = via.is_some();
-            agent.paused_via = via;
-            // `updated_at` stays: on a finished agent it may date the end the
-            // resume window and retention read.
-            let kind = match via {
-                Some(_) => EventKind::AgentPaused { via: Some(root) },
-                None => EventKind::AgentResumed {
-                    reason: "unpaused by operator".into(),
-                    via: Some(root),
-                },
-            };
-            commit.push_event(
-                EventDraft::new(by.clone(), kind)
-                    .agent(agent.id)
-                    .run(agent.run),
-            );
-            commit.push_mutation(Mutation::UpsertAgent(agent));
-            changed += 1;
+/// Blocked on provider exhaustion, which a subtree resume makes probe now.
+fn suspended(agent: &Agent) -> bool {
+    matches!(
+        &agent.status,
+        AgentStatus::Blocked {
+            reason: BlockReason::Exhausted { .. }
         }
-        Ok(changed)
-    }
-
-    /// Marks the stamp of a completed or failed subtree resume root kept, as
-    /// the resume clears it or finds it clear. Returns 1 when the mark is new.
-    fn keep_ended_root(&self, commit: &mut Commit, targets: &[Agent]) -> Result<usize> {
-        let Some(root) = targets.first() else {
-            return Err(RuntimeError::Internal(
-                "a subtree read came back without its root".into(),
-            ));
-        };
-        if !super::reopen::ended_quietly(root) {
-            return Ok(0);
-        }
-        let fresh = self.keep_stamps(commit, &[root.id])?;
-        assert_eq!(fresh.len(), 1, "one mark for the root");
-        Ok(usize::from(fresh[0]))
-    }
-}
-
-/// Lifts the pause, or else the suspension, on one agent a subtree resume
-/// reaches; returns the event's reason, or `None` when it holds neither.
-fn lift(
-    agent: &mut Agent,
-    at: aether_core::time::Timestamp,
-    probing: &mut BTreeSet<String>,
-) -> Result<Option<&'static str>> {
-    debug_assert!(
-        agent.paused || agent.paused_via.is_none(),
-        "a pause stamp is kept only while paused"
-    );
-    if agent.paused {
-        // A paused agent is only unpaused, as before: it keeps the status it
-        // had, suspension included, and probes once it may run again.
-        agent.paused = false;
-        agent.paused_via = None;
-        // An ended root keeps `updated_at`: it may date the end the resume
-        // window and retention read.
-        if !agent.status.is_terminal() {
-            agent.updated_at = at;
-        }
-        return Ok(Some("unpaused by operator"));
-    }
-    // Waiting for a provider's allowance is not a judgement a person has to
-    // make per agent, unlike a wait or an inspection: the sweep probes now.
-    let AgentStatus::Blocked {
-        reason: BlockReason::Exhausted { model, .. },
-    } = &agent.status
-    else {
-        return Ok(None);
-    };
-    probing.insert(model.provider.clone());
-    agent.transition(AgentStatus::Ready, at)?;
-    Ok(Some("resumed by operator"))
+    )
 }

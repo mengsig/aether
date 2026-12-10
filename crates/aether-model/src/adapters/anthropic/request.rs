@@ -411,6 +411,7 @@ fn block_to_json(block: &ContentBlock) -> Option<Value> {
                     .map(|sig| json!({"type": "thinking", "thinking": text, "signature": sig}))
             }
         }
+        ContentBlock::ResponsesReasoning(_) => None,
         ContentBlock::ToolUse { id, name, input } => {
             Some(json!({"type": "tool_use", "id": id, "name": name, "input": input}))
         }

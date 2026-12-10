@@ -3,6 +3,7 @@
 //! must say what announces it (docs/protocol.md has the history).
 
 use super::{Command, features};
+use aether_core::schedule::ScheduleTarget;
 
 /// The protocol version every command of the 1.0.0 release decodes under.
 const FIRST_VERSION: u32 = 17;
@@ -57,9 +58,6 @@ impl Command {
             Self::ConfigureRemote { settings, .. } if settings.mounts.is_some() => {
                 Introduced::Feature(features::REMOTE_MOUNTS)
             }
-            // A daemon announcing `wake_key` announces `wake_message` too.
-            Self::Wake { idempotency_key: Some(_), .. } => Introduced::Feature(features::WAKE_KEY),
-            Self::Wake { message: Some(_), .. } => Introduced::Feature(features::WAKE_MESSAGE),
             Self::AppendNote { level, .. } if !level.is_info() => Introduced::Version(24),
             Self::AppendNote { .. } => Introduced::Feature(features::NOTES),
             Self::PostNotification { .. } | Self::ListNotifications { .. }
@@ -100,6 +98,51 @@ impl Command {
             | Self::Replay { .. } | Self::ListModels | Self::AuthStatus | Self::Providers
             | Self::McpServers { .. } => Introduced::Version(FIRST_VERSION),
         }
+    }
+}
+
+impl Command {
+    /// Each `AgentConfig` field this command sets that a daemon must announce
+    /// a feature for, with that feature: a daemon without it drops the field.
+    pub fn config_features(&self) -> Vec<(&'static str, &'static str)> {
+        let config = match self {
+            Self::CreateAgent(request) => request.config.as_ref(),
+            Self::CreateSchedule { spec, .. } => match &spec.target {
+                ScheduleTarget::Spawn(spawn) => spawn.config.as_ref(),
+                ScheduleTarget::Agent(_) => None,
+            },
+            _ => None,
+        };
+        let Some(config) = config else {
+            return Vec::new();
+        };
+        let named = [
+            (
+                "build_cache",
+                config.build_cache.is_some(),
+                features::BUILD_CACHE,
+            ),
+            (
+                "compaction_tokens",
+                config.compaction_tokens.is_some(),
+                features::COMPACTION_TOKENS,
+            ),
+            (
+                "child_preamble",
+                config.child_preamble.is_some(),
+                features::CHILD_PREAMBLE,
+            ),
+            (
+                "inherited_preamble",
+                config.inherited_preamble.is_some(),
+                features::CHILD_PREAMBLE,
+            ),
+        ];
+        named
+            .into_iter()
+            .filter(|(_, set, _)| *set)
+            .map(|(field, _, feature)| (field, feature))
+            .collect()
     }
 }
 
@@ -208,52 +251,6 @@ mod tests {
         );
     }
 
-    /// Only a wake carrying a message needs `wake_message`: an older daemon
-    /// would wake the agent and drop the words.
-    #[test]
-    fn a_wake_with_a_message_needs_the_wake_message_feature() {
-        let agent = aether_core::id::AgentId::new();
-        let said = json!({"cmd": "wake", "agent": agent, "message": "try again"});
-        assert_eq!(
-            command(said).introduced(),
-            Introduced::Feature(features::WAKE_MESSAGE)
-        );
-        let bare = json!({"cmd": "wake", "agent": agent});
-        assert_eq!(
-            command(bare.clone()).introduced(),
-            Introduced::Version(FIRST_VERSION)
-        );
-        let Command::Wake { message, .. } = command(bare) else {
-            unreachable!()
-        };
-        assert_eq!(message, None, "a 1.5.3 client's wake still decodes");
-    }
-
-    /// A keyed wake needs `wake_key`, and its fingerprint covers the message:
-    /// the same key with other words is a different request, not a retry.
-    #[test]
-    fn a_keyed_wake_needs_the_wake_key_feature_and_digests_its_message() {
-        let agent = aether_core::id::AgentId::new();
-        let keyed = |message: &str| {
-            command(json!({"cmd": "wake", "agent": agent, "message": message,
-                "idempotency_key": "wake-1"}))
-        };
-        let bare_keyed = command(json!({"cmd": "wake", "agent": agent, "idempotency_key": "k"}));
-        assert_eq!(
-            bare_keyed.introduced(),
-            Introduced::Feature(features::WAKE_KEY)
-        );
-        let first = keyed("try again");
-        assert_eq!(first.introduced(), Introduced::Feature(features::WAKE_KEY));
-        let digest = |command: &Command| {
-            let request = command.keyed_request().expect("keyed").expect("fields");
-            assert_eq!(request.key, "wake-1");
-            request.fields
-        };
-        assert_eq!(digest(&first), digest(&keyed("try again")));
-        assert_ne!(digest(&first), digest(&keyed("something else")));
-    }
-
     /// Only an important note needs the `conversation` feature; a plain one
     /// still goes to any daemon that serves notes.
     #[test]
@@ -349,6 +346,41 @@ mod tests {
             Command::ConfigureRemote { .. } => crate::Access::RemoteAdmin,
             _ => crate::Access::Observe,
         }
+    }
+
+    /// Both shapes that create an agent from a config name the features its
+    /// fields need; a delivery schedule carries no config.
+    #[test]
+    fn agent_configs_name_the_features_their_fields_need() {
+        let config = json!({"child_preamble": "context", "compaction_tokens": 1000});
+        let create = command(json!({"cmd": "create_agent", "role": "stage", "config": config}));
+        assert_eq!(
+            create.config_features(),
+            vec![
+                ("compaction_tokens", features::COMPACTION_TOKENS),
+                ("child_preamble", features::CHILD_PREAMBLE),
+            ]
+        );
+        let schedule = |target: serde_json::Value| {
+            let mut spec = json!({"name": "nightly", "recurrence": {"kind": "interval", "seconds": 60},
+                "missed": "coalesce", "payload": null});
+            let (key, value) = match target {
+                serde_json::Value::String(_) => ("target", target),
+                other => ("spawn", other),
+            };
+            spec[key] = value;
+            command(json!({"cmd": "create_schedule", "spec": spec}))
+        };
+        let spawn = schedule(json!({"role": "r", "objective": "o",
+            "config": {"inherited_preamble": "context"}}));
+        assert_eq!(
+            spawn.config_features(),
+            vec![("inherited_preamble", features::CHILD_PREAMBLE)]
+        );
+        let deliver = schedule(json!(aether_core::id::AgentId::new()));
+        assert!(deliver.config_features().is_empty());
+        let plain = command(json!({"cmd": "create_agent", "role": "stage"}));
+        assert!(plain.config_features().is_empty());
     }
 
     #[test]

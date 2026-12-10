@@ -127,7 +127,10 @@ impl Store for SqliteStore {
                 &mut tally,
             )?);
         }
-        Self::set_last_seq(&tx, seq)?;
+        tx.execute(
+            "UPDATE meta SET value = ?1 WHERE key = 'last_seq'",
+            [seq.to_string()],
+        )?;
         tx.commit()?;
         self.writes.merge(tally);
         self.commits.fetch_add(1, Ordering::Relaxed);
@@ -160,7 +163,10 @@ impl Store for SqliteStore {
         for mutation in mutations {
             Self::apply(&tx, mutation, &mut tally)?;
         }
-        Self::set_last_seq(&tx, seq)?;
+        tx.execute(
+            "UPDATE meta SET value = ?1 WHERE key = 'last_seq'",
+            [seq.to_string()],
+        )?;
         tx.commit()?;
         self.writes.merge(tally);
         self.commits.fetch_add(1, Ordering::Relaxed);
@@ -659,6 +665,17 @@ impl Store for SqliteStore {
         )
     }
 
+    fn invocation_reasoning(
+        &self,
+        agent: AgentId,
+        link: &aether_core::model::ModelRef,
+        resolved_model: &str,
+        adapter: &str,
+        invocations: &[InvocationId],
+    ) -> Result<Vec<(InvocationId, crate::InvocationReasoning)>> {
+        super::invocation_reasoning::read(self, agent, link, resolved_model, adapter, invocations)
+    }
+
     fn checkpoint(&self, id: CheckpointId) -> Result<Option<Checkpoint>> {
         self.read_one(
             "SELECT body FROM checkpoints WHERE id = ?1",
@@ -1021,6 +1038,10 @@ impl Store for SqliteStore {
 
     fn metas(&self, keys: &[String]) -> Result<Vec<Option<String>>> {
         self.read_metas(keys)
+    }
+
+    fn metas_with_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        self.read_metas_with_prefix(prefix)
     }
 
     fn instance_id(&self) -> Result<String> {

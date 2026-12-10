@@ -73,11 +73,7 @@ pub(super) async fn dispatch(
             rt.restart_agent_keyed(agent, by, submission)
                 .map_err(map_err)?,
         )),
-        Command::Wake { agent, message, .. } => Ok(Reply::Agent(
-            rt.wake_agent_keyed(agent, by, message, submission)
-                .map_err(map_err)?
-                .agent,
-        )),
+        Command::Wake { agent } => Ok(Reply::Agent(rt.wake_agent(agent, by).map_err(map_err)?)),
         Command::Pause { agent, subtree, .. } => pause(daemon, agent, subtree, by, submission),
         Command::Resume { agent, subtree, .. } => resume(daemon, agent, subtree, by, submission),
         Command::SetApprovals {

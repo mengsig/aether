@@ -8,7 +8,7 @@
 //! runs (`turn/steer`), and stops on request (`turn/interrupt`). That is
 //! what lets Aether gate Codex with approvals like any other agent.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -16,6 +16,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::detect::{self, DetectError, EngineVersion};
+use crate::offline::SandboxHelpers;
 use crate::{
     Engine, EngineError, EngineKind, EngineLaunchContext, EngineRun, EngineTurn, PermissionDecision,
 };
@@ -24,6 +25,7 @@ mod driver;
 mod items;
 mod loopback;
 mod read_usage;
+mod sandbox_scope;
 mod state;
 mod usage;
 
@@ -100,20 +102,17 @@ impl CodexAppEngine {
 
     /// Whether network-denied Linux turns can run in the loopback sandbox:
     /// a verified Codex version plus `bwrap` and `socat`.
-    fn validate_loopback_support(
+    fn loopback_helpers(
         &self,
-        has_executable: impl Fn(&str) -> bool,
-    ) -> Result<(), EngineError> {
+        path: Option<&std::ffi::OsStr>,
+    ) -> Result<SandboxHelpers, EngineError> {
         if !EngineVersion::parse(&self.version).is_some_and(|v| v >= LOOPBACK_MIN_VERSION) {
             return Err(EngineError::Unsupported(format!(
                 "Network-denied Codex turns require codex >= {LOOPBACK_MIN_VERSION} for the loopback-only sandbox (found {})",
                 self.version
             )));
         }
-        match crate::offline::dependency_limitation("Codex", has_executable) {
-            Some(reason) => Err(EngineError::Unsupported(reason)),
-            None => Ok(()),
-        }
+        SandboxHelpers::resolve("Codex", path).map_err(EngineError::Unsupported)
     }
 
     /// Process arguments: the server plus Aether's MCP bridge as an override.
@@ -199,7 +198,7 @@ impl CodexAppEngine {
 /// an ungated agent would silently escape its offline scope.
 pub fn thread_params(turn: &EngineTurn) -> (&'static str, Value) {
     let (approval, sandbox) = if turn.bypass_permissions && turn.network_access {
-        ("on-request", "danger-full-access")
+        (bypass_approval(), "danger-full-access")
     } else if turn.bypass_permissions {
         ("never", "workspace-write")
     } else {
@@ -237,6 +236,15 @@ pub fn thread_params(turn: &EngineTurn) -> (&'static str, Value) {
             }
             ("thread/start", params)
         }
+    }
+}
+
+/// The approval policy of a bypass turn with network: `on-request`, or `never`
+/// as `codex exec` runs, under the parity bench's opt-in `approval` switch.
+fn bypass_approval() -> &'static str {
+    match crate::parity_ablated("approval") {
+        true => "never",
+        false => "on-request",
     }
 }
 
@@ -297,7 +305,7 @@ pub fn turn_params(turn: &EngineTurn, thread_id: &str, loopback_note_in_effect: 
     }
     if turn.summary_only {
         params["sandboxPolicy"] = json!({ "type": "readOnly" });
-    } else if turn.bypass_permissions && turn.network_access {
+    } else if !workspace_write(turn) {
         params["sandboxPolicy"] = json!({ "type": "dangerFullAccess" });
     } else {
         let roots: Vec<String> = crate::writable_dirs(turn)
@@ -318,6 +326,25 @@ pub fn turn_params(turn: &EngineTurn, thread_id: &str, loopback_note_in_effect: 
         }
     }
     params
+}
+
+/// Whether `turn_params` gives the turn Codex's `workspaceWrite` sandbox.
+fn workspace_write(turn: &EngineTurn) -> bool {
+    !turn.summary_only && !(turn.bypass_permissions && turn.network_access)
+}
+
+/// Makes the Git directories a commit in the workspace writes writable roots.
+/// Codex keeps every Git directory read-only, even inside a root, unless named.
+async fn grant_git_dirs(turn: &mut EngineTurn) {
+    if !workspace_write(turn) {
+        return;
+    }
+    for dir in crate::git_dir::commit_dirs(&turn.cwd).await {
+        debug_assert!(dir.is_absolute(), "a writable root is absolute: {dir:?}");
+        if !turn.extra_dirs.contains(&dir) {
+            turn.extra_dirs.push(dir);
+        }
+    }
 }
 
 /// Whether the turn's commands run in the loopback-only sandbox. Elsewhere,
@@ -383,10 +410,22 @@ impl Engine for CodexAppEngine {
         if network_access || !cfg!(target_os = "linux") {
             return Ok(());
         }
-        let path = std::env::var_os("PATH");
-        self.validate_loopback_support(|program| {
-            crate::offline::executable_on_path(program, path.as_deref())
-        })
+        self.loopback_helpers(std::env::var_os("PATH").as_deref())
+            .map(drop)
+    }
+
+    fn validate_workspace_scope(
+        &self,
+        cwd: &Path,
+        allowed_paths: &[PathBuf],
+        network_access: bool,
+        bypass_permissions: bool,
+    ) -> Result<(), EngineError> {
+        if sandbox_scope::uses_linux_writable_roots(network_access, bypass_permissions) {
+            sandbox_scope::validate_workspace(cwd)?;
+            sandbox_scope::writable_directories(allowed_paths)?;
+        }
+        Ok(())
     }
 
     async fn read_usage(
@@ -420,15 +459,26 @@ impl Engine for CodexAppEngine {
 impl CodexAppEngine {
     async fn launch(
         &self,
-        turn: EngineTurn,
+        mut turn: EngineTurn,
         context: Option<EngineLaunchContext>,
         cancel: CancellationToken,
     ) -> Result<EngineRun, EngineError> {
         crate::ensure_workspace(&turn.cwd)?;
+        if !turn.summary_only
+            && sandbox_scope::uses_linux_writable_roots(
+                turn.network_access,
+                turn.bypass_permissions,
+            )
+        {
+            sandbox_scope::validate_workspace(&turn.cwd)?;
+            turn.extra_dirs = sandbox_scope::writable_directories(&turn.extra_dirs)?;
+        }
+        grant_git_dirs(&mut turn).await;
         let sandbox = if loopback_sandboxed(&turn) {
-            self.validate_network_policy(false)?;
+            let helpers = self.loopback_helpers(std::env::var_os("PATH").as_deref())?;
             Some(
                 loopback::start(
+                    &helpers,
                     &self.program,
                     &turn.cwd,
                     &turn.tool_hidden_env,
@@ -445,8 +495,8 @@ impl CodexAppEngine {
         let environment = sandbox.as_ref().map(|s| s.environment.clone());
         let args = self.args(&turn);
         let cwd: PathBuf = turn.cwd.clone();
-        let agent = context.as_ref().map(|context| context.agent_id);
-        let mut command = crate::scope::command(&self.program, agent);
+        let owner = context.as_ref().map(crate::EngineLaunchContext::owner);
+        let mut command = crate::scope::command(&self.program, owner);
         command
             .args(&args)
             .current_dir(&cwd)

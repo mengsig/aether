@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{ContentBlock, Message, Usage, text_of};
+use super::{ContentBlock, Message, ResponsesReasoningItem, Usage, text_of};
 
 /// Why the model stopped generating.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -54,6 +54,13 @@ pub enum BlockStart {
     },
 }
 
+/// An item at its position in the provider's original Responses output.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ResponsesOutputBlock {
+    Streamed(usize),
+    Reasoning(ResponsesReasoningItem),
+}
+
 /// Normalized streaming event emitted by every adapter.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -75,6 +82,12 @@ pub enum StreamEvent {
     ThinkingDelta {
         index: usize,
         text: String,
+    },
+    /// Replay material received with a terminal Responses event.
+    #[serde(skip)]
+    #[schemars(skip)]
+    ResponsesOutputOrder {
+        blocks: Vec<ResponsesOutputBlock>,
     },
     SignatureDelta {
         index: usize,
@@ -132,8 +145,18 @@ impl ModelResponse {
     }
 
     /// The response as an assistant message ready to append to a transcript.
+    /// Private Responses replay items stay out: only the runtime, which checks
+    /// their provider and model, carries them into a later request.
     pub fn as_message(&self) -> Message {
-        Message::assistant_blocks(self.content.clone())
+        Message::assistant_blocks(self.clone().without_private_replay().content)
+    }
+
+    /// Drop private Responses replay items, leaving the public response that
+    /// serializes and can be resent to any model.
+    pub fn without_private_replay(mut self) -> Self {
+        self.content
+            .retain(|block| !matches!(block, ContentBlock::ResponsesReasoning(_)));
+        self
     }
 }
 
@@ -146,6 +169,10 @@ pub enum AccumulateError {
     DuplicateBlock(usize),
     #[error("delta type does not match block {0}")]
     KindMismatch(usize),
+    #[error("Responses output ordering omitted streamed block {0}")]
+    UnorderedBlock(usize),
+    #[error("Responses output ordering was sent twice")]
+    DuplicateResponsesOrder,
     #[error("tool call `{name}` produced invalid JSON input: {reason}")]
     InvalidToolInput { name: String, reason: String },
 }
@@ -175,6 +202,7 @@ enum PendingBlock {
 #[derive(Debug, Default)]
 pub struct StreamAccumulator {
     blocks: BTreeMap<usize, PendingBlock>,
+    responses_order: Option<Vec<ResponsesOutputBlock>>,
     usage: Usage,
     stop_reason: Option<StopReason>,
     provider_message_id: Option<String>,
@@ -235,6 +263,11 @@ impl StreamAccumulator {
                 PendingBlock::Thinking { text: buf, .. } => buf.push_str(text),
                 _ => return Err(AccumulateError::KindMismatch(*index)),
             },
+            StreamEvent::ResponsesOutputOrder { blocks } => {
+                if self.responses_order.replace(blocks.clone()).is_some() {
+                    return Err(AccumulateError::DuplicateResponsesOrder);
+                }
+            }
             StreamEvent::SignatureDelta { index, signature } => match self.block_mut(*index)? {
                 PendingBlock::Thinking { signature: sig, .. } => {
                     sig.get_or_insert_with(String::new).push_str(signature);
@@ -280,48 +313,83 @@ impl StreamAccumulator {
     }
 
     pub fn finish(self) -> Result<ModelResponse, AccumulateError> {
-        let mut content = Vec::with_capacity(self.blocks.len());
-        for (_, block) in self.blocks {
-            content.push(match block {
-                PendingBlock::Text(text) => ContentBlock::Text { text },
-                PendingBlock::Thinking {
-                    text,
-                    signature,
-                    redacted,
-                } => ContentBlock::Thinking {
-                    text,
-                    signature,
-                    redacted,
-                },
-                PendingBlock::Compaction { content, signature } => {
-                    ContentBlock::Compaction { content, signature }
-                }
-                PendingBlock::ToolUse {
-                    id,
-                    name,
-                    json,
-                    input,
-                } => {
-                    let input = match input {
-                        Some(v) => v,
-                        None if json.trim().is_empty() => Value::Object(Default::default()),
-                        None => serde_json::from_str(&json).map_err(|e| {
-                            AccumulateError::InvalidToolInput {
-                                name: name.clone(),
-                                reason: e.to_string(),
-                            }
-                        })?,
-                    };
-                    ContentBlock::ToolUse { id, name, input }
-                }
-            });
-        }
+        let content = match self.responses_order {
+            Some(order) => finish_ordered(self.blocks, order)?,
+            None => self
+                .blocks
+                .into_values()
+                .map(PendingBlock::finish)
+                .collect::<Result<_, _>>()?,
+        };
         Ok(ModelResponse {
             content,
             usage: self.usage,
             stop_reason: self.stop_reason,
             provider_message_id: self.provider_message_id,
             model: self.model,
+        })
+    }
+}
+
+fn finish_ordered(
+    mut blocks: BTreeMap<usize, PendingBlock>,
+    order: Vec<ResponsesOutputBlock>,
+) -> Result<Vec<ContentBlock>, AccumulateError> {
+    debug_assert!(
+        order
+            .iter()
+            .any(|block| matches!(block, ResponsesOutputBlock::Reasoning(_)))
+    );
+    let mut content = Vec::with_capacity(order.len());
+    for block in order {
+        content.push(match block {
+            ResponsesOutputBlock::Streamed(index) => blocks
+                .remove(&index)
+                .ok_or(AccumulateError::UnknownBlock(index))?
+                .finish()?,
+            ResponsesOutputBlock::Reasoning(item) => ContentBlock::ResponsesReasoning(item),
+        });
+    }
+    if let Some((&index, _)) = blocks.first_key_value() {
+        return Err(AccumulateError::UnorderedBlock(index));
+    }
+    Ok(content)
+}
+
+impl PendingBlock {
+    fn finish(self) -> Result<ContentBlock, AccumulateError> {
+        Ok(match self {
+            Self::Text(text) => ContentBlock::Text { text },
+            Self::Thinking {
+                text,
+                signature,
+                redacted,
+            } => ContentBlock::Thinking {
+                text,
+                signature,
+                redacted,
+            },
+            Self::Compaction { content, signature } => {
+                ContentBlock::Compaction { content, signature }
+            }
+            Self::ToolUse {
+                id,
+                name,
+                json,
+                input,
+            } => {
+                let input = match input {
+                    Some(v) => v,
+                    None if json.trim().is_empty() => Value::Object(Default::default()),
+                    None => serde_json::from_str(&json).map_err(|e| {
+                        AccumulateError::InvalidToolInput {
+                            name: name.clone(),
+                            reason: e.to_string(),
+                        }
+                    })?,
+                };
+                ContentBlock::ToolUse { id, name, input }
+            }
         })
     }
 }
