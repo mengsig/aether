@@ -36,7 +36,8 @@ docs, 1.5.0 passed 322 of 353 blocks (91.2 %) and 1.5.3 passed 348 of 378
 corrected set, v3.1, follows.
 
 So 1.5.3 uses about 15 % fewer tokens than 1.5.0 at the same or better
-accuracy once the grader bugs are corrected.
+accuracy on the doc-faithful re-grade; on the raw grades it passed fewer
+blocks than 1.5.0, a difference that is not significant.
 
 ## Measured against the native harnesses
 

@@ -11,8 +11,10 @@ curl -fsSL https://raw.githubusercontent.com/mengsig/aether/main/install.sh | sh
 ```
 
 Aether drives an engine CLI for the quick start; install [one of the engines below](#prerequisites).
-Update with `aether update`. Restart on a desktop with `aether stop` then
-`aether`; on a server or headless host, use `aether stop && aether daemon`
+Update with `aether update`, then restart the daemon: `aether stop` returns
+before the old daemon has exited, so wait for it as
+[restarting the daemon](docs/install.md#restarting-the-daemon) shows, then
+start `aether` on a desktop or `aether daemon` on a server or headless host
 (no TUI).
 For source builds and version pinning, see [other installation methods](docs/install.md).
 

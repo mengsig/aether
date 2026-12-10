@@ -189,20 +189,24 @@ changes nothing and prints the command to use instead, and `aether update
 
 Replacing the binary does not replace a daemon that is already running: it stays
 the old build until it is stopped. After an update, `aether update` says whether
-one is running and prints the restart commands. On a desktop, start the TUI:
+one is running and prints the restart commands. `aether stop` returns once
+the daemon has accepted the request, before it has exited, and a new start in
+that window can still reach the old daemon or find its lock held. The daemon
+holds `aether.db.lock` beside its database until its process exits, so wait on
+that lock before starting the new build:
 
 ```sh
 aether stop
-aether
+flock ~/.local/share/aether/aether.db.lock true   # returns once the old daemon has exited
+aether            # on a desktop: the TUI
+aether daemon     # or, on a server or headless host: only the daemon (no TUI)
 ```
 
-On a server or headless host, start only the daemon (no TUI):
-
-```sh
-aether stop && aether daemon
-```
-
-Agents resume when the daemon starts again.
+Use the directory that holds your `aether.db` if it is not the default.
+Without `flock` (macOS has none by default), wait until
+`lsof ~/.local/share/aether/aether.db.lock` lists no process. The restart
+commands `aether update` prints leave out this wait. Agents resume when the
+daemon starts again.
 
 Until then `aether status` and `aether doctor` show both versions, such as
 `running 1.0.9, installed 1.0.10`, where installed is the version of the
