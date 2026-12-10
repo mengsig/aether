@@ -807,7 +807,10 @@ history byte-identical to v3, and v3 left frozen beside it. Two checks
 differ. Reorder compares `buffer.missing` only when overflow is `"skip"`, the
 one mode whose doc defines it, and the migrate reference takes each unknown
 field from that field's own newest, then later-line, holder instead of
-merging records pairwise. Thirteen tasks change. Its manifest names v3 in
+merging records pairwise. Because the random files of some seeds never tell
+the two rules apart, the duplicate-ids check of every merge task gains one
+fixture: a newer holder of a key that loses to a record without it. Thirteen
+tasks change. Its manifest names v3 in
 `derived_from` and keeps v3's calibration, which was measured with the bugs;
 [benchmarks.md](benchmarks.md#hard-set-v31-v3-graded-correctly) has the
 corrected Haiku numbers. A results row names its set in `set`.
@@ -817,7 +820,8 @@ agent. A trial directory keeps no workspace: the tool copies the one its
 `result.json` names under the run's work root, or rebuilds it from the task's
 starter and `evidence/diff.patch` (`--from-diff` forces that). A diff
 truncated at 64 KiB, or a deleted trial directory, makes the row an infra
-error. Each row keeps its arm, task, repeat, cost and harness outcome (memory
+error; a damaged `result.json` falls back to the diff. The tool writes only new
+files and refuses a `--from-set` that contradicts a run's `config.json`. Each row keeps its arm, task, repeat, cost and harness outcome (memory
 kills stay failures) and gains `regraded_from` and its `before` grade; the
 tool prints per-arm flips and exits 1 if a task whose checks did not change
 flips.

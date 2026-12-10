@@ -148,7 +148,9 @@ which stays frozen beside it.
 - **Migrate.** v3's reference merged unknown fields pairwise, so a field could
   come from a record that was not its newest holder. The doc says each field
   comes from its own newest, then later-line, holder; v3.1's reference does
-  that (9 tasks; 13 tasks change in all).
+  that, and one new fixture (a newer holder that loses to a record without
+  the key) makes every merge task tell the two rules apart (9 tasks; 13
+  tasks change in all).
 
 Saved trials need no re-run: `evals/release_bench_regrade.py` grades each
 trial's final workspace again with v3.1's checks, keeping arm, task, repeat,
@@ -157,16 +159,16 @@ blocks that all five main arms ran, raw v3 against v3.1:
 
 | Arm | v3 | v3.1 | fail→pass | pass→fail |
 | --- | ---: | ---: | ---: | ---: |
-| Claude Code (native) | 31 (40.8 %) | 66 (86.8 %) | 39 | 4 |
+| Claude Code (native) | 31 (40.8 %) | 65 (85.5 %) | 38 | 4 |
 | Aether next | 31 (40.8 %) | 72 (94.7 %) | 43 | 2 |
 | Archon 1.7.0 over Aether next | 34 (44.7 %) | 74 (97.4 %) | 40 | 0 |
-| Aether 1.5.0 | 36 (47.4 %) | 66 (86.8 %) | 34 | 4 |
-| Aether 1.5.3 | 33 (43.4 %) | 70 (92.1 %) | 40 | 3 |
+| Aether 1.5.0 | 36 (47.4 %) | 65 (85.5 %) | 33 | 4 |
+| Aether 1.5.3 | 33 (43.4 %) | 68 (89.5 %) | 39 | 4 |
 
 Outcomes flip both ways and only on the 13 changed tasks: a pass→fail is a
-trial whose merge still folds unknown fields pairwise, as the starter does,
-which v3's wrong reference accepted. Aether next is the `new` arm of run
+trial whose merge breaks the documented per-key rule (such as the
+starter's pairwise fold), which v3's checks accepted. Aether next is the `new` arm of run
 `haiku-hyp43bgz-v3-adaptive`, a build of `next` (53168306) that reports 1.5.1.
 v3.1's manifest carries v3's calibration (45 % on Haiku), measured with the
-bugs; graded correctly, Haiku passes 87–97 % of v3.1, far above the 30–70 %
+bugs; graded correctly, Haiku passes 85–97 % of v3.1, far above the 30–70 %
 target, so v3.1 compares harnesses on v3's runs but is no longer a hard set.
