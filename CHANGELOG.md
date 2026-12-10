@@ -15,12 +15,10 @@ protocol is version 26 (oldest accepted client 17) and the store schema
 version 33, as in 1.5.0 to 1.5.3; the new wire fields are additive.
 
 **Measured.** On the hard set v3.1, which re-grades the same v3 runs with two
-grader bugs fixed, the 76 paired Haiku blocks every arm ran passed: this
-runtime 72 (94.7%), Aether 1.5.3 68 (89.5%), Aether 1.5.0 65 and native Claude
-Code 65. The differences are not statistically significant (McNemar p=0.39
-against 1.5.3, p=0.09 against native). It uses about 13% more tokens than
-1.5.3 (1.20M against 1.06M per block) at about the same dollar cost
-([benchmarks](docs/benchmarks.md)).
+grader bugs fixed, the 76 paired Haiku blocks every arm ran passed: a build of
+`next` at 53168306 carrying this runtime (it reports 1.5.1) 72 (94.7%), Aether
+1.5.3 68 (89.5%), Aether 1.5.0 65 and native Claude Code 65
+([benchmarks](docs/benchmarks.md#hard-set-v31-v3-graded-correctly)).
 
 **Release bench.** The 1.5.4 release bench on the hard set v3.1 with Claude
 Haiku 5.5, 110 paired blocks, passed 102 for Aether 1.5.4, 95 for Aether 1.5.3
@@ -29,15 +27,23 @@ and 94 for native Claude Code; 1.5.4 against 1.5.3 is not significant
 of $0.0402 per block against 1.5.3's $0.0372 (+8%) and 159 s against 145 s
 ([benchmarks](docs/benchmarks.md#aether-154-on-the-hard-set-v31)).
 
-### Before updating from 1.5.3
+### Before updating
 
-- **The 1.5.1 and 1.5.2 changes come back;** read those sections. Agent
-  memory throttling is off by default again (#500): with
-  `[resources] agents_memory_high` unset the agents' slice gets
-  `MemoryHigh=infinity`, not 1.5.3's 8G. `[model] claude_oauth_token_file`
-  (#477) is accepted again.
-- **A 1.5.3 store opens as is.** Both use store schema 33, so 1.5.4 runs no
-  migration and takes no backup.
+- **From 1.5.3: agent memory throttling is off by default again (#500).**
+  With `[resources] agents_memory_high` unset, the agents' slice gets
+  `MemoryHigh=infinity`, not 1.5.3's default of 8G. Set a size such as
+  `agents_memory_high = "8G"` to keep a limit. An update from 1.5.0 changes
+  the default the same way; from 1.5.1 or 1.5.2 it stays `infinity`.
+- **1.5.3's notes do not apply to 1.5.4.** An update from 1.5.0, 1.5.1 or
+  1.5.2 also shows them: 1.5.4 accepts `[model] claude_oauth_token_file`
+  again (#477), so do not remove it, and `agents_memory_high = "off"` is no
+  longer needed to stay unlimited. From 1.5.3, the 1.5.1 and 1.5.2 changes
+  come back; read those sections.
+- **A 1.5.0 to 1.5.3 store opens as is.** All use store schema 33, so 1.5.4
+  runs no migration and takes no backup.
+- **Rolling back to 1.5.3 needs a config edit.** Remove
+  `[retention] resume_window_days` and `[model] claude_oauth_token_file`
+  first; see [Updating](docs/install.md#updating).
 
 ### Added
 

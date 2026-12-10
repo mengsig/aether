@@ -128,15 +128,25 @@ the command names the release page instead and does not ask.
 [Upgrading](upgrading.md) explains the notes of a release that changes more
 than a patch, such as 1.3.0, and what to do in order.
 
-`--version` with an older release is a downgrade, and the command says so. An
-older build may refuse a store that a newer one has already migrated; the
-snapshot taken before that migration is described in
-[Migration backups](migration-backups.md).
+`--version` with an older release is a downgrade, and the command says so. A
+downgrade reads no release notes, so it shows no warnings. An older build may
+refuse a store that a newer one has already migrated; the snapshot taken
+before that migration is described in
+[Migration backups](migration-backups.md). An older build also refuses a
+config that sets a key it does not know, and its daemon does not start.
+Before rolling back from 1.5.4 to 1.5.3, which share store schema 33, remove
+these settings from `config.toml`:
+
+- `[retention] resume_window_days`
+- `[model] claude_oauth_token_file`
+
+1.5.3 also limits the agents' memory to `MemoryHigh=8G` when
+`[resources] agents_memory_high` is unset; set it to `"off"` to keep no limit.
 
 | Exit code | Meaning |
 | --- | --- |
 | 0 | Updated, or nothing to do. With `--check`: up to date. An update whose staging directory could not be removed afterwards also exits 0, with a warning on stderr that names the directory. |
-| 1 | An error, or a one-way migration that was not confirmed. The installed binary is unchanged. |
+| 1 | An error, or a one-way migration that was not confirmed. A failure before the install, such as a download, checksum or notes error, leaves the installed binary unchanged. A failed daemon restart happens after the install: the new binary is in place. `aether --version` shows the installed release; restart the daemon as [Restarting the daemon](#restarting-the-daemon) describes, or run `aether update --version` with the previous tag to go back. |
 | 2 | Invalid command-line arguments, such as a `--version` that is not a release tag. |
 | 10 | Only with `--check`: a newer release exists. |
 
