@@ -41,6 +41,8 @@ mod budgets;
 mod build_cache;
 #[path = "engine/codex_jobs.rs"]
 mod codex_jobs;
+#[path = "engine/cold_wake.rs"]
+mod cold_wake;
 #[path = "engine/compact_on_request.rs"]
 mod compact_on_request;
 #[path = "engine/compaction.rs"]

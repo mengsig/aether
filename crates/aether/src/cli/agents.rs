@@ -361,26 +361,37 @@ pub async fn restart(
     Ok(())
 }
 
-/// Wake a failed agent in place, keeping its history and context.
+/// Wake a failed or completed agent in place, keeping its history and context.
 pub async fn wake(
     socket: impl Into<aether_client::Endpoint>,
     agent: super::AgentRef,
+    message: Option<String>,
     json: bool,
 ) -> anyhow::Result<()> {
     let socket = socket.into();
     let client = connect(&socket).await?;
     let id = agent.resolve(&client, &socket).await?;
-    let woken = client.wake(id).await?;
+    let woken = client.wake_with(id, message).await?;
     if json {
         println!("{}", serde_json::to_string_pretty(&woken)?);
         return Ok(());
     }
+    let task = woken
+        .current_task
+        .map_or_else(String::new, |task| format!(" on task {task}"));
     println!(
-        "{} ({}) woken: now {}",
+        "{} ({}) woken{task}: now {}",
         woken.id,
         sane(&woken.name),
         woken.status.kind()
     );
+    if let Some(via) = woken.paused_via {
+        println!(
+            "held by the pause on agent {via}: `aether resume {via} --subtree` lifts it, or \
+             `aether resume {}` this agent alone",
+            woken.id
+        );
+    }
     Ok(())
 }
 

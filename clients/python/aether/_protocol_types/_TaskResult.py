@@ -11,5 +11,6 @@ class TaskResult(TypedDict, total=False):
     The durable outcome of a task. Cheap to carry in context forever.
     """
     artifacts: list[_protocol.ArtifactId]  # optional
+    ended_without_completion: bool  # optional
     structured: Any  # optional
     summary: str

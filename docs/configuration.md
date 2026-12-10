@@ -127,6 +127,7 @@ section and key. Omitted settings use the shipped defaults.
 | `scheduler.run_hard_stop_tokens` | Unset | The same stop in total tokens, for engines that report no dollar cost. |
 | `approval.default` | `"yolo"` | `"ask"` gates external effects; local mutations need an explicit agent policy. |
 | `retention.completed_run_days` | `7` | Retain eligible completed runs this many days. |
+| `retention.resume_window_days` | `30` | Wake or reopen a finished agent in its own session within this many days; run history is kept `completed_run_days` (or `storage.event_history_days`) past it; engine sessions and the workspaces of agents that can still be woken are kept at least this long. `0` always resumes from the checkpoint. |
 
 ### Claude long-lived token
 
@@ -387,7 +388,8 @@ while that daemon runs and removed once it has stopped; `aether storage`
 lists these under `bridge_copies`. No setting changes this.
 
 Eligible clean delegated workspaces are removed after the grace period, without
-waiting fourteen days. Ownership comes from an agent's workspace root at or
+waiting fourteen days. A workspace whose completed or failed owner ended inside
+`retention.resume_window_days` is kept, since a wake resumes the owner there. Ownership comes from an agent's workspace root at or
 inside that workspace, the manifest delegator and its descendants, or an
 explicit resource lease or integration. The delegator's ancestors and a broad
 scope or `allowed_paths` permission alone do not establish ownership. Every
@@ -444,7 +446,8 @@ required recovery/database writes are still attempted.
 
 New native engine sessions get durable ownership records independent of
 completed-run history. `engine_sessions_days` inherits `retention_days` (14 by
-default); zero disables deletion. Only exact recorded Claude Code or Codex log
+default), and never less than `retention.resume_window_days`; zero disables
+deletion. Only exact recorded Claude Code or Codex log
 files qualify. Their native session identity must match the record within the
 first 64 KiB, and the file modification time, ownership creation time and latest
 owner state must all be outside the retention window. Cancelled owners qualify

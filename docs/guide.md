@@ -401,14 +401,23 @@ warnings say what it waited on:
 If the timeout comes with none of these, the daemon is hung. Save the log
 before stopping it and report it.
 
-`aether wake AGENT_ID` restarts a failed agent. The failure the operator reads
-ends with what to run (`aether doctor`, `aether diagnose`); the agent is told
-only the cause and to retry its work, and its woken turn takes the next turn
-number. The same command wakes a completed worker in its existing
-conversation. Its task result stands, and what it handed to an ancestor
-stays with that ancestor. A parent or task creator can also resume an
-implicitly completed worker by sending it a message. The operator can
-raise a limit with `aether set` before waking a worker that reached it.
+`aether wake AGENT_ID [MESSAGE]` wakes a failed or completed agent in its
+existing conversation, on a new task whose objective is the message (or the
+old objective; a failed agent woken without a message gets no new task). The failed task stays failed and a completed task keeps its
+result; the new task's result goes to the old task's creator. The failure
+the operator reads ends with what to run (`aether doctor`, `aether
+diagnose`); the agent is told only the cause and to retry its work. Only a
+parent or a person wakes an agent; any agent's `send_message` also reopens
+a completed one. A worker whose parent already ended can still be woken by
+a person or reopened by a message, within its ancestors' scopes.
+What a worker handed to an ancestor stays with that ancestor, and the wake
+is refused while any of it still runs. A worker under a subtree pause comes
+back paused; `aether wake` names the agent whose pause holds it and the
+`aether resume` that lifts it (see [engines](engines.md)). Raise a limit with `aether set` before waking a worker that
+reached it. An agent that ended more than `[retention] resume_window_days`
+ago (30 by default) is woken in a new session rebuilt from its checkpoint
+and history, and is told so. A wake is refused while a cancellation of the agent or an
+ancestor is pending, or once its workspace or history has been collected.
 
 Run exports preserve evidence; imports do not automatically restart work.
 `aether task --owner AGENT_ID` requires a live agent without a current task.

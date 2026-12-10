@@ -19,25 +19,74 @@ Native Claude and Codex agents retain their own guidance even when profiles
 are enabled globally; task instructions and Aether orchestration tools remain
 available.
 
-The first time a one-shot agent ends a turn in nonblank prose with its task
-still active, Aether schedules a turn in the same conversation with a
-reminder to call `complete_task` or `fail_task`. A queued reminder must reach
-the agent before its prose can complete the task. A first prose answer on
-the last allowed turn is used immediately because there is no turn left for
-a reminder. In either case, Aether records the final answer as the result
-with `"implicit": true` and labels the completion as implicit in the
-creator's inbox prompt. The worker then reaches its terminal `Completed`
-state. Its parent or task creator can send a follow-up to resume the same
-conversation. The operator can use `aether wake AGENT_ID`, including after
-an explicit completion. The completed task keeps its result. The worker
-takes its next turn in a new process generation and reports follow-up
-results with `send_message`. Processes it already handed to an ancestor
-stay with the ancestor.
+A one-shot agent that ends a turn in nonblank text with its task still
+active completes the task with that text. A native
+engine has already ended its own tool loop, so its task completes at once.
+An API agent is first reminded once, in the same conversation, to call
+`complete_task` or `fail_task`; a second text-only answer completes the
+task, as does a first one on the last allowed turn. The result carries
+`"ended_without_completion": true` (read from the `"implicit": true` of
+1.5.1 and 1.5.2 records), `aether tasks` stars it, and the creator's inbox
+event names the agent, the task and the last message, with a hint to
+`send_message` the agent to resume it. While the agent's children still run,
+its first text-only end on a task is told once that its text reached none of
+them; the next one completes the task. The creator and, if different, the
+live parent are both told.
 
-Both native and API agents follow this rule. Aether uses the task's state
-without interpreting the prose. An outstanding wait takes precedence, and
-long-lived agents return to waiting for input with their task open. Blank
-or unanswered turns retain bounded recovery.
+The worker then reaches its terminal `Completed` state. A `send_message` to
+it from any agent, or `aether wake AGENT_ID [MESSAGE]` from its parent or a
+person, reopens it in the same conversation on a new task; the old task
+keeps its result, and the new task's result goes to the old task's creator,
+who can `wait_for` it; a live parent other than the creator is told too. An
+explicit wake, and any wake of a failed agent, comes only from its parent or
+a person; a failed task stays failed. A bare wake of a failed agent with no
+message resumes it without a new task, as in 1.5.3. Past the resume window
+(`[retention] resume_window_days`, 30 days by default) the wake starts a new
+session rebuilt from the agent's checkpoint and history, and tells the agent
+so: as on a model change, its first turn folds the dropped native session's
+transcript into a new checkpoint. The worker takes its next turn in a new
+process generation. Processes it handed to an ancestor, its own and those its
+ended descendants handed up through it, stay with the ancestor, and the wake is
+refused while any of them still run, since the worker's next end would stop
+them. The
+reopened worker counts toward its parent's `max_parallel`, ended or not. A
+worker whose parent already ended can still be woken by a person, or
+reopened by a message, within the scope of each ended ancestor and of its
+nearest live one. A subtree pause or resume also stamps or clears the
+completed and failed agents beneath its root, without moving them, so a
+reopened worker keeps the pause its row holds: the one that holds its live
+siblings, whichever ancestors ended in between. A plain pause of the worker
+itself lapses when it is reopened.
+
+Older daemons moved only live agents, so the stamp of an agent one ended,
+or whose subtree one paused or resumed, may be stale. This daemon marks each
+stamp it keeps with the store's writer epoch: as the agent ends, and
+whenever a subtree pause or resume covers it, even one that leaves the
+stamp as it was. Every commit records the event sequence it reached; an
+older release advances the sequence without that record, so the next open
+starts a new epoch, and every earlier mark stops counting. Nothing is
+migrated, and no start reads the event history for pauses. A wake reads the
+pause over an agent without a mark of the current epoch from current state
+alone. It comes back paused only under the subtree pause of its nearest
+ancestor that is live and carries one, or that ended and still records its
+own subtree pause; or else under the ancestor its own stamp names, while
+that ancestor is still paused. Otherwise it runs. A subtree pause or resume
+run after the update marks the agents it covers, so it decides for them as
+for any other. Running an older release again ends every mark the same way;
+a subtree pause or resume after returning marks the agents it covers again.
+One limit follows: if an older daemon lifted a subtree pause from higher up
+after the agent and the pause's root had both ended, the root still records
+its pause, and the agent comes back held by it. The wake's
+reply, `aether wake` and the `agent.resumed` event name that agent; `aether
+resume ROOT --subtree` lifts it, or `aether resume AGENT_ID` lifts it for
+the woken agent alone.
+
+A parent's `complete_task` is refused while it has live children, naming
+them, unless it passes `cancel_children: true`; `fail_task` still ends it.
+Long-lived agents are not exempt. A refused completion cancels nothing. Aether uses the task's state without
+interpreting the prose. An outstanding wait takes precedence, and long-lived
+agents return to waiting for input with their task open. Blank or unanswered
+turns retain bounded recovery.
 
 A final answer given while native background jobs still ran (a `make ci`
 started in the background, then "I'll report when it finishes") does not

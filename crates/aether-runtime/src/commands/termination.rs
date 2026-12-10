@@ -213,6 +213,10 @@ impl Runtime {
             }
         };
         agent.transition(status.clone(), at)?;
+        // Its stamp is current as it ends; subtree commands keep it so.
+        if super::reopen::ended_quietly(&agent) {
+            self.keep_stamps(commit, &[agent.id])?;
+        }
         commit.push_event(
             EventDraft::new(by.clone(), kind)
                 .agent(agent.id)
@@ -288,6 +292,7 @@ impl Runtime {
                         InboxKind::TaskCompleted {
                             task: task_id,
                             result,
+                            agent: Some(agent.id),
                         },
                     )
                 }

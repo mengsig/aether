@@ -9,7 +9,9 @@ use aether_core::{
     tool::ApprovalDecision,
 };
 use parking_lot::{Mutex, MutexGuard};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 use serde::de::DeserializeOwned;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -31,7 +33,7 @@ mod read_pool;
 mod tree_pages;
 mod tree_usages;
 pub(crate) mod usage_totals;
-pub use history_retention::{HistoryScreen, RunExpiry};
+pub use history_retention::{HistoryScreen, PAUSE_STAMP_KEPT_META_PREFIX, RunExpiry};
 mod ledger;
 mod memories;
 mod memory_feedback;
@@ -47,6 +49,8 @@ mod retention;
 mod store;
 mod vacuum;
 mod write_tally;
+mod writer_epoch;
+pub use writer_epoch::WRITER_EPOCH_META;
 
 /// Sorts, UNIONs and statement journals otherwise spill to unlinked files in
 /// `/var/tmp`: tens of MB/s of disk churn (#57). Each is bounded by what its query reads.
@@ -237,6 +241,7 @@ impl SqliteStore {
             "INSERT OR IGNORE INTO meta(key, value) VALUES ('last_seq', '0')",
             [],
         )?;
+        Self::refresh_writer_epoch(&conn)?;
         Self::ensure_submission_ledger(&conn)?;
         let changes = std::sync::Arc::new(change_watch::ChangeLog::default());
         change_watch::ChangeLog::install(&changes, &mut conn)?;

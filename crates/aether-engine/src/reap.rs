@@ -117,6 +117,28 @@ pub async fn live_processes(agents: &[AgentId]) -> Vec<AgentProcess> {
         .collect()
 }
 
+/// The pids a reap of `agents` would signal now: [`live_processes`]'
+/// selection, kept processes aside, for a caller that cannot await. The scope
+/// lookup runs on a thread of its own, so any caller may block on it. Sorted.
+#[cfg(target_os = "linux")]
+pub fn reap_selection_blocking(agents: &[AgentId]) -> std::io::Result<Vec<u32>> {
+    assert!(!agents.is_empty(), "a selection needs an agent to look for");
+    let lookup = || -> std::io::Result<Vec<u32>> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        Ok(runtime.block_on(async { linux::Sweep::new(agents).await.members() }))
+    };
+    let pids = std::thread::scope(|scope| scope.spawn(lookup).join())
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+    debug_assert!(pids.windows(2).all(|pair| pair[0] < pair[1]));
+    debug_assert!(
+        !pids.contains(&std::process::id()),
+        "the daemon is never swept"
+    );
+    Ok(pids)
+}
+
 /// The agents some live process of this user is tagged with, or that still
 /// have an engine scope, sorted; never the agent this daemon runs under itself.
 /// Another daemon's agents are among them: the caller keeps its own.
@@ -221,6 +243,11 @@ pub async fn reap_agents(
 #[cfg(not(target_os = "linux"))]
 pub async fn live_processes(_agents: &[AgentId]) -> Vec<AgentProcess> {
     Vec::new()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn reap_selection_blocking(_agents: &[AgentId]) -> std::io::Result<Vec<u32>> {
+    Ok(Vec::new())
 }
 
 /// Nothing can be found again on this platform.

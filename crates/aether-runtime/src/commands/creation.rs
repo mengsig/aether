@@ -530,6 +530,7 @@ impl Runtime {
         preflight: Preflight<'_>,
     ) -> Result<()> {
         let parent = self.live_agent(derived_from.id, "parent")?;
+        self.refuse_finishing_parent(&parent)?;
         // Derived from the old row, so possibly wider than the parent now.
         if parent.scope != derived_from.scope
             || parent.config.approval != derived_from.config.approval

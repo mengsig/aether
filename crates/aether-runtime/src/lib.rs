@@ -68,8 +68,9 @@ use tokio_util::sync::CancellationToken;
 pub use approval::{Gate, Remember};
 pub use bus::{BusMessage, DeltaKind, DeltaStream, EventBus};
 pub use commands::{
-    AgentUpdate, CreateAgentSpec, CreateTaskSpec, MessageDelivery, QUESTION_ANSWERED,
-    RuntimeStatus, STATUS_DEADLINE, pending_question, pending_questions, question_is_open,
+    AgentUpdate, CreateAgentSpec, CreateTaskSpec, Delivered, MessageDelivery, QUESTION_ANSWERED,
+    Reopened, RuntimeStatus, STATUS_DEADLINE, pending_question, pending_questions,
+    question_is_open,
 };
 pub use references::ReferenceScope;
 pub use retention::HistorySweep;

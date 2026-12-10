@@ -5,18 +5,18 @@ use crate::{CommitHold, Result, Runtime, RuntimeError};
 use aether_core::agent::{Agent, AgentStatusKind};
 use aether_core::attachment::{AttachmentRef, ImageAttachment};
 use aether_core::event::{Actor, EventDraft, EventKind};
-use aether_core::id::{AgentId, InboxItemId, MessageId};
+use aether_core::id::{AgentId, InboxItemId, MessageId, TaskId};
 use aether_core::idempotency::{Submission, SubmissionOutcome};
 use aether_core::inbox::{InboxItem, InboxKind};
 use aether_core::model::ContentBlock;
 use aether_core::time::now;
 use aether_store::{Commit, Mutation};
 
-/// Why an ended agent takes no input, with the command that revives it.
+/// Why an ended agent takes no input from `from`, with what revives it.
 fn ended_refusal(id: AgentId, status: AgentStatusKind) -> RuntimeError {
     let revive = match status {
         AgentStatusKind::Failed => format!(
-            "; revive it with `aether wake {id}` (same conversation) or `aether restart {id}` (a fresh copy from its checkpoint)"
+            "; only its parent or a person wakes it: `aether wake {id}` (same conversation) or `aether restart {id}` (a fresh copy from its checkpoint)"
         ),
         AgentStatusKind::Cancelled => {
             format!("; start a fresh copy from its checkpoint with `aether restart {id}`")
@@ -81,6 +81,39 @@ pub(crate) fn check_text_size(what: &str, bytes: usize) -> Result<()> {
     aether_core::limits::check_text_size(what, bytes).map_err(RuntimeError::Invalid)
 }
 
+/// A delivered message, and the task it reopened its ended recipient on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Delivered {
+    pub message: MessageId,
+    pub reopened: bool,
+    pub task: Option<TaskId>,
+}
+
+/// One message on its way to a recipient's inbox.
+struct Delivery<'a> {
+    content: Vec<ContentBlock>,
+    images: &'a [CheckedImage],
+    from: Actor,
+    submission: Option<Submission>,
+    answering: Answering,
+}
+
+/// The text of a message, as a reopened task's objective reads it.
+fn message_text(content: &[ContentBlock]) -> String {
+    let text = content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if text.trim().is_empty() {
+        return "Follow-up message".into();
+    }
+    text
+}
+
 /// Which of the recipient's questions a delivered message answers.
 #[derive(Debug, Clone, Copy)]
 enum Answering {
@@ -129,6 +162,17 @@ impl Runtime {
         self.send_message_keyed(to, content, from, None)
     }
 
+    /// [`Runtime::send_message`], saying whether the message reopened an ended
+    /// recipient and on what task.
+    pub fn send_message_reopening(
+        &self,
+        to: AgentId,
+        content: Vec<ContentBlock>,
+        from: Actor,
+    ) -> Result<Delivered> {
+        self.send_message_storing(to, content, &[], from, None)
+    }
+
     /// Delivery a client can retry: under `submission`'s key, a second
     /// identical request returns the first message instead of putting a
     /// second copy in the inbox.
@@ -139,7 +183,9 @@ impl Runtime {
         from: Actor,
         submission: Option<Submission>,
     ) -> Result<MessageId> {
-        self.send_message_storing(to, content, &[], from, submission)
+        Ok(self
+            .send_message_storing(to, content, &[], from, submission)?
+            .message)
     }
 
     /// A client's message with its images, retried like any keyed delivery.
@@ -160,7 +206,9 @@ impl Runtime {
         }
         let images = self.check_attachments(images)?;
         let content = message_content(text, references(&images));
-        self.send_message_storing(to, content, &images, from, submission)
+        Ok(self
+            .send_message_storing(to, content, &images, from, submission)?
+            .message)
     }
 
     fn send_message_storing(
@@ -170,33 +218,52 @@ impl Runtime {
         images: &[CheckedImage],
         from: Actor,
         submission: Option<Submission>,
-    ) -> Result<MessageId> {
+    ) -> Result<Delivered> {
         debug_assert!(refers_to_each(&content, images), "an image nobody is sent");
         check_content_size(&content)?;
+        let handed = self.scan_handed_processes(to)?;
         // Before the liveness read, keyed or not: a recipient ending in
         // between would otherwise get a delivery committed after its end.
         let hold = self.hold();
         // Before the liveness check, not after: an agent that has finished
         // since the first delivery must not turn a retry into a refusal.
         if let Some(outcome) = self.replayed_submission(&hold, submission.as_ref())? {
-            return sent_message(outcome);
+            return Ok(Delivered {
+                message: sent_message(outcome)?,
+                reopened: false,
+                task: None,
+            });
         }
         let agent = self
             .store
             .agent(to)?
             .ok_or_else(|| RuntimeError::NotFound(to.to_string()))?;
-        if agent.status.is_terminal() {
+        let mut commit = Commit::new();
+        let mut reopened = None;
+        let agent = if !agent.status.is_terminal() {
+            agent
+        } else if super::reopen::may_reopen(&agent, &from) {
+            let text = message_text(&content);
+            let back = self.reopen_held(&hold, agent, &from, Some(&text), &handed, &mut commit)?;
+            reopened = Some(back.task);
+            back.agent
+        } else {
             return Err(ended_refusal(to, agent.status.kind()));
-        }
-        self.deliver_message_held(
-            hold,
-            &agent,
+        };
+        let delivery = Delivery {
             content,
             images,
             from,
             submission,
-            Answering::Pending,
-        )
+            answering: Answering::Pending,
+        };
+        let message =
+            self.deliver_message_held(hold, commit, &agent, delivery, reopened.is_some())?;
+        Ok(Delivered {
+            message,
+            reopened: reopened.is_some(),
+            task: reopened.flatten(),
+        })
     }
 
     /// Answer exactly this one of the agent's pending questions, no other.
@@ -239,51 +306,36 @@ impl Runtime {
                 "question {question_seq} is not a pending question of agent {to}"
             )));
         }
-        let answering = Answering::Reply(question_seq);
-        self.deliver_message_held(hold, &agent, content, &[], from, submission, answering)
+        let delivery = Delivery {
+            content,
+            images: &[],
+            from,
+            submission,
+            answering: Answering::Reply(question_seq),
+        };
+        self.deliver_message_held(hold, Commit::new(), &agent, delivery, false)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Commits `delivery` to `agent` with what `commit` already holds. A
+    /// `reopening` commit lands outside process-sweep rounds, as a wake does.
     fn deliver_message_held(
         &self,
         hold: CommitHold<'_>,
+        mut commit: Commit,
         agent: &Agent,
-        content: Vec<ContentBlock>,
-        images: &[CheckedImage],
-        from: Actor,
-        submission: Option<Submission>,
-        answering: Answering,
+        delivery: Delivery<'_>,
+        reopening: bool,
     ) -> Result<MessageId> {
-        let at = now();
-        let to = agent.id;
-        let message = MessageId::new();
-        let answers = self.answers_of(agent, &from, message, answering)?;
-        let mut commit = Commit::new();
-        commit.push_event(
-            EventDraft::new(
-                from.clone(),
-                EventKind::MessageSent {
-                    message,
-                    from: from.clone(),
-                    to,
-                    content: content.clone(),
-                },
-            )
-            .agent(to)
-            .run(agent.run),
-        );
-        self.push_inbox(
-            &hold,
-            &mut commit,
-            agent,
-            InboxKind::Message {
-                message_id: message,
-                from: from.clone(),
-                content,
-            },
+        let Delivery {
+            content,
+            images,
             from,
-        )?;
-        for answer in answers {
+            submission,
+            answering,
+        } = delivery;
+        let at = now();
+        let message = self.push_message(&hold, &mut commit, agent, content, &from)?;
+        for answer in self.answers_of(agent, &from, message, answering)? {
             commit.push_event(answer);
         }
         if let Some(submission) = &submission {
@@ -292,7 +344,50 @@ impl Runtime {
             ));
         }
         self.store_images(&hold, images)?;
-        self.apply_held(hold, commit)?;
+        if reopening {
+            self.engine_spawns
+                .outside_holds(|| self.apply_held(hold, commit))?;
+        } else {
+            self.apply_held(hold, commit)?;
+        }
+        Ok(message)
+    }
+
+    /// Adds one message from `from` to `agent`'s inbox, and its record, to `commit`.
+    pub(crate) fn push_message(
+        &self,
+        hold: &CommitHold<'_>,
+        commit: &mut Commit,
+        agent: &Agent,
+        content: Vec<ContentBlock>,
+        from: &Actor,
+    ) -> Result<MessageId> {
+        let message = MessageId::new();
+        commit.push_event(
+            EventDraft::new(
+                from.clone(),
+                EventKind::MessageSent {
+                    message,
+                    from: from.clone(),
+                    to: agent.id,
+                    content: content.clone(),
+                },
+            )
+            .agent(agent.id)
+            .run(agent.run),
+        );
+        let item = self.push_inbox(
+            hold,
+            commit,
+            agent,
+            InboxKind::Message {
+                message_id: message,
+                from: from.clone(),
+                content,
+            },
+            from.clone(),
+        )?;
+        debug_assert_eq!(item.agent_id, agent.id);
         Ok(message)
     }
 

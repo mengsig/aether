@@ -82,5 +82,9 @@ async fn a_verdict_written_as_the_answer_reaches_the_creator_as_structured() {
 async fn a_plain_prose_answer_still_completes_with_no_structured_result() {
     let (runtime, ctx, _creator, _dir) = worker_turn().await;
     let result = answer_in_prose(&runtime, &ctx, "Reviewed it; no findings.");
-    assert_eq!(result, TaskResult::summary("Reviewed it; no findings."));
+    let expected = TaskResult {
+        ended_without_completion: true,
+        ..TaskResult::summary("Reviewed it; no findings.")
+    };
+    assert_eq!(result, expected);
 }

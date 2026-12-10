@@ -3011,7 +3011,7 @@
           "type": "object"
         },
         {
-          "description": "Bring a failed agent back in place, with its history and context:\nit becomes Ready and reachable again under the same id. Additive in\nprotocol 8; older daemons refuse the tag as unknown.",
+          "description": "Bring a failed agent back in place, with its history and context:\nit becomes Ready and reachable again under the same id. Additive in\nprotocol 8; older daemons refuse the tag as unknown. From 1.5.4 a\ncompleted agent is reopened too, on a new task.",
           "properties": {
             "agent": {
               "$ref": "#/$defs/AgentId"
@@ -3019,6 +3019,20 @@
             "cmd": {
               "const": "wake",
               "type": "string"
+            },
+            "idempotency_key": {
+              "description": "Makes the wake retryable; see [`CreateAgent::idempotency_key`].\nAnnounced by [`features::WAKE_KEY`](crate::features::WAKE_KEY).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "message": {
+              "description": "Delivered with the wake, and the new task's objective. Announced by\n[`features::WAKE_MESSAGE`](crate::features::WAKE_MESSAGE).",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -9547,6 +9561,17 @@
       "oneOf": [
         {
           "properties": {
+            "agent": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AgentId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The agent that owned the task, so the recipient can reach it."
+            },
             "kind": {
               "const": "task_completed",
               "type": "string"
@@ -17036,6 +17061,10 @@
             "$ref": "#/$defs/ArtifactId"
           },
           "type": "array"
+        },
+        "ended_without_completion": {
+          "description": "The agent's turn ended in plain text without `complete_task`, and that\ntext became the result. Read as `implicit` from 1.5.1 and 1.5.2 rows.",
+          "type": "boolean"
         },
         "structured": true,
         "summary": {

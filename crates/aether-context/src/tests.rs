@@ -261,6 +261,7 @@ fn inbox_becomes_the_new_user_turn() {
         kind: InboxKind::TaskCompleted {
             task: child_task,
             result: TaskResult::summary("done the thing"),
+            agent: None,
         },
         delivered_at: now(),
     }];
@@ -291,6 +292,46 @@ fn inbox_becomes_the_new_user_turn() {
 }
 
 use aether_core::id::TaskId;
+
+/// A text-only end reaches the recipient named as such, with the agent to
+/// message to resume it; an explicit completion reads as it always did.
+#[test]
+fn a_text_only_end_names_the_agent_to_resume() {
+    let child = AgentId::new();
+    let item = |seq: u64, ended_without_completion: bool| InboxItem {
+        id: InboxItemId::new(),
+        agent_id: AgentId::new(),
+        seq,
+        kind: InboxKind::TaskCompleted {
+            task: TaskId::new(),
+            result: TaskResult {
+                ended_without_completion,
+                ..TaskResult::summary("I stopped halfway")
+            },
+            agent: Some(child),
+        },
+        delivered_at: now(),
+    };
+    let (message, ids, last) = crate::render::inbox_message(&[item(1, true), item(2, false)], None);
+    assert_eq!((ids.len(), last), (2, Some(2)));
+    let text = message.expect("a user turn").text();
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(
+        lines[0].contains(&format!("ended without complete_task (agent {child})"))
+            && lines[0].ends_with("its last message: I stopped halfway"),
+        "{text}"
+    );
+    assert_eq!(
+        lines[1],
+        format!("  To resume it, send_message to {child}.")
+    );
+    assert!(
+        lines[2].starts_with("[inbox 2] Task ")
+            && lines[2].ends_with(" completed: I stopped halfway"),
+        "an explicit completion keeps its heading: {text}"
+    );
+    assert_eq!(lines.len(), 3, "{text}");
+}
 
 #[test]
 fn empty_transcript_gets_a_user_turn_from_the_task() {

@@ -111,10 +111,7 @@ impl SqliteStore {
             std::iter::once((EventId::new(), alias.event(&counts, by), now())),
             &mut tally,
         )?;
-        tx.execute(
-            "UPDATE meta SET value = ?1 WHERE key = 'last_seq'",
-            [seq.to_string()],
-        )?;
+        Self::set_last_seq(&tx, seq)?;
         tx.commit()?;
         self.writes.merge(tally);
         self.commits.fetch_add(1, Ordering::Relaxed);

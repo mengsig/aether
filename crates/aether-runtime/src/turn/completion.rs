@@ -67,6 +67,15 @@ pub(crate) fn prose_only_next(
     if summary.trim().is_empty() {
         return silent_turn(runtime, ctx, task, ran_tools);
     }
+    let last_turn = ctx
+        .agent
+        .config
+        .max_turns
+        .is_some_and(|max| ctx.turn >= max);
+    // Text reaches no child: say so once, then it completes the task as any.
+    if !last_turn && let Some(next) = notice_live_children(runtime, ctx, task)? {
+        return Ok(next);
+    }
     // Native engines already own the tool loop and have ended it. Asking
     // them to close the same task again adds an otherwise unnecessary turn.
     if let CompletionSource::NativeTurn(jobs) = source {
@@ -78,12 +87,60 @@ pub(crate) fn prose_only_next(
         return complete_from_prose(runtime, ctx, task, summary);
     }
     let nudge = completion_nudge(task);
-    if !wake_reasons(runtime, ctx.agent.id)?.contains(&nudge) {
+    if !last_turn && !was_nudged(runtime, ctx.agent.id, task, &nudge)? {
         push_wake(runtime, ctx, nudge)?;
         return Ok(Next::Ready);
     }
     // Second prose-only answer: treat it as the result rather than looping.
     complete_from_prose(runtime, ctx, task, summary)
+}
+
+/// Told already to close this task: by the nudge, or by the children notice,
+/// which asks the same, so the answer after either one is the result.
+fn was_nudged(runtime: &Runtime, agent: AgentId, task: &Task, nudge: &str) -> Result<bool> {
+    debug_assert!(
+        nudge.contains(&task.id.to_string()),
+        "the nudge names its task"
+    );
+    let prefix = children_notice_prefix(task);
+    Ok(wake_reasons(runtime, agent)?
+        .iter()
+        .any(|reason| reason == nudge || reason.starts_with(&prefix)))
+}
+
+/// The start of [`children_notice`], the same whichever children it names.
+fn children_notice_prefix(task: &Task) -> String {
+    format!("Your task {} is still active and your children", task.id)
+}
+
+fn children_notice(task: &Task, children: &[AgentId]) -> String {
+    let names = children.iter().map(ToString::to_string).collect::<Vec<_>>();
+    format!(
+        "{} {} are live; your text reached none of them. Answer them with send_message, \
+         wait_for them, or complete_task with cancel_children: true.",
+        children_notice_prefix(task),
+        names.join(", ")
+    )
+}
+
+/// A text-only end while children are live: wake the agent once per task
+/// with a notice naming them. `None` when none is live or it was told already.
+fn notice_live_children(runtime: &Runtime, ctx: &TurnCtx, task: &Task) -> Result<Option<Next>> {
+    let children = super::actions::live_children(runtime, ctx.agent.id)?;
+    if children.is_empty() {
+        return Ok(None);
+    }
+    let prefix = children_notice_prefix(task);
+    if wake_reasons(runtime, ctx.agent.id)?
+        .iter()
+        .any(|reason| reason.starts_with(&prefix))
+    {
+        return Ok(None);
+    }
+    let notice = children_notice(task, &children);
+    debug_assert!(notice.starts_with(&prefix));
+    push_wake(runtime, ctx, notice)?;
+    Ok(Some(Next::Ready))
 }
 
 /// Names its task, so a nudge sent while working on an earlier one never
@@ -244,7 +301,10 @@ fn complete_from_prose(
         return Ok(Next::Waiting(WaitCondition::Inbox));
     }
     let mut commit = Commit::new();
-    let result = super::prose_result::prose_result(summary);
+    let result = TaskResult {
+        ended_without_completion: true,
+        ..super::prose_result::prose_result(summary)
+    };
     if result.structured.is_some() {
         tracing::info!(task = %task.id, "the prose answer is a JSON object; kept as the structured result");
     }
@@ -253,18 +313,49 @@ fn complete_from_prose(
         result: result.clone(),
     }));
     commit.push_mutation(Mutation::UpsertTask(task.clone()));
+    let completed = InboxKind::TaskCompleted {
+        task: task.id,
+        result: result.clone(),
+        agent: Some(ctx.agent.id),
+    };
     runtime.notify_task_creator(
         &hold,
         &mut commit,
         &task,
-        InboxKind::TaskCompleted {
-            task: task.id,
-            result: result.clone(),
-        },
+        completed.clone(),
         ctx.base_actor.clone(),
     )?;
+    tell_parent_too(runtime, &hold, &mut commit, ctx, &task, completed)?;
     runtime.apply_held(hold, commit)?;
     Ok(Next::Completed(Some(result.summary)))
+}
+
+/// A live parent that did not create the task hears of the text-only end
+/// as well: the creator may be a host, and the parent supervises the agent.
+fn tell_parent_too(
+    runtime: &Runtime,
+    hold: &crate::CommitHold<'_>,
+    commit: &mut Commit,
+    ctx: &TurnCtx,
+    task: &Task,
+    completed: InboxKind,
+) -> Result<()> {
+    let Some(parent) = ctx.agent.parent else {
+        return Ok(());
+    };
+    if task.creator == Actor::agent(parent) {
+        return Ok(());
+    }
+    let Some(parent) = runtime
+        .store
+        .agent(parent)?
+        .filter(|a| !a.status.is_terminal())
+    else {
+        return Ok(());
+    };
+    debug_assert!(matches!(completed, InboxKind::TaskCompleted { .. }));
+    runtime.push_inbox(hold, commit, &parent, completed, ctx.base_actor.clone())?;
+    Ok(())
 }
 
 #[cfg(test)]

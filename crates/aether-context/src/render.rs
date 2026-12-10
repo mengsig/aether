@@ -8,12 +8,12 @@ use aether_core::agent::{Agent, AgentStatusKind, NetworkPolicy, WaitCondition};
 use aether_core::attachment::{AttachmentRef, MAX_IMAGES_PER_MESSAGE, MAX_MESSAGE_IMAGE_BYTES};
 use aether_core::checkpoint::Checkpoint;
 use aether_core::event::Actor;
-use aether_core::id::{AgentId, InboxItemId};
+use aether_core::id::{AgentId, InboxItemId, TaskId};
 use aether_core::inbox::{InboxItem, InboxKind};
 use aether_core::memory::MemoryRecord;
 use aether_core::model::{ContentBlock, Effort, Message, text_of};
 use aether_core::note::Note;
-use aether_core::task::{Task, TaskStatus};
+use aether_core::task::{Task, TaskResult, TaskStatus};
 use aether_core::tool::{ApprovalDecision, ApprovalRequest};
 
 use crate::ContextInputs;
@@ -562,6 +562,27 @@ pub fn deliverable_prefix(items: &[InboxItem]) -> &[InboxItem] {
     items
 }
 
+/// A completion's heading. A text-only end says so and names the agent, so
+/// the recipient can reopen it with a message.
+fn write_task_completed(
+    text: &mut String,
+    seq: u64,
+    task: TaskId,
+    result: &TaskResult,
+    agent: Option<AgentId>,
+) {
+    let summary = result.summary.trim();
+    let Some(agent) = agent.filter(|_| result.ended_without_completion) else {
+        let _ = writeln!(text, "[inbox {seq}] Task {task} completed: {summary}");
+        return;
+    };
+    let _ = writeln!(
+        text,
+        "[inbox {seq}] Task {task} ended without complete_task (agent {agent}); its last message: {summary}"
+    );
+    let _ = writeln!(text, "  To resume it, send_message to {agent}.");
+}
+
 /// Render unconsumed inbox items as the user turn. Returns the message, the
 /// ids rendered, and the highest seq consumed. `attachment_dir` is where the
 /// daemon stores the images its messages refer to.
@@ -598,14 +619,12 @@ pub fn inbox_message(
                 }
                 push_message_images(content, attachment_dir, &mut text, &mut blocks);
             }
-            InboxKind::TaskCompleted { task, result } => {
-                let _ = writeln!(
-                    text,
-                    "[inbox {}] Task {} completed: {}",
-                    item.seq,
-                    task,
-                    result.summary.trim()
-                );
+            InboxKind::TaskCompleted {
+                task,
+                result,
+                agent,
+            } => {
+                write_task_completed(&mut text, item.seq, *task, result, *agent);
                 if !result.artifacts.is_empty() {
                     let arts: Vec<String> =
                         result.artifacts.iter().map(|a| a.to_string()).collect();

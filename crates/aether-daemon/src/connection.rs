@@ -424,6 +424,8 @@ where
                                                     features::REMOTE_MOUNTS.into(),
                                                     features::CONVERSATION.into(),
                                                     features::COMPACTION_TOKENS.into(),
+                                                    features::WAKE_MESSAGE.into(),
+                                                    features::WAKE_KEY.into(),
                                                 ],
                                                 daemon_protocol_version: Some(
                                                     aether_protocol::PROTOCOL_VERSION,

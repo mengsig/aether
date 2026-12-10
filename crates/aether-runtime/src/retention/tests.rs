@@ -28,18 +28,20 @@ async fn fixture_with_worker(
     keep_running: bool,
 ) -> (Arc<Runtime>, Agent, tempfile::TempDir) {
     let store = Arc::new(SqliteStore::open_in_memory().unwrap());
-    fixture_on(store, days, keep_running).await
+    fixture_on(store, days, 0, keep_running).await
 }
 
+/// `window` is the resume window; 0 leaves `days` alone in charge.
 async fn fixture_on(
     store: Arc<SqliteStore>,
     days: u16,
+    window: u16,
     keep_running: bool,
 ) -> (Arc<Runtime>, Agent, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("config.toml"),
-        format!("[retention]\ncompleted_run_days = {days}\n"),
+        format!("[retention]\ncompleted_run_days = {days}\nresume_window_days = {window}\n"),
     )
     .unwrap();
     let runtime = Runtime::start_with_engines(
@@ -190,6 +192,31 @@ async fn sweep_uses_configured_ten_day_retention() {
 }
 
 #[tokio::test]
+async fn a_finished_run_inside_the_resume_window_outlives_its_retention_days() {
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let (runtime, agent, _dir) = fixture_on(store, 7, 30, false).await;
+    let at = now();
+    assert_eq!(runtime.history_days(), 37);
+    // Ended 14 days ago: past the 7 retention days, inside the 30-day window.
+    assert_eq!(runtime.sweep_run_history_at(at).unwrap().expired_runs, 0);
+    assert!(runtime.store.agent(agent.id).unwrap().is_some());
+    let preview = runtime.preview_retention_at(at).unwrap();
+    assert_eq!(preview.history_before, at - chrono::Duration::days(37));
+    // Past the window a wake starts cold from this history: kept 7 more days.
+    let cold = at + chrono::Duration::days(20);
+    assert_eq!(runtime.sweep_run_history_at(cold).unwrap().expired_runs, 0);
+    let past_both = at + chrono::Duration::days(24);
+    assert_eq!(
+        runtime
+            .sweep_run_history_at(past_both)
+            .unwrap()
+            .expired_runs,
+        1
+    );
+    assert!(runtime.store.agent(agent.id).unwrap().is_none());
+}
+
+#[tokio::test]
 async fn completed_projection_is_protected_until_turn_winds_down() {
     let (runtime, agent, _dir) = fixture().await;
     let cutoff = now() - chrono::Duration::days(7);
@@ -247,7 +274,7 @@ async fn quarantine_protects_history_until_resources_are_released() {
 #[tokio::test]
 async fn an_eligible_run_is_judged_in_full_once_before_the_commit_gate() {
     let store = Arc::new(SqliteStore::open_in_memory().unwrap());
-    let (runtime, agent, _dir) = fixture_on(store.clone(), 7, false).await;
+    let (runtime, agent, _dir) = fixture_on(store.clone(), 7, 0, false).await;
     let passes = store.history_guard_passes();
     let verdict = runtime
         .expire_run_history(agent.run, now() - chrono::Duration::days(7))
