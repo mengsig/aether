@@ -39,8 +39,9 @@ a completed row. Worker processes watch the driver's pipe and
 retain its run lock through container cleanup, including after driver
 SIGKILL. Each trial uses its own Docker bridge network. Cleanup is scoped to
 that run's exact Compose projects. On an agent timeout, the driver stops
-the trial container and restarts it for verification. Filesystem changes
-remain available to the grader.
+the trial container, checks the stopped engine's model evidence, and
+recovers the selected Archon worktree before verification. A timeout
+with an unrecoverable workspace or invalid model evidence is ungraded.
 `host.json` records sampled peak host RAM use, including other workloads.
 
 Authenticate the host Claude Code CLI with a subscription account. The

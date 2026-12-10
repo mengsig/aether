@@ -42,6 +42,10 @@ class SetupFailed(PilotError):
     """The benchmark's common in-container runtime could not start."""
 
 
+class DeadlineRecoveryError(PilotError):
+    """The stopped trial could not be made ready for verification."""
+
+
 class ContainerUnavailable(PilotError):
     """Docker did not start or retain the expected container."""
 
@@ -292,7 +296,9 @@ async def run_launcher(cid, project, image, args, *, stdin, cwd=None, user=None)
 
 
 class InstalledArm(BaseAgent):
-    def configure(self, arm, oauth, image, timeout, output, instruction_path):
+    def configure(
+        self, arm, oauth, image, timeout, output, instruction_path, interrupted=None
+    ):
         assert arm in ("native", "aether", "archon") and timeout > 0
         assert output.parent.is_dir()
         self.arm = arm
@@ -301,6 +307,7 @@ class InstalledArm(BaseAgent):
         self.timeout = timeout
         self.output = output
         self.instruction_path = instruction_path
+        self.interrupted = interrupted
 
     @staticmethod
     def name():
@@ -355,18 +362,47 @@ fi
             target,
             str(self.timeout),
         ]
-        code, output = await run_launcher(
-            self.cid,
-            environment.session_id,
-            self.image,
-            args,
-            stdin=(self.oauth.access + "\n").encode("ascii"),
-            cwd=cwd,
-            user=user,
-        )
+        try:
+            code, output = await run_launcher(
+                self.cid,
+                environment.session_id,
+                self.image,
+                args,
+                stdin=(self.oauth.access + "\n").encode("ascii"),
+                cwd=cwd,
+                user=user,
+            )
+        except asyncio.CancelledError:
+            if self.interrupted is None or not self.interrupted.is_set():
+                await self.recover_deadline(context, cwd, user)
+            raise
         self.save("launcher.log", output)
         if code:
             raise SetupFailed(f"Container launcher exited {code}")
+        context.metadata = launcher_result(output)
+        await self.collect_logs(user)
+
+    async def recover_deadline(self, context, cwd, user):
+        assert self.arm in ("native", "aether", "archon")
+        args = [PYTHON, f"{MOUNT}/deadline_recovery.py", self.arm]
+        try:
+            async with asyncio.timeout(60):
+                code, output = await pipe_exec(self.cid, args, cwd=cwd, user=user)
+                self.save("deadline.log", output)
+                if code:
+                    raise DeadlineRecoveryError(f"Deadline recovery exited {code}")
+                context.metadata = launcher_result(output)
+                await self.collect_logs(user)
+        except (ValueError, OSError, SetupFailed) as error:
+            raise DeadlineRecoveryError(
+                "Could not collect the stopped trial for verification"
+            ) from error
+        if context.metadata["error_class"] == "harness":
+            raise DeadlineRecoveryError(
+                context.metadata["detail"] or "Deadline recovery rejected the trial"
+            )
+
+    async def collect_logs(self, user):
         for name in ("cli.log", "trajectory.jsonl"):
             file = f"{LOGS}/{name}"
             read = f"test ! -L {shlex.quote(file)} && if test -f {shlex.quote(file)}; then cat {shlex.quote(file)}; fi"
@@ -375,11 +411,12 @@ fi
                 raise SetupFailed(f"Container could not read {name}")
             if log:
                 self.save(name, log)
-        context.metadata = launcher_result(output)
 
 
 def launcher_result(text):
     data = json.loads(text)
+    if not isinstance(data, dict):
+        raise SetupFailed("Launcher result must be a JSON object")
     tokens, cost = data.get("tokens"), data.get("cost")
     error, detail = data.get("error_class"), data.get("detail")
     if (

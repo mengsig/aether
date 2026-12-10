@@ -79,6 +79,7 @@ def bundle_tools(binaries):
         Path("evals/aether_client.py"): HERE.parent / "aether_client.py",
         Path("evals/harness_bench_wait.py"): HERE.parent / "harness_bench_wait.py",
         Path("archon_files.py"): HERE / "archon_files.py",
+        Path("deadline_recovery.py"): HERE / "deadline_recovery.py",
         **{Path("bin") / name: entry["source"] for name, entry in binaries.items()},
         **{
             Path("clients/python") / path.relative_to(sdk.parent): path

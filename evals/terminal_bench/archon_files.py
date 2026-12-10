@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import re
 import shlex
 import shutil
 import stat
@@ -350,19 +351,44 @@ def workspace_files(workspace, state, env):
                 )
 
 
-def run_worktree(workspace, env, branch):
-    assert workspace.is_absolute() and branch
+def worktree_branches(workspace, env):
+    assert workspace.is_absolute() and workspace.is_dir()
     records = git(workspace, env, "worktree", "list", "--porcelain", "-z")
     for record in records.split("\0\0"):
         fields = record.split("\0")
-        if f"branch refs/heads/{branch}" not in fields:
+        for field in fields[1:]:
+            if not field.startswith("branch refs/heads/"):
+                continue
+            assert fields[0].startswith("worktree ")
+            path = Path(fields[0].removeprefix("worktree "))
+            branch = field.removeprefix("branch refs/heads/")
+            if path != workspace and path.is_dir() and not path.is_symlink():
+                yield branch, path
+
+
+def run_worktree(workspace, env, branch):
+    assert branch and branch != "HEAD"
+    return next(
+        (path for ref, path in worktree_branches(workspace, env) if ref == branch), None
+    )
+
+
+def latest_run_branch(workspace, env, worktrees):
+    assert worktrees.is_absolute() and worktrees != workspace
+    choices = []
+    for branch, path in worktree_branches(workspace, env):
+        if not branch.startswith("archon/") or not path.resolve().is_relative_to(
+            worktrees
+        ):
             continue
-        prefix = "worktree "
-        assert fields[0].startswith(prefix)
-        path = Path(fields[0][len(prefix) :])
-        if path != workspace and path.is_dir() and not path.is_symlink():
-            return path
-    return None
+        git_dir = Path(git(path, env, "rev-parse", "--absolute-git-dir").rstrip("\n"))
+        marker = git_dir / MARKER
+        if not marker.is_file():
+            raise WorkspaceError(
+                f"Incomplete Archon worktree before verification: {path}"
+            )
+        choices.append((marker.stat().st_mtime_ns, branch))
+    return max(choices)[1] if choices else None
 
 
 def conflict(path):
@@ -472,6 +498,24 @@ class WorkspaceFiles:
     entries: dict
     tracked: set
 
+    def checkpoint(self):
+        assert self.tracked <= self.entries.keys()
+        assert self.baseline
+        return {
+            "baseline": self.baseline,
+            "entries": {
+                str(path): [
+                    entry.kind,
+                    entry.mode,
+                    entry.content.hex()
+                    if isinstance(entry.content, bytes)
+                    else entry.content,
+                ]
+                for path, entry in self.entries.items()
+            },
+            "tracked": sorted(str(path) for path in self.tracked),
+        }
+
     def apply(self, branch, apply_commits):
         """Apply the selected branch's Git changes and its remaining filesystem changes."""
         assert branch and callable(apply_commits)
@@ -513,6 +557,35 @@ class WorkspaceFiles:
             self.workspace, worktree, desired, git_merges, original, run, committed
         )
         return True
+
+
+def restore_workspace_files(workspace, env, data):
+    baseline = data["baseline"]
+    if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", baseline):
+        raise WorkspaceError("Invalid workspace baseline commit")
+    tracked = {Path(name) for name in data["tracked"]}
+    entries = {}
+    for name, (kind, mode, content) in data["entries"].items():
+        path = Path(name)
+        if (
+            path.is_absolute()
+            or not path.parts
+            or ".." in path.parts
+            or path.parts[0] == ".git"
+        ):
+            raise WorkspaceError("Invalid path in the baseline snapshot")
+        if (
+            type(mode) is not int
+            or not 0 <= mode <= 0o7777
+            or kind not in ("dir", "link", "file")
+        ):
+            raise WorkspaceError("Invalid entry in the baseline snapshot")
+        entries[path] = Entry(
+            kind, mode, bytes.fromhex(content) if kind == "file" else content
+        )
+    if not tracked <= entries.keys():
+        raise WorkspaceError("Baseline snapshot omitted a tracked path")
+    return WorkspaceFiles(workspace, env, baseline, entries, tracked)
 
 
 if __name__ == "__main__":

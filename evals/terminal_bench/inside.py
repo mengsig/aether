@@ -25,6 +25,7 @@ MODEL_REF = f"claude-code/{MODEL}"
 EFFORT = "low"
 TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
 OAUTH = re.compile(rb"sk-ant-oat[0-9]{2}-[A-Za-z0-9_~+/=.-]{20,}")
+OAUTH_TEXT = re.compile(r"sk-ant-o(?:at|rt)[0-9]{2}-[A-Za-z0-9_~+/=.-]+")
 INFRA_ERROR = re.compile(
     r"authentication failed|authentication_error|invalid (?:oauth|bearer) token|"
     r"not logged in|please run /login|oauth token (?:has )?expired|"
@@ -57,12 +58,13 @@ class Trial:
     state: Path
     logs: Path
     env: dict
-    token: str
+    token: str | None
     tokens: int | None = None
     cost: float | None = None
 
     def redact(self, text):
-        return text.replace(self.token, "[REDACTED]")
+        redacted = text.replace(self.token, "[REDACTED]") if self.token else text
+        return OAUTH_TEXT.sub("[REDACTED]", redacted)
 
     def log(self, text, name="cli.log"):
         assert name in {"cli.log", "trajectory.jsonl"}
@@ -72,7 +74,8 @@ class Trial:
 
     def command(self, args, timeout=30, allowed=(0,)):
         assert args and all(
-            isinstance(arg, str) and self.token not in arg for arg in args
+            isinstance(arg, str) and (self.token is None or self.token not in arg)
+            for arg in args
         )
         assert timeout > 0 and allowed
         label = " ".join([Path(args[0]).name, *args[1:3]])
@@ -120,7 +123,7 @@ def read_token(stdin):
     return token.decode("ascii")
 
 
-def child_environment(state, inherited):
+def child_environment(state, inherited, *, create=True):
     assert state.is_absolute()
     assert state.is_dir()
     paths = {
@@ -139,7 +142,8 @@ def child_environment(state, inherited):
     }
     for key, name in paths.items():
         directory = state / name
-        directory.mkdir(mode=0o700)
+        if create:
+            directory.mkdir(mode=0o700)
         env[key] = str(directory)
     env.update(
         PATH=os.pathsep.join([str(BIN), inherited.get("PATH") or os.defpath]),
@@ -153,7 +157,7 @@ def child_environment(state, inherited):
 
 
 def engine_environment(trial):
-    assert TOKEN_ENV not in trial.env
+    assert TOKEN_ENV not in trial.env and trial.token is not None
     assert OAUTH.fullmatch(trial.token.encode("ascii"))
     return {**trial.env, TOKEN_ENV: trial.token}
 
@@ -183,7 +187,7 @@ def kill_group(process):
 
 @contextmanager
 def streamed_process(trial, args, output, *, authenticated, stdin=None):
-    assert all(trial.token not in arg for arg in args)
+    assert trial.token is not None and all(trial.token not in arg for arg in args)
     assert output in {"cli.log", "trajectory.jsonl"}
     process = subprocess.Popen(
         args,
@@ -335,11 +339,11 @@ def audit_agent_treatments(trial, db, active_agents, sessions):
     for (body,) in db.execute("SELECT body FROM agents ORDER BY created_at"):
         agent = trial.object_from(body, "Aether agent")
         agent_id = agent["id"]
-        if agent_id not in active_agents:
+        role = agent["role"]
+        if role.startswith("archon-run:") and agent_id not in active_agents:
             continue
         model = agent["model"]
         effort = agent["config"].get("effort")
-        role = agent.get("role")
         resolved = sorted(sessions.get(agent_id, ()))
         trial.log(
             json.dumps(
@@ -488,12 +492,17 @@ def native_receipt(trial):
                 continue
             if not isinstance(event, dict):
                 continue
+            resolved = None
             if event.get("type") == "system" and event.get("subtype") == "init":
                 resolved = event.get("model")
-                if resolved is not None and not treated_model(resolved):
-                    raise TreatmentMismatch(
-                        "Claude initialized with a model outside the pilot treatment"
-                    )
+            elif event.get("type") == "assistant" and isinstance(
+                event.get("message"), dict
+            ):
+                resolved = event["message"].get("model")
+            if resolved is not None and not treated_model(resolved):
+                raise TreatmentMismatch(
+                    "Claude reported a model outside the pilot treatment"
+                )
             if event.get("type") == "result":
                 receipt = event
     return receipt
@@ -802,10 +811,14 @@ def archon(trial):
             capture_store(trial, data / "aether" / "aether.db"),
             workspace_files(trial.workspace, trial.state, trial.env) as files,
         ):
+            write_control(trial.state / "archon-workspace.json", files.checkpoint())
             with archon_daemons(trial, data, address):
                 item = queue_archon(trial, branch, plan)
                 status, detail = wait_archon(trial, item)
+            pending = trial.state / "copying-archon-workspace"
+            pending.touch()
             materialize_run(trial, detail, baseline, files)
+            pending.replace(trial.state / "archon-workspace-materialized")
             if status != 0:
                 reason = (
                     "Archon item timed out"
@@ -848,15 +861,54 @@ def parse_input(args):
     return ARMS[arm], path, timeout
 
 
+def control_dir():
+    return LOG_DIR.with_name(LOG_DIR.name + "-control")
+
+
+def write_control(path, value):
+    assert path.parent.is_dir() and path.is_absolute()
+    staging = path.with_name(path.name + ".next")
+    staging.write_text(json.dumps(value, allow_nan=False), encoding="utf-8")
+    staging.replace(path)
+
+
+def outcome(trial=None, *, category=None, detail=None):
+    return {
+        "tokens": trial.tokens if trial else None,
+        "cost": trial.cost if trial else None,
+        "error_class": category,
+        "detail": detail,
+    }
+
+
+def evaluate(arm, trial):
+    try:
+        arm(trial)
+        return outcome(trial)
+    except TrialError as error:
+        return outcome(trial, category=error.category, detail=str(error))
+    except OSError as error:
+        return outcome(
+            trial,
+            category="harness",
+            detail=f"Container I/O failed ({type(error).__name__})",
+        )
+    except sqlite3.Error as error:
+        return outcome(
+            trial,
+            category="harness",
+            detail=f"Could not read Aether usage ({type(error).__name__})",
+        )
+
+
 def main(args, stdin):
-    result = {"tokens": None, "cost": None, "error_class": None, "detail": None}
-    trial = None
     try:
         arm, instruction, timeout = parse_input(args)
         token = read_token(stdin)
         with tempfile.TemporaryDirectory(prefix="tb-", dir=STATE_DIR) as directory:
             state = Path(directory)
             LOG_DIR.mkdir(mode=0o700, exist_ok=False)
+            control_dir().mkdir(mode=0o700, exist_ok=False)
             trial = Trial(
                 Path.cwd(),
                 instruction,
@@ -866,21 +918,25 @@ def main(args, stdin):
                 child_environment(state, os.environ),
                 token,
             )
-            arm(trial)
+            write_control(
+                control_dir() / "active.json",
+                {
+                    "arm": args[0],
+                    "state": str(state.resolve()),
+                    "workspace": str(trial.workspace),
+                },
+            )
+            result = evaluate(arm, trial)
+            if result["detail"] is not None:
+                result["detail"] = trial.redact(result["detail"])
+            write_control(control_dir() / "complete.json", result)
     except TrialError as error:
-        result.update(error_class=error.category, detail=str(error))
+        result = outcome(category=error.category, detail=str(error))
     except OSError as error:
-        result.update(
-            error_class="harness",
-            detail=f"Container I/O failed ({type(error).__name__})",
+        result = outcome(
+            category="harness",
+            detail=f"Container setup failed ({type(error).__name__})",
         )
-    except sqlite3.Error as error:
-        result.update(
-            error_class="harness",
-            detail=f"Could not read Aether's usage store ({type(error).__name__})",
-        )
-    if trial is not None:
-        result.update(tokens=trial.tokens, cost=trial.cost)
     print(json.dumps(result, allow_nan=False), flush=True)
 
 

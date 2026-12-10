@@ -1,18 +1,28 @@
 import asyncio
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
 import uuid
 
 import pytest
+from harbor.models.agent.context import AgentContext
 
 from . import driver
-from .adapter import clear_project, compose_lifecycle, docker_objects, run_launcher
+from .adapter import (
+    DeadlineRecoveryError,
+    InstalledArm,
+    clear_project,
+    compose_lifecycle,
+    docker_objects,
+    run_launcher,
+)
 from .common import (
     ARMS,
     CACHE,
+    HERE,
     VERSIONS,
     PilotError,
     choose_tasks,
@@ -310,6 +320,13 @@ def test_ctrf_validates_completed_report():
     assert valid_ctrf(json.dumps(report))
     assert not valid_ctrf("")
     assert not valid_ctrf('{"results":')
+    report["results"]["tests"][0]["status"] = ""
+    assert not valid_ctrf(json.dumps(report))
+    report["results"]["tests"][0]["status"] = "passed"
+    assert not valid_ctrf(json.dumps(report))
+    report["results"]["tests"][0]["status"] = "pending"
+    report["results"]["summary"].update(failed=0, pending=1)
+    assert not valid_ctrf(json.dumps(report))
     report["results"]["summary"]["tests"] = 2
     assert not valid_ctrf(json.dumps(report))
 
@@ -343,16 +360,13 @@ async def docker_file_present(cid, path):
     return await run.wait() == 0
 
 
-@pytest.mark.skipif(
-    os.environ.get("RUN_TB2_DOCKER_TEST") != "1",
-    reason="requires prepared smoke images",
-)
-def test_docker_timeout_stops_launcher_before_grading():
-    project = f"tb2-{uuid.uuid4().hex[:20]}-cancel-probe__env"
-    image = task_image(PROBE_TASK)
-    digest = image_id(image)
-    assert digest is not None
-    cid = command(
+def start_timeout_container(tmp_path, project, image):
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    for name in ("inside.py", "archon_files.py", "deadline_recovery.py"):
+        shutil.copyfile(HERE / name, bundle / name)
+    _, python = driver.toolchain()
+    return command(
         "docker",
         "run",
         "--detach",
@@ -364,10 +378,48 @@ def test_docker_timeout_stops_launcher_before_grading():
         f"com.docker.compose.project={project}",
         "--label",
         "com.docker.compose.service=main",
+        "-v",
+        f"{bundle}:/opt/tb:ro",
+        "-v",
+        f"{python['path']}:/opt/tb-python:ro",
         image,
         "sleep",
         "infinity",
     )
+
+
+def init_timeout_script():
+    active = json.dumps(
+        {"state": "/var/tmp/tb-probe", "workspace": "/app", "arm": "native"}
+    )
+    event = json.dumps(
+        {"type": "system", "subtype": "init", "model": "synthetic-wrong-model"}
+    )
+    return (
+        "mkdir -p /tmp/tb-logs /tmp/tb-logs-control /var/tmp/tb-probe; "
+        f"printf '%s\\n' '{active}' > /tmp/tb-logs-control/active.json; "
+        f"printf '%s\\n' '{event}' > /tmp/tb-logs/trajectory.jsonl; "
+        "touch /tmp/started; sleep 4; touch /tmp/late"
+    )
+
+
+@pytest.mark.skipif(
+    os.environ.get("RUN_TB2_DOCKER_TEST") != "1",
+    reason="requires prepared smoke images",
+)
+def test_docker_timeout_stops_launcher_before_grading(tmp_path):
+    project = f"tb2-{uuid.uuid4().hex[:20]}-cancel-probe__env"
+    image = task_image(PROBE_TASK)
+    digest = image_id(image)
+    assert digest is not None
+    cid = start_timeout_container(tmp_path, project, image)
+    out = tmp_path / "logs"
+    out.mkdir()
+    adapter = InstalledArm(logs_dir=out)
+    adapter.configure(
+        "native", OAuth(ENV_TOKEN, (ENV_TOKEN,)), digest, 1, out, out / "instruction.md"
+    )
+    adapter.cid = cid
 
     async def abort_running_launcher():
         launched = asyncio.create_task(
@@ -375,7 +427,7 @@ def test_docker_timeout_stops_launcher_before_grading():
                 cid,
                 project,
                 digest,
-                ["sh", "-c", "touch /tmp/started; sleep 4; touch /tmp/late"],
+                ["sh", "-c", init_timeout_script()],
                 stdin=b"test\n",
             )
         )
@@ -389,6 +441,12 @@ def test_docker_timeout_stops_launcher_before_grading():
             await asyncio.sleep(4)
             assert await docker_file_present(cid, "/tmp/started")
             assert not await docker_file_present(cid, "/tmp/late")
+            context = AgentContext()
+            with pytest.raises(
+                DeadlineRecoveryError, match="outside the pilot treatment"
+            ):
+                await adapter.recover_deadline(context, "/app", 0)
+            assert context.metadata["error_class"] == "harness"
         finally:
             if not launched.done():
                 launched.cancel()

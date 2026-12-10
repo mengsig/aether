@@ -4,12 +4,14 @@ import argparse
 import asyncio
 import contextlib
 import json
+import math
 import os
 import re
 import shutil
 import sys
 import tempfile
 import time
+from collections import Counter
 from pathlib import Path
 
 from harbor.models.trial.config import (
@@ -39,6 +41,7 @@ CLASS = {
     "AgentTimeoutError": "agent",
     "AgentSetupTimeoutError": "harness",
     "ContainerUnavailable": "infra",
+    "DeadlineRecoveryError": "harness",
     "EnvironmentStartTimeoutError": "infra",
     "HealthcheckError": "infra",
     "VerifierTimeoutError": "infra",
@@ -85,9 +88,8 @@ def trial_config(task_dir, name, scratch, bundle, python):
             skip_model_parsing=True,
         ),
         override_error_policy={
-            "ContainerUnavailable": ErrorPolicyOverride(
-                should_grade=False, has_valid_reward=False
-            ),
+            kind: ErrorPolicyOverride(should_grade=False, has_valid_reward=False)
+            for kind in ("ContainerUnavailable", "DeadlineRecoveryError")
         },
         environment=EnvironmentConfig(
             import_path="evals.terminal_bench.adapter:AdmittedDocker",
@@ -113,12 +115,15 @@ def summarize(task, result, started, oauth, verified):
     )
     error_class = meta.get("error_class")
     detail = meta.get("detail") or ""
-    if error := result.exception_info:
+    if (error := result.exception_info) and (
+        error.exception_type != "AgentTimeoutError"
+        or error_class not in ("infra", "harness")
+    ):
         error_class = CLASS.get(error.exception_type, "harness")
         detail = f"{error.exception_type}: {error.exception_message}"
     if reward is not None and not verified:
         error_class = "infra"
-        detail = "Verifier wrote a reward without a pytest report"
+        detail = "Verifier wrote a reward without a consistent completed pytest report"
         reward = None
     if reward is None and error_class is None:
         error_class, detail = "harness", "Harbor returned no reward or error"
@@ -145,29 +150,36 @@ def pass_flag(reward, error_class):
 
 
 def valid_ctrf(text):
+    statuses = ("passed", "failed", "skipped", "pending", "other")
     try:
         results = json.loads(text)["results"]
         summary, tests = results["summary"], results["tests"]
-        counts = [
-            summary[key] for key in ("passed", "failed", "skipped", "pending", "other")
-        ]
+        if not isinstance(tests, list) or type(summary["tests"]) is not int:
+            return False
+        observed = Counter(test["status"] for test in tests)
+        if observed.keys() - set(statuses) or observed["pending"]:
+            return False
+        if not all(
+            type(summary[key]) is int and summary[key] == observed[key]
+            for key in statuses
+        ):
+            return False
+        start, stop = summary["start"], summary["stop"]
+        if not all(
+            type(value) in (int, float) and math.isfinite(value)
+            for value in (start, stop)
+        ):
+            return False
         return (
-            isinstance(tests, list)
-            and len(tests) > 0
-            and type(summary["tests"]) is int
-            and all(type(count) is int and count >= 0 for count in counts)
-            and summary["tests"] == len(tests) == sum(counts)
-            and summary["start"] <= summary["stop"]
-            and all(
-                isinstance(test, dict) and isinstance(test.get("status"), str)
-                for test in tests
-            )
+            summary["tests"] == len(tests)
+            and start <= stop
+            and observed["passed"] + observed["failed"] > 0
         )
     except (TypeError, KeyError, ValueError):
         return False
 
 
-async def run_harbor(args, oauth, manifest, scratch):
+async def run_harbor(args, oauth, manifest, scratch, interrupted):
     name = trial_name(manifest["prefix"], args.task, args.arm)
     output = scratch / "retained"
     output.mkdir()
@@ -186,7 +198,13 @@ async def run_harbor(args, oauth, manifest, scratch):
     timeout = trial.task.config.agent.timeout_sec
     image = manifest["images"][args.task]["id"]
     trial.agent.configure(
-        args.arm, oauth, image, timeout, output, task_dir / "instruction.md"
+        args.arm,
+        oauth,
+        image,
+        timeout,
+        output,
+        task_dir / "instruction.md",
+        interrupted,
     )
 
     async def notify_start(event):
@@ -219,7 +237,7 @@ async def run_harbor(args, oauth, manifest, scratch):
     return summarize(args.task, result, started, oauth, valid_ctrf(evidence))
 
 
-async def watch_driver(task):
+async def watch_driver(task, interrupted):
     loop = asyncio.get_running_loop()
     eof = loop.create_future()
     fd = sys.stdin.fileno()
@@ -231,6 +249,7 @@ async def watch_driver(task):
     loop.add_reader(fd, read)
     try:
         await eof
+        interrupted.set()
         task.cancel()
     finally:
         loop.remove_reader(fd)
@@ -244,8 +263,9 @@ async def supervised(args, oauth, manifest):
     scratch.mkdir(mode=0o700)
     # Harbor's transient logs, configs and compose files have no persistent destination.
     tempfile.tempdir = str(scratch)
-    task = asyncio.create_task(run_harbor(args, oauth, manifest, scratch))
-    watcher = asyncio.create_task(watch_driver(task))
+    interrupted = asyncio.Event()
+    task = asyncio.create_task(run_harbor(args, oauth, manifest, scratch, interrupted))
+    watcher = asyncio.create_task(watch_driver(task, interrupted))
     try:
         try:
             row = await task
