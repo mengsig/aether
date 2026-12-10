@@ -74,12 +74,6 @@ fn migration_backup_preserves_wal_data_and_row_ids_before_upgrade() {
 
 #[test]
 fn failed_migration_backup_leaves_the_original_schema_unchanged() {
-    for exclusive in [false, true] {
-        check_failed_migration_backup(exclusive);
-    }
-}
-
-fn check_failed_migration_backup(exclusive: bool) {
     let directory = tempfile::tempdir().expect("directory");
     let path = directory.path().join("aether.db");
     let previous = previous_database(&path);
@@ -88,129 +82,10 @@ fn check_failed_migration_backup(exclusive: bool) {
         "not a directory",
     )
     .expect("obstruction");
-    let opened = if exclusive {
-        crate::SqliteStore::open_exclusive_with_progress(&path, |_| {})
-    } else {
-        crate::SqliteStore::open(&path)
-    };
-    let error = opened.expect_err("backup must fail");
+    let error = crate::SqliteStore::open(&path).expect_err("backup must fail");
     assert!(matches!(error, crate::StoreError::MigrationBackup { .. }));
     assert!(error.to_string().contains(path.to_str().expect("path")));
     assert_eq!(version(&previous), SCHEMA_VERSION - 1);
-}
-
-#[test]
-fn exclusive_open_streams_a_backup_and_reopens_to_migrate() {
-    use crate::StoreOpenProgress::*;
-    use std::cell::RefCell;
-    let directory = tempfile::tempdir().expect("directory");
-    let path = directory.path().join("aether.db");
-    let previous = previous_database(&path);
-    previous
-        .execute_batch(
-            "CREATE TABLE backup_probe(body TEXT);
-         INSERT INTO backup_probe(rowid, body) VALUES (42,'committed in WAL');
-         PRAGMA wal_checkpoint(TRUNCATE);",
-        )
-        .expect("checkpointed probe");
-    drop(previous);
-    let before = std::fs::read(&path).expect("pre-migration bytes");
-    let progress = RefCell::new(Vec::new());
-    let upgraded = crate::SqliteStore::open_exclusive_with_progress(&path, |phase| {
-        progress.borrow_mut().push(phase);
-    })
-    .expect("exclusive migration");
-
-    let mut phases = progress.into_inner();
-    phases.dedup_by_key(|phase| std::mem::discriminant(phase));
-    assert!(
-        matches!(
-            phases.as_slice(),
-            [BackingUp, Compressing { done: 0, .. }, Verifying { done: 0, .. }, Migrating { from, to }, Checking]
-                if (*from, *to) == (SCHEMA_VERSION - 1, SCHEMA_VERSION)
-        ),
-        "{phases:?}"
-    );
-    let backup = only_migration_backup(directory.path());
-    let (_restore_dir, restored) = restore(&backup);
-    assert_eq!(std::fs::read(&restored).expect("restored bytes"), before);
-    let old = Connection::open(restored).expect("restore connection");
-    assert_eq!(version(&old), SCHEMA_VERSION - 1);
-    assert_eq!(probe_row(&old), (42, "committed in WAL".to_owned()));
-    assert_eq!(
-        old.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
-            .unwrap(),
-        "ok"
-    );
-    assert_eq!(
-        crate::Store::meta(&upgraded, "schema_version").expect("current version"),
-        Some(SCHEMA_VERSION.to_string())
-    );
-}
-
-#[test]
-fn exclusive_open_falls_back_when_a_reader_pins_the_wal() {
-    use std::cell::RefCell;
-    use std::sync::mpsc;
-    use std::time::Duration;
-    let directory = tempfile::tempdir().expect("directory");
-    let path = directory.path().join("aether.db");
-    let previous = previous_database(&path);
-    previous
-        .execute_batch("CREATE TABLE backup_probe(body TEXT);")
-        .expect("probe table");
-    let reader = Connection::open(&path).expect("reader");
-    reader.execute_batch("BEGIN").expect("read transaction");
-    let row_count: i64 = reader
-        .query_row("SELECT count(*) FROM backup_probe", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(row_count, 0);
-    previous
-        .execute(
-            "INSERT INTO backup_probe(rowid, body) VALUES (42,'committed in WAL')",
-            [],
-        )
-        .expect("new WAL row");
-    drop(previous);
-
-    let (finish, result) = mpsc::channel();
-    let opener = std::thread::spawn(move || {
-        let pinned = RefCell::new(Some(reader));
-        let store = crate::SqliteStore::open_exclusive_with_progress(&path, |phase| {
-            if matches!(phase, crate::StoreOpenProgress::Compressing { done: 0, .. }) {
-                drop(pinned.borrow_mut().take());
-            }
-        });
-        finish.send(store).expect("report completion");
-    });
-    let upgraded = result
-        .recv_timeout(Duration::from_secs(9))
-        .expect("open must finish")
-        .expect("fallback migration");
-    opener.join().expect("opener finished");
-    let (_restore_dir, restored) = restore(&only_migration_backup(directory.path()));
-    let old = Connection::open(restored).expect("fallback restore");
-    assert_eq!(version(&old), SCHEMA_VERSION - 1);
-    assert_eq!(probe_row(&old), (42, "committed in WAL".to_owned()));
-    assert_eq!(
-        crate::Store::meta(&upgraded, "schema_version").unwrap(),
-        Some(SCHEMA_VERSION.to_string())
-    );
-}
-
-fn only_migration_backup(directory: &std::path::Path) -> std::path::PathBuf {
-    let mut backups = std::fs::read_dir(directory.join("migration-backups")).expect("backups");
-    let backup = backups.next().expect("one backup").expect("entry").path();
-    assert_eq!(backup.extension().and_then(|ext| ext.to_str()), Some("zst"));
-    assert!(backups.next().is_none());
-    backup
-}
-
-fn probe_row(conn: &Connection) -> (i64, String) {
-    conn.query_row("SELECT rowid,body FROM backup_probe", [], |row| {
-        Ok((row.get(0)?, row.get(1)?))
-    })
-    .expect("restored probe")
 }
 
 #[test]

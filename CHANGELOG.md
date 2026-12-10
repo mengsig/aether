@@ -4,7 +4,169 @@ What each release of Aether brings, newest first. Aether follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The section of a
 release is also the text of its GitHub release.
 
-## Unreleased
+## 1.5.3
+
+Released 2026-12-10. The 1.5.0 runtime plus three wait fixes, nothing else.
+On the hard set v3, 220 paired Haiku trials passed 105 for 1.5.0 and 98 for
+the 1.5.1 candidate (see 1.5.1), and the 1.5.2 runtime changes cost tokens
+with no accuracy gain, so later runtime changes are left out and 1.5.2 is not
+released. On the same set 1.5.3 uses about 15% fewer tokens than 1.5.0 at
+statistically indistinguishable accuracy. The raw v3 grader had two bugs (the
+reorder `missing` check and the migrate reference's pairwise fold of extra
+keys); v3.1 fixes them. Re-graded under v3.1 (same runs, no rerun), 1.5.0
+passed 311 of 353 blocks (88.1%) and 1.5.3 330 of 378 (87.3%), unpaired and
+not significant; on the 76 blocks every arm ran, 1.5.0 passed 65 (85.5%),
+1.5.3 68 (89.5%) and native Claude Code 65 (85.5%)
+([benchmarks](docs/benchmarks.md)). The
+workspace and Python and TypeScript clients are 1.5.3. The wire protocol is
+version 26 and the store schema version 33, as in 1.5.0.
+
+### Before updating
+
+- **Remove `[model] claude_oauth_token_file`.** 1.5.3 does not support the
+  long-lived Claude token file of 1.5.1 (#477). `[model]` rejects unknown
+  keys, so a config that still sets it fails to load and the daemon does not
+  start.
+- **Agent memory throttling is on by default again.** With
+  `[resources] agents_memory_high` unset, the agents' slice gets the 1.5.0
+  default `MemoryHigh=8G`, not the `infinity` of 1.5.1 (#500). Set
+  `agents_memory_high = "off"` to keep it unlimited.
+- **A 1.5.1 or 1.5.2 store opens as is.** All three use store schema 33, so
+  1.5.3 runs no migration and takes no backup. Settings only those versions
+  write, such as a delegated agent's preamble, are ignored.
+
+### Fixed
+
+- **`wait_for` refuses a wait on yourself (#474).** A `tasks` list holding the
+  caller's own task id, or a `message_from` of its own agent id, is refused at
+  once instead of sleeping until the deadline.
+- **`wait_for` refuses a sender that can never reply (#475).** A
+  `message_from` naming an agent that was never started, has finished or is
+  unknown is refused unless a message from it is already in the inbox.
+- **Parent and child wait deadlocks end (#507).** A message from the agent
+  owning an awaited task wakes the waiter, and a wait cycle ends with a notice
+  naming who waits on whom: a parent waiting on a child's task is woken, while
+  the child keeps waiting for its answer. `wait_for` refuses a wait on an
+  ancestor's task and the ancestor's side of a cycle. Cycles across groups of
+  alternative waits (#523) are not detected in 1.5.3.
+
+### Not included
+
+The runtime changes of 1.5.1 and 1.5.2 are not in 1.5.3, among them #476,
+#477, #480/#487, #482, #483, #499 to #506, #513, #515 and #520 to #534.
+
+## 1.5.2
+
+Not released: 1.5.3 ships the 1.5.0 runtime instead. A sandboxed Codex turn can commit again, completed
+workers can be revived in the same session, long runs keep more of their tool
+evidence through compaction, and the TUI marks posted notices and new entries.
+The workspace and Python and TypeScript clients are 1.5.2. The wire protocol
+is still version 26, as in 1.5.1.
+
+### Added
+
+- **A host can give every delegated agent a fixed preamble.**
+  `AgentConfig.child_preamble`, set at `create_agent`, is prepended verbatim
+  and delimited to the instructions of every child the agent delegates, and
+  descendants inherit it. A child keeps it in `config.inherited_preamble`,
+  apart from its instructions, so updating those keeps the preamble. Over
+  16 KiB, or blank, the create is refused. Feature `child_preamble`; the Rust
+  client refuses either field, in `create_agent` or a spawn schedule's
+  config, to a daemon that does not announce it.
+- **Compaction keeps evidence from tool results.** A checkpoint now carries
+  bounded diagnostics, exit statuses, source locations and pointers to the
+  full output of folded tool results, so later turns can recover verified
+  facts without rerunning the tool.
+- **Reasoning carries across turns on the Responses API.** Opaque reasoning
+  items stay with the model and provider that produced them and are replayed
+  on later requests, never shown in snapshots or diagnostics.
+- **The TUI marks posted notices and new entries.** Notices (outcomes,
+  decisions, blockers, gates, merges, command results, messages) sit under
+  their own dashed header. A `── N new ──` divider marks entries that arrived
+  while you were away, and the footer shows `N new ↓` while you are scrolled
+  up.
+- **The release bench can compare the direct API adapters** with the
+  CLI-backed runs on the same paired tasks.
+
+### Changed
+
+- **A prose-only end gets one completion reminder when another turn is
+  available.** A one-shot native or API agent gets the reminder in the
+  same conversation. Once it receives the reminder, a prose-only end
+  completes the task implicitly. A first answer on the last allowed turn
+  completes immediately. The task result carries `"implicit": true` and the
+  creator's inbox prompt labels the completion. The worker ends in the
+  terminal `Completed` state. The parent or task creator can resume it with
+  a message, and `aether wake` resumes any wakeable completed worker. The
+  same session continues, with a new process generation. Previous hand-offs
+  stay with their recorded owners through revival and crash recovery.
+- **A call that parks the turn no longer parks under open calls.** A native
+  `wait_for`, `ask_user` or waiting `delegate` sent while other calls of its
+  turn have no result yet is refused with an error naming them, rather than
+  ending the turn and dropping them. A call counts from the engine's first
+  report of it (Claude's streamed tool start, Codex's start of an MCP tool
+  call) until its own result.
+- **Codex MCP tool calls are recorded when they start.** `codex exec` MCP
+  calls used to appear only once complete; they are now open calls while
+  they run, as they already were under Claude Code and the Codex app server,
+  so the tool-call time bound applies to them and the stall watchdog does
+  not count them as silence.
+
+### Fixed
+
+- **Provider cache prefixes stay stable.** Stable assignment and checkpoint
+  text now comes before live state, and tool order is deterministic, so turn
+  counters and inbox updates no longer invalidate the cached prefix. OpenAI
+  cache capabilities and receipts are honored.
+- **`grep` and `glob` previews are bounded while collecting.** Huge lines or
+  match sets no longer use unbounded memory, result locations and glob order
+  are kept, and a cancelled search stops walking and reading ignore files.
+- **Offline sandbox helpers are found on the daemon's `PATH`.**
+- **A sandboxed Codex turn can commit.** Codex keeps every Git directory
+  read-only, even inside its writable roots, so `git add` failed with
+  `index.lock: Read-only file system` in a plain checkout and in a linked
+  worktree, such as an isolated child workspace. Workspace-write Codex turns
+  now also get the workspace's own Git directory
+  (`git rev-parse --absolute-git-dir`) and its shared one
+  (`--git-common-dir`) as writable roots. A workspace in no repository gets
+  neither, and a Git directory that holds the workspace is never added.
+
+- **Wait cycles are found over every wait at once.** A parent waiting
+  on any one of several children (`any`, `at_least`) that each wait for its
+  message is now woken and refused like one waiting on all of them, with a
+  notice naming every child. A native `wait_for` beside a running background
+  job is no longer ended as a cycle, since the job's end ends it. Checking a
+  `wait_for` reads only the waits it depends on, never through a branch
+  already met, so an unreadable inbox row elsewhere no longer fails it; a
+  scheduler pass reports such a row as a problem and still ends every cycle
+  not through it, and a failed notice commit in the same pass no longer
+  hides that problem or the parked notices.
+  A branch already met (a passed deadline, a finished task) no longer makes a
+  wait look stuck or names its agents, and a notice names every link of the
+  cycles it ends. A held `delegate`, or a native `wait_for`, that an urgent
+  message ends early now returns the agent to its wait after a reply that only
+  acknowledges it, and the reply says so without also asking for a new wait; a
+  wait its job or deadline ended is not kept, and a new wait replaces the kept
+  one. Only the look that ended the wait decides: it stays kept if the urgent
+  item stops being urgent while the turn queues for a slot, and an urgent item
+  arriving only then keeps no wait an ordinary message ended. The kept wait,
+  native or parked, parks again only on its unmet part, so an answer the turn
+  took in counts. The restored wait still honors a deadline that comes due
+  during reduction. A failed read while deciding, or while naming who has not
+  written, is an error, never "not yet"; a task read fails a wait only when its
+  unmet part needs that task. The cycle check uses only tasks in the unmet part
+  to classify messages as urgent. A native wait's cycle notice ends
+  the wait, not the turn; its event still queued when the daemon stops is lost,
+  as the wait is, since a restart does not resume the engine's turn.
+- **Local CI can use one host-wide slot count.** Aether reads the shared
+  `${XDG_RUNTIME_DIR:-/tmp}/heavy-ci/slots` policy before joining the queue.
+  A valid policy overrides `CI_HOST_SLOTS`, so jobs can use any free slot
+  even when they start with different environment settings.
+- **Daemon restart failures keep the connected daemon's identity.** Startup
+  reports a failed restart even if its socket alias has disappeared. Update
+  JSON distinguishes an unsent shutdown, an unconfirmed exit and a confirmed
+  exit. Recovery uses the original launcher and settings so the daemon
+  opens the same database.
 
 ## 1.5.1
 

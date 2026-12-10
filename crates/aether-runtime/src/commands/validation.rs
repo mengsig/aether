@@ -145,37 +145,6 @@ impl Runtime {
         Ok(())
     }
 
-    pub(super) fn check_engine_workspace(
-        &self,
-        model: &ModelRef,
-        fallbacks: &[ModelRef],
-        scope: &Scope,
-        approval: &ApprovalPolicy,
-    ) -> Result<()> {
-        let cwd = scope
-            .workspace_root
-            .clone()
-            .or_else(|| self.unscoped_cwd())
-            .unwrap_or_else(|| PathBuf::from("."));
-        Self::for_each_link(model, fallbacks, |link| {
-            let resolved = self.models.resolve(link)?;
-            let Some(kind) = crate::turn_engine::engine_kind(resolved.provider.protocol) else {
-                return Ok(());
-            };
-            if let Some(engine) = self.engines.known_engine(&kind) {
-                engine
-                    .validate_workspace_scope(
-                        &cwd,
-                        &scope.allowed_paths,
-                        scope.network == aether_core::agent::NetworkPolicy::Allowed,
-                        approval.require_for.is_empty(),
-                    )
-                    .map_err(|error| RuntimeError::Invalid(error.to_string()))?;
-            }
-            Ok(())
-        })
-    }
-
     /// VISION §16: an external engine (Claude Code, Codex) runs its own tools
     /// on the daemon's host - `turn_engine` never reads `scope.backend` - so
     /// `--backend container` on an engine-backed agent would read as

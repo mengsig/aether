@@ -17,8 +17,6 @@ struct Seen {
     hellos: Vec<(u32, Option<String>)>,
     hello_features: Vec<Vec<String>>,
     commands: Vec<String>,
-    /// The launcher this daemon discloses, in its welcome and its refusals.
-    managed_by: Option<String>,
 }
 
 /// One connection to a daemon serving `window`, refusing a hello outside it
@@ -37,20 +35,15 @@ where
                 let mut seen = seen.lock().expect("seen");
                 seen.hellos.push((asked, hello.token));
                 seen.hello_features.push(hello.features);
-                let managed_by = seen.managed_by.clone();
                 if window.contains(&asked) {
-                    let mut greeting = welcome(asked, &window);
-                    greeting.managed_by = managed_by;
-                    (Ok(Reply::Welcome(greeting)), false)
+                    (Ok(Reply::Welcome(welcome(asked, &window))), false)
                 } else {
                     let refusal = format!(
                         "client protocol {asked} is not served: this daemon speaks {} to {}",
                         window.start(),
                         window.end()
                     );
-                    let mut refusal = ErrorReply::new(ErrorCode::Incompatible, refusal);
-                    refusal.managed_by = managed_by;
-                    (Err(refusal), true)
+                    (Err(ErrorReply::new(ErrorCode::Incompatible, refusal)), true)
                 }
             }
             other => {
@@ -83,7 +76,6 @@ fn welcome(version: u32, window: &RangeInclusive<u32>) -> Welcome {
         idle_timeout_secs: None,
         device: None,
         submission_horizon: None,
-        managed_by: None,
     }
 }
 
@@ -406,56 +398,4 @@ async fn a_subtree_is_rooted_only_on_a_daemon_that_can_root_a_tree() {
         "an older daemon's whole run"
     );
     assert!(include_archived && role_prefix.is_none());
-}
-
-#[tokio::test]
-async fn a_refused_hello_names_the_socket_and_the_managers_restart() {
-    let older = MIN_PROTOCOL_VERSION - 1;
-    let (_dir, socket, seen) = unix_daemon(older..=older);
-    seen.lock().expect("seen").managed_by = Some("archon".into());
-    let error = tokio::time::timeout(DEADLINE, Client::connect(&socket))
-        .await
-        .expect("connect must not hang")
-        .expect_err("the daemon serves no version this build speaks");
-    let text = error.to_string();
-    assert!(text.contains(&socket.display().to_string()), "{text}");
-    assert!(text.contains("`archon daemon restart`"), "{text}");
-    assert!(!text.contains("aether stop"), "{text}");
-    assert_eq!(error.managed_by(), Some("archon"));
-}
-
-#[tokio::test]
-async fn a_refused_hello_from_an_unmanaged_daemon_names_no_manager_restart() {
-    let older = MIN_PROTOCOL_VERSION - 1;
-    let (_dir, socket, _seen) = unix_daemon(older..=older);
-    let error = tokio::time::timeout(DEADLINE, Client::connect(&socket))
-        .await
-        .expect("connect must not hang")
-        .expect_err("refused");
-    assert!(error.to_string().contains(&socket.display().to_string()));
-    assert_eq!(error.managed_by(), None);
-    assert!(!error.to_string().contains("archon daemon restart"));
-}
-
-#[tokio::test]
-async fn a_feature_mismatch_names_the_socket_and_the_managers_restart() {
-    let older = PROTOCOL_VERSION;
-    let (_dir, socket, seen) = unix_daemon(older..=older);
-    seen.lock().expect("seen").managed_by = Some("archon".into());
-    let client = Client::connect(&socket).await.expect("connect");
-    let mut hinted = client.clone();
-    hinted.welcome.as_mut().expect("welcome").features.clear();
-    let (place, advice) = hinted.mismatch_advice();
-    assert!(place.contains(&socket.display().to_string()), "{place}");
-    assert!(advice.contains("`archon daemon restart`"), "{advice}");
-}
-
-#[tokio::test]
-async fn a_legacy_daemon_feature_hint_is_scoped_to_its_socket() {
-    let (_dir, socket, _seen) = unix_daemon(PROTOCOL_VERSION..=PROTOCOL_VERSION);
-    let client = Client::connect(&socket).await.expect("connect");
-    let (place, advice) = client.mismatch_advice();
-    assert!(place.contains(&socket.display().to_string()), "{place}");
-    assert!(advice.contains("--socket"), "{advice}");
-    assert!(advice.contains("If a launcher manages it"), "{advice}");
 }

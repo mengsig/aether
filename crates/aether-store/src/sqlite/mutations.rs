@@ -277,10 +277,6 @@ impl SqliteStore {
                 )?;
                 tally.row("meta", key.len() + value.len());
             }
-            Mutation::DeleteMeta { key } => {
-                let removed = tx.execute("DELETE FROM meta WHERE key = ?1", [&key])?;
-                debug_assert!(removed <= 1, "a metadata key is unique");
-            }
             Mutation::PutDevice(device) => Self::put_device(tx, &device, tally)?,
             Mutation::TouchDevice { id, at } => Self::touch_device(tx, id, at, tally)?,
             Mutation::PutNotification(notification) => {

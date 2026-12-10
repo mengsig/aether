@@ -58,7 +58,6 @@ fn fixture_loop_child() {
                         idle_timeout_secs: None,
                         device: None,
                         submission_horizon: None,
-                        managed_by: None,
                     }),
                     Command::Subscribe { .. } => Reply::Subscribed { id: 1, last_seq: 1 },
                     Command::GetTree { .. } => Reply::Tree(tree.clone()),

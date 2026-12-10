@@ -241,7 +241,6 @@ async fn cli_with_socket(
                     idle_timeout_secs: None,
                     device: None,
                     submission_horizon: None,
-                    managed_by: None,
                 })),
                 Command::Subscribe { query, .. } if run_created && query.run.is_some() => {
                     Ok(Reply::Subscribed { id: 1, last_seq: 0 })

@@ -26,6 +26,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 export XDG_RUNTIME_DIR="$testdir"
+unset CI_HOST_SLOTS
 CARGO_BUILD_JOBS=2; export CARGO_BUILD_JOBS
 CI_LOW_PRIORITY=0 CI_MIN_FREE_GIB=0; export CI_LOW_PRIORITY CI_MIN_FREE_GIB
 
@@ -63,12 +64,56 @@ if CI_HOST_SLOTS=two sh "$slot" true 2>/dev/null; then
     fail "a malformed CI_HOST_SLOTS was accepted"
 fi
 
+policy="$testdir/heavy-ci/slots"
+for invalid in '' two 0 02 9223372036854775808 '2\n\n' '2\000'; do
+    printf '%b' "$invalid" > "$policy"
+    status=0
+    CI_HOST_SLOTS=1 timeout 5 sh "$slot" touch "$testdir/invalid-ran" 2>"$testdir/policy.err" || status=$?
+    [ "$status" -eq 2 ] || fail "invalid host policy '$invalid' returned $status"
+    [ ! -e "$testdir/invalid-ran" ] || fail "a command ran with an invalid host policy"
+    grep -Fq "$policy" "$testdir/policy.err" || fail "invalid host policy error omitted its path"
+done
+printf '2\n' > "$policy"
+(
+    trap 'chmod u+x "$testdir/heavy-ci"' EXIT
+    chmod u-x "$testdir/heavy-ci"
+    if [ ! -x "$testdir/heavy-ci" ]; then
+        status=0
+        CI_HOST_SLOTS=0 timeout 5 sh "$slot" touch "$testdir/inaccessible-ran" 2>"$testdir/policy.err" || status=$?
+        [ "$status" -eq 2 ] || fail "inaccessible host policy returned $status"
+        [ ! -e "$testdir/inaccessible-ran" ] || fail "a command ran with an inaccessible host policy"
+        grep -Fq "$policy" "$testdir/policy.err" || fail "inaccessible policy error omitted its path"
+    fi
+)
+rm "$policy"
+
 CI_HOST_SLOTS=1 sh "$slot" timeout 30 sh -c "touch '$testdir/held'; until [ -e '$testdir/release' ]; do sleep 0.1; done" &
 holder=$!
 await_file "$testdir/held"
-CI_HOST_SLOTS=2 sh "$slot" true 2>"$testdir/second.err"
+CI_HOST_SLOTS=2 timeout 5 sh "$slot" true 2>"$testdir/second.err" || fail "CI_HOST_SLOTS was ignored without a policy"
 [ ! -s "$testdir/second.err" ] || fail "a free second slot waited: $(cat "$testdir/second.err")"
 CI_HOST_SLOTS=0 sh "$slot" true
+
+printf '2\n' > "$policy"
+CI_HOST_SLOTS=1 timeout 5 sh "$slot" true 2>"$testdir/policy.err" || fail "host policy did not override CI_HOST_SLOTS"
+printf '%s\n' 'ci-slot: host policy is 2 slots; ignoring CI_HOST_SLOTS=1' |
+    cmp -s - "$testdir/policy.err" || fail "unexpected host policy warning: $(cat "$testdir/policy.err")"
+CI_HOST_SLOTS='other\cvalue' timeout 5 sh "$slot" true 2>"$testdir/policy.err" || fail "host policy did not override a malformed CI_HOST_SLOTS"
+printf '%s\n' 'ci-slot: host policy is 2 slots; ignoring CI_HOST_SLOTS=other\cvalue' |
+    cmp -s - "$testdir/policy.err" || fail "host policy warning changed the environment value"
+printf '2' > "$policy"
+env -u CI_HOST_SLOTS timeout 5 sh "$slot" true 2>"$testdir/policy.err" || fail "host policy required an environment setting or a newline"
+[ ! -s "$testdir/policy.err" ] || fail "host policy warned with no environment override"
+# shellcheck disable=SC2016
+marker=$(CI_HOST_SLOTS=0 timeout 5 sh "$slot" sh -c 'printf "%s\n" "${AETHER_CI_SLOT_HELD:-}"' 2>"$testdir/policy.err") ||
+    fail "CI_HOST_SLOTS=0 prevented acquisition with a host policy"
+case "$marker" in
+    *:"$testdir/heavy-ci/slot-1.lock") ;;
+    *) fail "CI_HOST_SLOTS=0 bypassed the host policy: $marker" ;;
+esac
+CI_HOST_SLOTS=0 timeout 5 sh "$slot" --status >"$testdir/policy-status" 2>"$testdir/policy.err" || fail "status failed with a host policy"
+grep -qx 'slot 1: free' "$testdir/policy-status" || fail "status did not use the host policy"
+rm "$policy"
 
 # shellcheck disable=SC2016
 env -u CI_HOST_SLOTS sh "$slot" sh -c 'echo first >> "$1"' sh "$testdir/order" 2>"$testdir/waiter1.err" &

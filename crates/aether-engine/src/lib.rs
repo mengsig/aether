@@ -40,9 +40,7 @@ pub use claude_code::ClaudeCodeEngine;
 pub use codex::CodexEngine;
 pub use codex_app::CodexAppEngine;
 pub use detect::{DetectError, EngineVersion};
-#[cfg(target_os = "linux")]
-pub use scope::probe_agent_slice_memory_pressure;
-pub use scope::{agent_slice_status, agent_slice_status_with_pressure, set_agent_slice};
+pub use scope::{agent_slice_status, set_agent_slice};
 pub use usage::{RequestUsage, UsageRequestId};
 
 /// Encode the native override used by Codex exec and app-server launches.
@@ -414,16 +412,6 @@ pub trait Engine: Send + Sync {
     fn validate_network_policy(&self, _network_access: bool) -> Result<(), EngineError> {
         Ok(())
     }
-    /// Check whether a delegated workspace can be represented by this engine.
-    fn validate_workspace_scope(
-        &self,
-        _cwd: &Path,
-        _allowed_paths: &[PathBuf],
-        _network_access: bool,
-        _bypass_permissions: bool,
-    ) -> Result<(), EngineError> {
-        Ok(())
-    }
     /// Read account limits without starting a model turn. Unsupported adapters return `None`.
     /// Implementations must bound their work and clean up on cancellation or future drop.
     async fn read_usage(
@@ -457,13 +445,6 @@ pub trait Engine: Send + Sync {
     fn gates_permissions(&self) -> bool {
         true
     }
-}
-
-/// Whether the parity bench's opt-in `AETHER_PARITY_ABLATE` names `switch`.
-pub(crate) fn parity_ablated(switch: &str) -> bool {
-    assert!(!switch.is_empty(), "a switch has a name");
-    let names = std::env::var("AETHER_PARITY_ABLATE").unwrap_or_default();
-    names.split(',').any(|name| name.trim() == switch)
 }
 
 /// Take the daemon's secrets and its own reach out of a child's environment.

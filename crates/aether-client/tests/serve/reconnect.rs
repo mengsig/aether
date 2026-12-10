@@ -51,7 +51,6 @@ async fn answer(stream: UnixStream) {
                 idle_timeout_secs: None,
                 device: None,
                 submission_horizon: None,
-                managed_by: None,
             }),
             Rpc::Trigger { .. } => ProtocolReply::Ok,
             other => panic!("the fake daemon was not asked for {other:?}"),

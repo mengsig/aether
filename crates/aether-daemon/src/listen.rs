@@ -125,29 +125,7 @@ impl Default for ConnectionPolicy {
     }
 }
 
-/// The launcher named by `AETHER_MANAGED_BY`, when it is a plain identifier.
-/// Anything else is dropped: the value is echoed to clients and printed in a
-/// command they are told to run.
-pub fn managed_by_from_env() -> Option<String> {
-    plain_manager(std::env::var("AETHER_MANAGED_BY").ok()?)
-}
-
-fn plain_manager(value: String) -> Option<String> {
-    let plain = !value.is_empty()
-        && value.len() <= 32
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-    plain.then_some(value)
-}
-
 impl ConnectionPolicy {
-    /// True on the Unix socket, which is the only transport that sets none of
-    /// the remote protections.
-    pub fn is_local(&self) -> bool {
-        self.token.is_none() && self.device.is_none() && self.idle_timeout.is_none()
-    }
-
     /// Whether this hello may proceed to a welcome.
     pub fn authorize(&self, hello: &Hello) -> Result<(), ErrorReply> {
         let Some(expected) = self.token.as_deref() else {
@@ -223,27 +201,6 @@ pub async fn bind_tcp(listen: &TcpListen) -> anyhow::Result<(TcpListener, Socket
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn only_a_plain_launcher_name_is_disclosed() {
-        assert_eq!(
-            super::plain_manager("archon".into()).as_deref(),
-            Some("archon")
-        );
-        for bad in ["", "a b", "a`b", "x\n", &"a".repeat(33)] {
-            assert_eq!(super::plain_manager(bad.into()), None, "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn only_the_unix_socket_policy_is_local() {
-        assert!(super::ConnectionPolicy::default().is_local());
-        let tcp = super::ConnectionPolicy {
-            token: Some("secret-secret-secret-secret".into()),
-            ..Default::default()
-        };
-        assert!(!tcp.is_local());
-    }
-
     use super::*;
 
     fn hello_with(token: Option<&str>) -> Hello {

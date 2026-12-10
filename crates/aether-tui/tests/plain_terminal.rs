@@ -144,7 +144,6 @@ async fn reply_to(
             idle_timeout_secs: None,
             device: None,
             submission_horizon: None,
-            managed_by: None,
         })),
         Command::GetTree { .. } => plain(Reply::Tree(store.lock().await.tree())),
         Command::GetTranscript { .. } => plain(Reply::Transcript(Vec::new())),

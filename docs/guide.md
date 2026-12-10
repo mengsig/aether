@@ -202,15 +202,9 @@ recording and speech are off by default.
 
 Closing the TUI (`/quit`, Ctrl+D on an empty composer, or Ctrl+C once there is
 nothing left to close or interrupt) disconnects the client and leaves agents
-running. `aether stop` asks the daemon to shut down and interrupt its attached
-processes. It waits for a local daemon to exit and returns as soon as a remote
-daemon accepts the request. The command has `--timeout` seconds (10 by
-default) for all steps and exits with code 124 if it reaches that deadline.
-Use `--timeout 0` to allow 10 seconds for acceptance and skip waiting for
-local exit. It exits with code 1 if a local daemon exited but its stop left
-agent processes or unsynced writes behind. Run `aether doctor` in that case.
-The next start retries interrupted turns whose tools are safe to retry. In a
-tree started from the TUI, turns with
+running. `aether stop` stops the daemon and
+interrupts its attached processes. The next start retries interrupted turns
+whose tools are safe to retry. In a tree started from the TUI, turns with
 uncertain tool effects wait for inspection and `aether resume AGENT_ID`. A
 headless agent, such as one an orchestrator or `aether run` started, resumes
 on its own on Linux and is told to check the state before repeating those calls. These

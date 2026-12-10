@@ -4,6 +4,48 @@ These measurements were moved from the README. They describe the named trials,
 not a guarantee of parity for other tasks, models, or CLI versions. The
 repeatable pre-release comparison is the [release bench](release-bench.md).
 
+## Aether 1.5.3 on the hard set v3
+
+These figures come from the 1.5.3 release bench runs on the hard set v3
+([set v3](release-bench.md#set-v3)), with Claude Haiku 5.5 unless a row says
+otherwise, and from an audit of the v3 graders made on those runs. A block is
+one v3 task, which bundles three hard tasks, and passes only when all three
+pass. "Raw" is the grade as the v3 graders gave it.
+
+Raw grades on the 76 blocks all three harnesses ran:
+
+| Harness | Blocks passed | Tokens | API-equivalent USD per block |
+| --- | ---: | ---: | ---: |
+| Native Claude Code | 32 of 76 | 1.06 M | 0.040 |
+| Aether 1.5.0 | 36 of 76 | 1.25 M | 0.041 |
+| Aether 1.5.3 | 33 of 76 | 1.06 M | 0.038 |
+
+- **1.5.3 alone** passed 98 of 220 blocks raw. On the 74 blocks it shares
+  with the native harness it passed 31 against native's 30.
+- **1.5.0 against 1.5.3, pooled raw:** 169 of 349 against 154 of 349. The
+  difference is not significant.
+- **GPT-6 Luna**, 40 paired blocks raw: native Codex 18, Aether 1.5.3 15.
+
+A grader audit found two v3 grader bugs: a reorder task that asserts an
+attribute the task's docs describe only for skip mode, and a migrate reference
+that merges extra keys pairwise, against the per-key rule of its own doc. The corrected set, v3.1
+(`bench/release-set/v3.1`, on `next` in #540), fixes both. Its grader re-graded
+the same frozen runs, with no rerun:
+
+| Rows | Aether 1.5.0 | Aether 1.5.3 | Native Claude Code |
+| --- | ---: | ---: | ---: |
+| Raw v3 grader (buggy) | 173 of 353 | 171 of 378 | |
+| v3.1, all graded rows (unpaired) | 311 of 353 (88.1 %) | 330 of 378 (87.3 %) | |
+| v3.1, the 76 blocks every arm ran (paired) | 65 of 76 (85.5 %) | 68 of 76 (89.5 %) | 65 of 76 (85.5 %) |
+
+The unpaired rows differ in set and size, and the 0.8-point gap is not
+significant. The audit's own counts were higher because it also passed 11
+(1.5.0) and 18 (1.5.3) blocks that break migrate's documented per-key rule for
+extra keys.
+
+So 1.5.3 uses about 15 % fewer tokens than 1.5.0 at statistically
+indistinguishable accuracy.
+
 ## Measured against the native harnesses
 
 On 2026-10-10 and 2026-10-11 two lower-tier models were each run in their

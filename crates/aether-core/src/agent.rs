@@ -18,7 +18,7 @@ pub use config::{
     AgentConfig, ApprovalDefault, ApprovalPolicy, DeadlineUpdate, ExecutionBackend, HostContext,
     NetworkPolicy, Scope,
 };
-pub use status::{AgentStatus, AgentStatusKind, BlockReason, ExhaustionClass, PROVIDER_AUTH};
+pub use status::{AgentStatus, AgentStatusKind, BlockReason, ExhaustionClass};
 pub use wait::{WaitCondition, WaitOracle};
 
 /// Opaque role label; an orchestration layer gives it meaning.
@@ -218,28 +218,6 @@ impl EngineSentLayers {
         let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
         sha2::Digest::update(&mut hasher, text.as_bytes());
         hex::encode(sha2::Digest::finalize(hasher))[..32].to_owned()
-    }
-}
-
-/// Why `agent` can never send a message, or `None` while it can. `None` for
-/// the agent itself means it is not a known agent.
-pub fn why_agent_is_silent(agent: Option<&Agent>) -> Option<String> {
-    let Some(agent) = agent else {
-        return Some("is not a known agent".to_owned());
-    };
-    match agent.status.kind() {
-        AgentStatusKind::Created => Some(
-            "was never started and takes no turns (a passive node, such as a pipeline run node)"
-                .to_owned(),
-        ),
-        kind @ (AgentStatusKind::Completed
-        | AgentStatusKind::Failed
-        | AgentStatusKind::Cancelled
-        | AgentStatusKind::Imported) => Some(format!("has finished (status {kind})")),
-        AgentStatusKind::Ready
-        | AgentStatusKind::Running
-        | AgentStatusKind::Waiting
-        | AgentStatusKind::Blocked => None,
     }
 }
 

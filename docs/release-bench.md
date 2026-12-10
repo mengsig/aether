@@ -49,7 +49,8 @@ The release bench is a release-time regression check, not a calibrated gate.
 
 ## What runs
 
-Every task in the set runs once (by default) on nine arms, three per model tier:
+Every task in the set runs twice by default (`REPEATS ?= 2`) on nine arms,
+three per model tier:
 
 | Arm | Harness | Model, effort |
 | --- | --- | --- |
@@ -70,6 +71,24 @@ arms run `gpt-6.2-sol` at medium. A history run puts more releases
 side by side: each `--release v1.0.0=<aether 1.0.0>` (through `EXTRA`) adds a
 binary that arms such as `haiku/v1.0.0` run exactly as they run `old`
 ([history](release-bench/history.md)).
+
+To compare the candidate's direct provider adapter with its CLI-backed engine,
+select both arms, for example `ARMS=luna/new,luna/direct-api`. The opt-in
+`direct-api` arm uses the candidate Aether binary on the same tier and effort.
+`haiku/direct-api` calls Anthropic Messages with `ANTHROPIC_API_KEY`.
+`luna/direct-api` and `sol/direct-api` call OpenAI Responses with
+`OPENAI_API_KEY`. Provider API calls incur API charges. The arm uses the same
+task blocks, grader, timeout and runaway allowance as the other arms. The
+report pairs it with `new` by task and repeat for pass rate, check fraction
+and cost. The release gates still compare the existing arms.
+
+Each direct API row in `results.jsonl` includes `tokens` and `cost_usd`
+along with `input_tokens`, `output_tokens`, `cache_read_tokens`,
+`cache_write_tokens` and `reasoning_tokens`. Input includes cache reads
+and writes. Reasoning is part of output. The trial's `result.json` records
+the usage receipt and its coverage. When no usage is captured, token
+fields are null. Interrupted trials retain committed counters and leave
+`cost_usd` null when spend is incomplete. Costs are in API-equivalent USD.
 
 Each trial gets a fresh git workspace with the task's files. The workspace
 sits under the work root, outside the repository, so no solver can read the
@@ -331,7 +350,10 @@ per-tier gates, the parity results and the native parity (`native_parity`).
 
 To find which of Aether's additions costs accuracy against the plain CLI, a
 run can add arms that run the candidate with some of them switched off, by
-the opt-in daemon variable `AETHER_PARITY_ABLATE` (unset, nothing changes):
+the opt-in daemon variable `AETHER_PARITY_ABLATE` (unset, nothing changes).
+Only a candidate whose daemon reads that variable honours it. Aether 1.5.3
+does not: on it these arms run the unchanged candidate under an ablation
+label, so do not add them to a 1.5.3 run.
 
 | Arm | Switched off |
 | --- | --- |

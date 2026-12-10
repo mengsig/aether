@@ -76,12 +76,12 @@ impl Client {
                 command.name()
             ),
         };
-        let (place, advice) = self.mismatch_advice();
         Err(ClientError::Protocol(ErrorReply::new(
             ErrorCode::Unimplemented,
             format!(
-                "{message}: {place} is older than this client. {advice}, or update Aether on \
-                 the host. Nothing was sent"
+                "{message}: the daemon is older than this client. Restart it from this build \
+                 (`aether stop`, then start it again), or update Aether on the host. \
+                 Nothing was sent"
             ),
         )))
     }

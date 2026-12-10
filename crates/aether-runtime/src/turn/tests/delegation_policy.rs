@@ -395,22 +395,33 @@ async fn max_parallel_counts_unfinished_workers_but_not_exempt_roles() {
 }
 
 #[tokio::test]
-async fn an_exempt_role_is_bounded_by_its_model_list() {
+async fn an_exempt_role_is_still_bounded_by_the_parents_tier() {
     let mut policy = adaptive_policy();
     policy.exempt_models = vec![ModelRef::new("anthropic", "claude-fable-5-1")];
     let (mut h, _dir) = lead_harness(policy).await;
-    let unlisted = run(
+    h.ctx.agent.model = ModelRef::new("anthropic", "claude-sonnet-5-5");
+    let stored = h
+        .runtime
+        .store
+        .agent(h.ctx.agent.id)
+        .expect("read")
+        .expect("lead");
+    let mut demoted = stored;
+    demoted.model = ModelRef::new("anthropic", "claude-sonnet-5-5");
+    h.runtime
+        .store
+        .commit(aether_store::Commit::new().mutate(aether_store::Mutation::UpsertAgent(demoted)))
+        .expect("move the lead to the balanced tier");
+    let above = run(
         &mut h,
         delegate("reviewer", "anthropic/claude-opus-5-5", Effort::High, None),
     )
     .await;
-    assert!(unlisted.is_error, "{}", unlisted.content);
+    assert!(above.is_error, "{}", above.content);
     assert!(
-        unlisted
-            .content
-            .contains("the model for your role is outside"),
+        above.content.contains("above your own balanced tier"),
         "{}",
-        unlisted.content
+        above.content
     );
     let planned = run(
         &mut h,

@@ -8,7 +8,7 @@
 //! runs (`turn/steer`), and stops on request (`turn/interrupt`). That is
 //! what lets Aether gate Codex with approvals like any other agent.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -24,7 +24,6 @@ mod driver;
 mod items;
 mod loopback;
 mod read_usage;
-mod sandbox_scope;
 mod state;
 mod usage;
 
@@ -200,7 +199,7 @@ impl CodexAppEngine {
 /// an ungated agent would silently escape its offline scope.
 pub fn thread_params(turn: &EngineTurn) -> (&'static str, Value) {
     let (approval, sandbox) = if turn.bypass_permissions && turn.network_access {
-        (bypass_approval(), "danger-full-access")
+        ("on-request", "danger-full-access")
     } else if turn.bypass_permissions {
         ("never", "workspace-write")
     } else {
@@ -238,15 +237,6 @@ pub fn thread_params(turn: &EngineTurn) -> (&'static str, Value) {
             }
             ("thread/start", params)
         }
-    }
-}
-
-/// The approval policy of a bypass turn with network: `on-request`, or `never`
-/// as `codex exec` runs, under the parity bench's opt-in `approval` switch.
-fn bypass_approval() -> &'static str {
-    match crate::parity_ablated("approval") {
-        true => "never",
-        false => "on-request",
     }
 }
 
@@ -399,20 +389,6 @@ impl Engine for CodexAppEngine {
         })
     }
 
-    fn validate_workspace_scope(
-        &self,
-        cwd: &Path,
-        allowed_paths: &[PathBuf],
-        network_access: bool,
-        bypass_permissions: bool,
-    ) -> Result<(), EngineError> {
-        if sandbox_scope::uses_linux_writable_roots(network_access, bypass_permissions) {
-            sandbox_scope::validate_workspace(cwd)?;
-            sandbox_scope::writable_directories(allowed_paths)?;
-        }
-        Ok(())
-    }
-
     async fn read_usage(
         &self,
         hidden_env: &[String],
@@ -444,20 +420,11 @@ impl Engine for CodexAppEngine {
 impl CodexAppEngine {
     async fn launch(
         &self,
-        mut turn: EngineTurn,
+        turn: EngineTurn,
         context: Option<EngineLaunchContext>,
         cancel: CancellationToken,
     ) -> Result<EngineRun, EngineError> {
         crate::ensure_workspace(&turn.cwd)?;
-        if !turn.summary_only
-            && sandbox_scope::uses_linux_writable_roots(
-                turn.network_access,
-                turn.bypass_permissions,
-            )
-        {
-            sandbox_scope::validate_workspace(&turn.cwd)?;
-            turn.extra_dirs = sandbox_scope::writable_directories(&turn.extra_dirs)?;
-        }
         let sandbox = if loopback_sandboxed(&turn) {
             self.validate_network_policy(false)?;
             Some(

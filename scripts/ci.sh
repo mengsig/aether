@@ -40,8 +40,9 @@ AETHER_CI_BINARY="${CARGO_TARGET_DIR:-target}/release/aether"
 mkdir -p target
 
 usage() {
-  printf 'usage: %s [lint|test|binary]...\n' "$0" >&2
-  printf 'Runs the named stages in the order given; all three when none is named.\n' >&2
+  printf 'usage: %s [lint|fast|test|binary]...\n' "$0" >&2
+  printf 'Runs the named stages in the order given; lint, test and binary when none is named.\n' >&2
+  printf 'fast is the PR tier subset of test (docs/ci.md#test-tiers).\n' >&2
 }
 
 run_lint() {
@@ -70,24 +71,50 @@ run_lint() {
 NEXTEST_RAN=0
 FLAKY_TESTS=""
 
-run_test() {
-  if ! cargo nextest --version >/dev/null 2>&1; then
-    printf '\n\033[1;33m==> cargo-nextest not found: cargo test runs instead, with no retry\033[0m\n'
-    printf 'Install it with: cargo install cargo-nextest --locked (GitHub CI installs it)\n'
-    step "cargo test";        cargo test --workspace --no-fail-fast
-    return
-  fi
+# Runs nextest with one retry over the given arguments and records its flaky tests.
+run_nextest() {
   local tmp_base log status=0
   tmp_base="${TMPDIR:-/tmp}"
   log=$(mktemp "${tmp_base%/}/aether-ci-nextest-XXXXXX")
   # One retry: a test that fails on a loaded host and then passes is FLAKY, not a failure.
-  step "cargo nextest run --retries 1"
-  cargo nextest run --workspace --no-fail-fast --retries 1 2>&1 | tee "$log" || status=$?
+  step "cargo nextest run --retries 1 $*"
+  cargo nextest run --workspace --no-fail-fast --retries 1 "$@" 2>&1 | tee "$log" || status=$?
   NEXTEST_RAN=1
   FLAKY_TESTS=$(flaky_tests_in "$log")
   rm -f "$log"
+  return "$status"
+}
+
+have_nextest() {
+  cargo nextest --version >/dev/null 2>&1 && return 0
+  printf '\n\033[1;33m==> cargo-nextest not found: cargo test runs instead, with no retry\033[0m\n'
+  printf 'Install it with: cargo install cargo-nextest --locked (GitHub CI installs it)\n'
+  return 1
+}
+
+run_test() {
+  if ! have_nextest; then
+    step "cargo test";        cargo test --workspace --no-fail-fast
+    return
+  fi
+  local status=0
+  run_nextest || status=$?
   step "cargo test --doc (nextest does not run doc-tests)"
   cargo test --workspace --doc || status=1
+  report_flaky
+  return "$status"
+}
+
+# The PR tier: unit tests only, minus the slow ones the `pr` profile of
+# .config/nextest.toml names. Integration tests and doc-tests are release tier.
+run_fast() {
+  if ! have_nextest; then
+    step "cargo test --lib --bins (every unit test: the slow-test filter needs nextest)"
+    cargo test --workspace --lib --bins --no-fail-fast
+    return
+  fi
+  local status=0
+  run_nextest --profile pr --lib --bins || status=$?
   report_flaky
   return "$status"
 }
@@ -350,7 +377,7 @@ if [ "$#" -eq 0 ]; then
 fi
 for stage in "$@"; do
   case "$stage" in
-    lint|test|binary) ;;
+    lint|fast|test|binary) ;;
     *) usage; exit 2 ;;
   esac
 done

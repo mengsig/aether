@@ -170,7 +170,6 @@ async fn mock_connection(
                     idle_timeout_secs: None,
                     device: None,
                     submission_horizon: None,
-                    managed_by: None,
                 }))
             }
             Command::EngineTools { agent, token } => {

@@ -136,14 +136,6 @@ impl ResourceLeases {
             .collect()
     }
 
-    pub(crate) fn has_holding(&self, matches_agent: impl Fn(AgentId) -> bool) -> bool {
-        self.table
-            .lock()
-            .held
-            .iter()
-            .any(|h| matches_agent(h.holding.agent))
-    }
-
     /// VISION §3.9/§15: hold `keys` for an agent parked for inspection, with
     /// no guard and no expiry. A tool process that outlived the daemon may
     /// still be writing to them, so nobody else takes them until a person has

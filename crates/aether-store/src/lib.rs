@@ -45,7 +45,7 @@ use aether_core::tool::ApprovalRequest;
 
 use aether_core::memory_feedback::{FeedbackTally, MemoryFeedback};
 
-pub use migration_backup::{StoreOpenProgress, backup_database};
+pub use migration_backup::backup_database;
 pub use schema::SCHEMA_VERSION;
 pub use sqlite::usage_totals::register as register_sql_functions;
 pub use sqlite::{HistoryScreen, PushSubscriptionRow, RunExpiry, SqliteStore};
@@ -236,9 +236,6 @@ pub enum Mutation {
     SetMeta {
         key: String,
         value: String,
-    },
-    DeleteMeta {
-        key: String,
     },
     /// Insert a paired device, or replace its record and revocation. Never
     /// moves `last_seen_at`: that belongs to [`Mutation::TouchDevice`].

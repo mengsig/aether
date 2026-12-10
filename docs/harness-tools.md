@@ -187,11 +187,11 @@ away the way to ask.
 A delegated agent asks its parent with `send_message` to the parent, then
 `wait_for(message_from=<parent>)`. A message from a descendant that is waiting
 on a reply from the recipient reaches the recipient at once, and so does any
-message from the agent owning a task the recipient waits on; the interrupted
-wait is restored after its turn. Any other message from a child waits until the
-parent's condition is met. This holds for a parked wait and for one an engine
-holds inside its turn for live background jobs; a held wait that ends before
-the answer says so.
+message from the agent owning a task the recipient waits on. Any other message
+from a child waits until the parent's condition is met. This holds for a parked
+wait and for one an engine holds inside its turn for live background jobs. An
+interrupted parked wait is restored after its turn; a held wait such a message
+ends is not restored, and its reply says that the wait ended.
 
 `wait_for` refuses at once a wait on the caller's own task or on an ancestor's
 task, which cannot finish while the caller waits. A child may wait for a
@@ -214,14 +214,6 @@ to one question never answers another. When a held wait ends, its reply lists
 the questions still unanswered.
 
 ### Delegated models
-
-Choose a tier that fits the work. A child can use any tier by default,
-including tiers above the caller's. A policy can list allowed `workers`
-or, with an empty worker list, set a ceiling with `default_tier`. Exempt
-roles skip worker limits and use the models in `exempt_models` when that
-list is set. An empty `exempt_models` list allows any model for those roles.
-Delegating to the caller's own frontier model requires a `reason` unless
-the policy names that model for the child's role.
 
 Pass `fallbacks` to `delegate` as an ordered array of `provider/model` IDs.
 The child tries its primary model first when available, then uses the

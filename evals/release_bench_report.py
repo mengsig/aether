@@ -2,6 +2,7 @@
 import statistics
 from collections import defaultdict
 
+from release_bench_arms import DIRECT_API
 from release_bench_outcomes import (
     digest_lines,
     failure_digest,
@@ -309,6 +310,7 @@ def render(records, header, models, settings, expected, seed=0, load_control=Non
     lines += [""]
     lines += archon_lines
     lines += _drift_lines(records, models, arms, seed, reference_note)
+    lines += _direct_api_lines(records, models, arms, seed)
     lines += ["## Failure digest", "", "Why trials did not pass, by category; it names no task, so it can go "
               "to whoever fixes the harness (also `failure-digest.md`).", "", *digest_lines(digest), "",
               "## Load and wall time", "", *_load_lines(records, arms, load_control), "",
@@ -332,3 +334,15 @@ def _drift_lines(records, models, arms, seed, reference_note):
         lines += _comparison_lines(result["new"].split("/")[0], result)
     return lines + ["", "A large change here between two reports means the models or native CLIs moved, "
                     "not Aether.", ""]
+
+
+def _direct_api_lines(records, models, arms, seed):
+    pairs = [(f"{model}/new", f"{model}/{DIRECT_API}") for model in models
+             if {f"{model}/new", f"{model}/{DIRECT_API}"} <= set(arms)]
+    if not pairs:
+        return []
+    lines = ["## Direct API comparison", ""]
+    for cli_arm, api_arm in pairs:
+        result = compare(records, cli_arm, api_arm, seed=seed)
+        lines.extend(_comparison_lines(api_arm.split("/")[0], result))
+    return lines + [""]

@@ -116,7 +116,6 @@ section and key. Omitted settings use the shipped defaults.
 | Setting | Default | Purpose |
 | --- | --- | --- |
 | `model.default` | Balanced-tier model of the first ready provider (`claude-code/claude-sonnet-5-5`, `codex/gpt-6.1-terra`) | Choose the default `provider/model`. A malformed value fails config load; an unknown model is refused when an agent is created, naming the valid choices. It is never replaced silently. |
-| `model.claude_oauth_token_file` | Unset | File with a long-lived Claude Code token. See [Claude long-lived token](#claude-long-lived-token). |
 | `providers.usage_stale_after` | `900` | Seconds before cached provider usage is stale; zero marks reports stale as soon as time advances. |
 | `providers.usage_refresh_interval` | `600` | Minimum seconds between explicit refresh attempts for one provider; must be positive. |
 | `providers.usage_refresh_timeout` | `15` | Probe deadline in seconds; must be positive. |
@@ -127,42 +126,6 @@ section and key. Omitted settings use the shipped defaults.
 | `scheduler.run_hard_stop_tokens` | Unset | The same stop in total tokens, for engines that report no dollar cost. |
 | `approval.default` | `"yolo"` | `"ask"` gates external effects; local mutations need an explicit agent policy. |
 | `retention.completed_run_days` | `7` | Retain eligible completed runs this many days. |
-
-### Claude long-lived token
-
-Concurrent `claude -p` children that share one login file can race when the
-login's refresh token rotates. A long-lived token from `claude setup-token`
-never needs refreshing, so no child touches the login file.
-
-1. Run `claude setup-token` and copy the printed token.
-2. Save it to `~/.config/aether/claude-oauth-token` (the config directory
-   above), on one line.
-3. Run `chmod 600 ~/.config/aether/claude-oauth-token`.
-4. Set it in `config.toml`:
-
-   ```toml
-   [model]
-   claude_oauth_token_file = "~/.config/aether/claude-oauth-token"
-   ```
-
-5. Restart the daemon once for the setting to load.
-
-Aether reads the file at every Claude child launch and passes the token only as
-`CLAUDE_CODE_OAUTH_TOKEN` in that child's environment, never in arguments or
-settings. To rotate, rewrite the file; no restart is needed. A leading `~/`
-means `$HOME`; any other path must be absolute. Unset, nothing changes.
-
-A launch is refused, naming the path and never the content, when the file is
-missing, is a symlink or not a regular file, belongs to another user, is
-readable by group or others (use mode `0600` or `0400`), or is empty,
-multi-line, shorter than 8 characters, or holds anything but letters, digits
-and `-_.~+=`. Whatever that child prints is masked: the token reads
-`[REDACTED:known_secret]` in its output and errors and in the events kept of
-them, also where the output escapes it as JSON `\u` sequences or streams it
-split across deltas. Streamed tool input is held until its block ends, then
-sent whole, decoded and masked. Listing
-`CLAUDE_CODE_OAUTH_TOKEN` in the hidden environment variables keeps it out of
-the child.
 
 ### Run hard stop
 
@@ -551,14 +514,11 @@ with a full agent ownership marker once the agent is completed, cancelled, or
 failed with a durable successor, and has no admitted turn, lease or resource.
 A failed agent without a successor can still resume, so its scratch is kept.
 `aether storage gc --dry-run` previews these decisions. Cleanup never follows
-symlinks or crosses filesystems. It checks the leaf before deleting in batches
-and can resume a recorded claim after shutdown, even if the owner's history
-has expired. A receipt also permits removal of an empty leaf whose ownership
-marker is gone. If that leaf still has scratch, inspect it and move the
-remaining contents outside the agent temp root before retrying. Without a
-matching receipt, unmarked leaves and leaves with unavailable agent history
-are kept. Cleanup refuses trees deeper than 64 levels. The byte inventory is
-bounded and describes the tree before cleanup.
+symlinks or removes history or artifacts. Existing unmarked directories and
+directories whose agent history is unavailable are kept: Aether cannot prove
+their ownership and finality. Each leaf is limited to 10,000 entries and 64
+levels for cleanup; exceeding either limit returns an error without deleting
+its contents. Inventory bytes describe the tree before cleanup.
 
 ## Agent processes
 
@@ -585,32 +545,26 @@ alone; the engine is already running, so this never delays or fails it. Set
 
 Every engine scope joins `aether-agents.slice` (inside `aether.slice`), so
 the builds and tests agents run yield CPU and disk to the person's own
-programs. Every `aetherd` on the machine using the same systemd user manager
-shares this slice and its memory limit. Use the same `[resources]` settings
-across those daemons:
+programs. `[resources]` sets its limits:
 
 ```toml
 [resources]
 agents_cpu_weight = 20    # 1-10000; app.slice has 100
 agents_io_weight = 20     # 1-10000
-agents_memory_high = "off" # opt in with bytes or a size such as "16G" or "50%"
+agents_memory_high = "8G" # bytes, or with K, M, G, T or %
 ```
 
 These are the defaults. `"off"` turns one limit off; with all three off,
 scopes stay where they ran before, and the first engine resets whatever an
-earlier configuration left on the slices. When memory throttling is off, the
-first engine sets `MemoryHigh=infinity`, clearing the old 1.5.0 default.
-An explicit limit accepts bytes or a K, M, G, T or % suffix. `MemoryHigh`
-throttles and reclaims memory across all agents above their shared limit.
-The weights sit on `aether.slice` too, since cgroup weights only
+earlier configuration left on the slices. `MemoryHigh` throttles and reclaims the
+agents' memory above the limit, all agents together, and never kills an
+agent. The weights sit on `aether.slice` too, since cgroup weights only
 compare siblings. The daemon sets the slice with `systemctl --user
 set-property --runtime` when it starts its first engine, so a reboot forgets
 it. If that fails, engines run outside the slice, as before, and the daemon
 logs a warning once. `IOWeight` needs the user manager to delegate the `io`
 controller, which systemd does not by default. `aether status` shows the slice
-and its limits on its `slice` line. With a memory limit configured, both
-`aether status` and `aether doctor` report increasing `memory.events` high
-counts or elevated slice memory PSI. `aether doctor` shows the configured
+and its limits on its `slice` line, and `aether doctor` shows the configured
 limits beside what systemd holds, says which controller a limit lacks, and
 says once when there is no systemd user manager.
 
@@ -696,33 +650,18 @@ engine, letting one already being started finish first, and it stops every
 background shell. It then sweeps processes carrying a tag or in an engine
 scope of any agent its store ran, including live agents and their completed
 children. Imported agents and other daemons' agents are spared. The grace is
-`reap_grace_secs` but at most 3 seconds, after a wait of at most 5 seconds
-for the cancelled turns to unwind. The daemon log records what it
+`reap_grace_secs` but at most 10 seconds. The daemon log records what it
 stopped. A process is signalled only through a pidfd opened before its tag,
 or its scope, and the keep entry are checked again, so a pid reused meanwhile
 is never hit. Mark a server as kept if it must outlive a clean stop.
 
-Shutdown waits up to 30 seconds for the runtime (including the agent process
-sweep), then 3 seconds for connections to drain. The store has up to 2 seconds
-for readers and writers to finish, then a separate 2 seconds for the final
-store shutdown step, which includes the WAL checkpoint when earlier phases
-finished. Cleanup has another 2 seconds. These waits can add up to more than
-the default 10 seconds that `aether stop` waits for a local daemon. If the
-command times out after acceptance, the daemon continues shutting down.
-The daemon logs phases that exceed their deadlines and skips the final
-checkpoint if an earlier phase is unfinished.
+Shutdown gives the runtime, connections, store readers and writers,
+final store checkpoint and file cleanup separate deadlines. It names a phase that runs over its deadline
+in the log and skips the final checkpoint if an earlier phase is unfinished.
 Committed data stays in the WAL and is recovered on the next open. A timed-out
 phase may finish in the background while the process remains alive; it keeps
 the daemon locks until it does. A reader outside the daemon can still leave
 frames in the WAL, which the daemon also reports.
-
-The `stop_record` feature in [`Welcome.features`](protocol.md#optional-features)
-advertises that the daemon records its shutdown result in
-`<socket>.stop.<pid>.json` beside its socket. After confirming local exit,
-`aether stop` reads that record to check whether shutdown was clean. A
-missing record from a daemon that advertised the feature, or a record that
-reports unfinished work, makes the command exit with code 1. A remote stop
-returns on acceptance and has no access to the record.
 
 The tag attributes processes; it is not a security boundary. Any process of
 the same user that sets `AETHER_ENGINE_AGENT` to one of the daemon's agents
