@@ -467,15 +467,22 @@ pub(crate) fn ended_quietly(agent: &Agent) -> bool {
 /// The woken event's reason: who woke it, and the pause that still holds
 /// it, if any, with the commands that lift it.
 fn woken_reason(agent: &Agent, by: &Actor, ended: &AgentStatus) -> String {
-    debug_assert!(!agent.status.is_terminal(), "read after the wake");
     let woken = format!("woken by {} after it {}", by.label(), ended.kind());
+    format!("{woken}{}", held_by(agent))
+}
+
+/// What a woken agent's resumed event adds when a subtree pause still holds
+/// it: the agent the pause is rooted at, and the commands that lift it.
+pub(super) fn held_by(agent: &Agent) -> String {
+    debug_assert!(!agent.status.is_terminal(), "read after the wake");
     let Some(via) = agent.paused_via else {
         debug_assert!(!agent.paused, "a plain pause lapses with the end");
-        return woken;
+        return String::new();
     };
+    assert!(agent.paused, "a subtree stamp is kept only on a held agent");
     let id = agent.id;
     format!(
-        "{woken}; held by the pause on agent {via}: `aether resume {via} --subtree` lifts it, \
+        "; held by the pause on agent {via}: `aether resume {via} --subtree` lifts it, \
          or `aether resume {id}` this agent alone"
     )
 }

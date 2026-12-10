@@ -340,8 +340,9 @@ impl Runtime {
             ended == Ended::Completed,
             "only a wake past a completion starts a new run"
         );
+        let held = super::reopen::held_by(&agent);
         commit.push_event(base(EventKind::AgentResumed {
-            reason: format!("woken by {} {reason}", by.label()),
+            reason: format!("woken by {} {reason}{held}", by.label()),
             via: None,
         }));
         // Ready alone runs nothing when the last word was the agent's own
@@ -371,11 +372,12 @@ impl Runtime {
         }
         // A live agent is never archived (`archive_agents` refuses one).
         let was_archived = std::mem::take(&mut agent.archived);
-        // Like a restart: the person is asking for work to resume.
-        agent.paused = false;
-        agent.paused_via = None;
+        // A plain pause lapses with the end; a subtree pause over it still
+        // holds it, as it holds its live siblings.
+        let held_via = self.pause_on_wake(agent)?;
+        (agent.paused, agent.paused_via) = (held_via.is_some(), held_via);
         agent.resume_wait = None;
-        debug_assert!(!agent.archived && !agent.paused);
+        debug_assert!(!agent.archived && agent.paused == agent.paused_via.is_some());
         Ok(was_archived)
     }
 

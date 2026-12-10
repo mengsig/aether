@@ -67,7 +67,8 @@ Release bench (>=110 blocks): pending.
 
 - **A subtree pause or resume covers finished agents.** It stamps or clears
   the completed and failed agents beneath its root without moving them, so an
-  agent woken later is held exactly like its live siblings; `aether agents`
+  agent woken later, by a wake or by a message that revives it, is held
+  exactly like its live siblings (1.5.2's revival dropped it); `aether agents`
   shows `paused` on such finished agents. This daemon marks each stamp it
   keeps, as the agent ends and whenever a subtree pause or resume covers it,
   with the store's writer epoch; an open that finds the event log advanced by

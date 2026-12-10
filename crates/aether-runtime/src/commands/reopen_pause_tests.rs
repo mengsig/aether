@@ -320,3 +320,64 @@ async fn resuming_an_ended_root_keeps_the_end_its_window_reads() {
         .expect("reopened");
     assert_eq!(woken.engine_session, None, "past the window: a cold start");
 }
+
+/// A message's revival of an implicitly completed worker (#521) keeps the
+/// subtree pause over it, as an explicit wake does, and opens no new task.
+#[tokio::test]
+async fn a_message_revival_keeps_the_subtree_pause_over_the_worker() {
+    let (runtime, _dir) = runtime().await;
+    let tree = tree(&runtime);
+    let old = row(&runtime, tree.child).current_task.expect("its task");
+    let mut task = runtime.store.task(old).unwrap().unwrap();
+    let aether_core::task::TaskStatus::Completed { result } = &mut task.status else {
+        panic!("{:?}", task.status)
+    };
+    result.ended_without_completion = true;
+    runtime
+        .apply(aether_store::Commit::new().mutate(aether_store::Mutation::UpsertTask(task)))
+        .unwrap();
+    pause(&runtime, tree.root);
+
+    runtime
+        .send_message(
+            tree.child,
+            vec![aether_core::model::ContentBlock::text("one more chart")],
+            Actor::agent(tree.parent),
+        )
+        .expect("the parent's message revives it");
+    let revived = row(&runtime, tree.child);
+    assert!(!revived.status.is_terminal(), "{:?}", revived.status);
+    assert_eq!(
+        (revived.paused, revived.paused_via),
+        (true, Some(tree.root))
+    );
+    let sibling = row(&runtime, tree.sibling);
+    assert_eq!(
+        (sibling.paused, sibling.paused_via),
+        (true, Some(tree.root))
+    );
+    let owned = runtime
+        .store
+        .tasks(&aether_store::TaskFilter {
+            owner: Some(tree.child),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(owned.len(), 1, "a message revival opens no new task");
+    let events = runtime
+        .store
+        .events(0, 10_000, &EventFilter::for_agent(tree.child))
+        .unwrap();
+    let reason = events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::AgentResumed { reason, .. } => Some(reason.clone()),
+            _ => None,
+        })
+        .expect("a resumed event");
+    assert!(
+        reason.contains(&format!("held by the pause on agent {}", tree.root)),
+        "{reason}"
+    );
+}

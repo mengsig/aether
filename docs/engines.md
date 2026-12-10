@@ -55,8 +55,9 @@ person, within the scope of each ended ancestor and of its nearest live one.
 A subtree pause or resume also stamps or clears the completed and failed
 agents beneath its root, without moving them, so a reopened worker keeps the
 pause its row holds: the one that holds its live siblings, whichever
-ancestors ended in between. A plain pause of the worker itself lapses when
-it is reopened.
+ancestors ended in between; a message that revives a completed worker keeps
+that pause too. A plain pause of the worker itself lapses when it is
+reopened.
 
 Older daemons moved only live agents, so the stamp of an agent one ended,
 or whose subtree one paused or resumed, may be stale. This daemon marks each
