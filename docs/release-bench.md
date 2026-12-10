@@ -803,7 +803,7 @@ and its [calibration.md](../bench/release-set/v3/calibration.md) the rates.
 ### Set v3.1
 
 Set v3.1 is v3 graded correctly: the same 20 tasks, with prompts, files and
-history byte-identical to v3, and v3 left frozen beside it. Two checks
+history byte-identical to v3, and v3 left frozen beside it. Three checks
 differ. Reorder compares `buffer.missing` only when overflow is `"skip"`, the
 one mode whose doc defines it, and the migrate reference takes each unknown
 field from that field's own newest, then later-line, holder instead of

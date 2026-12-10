@@ -116,14 +116,19 @@ class RegradeToolTests(unittest.TestCase):
         self.assertIn("| haiku/new | 4 | 1 | 0 | 0 | 0 | 0 | 1 | 3 |", table)
 
     def test_a_damaged_result_json_falls_back_to_the_saved_diff(self):
-        trial_dir = self.trial(0, CLEAN)
-        (trial_dir / "result.json").write_text("{not json")
+        damaged = ["{not json", "[]", json.dumps({"workspace": ""}), json.dumps({"workspace": "pkg"}),
+                   json.dumps({"workspace": "/" + "x" * 300}), json.dumps({"workspace": 7})]
+        rows = []
+        for repeat, text in enumerate(damaged):
+            trial_dir = self.trial(repeat, CLEAN)
+            (trial_dir / "result.json").write_text(text)
+            rows.append(row(trial_dir, repeat))
         for flags in ((), ("--from-diff",)):
             with self.subTest(flags=flags):
                 (self.root / "out.jsonl").unlink(missing_ok=True)
-                out, _ = self.run_tool([row(trial_dir, 0)], *flags)
-                self.assertEqual((out[0]["regrade_source"], out[0]["passed"], out[0]["infra_error"]),
-                                 ("diff", True, None))
+                out, _ = self.run_tool(rows, *flags)
+                self.assertEqual({(item["regrade_source"], item["passed"], item["infra_error"]) for item in out},
+                                 {("diff", True, None)})
 
     def test_outputs_never_overwrite_a_file(self):
         rows = [row(self.trial(0, CLEAN), 0)]
@@ -145,6 +150,12 @@ class RegradeToolTests(unittest.TestCase):
         done = self.invoke(rows)
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("config.json records", done.stderr)
+        self.assertFalse((self.root / "out.jsonl").exists())
+        for unusable in ("", None, [], "abc"):
+            (self.root / "run" / "config.json").write_text(json.dumps({"set": {"sha256": unusable}}))
+            done = self.invoke(rows)
+            self.assertNotEqual(done.returncode, 0, unusable)
+            self.assertIn("no usable set digest", done.stderr)
         self.assertFalse((self.root / "out.jsonl").exists())
         self.config("v1")
         out, _ = self.run_tool(rows)

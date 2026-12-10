@@ -33,6 +33,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SET_ROOT = REPO_ROOT / "bench" / "release-set"
 # Everything a solver sees; a re-grade is only fair when the two sets agree on all of it.
 SOLVER_FIELDS = ("prompt", "files", "history", "tags", "meta")
+SHA256 = re.compile(r"[0-9a-f]{64}")
 TRUNCATED = re.compile(r"\n\[\.\.\. \d+ bytes truncated\]\n?$")
 GRADE_FIELDS = ("passed", "checks_passed", "checks_total", "grade_error")
 GRADE_MEMORY_BYTES = 4 * 1024 ** 3
@@ -67,9 +68,12 @@ def run_digests(rows):
     for run_dir in sorted({Path(row["trial_dir"]).parent.parent for row in rows}):
         config = run_dir / "config.json"
         try:
-            digests[run_dir] = json.loads(config.read_text())["set"]["sha256"] if config.is_file() else None
+            digest = json.loads(config.read_text())["set"]["sha256"] if config.is_file() else None
         except (OSError, ValueError, KeyError, TypeError) as error:
             raise SystemExit(f"{config} names no set digest ({error}); fix or move it") from error
+        if config.is_file() and not (isinstance(digest, str) and SHA256.fullmatch(digest)):
+            raise SystemExit(f"{config} records no usable set digest: {digest!r}; fix or move it")
+        digests[run_dir] = digest
     assert digests, "rows come from at least one run"
     return digests
 
@@ -136,9 +140,11 @@ def saved_workspace(trial_dir):
     result_path = Path(trial_dir, "result.json")
     try:
         saved = json.loads(result_path.read_text()).get("workspace") if result_path.is_file() else None
+        # Only an absolute path is a saved workspace: "" or a relative one would grade the tool's own cwd.
+        usable = isinstance(saved, str) and Path(saved).is_absolute() and Path(saved).is_dir()
     except (OSError, ValueError, AttributeError):
         return None  # A damaged result.json leaves the saved diff, which rebuild_from_diff checks.
-    return Path(saved) if isinstance(saved, str) and Path(saved).is_dir() else None
+    return Path(saved) if usable else None
 
 
 def final_workspace(row, spec, scratch, from_diff):
