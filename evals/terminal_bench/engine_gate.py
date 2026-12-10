@@ -9,9 +9,9 @@ from pathlib import Path
 from threading import Thread
 
 if __package__:
-    from .treatment import HAIKU, LUNA
+    from .treatment import HAIKU, LUNA, MODELS
 else:
-    from treatment import HAIKU, LUNA
+    from treatment import HAIKU, LUNA, MODELS
 
 ENGINES = Path(__file__).resolve().parent / "engines"
 MODEL_REQUESTS = {"thread/start", "thread/resume", "turn/start"}
@@ -27,6 +27,18 @@ CONTROL_REQUESTS = {
     "turn/interrupt",
 }
 REFUSED = "Model gate refused a request outside the pilot treatment"
+VENDOR_SETTINGS = {
+    'developer_instructions=""',
+    "project_doc_max_bytes=0",
+    "include_apps_instructions=false",
+    "include_collaboration_mode_instructions=false",
+    "include_permissions_instructions=false",
+}
+BASH_SETTINGS = {
+    "tools.experimental_request_user_input.enabled=false",
+    "tools.update_plan.enabled=false",
+}
+MAX_MODEL_CATALOG_BYTES = 8 * 1024 * 1024
 
 
 class ModelRefused(ValueError):
@@ -34,7 +46,7 @@ class ModelRefused(ValueError):
 
 
 def check_cli_model(args, treatment):
-    assert treatment in (HAIKU, LUNA)
+    assert treatment in MODELS.values()
     assert all(isinstance(arg, str) for arg in args)
     values = [
         args[index + 1 : index + 2]
@@ -49,7 +61,64 @@ def check_cli_model(args, treatment):
         raise ModelRefused(f"{REFUSED}; expected {treatment.ref}")
 
 
-def check_codex_config_args(args):
+def private_file(value):
+    raw = json.loads(value)
+    if not isinstance(raw, str) or not Path(raw).is_absolute():
+        raise ModelRefused(f"{REFUSED}; expected a private config path")
+    state = Path(os.environ["AETHER_DATA_DIR"]).parent.resolve(strict=True)
+    path = Path(raw).resolve(strict=True)
+    if not path.is_relative_to(state) or not path.is_file():
+        raise ModelRefused(f"{REFUSED}; config path escaped trial state")
+    return path
+
+
+def catalog_model(path, slug):
+    if path.stat().st_size > MAX_MODEL_CATALOG_BYTES:
+        raise ModelRefused(f"{REFUSED}; oversized model catalog")
+    catalog = json.loads(path.read_text(encoding="utf-8"))
+    models = catalog.get("models") if isinstance(catalog, dict) else None
+    if not isinstance(models, list) or not all(
+        isinstance(model, dict) for model in models
+    ):
+        raise ModelRefused(f"{REFUSED}; invalid model catalog")
+    matches = [model for model in models if model.get("slug") == slug]
+    if len(matches) != 1:
+        raise ModelRefused(f"{REFUSED}; model catalog must pin {slug}")
+    return matches[0]
+
+
+def permits_ablation_override(override, treatment):
+    if treatment.effort != "high":
+        return False
+    switches = os.environ.get("AETHER_PARITY_ABLATE", "").split(",")
+    key, _, value = override.partition("=")
+    if "vendor_prompt" in switches:
+        if override in VENDOR_SETTINGS:
+            return True
+        if key == "model_instructions_file":
+            return private_file(value).is_file()
+    if "bash_only" not in switches:
+        return False
+    if override in BASH_SETTINGS:
+        return True
+    if key == "background_terminal_max_timeout":
+        return value.isdecimal() and value == os.environ.get(
+            "AETHER_PARITY_BASH_TIMEOUT_MS"
+        )
+    if key != "model_catalog_json":
+        return False
+    original = Path(os.environ["CODEX_HOME"]) / "models.json"
+    expected = catalog_model(original, treatment.model)
+    expected.update(
+        tool_mode="direct",
+        apply_patch_tool_type=None,
+        experimental_supported_tools=[],
+        supports_search_tool=False,
+    )
+    return catalog_model(private_file(value), treatment.model) == expected
+
+
+def check_codex_config_args(args, treatment=LUNA):
     for index, arg in enumerate(args):
         if arg.startswith(
             (
@@ -76,7 +145,9 @@ def check_codex_config_args(args):
                 "model_reasoning_effort",
                 "shell_environment_policy",
                 "web_search",
-            }:
+            } and not permits_ablation_override(
+                override[0] if override else "", treatment
+            ):
                 raise ModelRefused(
                     f"{REFUSED}; unexpected Codex configuration override"
                 )
@@ -105,13 +176,13 @@ def exclusion_filters_only(config):
     )
 
 
-def check_request(line):
+def check_request(line, treatment=LUNA):
     msg = rpc_message(line)
     method = msg.get("method")
     if method in MODEL_REQUESTS:
         params = msg.get("params")
-        if not isinstance(params, dict) or params.get("model") != LUNA.model:
-            raise ModelRefused(f"{REFUSED}; expected {LUNA.ref}")
+        if not isinstance(params, dict) or params.get("model") != treatment.model:
+            raise ModelRefused(f"{REFUSED}; expected {treatment.ref}")
         if params.get("modelProvider") is not None or not exclusion_filters_only(
             params.get("config")
         ):
@@ -120,18 +191,22 @@ def check_request(line):
         raise ModelRefused(f"{REFUSED}; unexpected Codex RPC method")
 
 
-def check_reply(line):
+def check_reply(line, treatment=LUNA):
     result = rpc_message(line).get("result")
-    if isinstance(result, dict) and "model" in result and result["model"] != LUNA.model:
-        raise ModelRefused(f"{REFUSED}; Codex did not resolve {LUNA.ref}")
+    if (
+        isinstance(result, dict)
+        and "model" in result
+        and result["model"] != treatment.model
+    ):
+        raise ModelRefused(f"{REFUSED}; Codex did not resolve {treatment.ref}")
 
 
-def forward_requests(server):
+def forward_requests(server, treatment):
     assert server.stdin is not None and server.pid > 0
     try:
         with os.fdopen(os.dup(sys.stdin.fileno()), "rb") as stdin:
             for line in stdin:
-                check_request(line)
+                check_request(line, treatment)
                 server.stdin.write(line)
                 server.stdin.flush()
     except (ValueError, TypeError) as error:
@@ -145,16 +220,16 @@ def forward_requests(server):
             server.stdin.close()
 
 
-def relay_codex(binary, args):
+def relay_codex(binary, args, treatment):
     assert args[0] == "app-server" and binary.is_absolute()
     with subprocess.Popen(
         [str(binary), *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE
     ) as server:
         assert server.stdout is not None and server.stdin is not None
-        Thread(target=forward_requests, args=(server,), daemon=True).start()
+        Thread(target=forward_requests, args=(server, treatment), daemon=True).start()
         try:
             for line in server.stdout:
-                check_reply(line)
+                check_reply(line, treatment)
                 sys.stdout.buffer.write(line)
                 sys.stdout.buffer.flush()
         finally:
@@ -173,7 +248,6 @@ def report_refusal(error):
 
 def main(argv):
     cli, *args = argv
-    treatment = {"claude": HAIKU, "codex": LUNA}[cli]
     binary = ENGINES / cli
     try:
         if args in (
@@ -183,15 +257,19 @@ def main(argv):
             ["debug", "models", "--bundled"],
         ):
             os.execv(binary, [str(binary), *args])
-        if treatment == LUNA:
-            check_codex_config_args(args)
+        default = {"claude": HAIKU, "codex": LUNA}[cli]
+        treatment = MODELS.get(os.environ.get("TB_MODEL", default.model))
+        if treatment is None or treatment.cli != cli:
+            raise ModelRefused(f"{REFUSED}; invalid engine treatment")
+        if treatment.cli == "codex":
+            check_codex_config_args(args, treatment)
             if args and args[0] == "app-server":
-                return relay_codex(binary, args)
+                return relay_codex(binary, args, treatment)
             if not args or args[0] != "exec":
                 raise ModelRefused(f"{REFUSED}; expected Codex exec or app-server")
         check_cli_model(args, treatment)
         os.execv(binary, [str(binary), *args])
-    except (ValueError, TypeError) as error:
+    except (ValueError, TypeError, KeyError, OSError) as error:
         report_refusal(error)
         return 2
 

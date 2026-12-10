@@ -9,25 +9,33 @@ CLAUDE_FIELDS = (
     "cache_creation_input_tokens",
     "output_tokens",
 )
-CODEX_FIELDS = ("input_tokens", "output_tokens")
+CODEX_FIELDS = ("input_tokens", "cached_input_tokens", None, "output_tokens")
+TOKEN_FIELDS = ("input", "cache_read", "cache_write", "output")
 
 
 class ReceiptError(ValueError):
     """A native session log did not contain valid token evidence."""
 
 
-def token_total(usage, fields):
+def receipt_counts(usage, fields, *, inclusive=False):
     if not isinstance(usage, dict):
         raise ReceiptError("Expected a token usage object")
-    total = 0
+    assert len(fields) == len(TOKEN_FIELDS)
+    counts = []
     for field in fields:
-        amount = usage.get(field)
-        if amount is None and field.startswith("cache_"):
-            continue
+        amount = (
+            usage.get(field, 0)
+            if field not in {"input_tokens", "output_tokens"}
+            else usage.get(field)
+        )
         if type(amount) is not int or amount < 0:
             raise ReceiptError(f"Invalid {field} in token receipt")
-        total += amount
-    return total
+        counts.append(amount)
+    if inclusive:
+        counts[0] -= counts[1] + counts[2]
+        if counts[0] < 0:
+            raise ReceiptError("Cached tokens exceed input tokens")
+    return tuple(counts)
 
 
 class TokenGuard:
@@ -47,6 +55,10 @@ class TokenGuard:
         self.offsets = {}
         self.counts = {}
         self.total = 0
+        self.buckets = dict.fromkeys(TOKEN_FIELDS, 0)
+
+    def breakdown(self):
+        return self.buckets.copy() if self.counts else None
 
     def poll(self):
         for path in self.sessions.rglob(self.pattern):
@@ -67,7 +79,7 @@ class TokenGuard:
                     break
                 try:
                     event = json.loads(line)
-                except (ValueError, UnicodeError) as error:
+                except ValueError as error:
                     raise ReceiptError("Invalid native session event") from error
                 if not isinstance(event, dict):
                     raise ReceiptError("Expected a native session event object")
@@ -91,7 +103,7 @@ class TokenGuard:
         message_id = message.get("id")
         if not isinstance(message_id, str) or not message_id:
             raise ReceiptError("Claude token receipt has no message ID")
-        self.record(message_id, token_total(usage, CLAUDE_FIELDS))
+        self.record(message_id, receipt_counts(usage, CLAUDE_FIELDS))
 
     def codex_event(self, path, event):
         if event.get("type") != "event_msg":
@@ -104,12 +116,19 @@ class TokenGuard:
             return
         if not isinstance(info, dict):
             raise ReceiptError("Invalid Codex token count")
-        self.record(path, token_total(info.get("total_token_usage"), CODEX_FIELDS))
+        counts = receipt_counts(
+            info.get("total_token_usage"), CODEX_FIELDS, inclusive=True
+        )
+        self.record(path, counts)
 
-    def record(self, key, total):
+    def record(self, key, counts):
         assert key
-        assert total >= 0
-        before = self.counts.get(key, 0)
-        if total > before:
-            self.counts[key] = total
-            self.total += total - before
+        assert len(counts) == len(TOKEN_FIELDS) and all(value >= 0 for value in counts)
+        before = self.counts.get(key, (0, 0, 0, 0))
+        delta = sum(counts) - sum(before)
+        if delta < 0:
+            return
+        self.counts[key] = counts
+        self.total += delta
+        for field, new, old in zip(TOKEN_FIELDS, counts, before, strict=True):
+            self.buckets[field] += new - old

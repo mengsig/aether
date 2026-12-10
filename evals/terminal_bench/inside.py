@@ -29,11 +29,11 @@ if __package__:
         open_codex_auth,
         redact,
     )
+    from .token_guard import ReceiptError, TokenGuard
     from .treatment import (
         CODEX_AUTH_MOUNT,
-        EFFORT,
+        EFFORT,  # noqa: F401
         HAIKU,
-        LUNA,
         MODELS,
         TREATMENTS,
         Treatment,
@@ -49,11 +49,10 @@ else:
         open_codex_auth,
         redact,
     )
+    from token_guard import ReceiptError, TokenGuard
     from treatment import (
         CODEX_AUTH_MOUNT,
-        EFFORT,
         HAIKU,
-        LUNA,
         MODELS,
         TREATMENTS,
         Treatment,
@@ -63,6 +62,7 @@ BIN = Path("/opt/tb/bin")
 LOG_DIR = Path("/tmp/tb-logs")
 STATE_DIR = Path("/var/tmp")
 CODEX_STATE_DIR = Path("/dev/shm")
+TOKEN_LIMIT = 10_000_000
 INFRA_ERROR = re.compile(
     r"authentication failed|authentication_error|invalid (?:oauth|bearer) token|"
     r"not logged in|please run /login|oauth token (?:has )?expired|"
@@ -100,6 +100,23 @@ class Trial:
     tokens: int | None = None
     cost: float | None = None
     timed_out: bool = False
+    token_breakdown: dict | None = None
+    token_guard: TokenGuard | None = None
+    token_cap_hit: bool = False
+
+    def check_token_limit(self):
+        guard = self.token_guard
+        if guard is None:
+            return
+        try:
+            hit = guard.poll()
+        except ReceiptError as error:
+            raise TrialError("harness", str(error)) from error
+        if hit:
+            self.token_cap_hit = True
+            raise TrialError(
+                "agent", f"Trial hit the {guard.limit:,}-token cap at {guard.total:,}"
+            )
 
     def remaining(self):
         assert math.isfinite(self.deadline) and self.deadline > 0
@@ -164,7 +181,7 @@ class Trial:
 
 
 def read_trial_auth(treatment, stdin):
-    if treatment == LUNA:
+    if treatment.cli == "codex":
         try:
             with open_codex_auth(CODEX_AUTH_MOUNT) as stream:
                 oauth = codex_oauth(stream, CODEX_AUTH_MOUNT)
@@ -178,7 +195,7 @@ def read_trial_auth(treatment, stdin):
                 "Codex login changed before mount validation; retry with a fresh run ID",
             )
         return oauth
-    assert treatment == HAIKU
+    assert treatment.cli == "claude"
     raw = stdin.readline(4097)
     token = raw.removesuffix(b"\n").removesuffix(b"\r")
     text = token.decode("ascii", errors="replace")
@@ -222,15 +239,15 @@ def child_environment(state, inherited, *, create=True):
 
 def engine_environment(trial):
     assert TOKEN_ENV not in trial.env and trial.auth is not None
-    if trial.treatment == LUNA:
+    if trial.treatment.cli == "codex":
         assert trial.auth.access is None and "CODEX_HOME" in trial.env
         return trial.env
-    assert trial.treatment == HAIKU and trial.auth.access is not None
+    assert trial.treatment.cli == "claude" and trial.auth.access is not None
     return {**trial.env, TOKEN_ENV: trial.auth.access}
 
 
 def bundled_codex_model(trial):
-    assert trial.treatment == LUNA and "CODEX_HOME" not in trial.env
+    assert trial.treatment.cli == "codex" and "CODEX_HOME" not in trial.env
     trial.check_deadline()
     args = [str(BIN / "codex"), "debug", "models", "--bundled"]
     try:
@@ -262,23 +279,32 @@ def bundled_codex_model(trial):
         ) from error
     if len(matches) != 1:
         raise TreatmentMismatch(f"Codex CLI must advertise {trial.treatment.model}")
-    assert matches[0]["slug"] == LUNA.model
+    assert matches[0]["slug"] == trial.treatment.model
     return matches[0]
 
 
-def configure_codex(trial, home):
+def configure_codex(trial, home, *, native_frontier=False):
     assert trial.auth is not None and trial.auth.codex_source == CODEX_AUTH_MOUNT
     assert home.is_absolute() and home.is_dir()
     model = bundled_codex_model(trial)
     catalog = home / "models.json"
     catalog.write_text(json.dumps({"models": [model]}), encoding="utf-8")
     (home / "config.toml").write_text(
-        f'model = "{trial.treatment.model}"\nmodel_reasoning_effort = "{EFFORT}"\n'
+        f'model = "{trial.treatment.model}"\nmodel_reasoning_effort = "{trial.treatment.effort}"\n'
         f"model_catalog_json = {json.dumps(str(catalog))}\n"
         'cli_auth_credentials_store = "file"\nforced_login_method = "chatgpt"\n'
         'approvals_reviewer = "user"\ncheck_for_update_on_startup = false\n'
-        "[features]\nmulti_agent = false\nhooks = false\napps = false\nplugins = false\n"
-        "[agents]\nenabled = false\n",
+        + (
+            "[rollout_trace]\nmax_bytes = 8388608\n"
+            if "CODEX_ROLLOUT_TRACE_ROOT" in trial.env
+            else ""
+        )
+        + (
+            ""
+            if native_frontier
+            else "[features]\nmulti_agent = false\nhooks = false\napps = false\nplugins = false\n"
+            "[agents]\nenabled = false\n"
+        ),
         encoding="utf-8",
     )
     (home / "auth.json").symlink_to(trial.auth.codex_source)
@@ -412,6 +438,25 @@ def usage_cost(*amounts):
     return sum(known) if known else None
 
 
+def token_breakdown(records, fields, *, inclusive=False):
+    assert len(fields) == 4 and len(set(fields)) == 4
+    assert all(isinstance(record, dict) for record in records)
+    if not records or any(
+        any(field not in record for field in fields) for record in records
+    ):
+        return None
+    values = [usage_tokens(record, (field,)) for record in records for field in fields]
+    totals = [sum(values[index::4]) for index in range(4)]
+    if inclusive:
+        totals[0] -= totals[1] + totals[2]
+        if totals[0] < 0:
+            raise TrialError("harness", "Cached tokens exceed input tokens")
+    assert all(value >= 0 for value in totals)
+    return dict(
+        zip(("input", "cache_read", "cache_write", "output"), totals, strict=True)
+    )
+
+
 def store_usage(trial, database):
     if not database.exists():
         return
@@ -456,6 +501,10 @@ def store_usage(trial, database):
             for total in totals.values()
         )
     )
+    trial.token_breakdown = token_breakdown(
+        list(totals.values()),
+        ("input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens"),
+    )
 
 
 def audit_agent_treatments(trial, db, active_agents, sessions):
@@ -474,9 +523,9 @@ def audit_agent_treatments(trial, db, active_agents, sessions):
             )
             + "\n"
         )
-        if model != trial.treatment.model_ref() or effort != EFFORT:
+        if model != trial.treatment.model_ref() or effort != trial.treatment.effort:
             raise TreatmentMismatch(
-                f"Aether or Archon agent must use {trial.treatment.ref} at {EFFORT} effort"
+                f"Aether or Archon agent must use {trial.treatment.ref} at {trial.treatment.effort} effort"
             )
         if not all(treated_model(name, trial.treatment) for name in resolved):
             raise TreatmentMismatch(
@@ -526,19 +575,38 @@ def run_native_cli(trial, args):
             trial, args, "trajectory.jsonl", authenticated=True, stdin=prompt
         ) as process,
     ):
-        try:
-            process.wait(timeout=trial.remaining())
-        except subprocess.TimeoutExpired:
-            trial.timed_out = True
+        wait_native_process(trial, process)
     assert process.returncode is not None
     return process.returncode
 
 
+def wait_native_process(trial, process):
+    assert process.pid > 0
+    while True:
+        trial.check_token_limit()
+        remaining = trial.remaining()
+        if remaining <= 0:
+            trial.timed_out = True
+            return
+        timeout = remaining if trial.token_guard is None else min(remaining, 1)
+        try:
+            process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if trial.token_guard is None:
+                trial.timed_out = True
+                return
+        else:
+            return
+
+
 def native(trial):
-    if trial.treatment == LUNA:
+    if trial.treatment.cli == "codex":
         native_codex(trial)
         return
-    assert trial.treatment == HAIKU
+    assert trial.treatment.cli == "claude"
+    native_agent_flags = (
+        [] if trial.treatment.effort == "high" else ["--disallowedTools", "Agent,Task"]
+    )
     args = [
         str(BIN / "claude"),
         "-p",
@@ -547,17 +615,37 @@ def native(trial):
         "--verbose",
         "--dangerously-skip-permissions",
         "--strict-mcp-config",
-        "--disallowedTools",
-        "Agent,Task",
+        *native_agent_flags,
         "--model",
         trial.treatment.model,
         "--effort",
-        EFFORT,
+        trial.treatment.effort,
     ]
     code = run_native_cli(trial, args)
     receipt = native_receipt(trial)
     if receipt:
-        trial.tokens = native_tokens(receipt)
+        trial.tokens = native_tokens(receipt, trial.treatment)
+        models = receipt.get("modelUsage")
+        if isinstance(models, dict) and models:
+            trial.token_breakdown = token_breakdown(
+                list(models.values()),
+                (
+                    "inputTokens",
+                    "cacheReadInputTokens",
+                    "cacheCreationInputTokens",
+                    "outputTokens",
+                ),
+            )
+        elif isinstance(receipt.get("usage"), dict):
+            trial.token_breakdown = token_breakdown(
+                [receipt["usage"]],
+                (
+                    "input_tokens",
+                    "cache_read_input_tokens",
+                    "cache_creation_input_tokens",
+                    "output_tokens",
+                ),
+            )
     trial.cost = usage_cost(receipt.get("total_cost_usd"))
     if trial.timed_out:
         raise engine_failure(trial, "Claude timed out")
@@ -574,20 +662,20 @@ def treated_model(model, treatment=HAIKU):
     if model == treatment.model:
         return True
     return (
-        treatment == HAIKU
+        treatment.cli == "claude"
         and isinstance(model, str)
-        and bool(re.fullmatch(rf"{HAIKU.model}-[0-9]{{8}}", model))
+        and bool(re.fullmatch(rf"{re.escape(treatment.model)}-[0-9]{{8}}", model))
     )
 
 
-def native_tokens(receipt):
+def native_tokens(receipt, treatment=HAIKU):
     models = receipt.get("modelUsage")
     if models:
         if not isinstance(models, dict) or any(
             not isinstance(total, dict) for total in models.values()
         ):
             raise TrialError("harness", "Claude returned malformed model usage")
-        if not all(treated_model(model) for model in models):
+        if not all(treated_model(model, treatment) for model in models):
             raise TrialError(
                 "harness", "Claude reported a model outside the pilot treatment"
             )
@@ -620,7 +708,7 @@ def native_tokens(receipt):
 
 def native_receipt(trial):
     receipt = {}
-    assert trial.treatment == HAIKU and trial.logs.is_absolute()
+    assert trial.treatment.cli == "claude" and trial.logs.is_absolute()
     partial = {}
     for event in native_events(trial):
         resolved = None
@@ -664,10 +752,11 @@ def native_events(trial):
 
 
 def codex_receipt(trial):
-    assert trial.treatment == LUNA
+    assert trial.treatment.cli == "codex"
     counts = []
     complete = False
     failed = False
+    usage_records = []
     for event in native_events(trial):
         if "model" in event and not treated_model(event["model"], trial.treatment):
             raise TreatmentMismatch(
@@ -684,26 +773,40 @@ def codex_receipt(trial):
             count = usage_tokens(usage, ("input_tokens", "output_tokens"))
             if count is not None:
                 counts.append(count)
+            if "cache_write_input_tokens" not in usage:
+                usage = dict(usage, cache_write_input_tokens=0)
+            usage_records.append(usage)
     assert complete or not counts
     trial.tokens = sum(counts) if counts else None
+    trial.token_breakdown = token_breakdown(
+        usage_records,
+        (
+            "input_tokens",
+            "cached_input_tokens",
+            "cache_write_input_tokens",
+            "output_tokens",
+        ),
+        inclusive=True,
+    )
     return complete, failed
 
 
 def native_codex(trial):
-    assert trial.treatment == LUNA and "CODEX_HOME" in trial.env
+    assert trial.treatment.cli == "codex" and "CODEX_HOME" in trial.env
     args = [
         str(BIN / "codex"),
         "exec",
         "--json",
-        "--ephemeral",
         "--skip-git-repo-check",
         "--dangerously-bypass-approvals-and-sandbox",
         "--model",
         trial.treatment.model,
         "-c",
-        f'model_reasoning_effort="{EFFORT}"',
+        f'model_reasoning_effort="{trial.treatment.effort}"',
         "-",
     ]
+    if trial.treatment.effort != "high":
+        args.insert(3, "--ephemeral")
     code = run_native_cli(trial, args)
     complete, failed = codex_receipt(trial)
     if trial.timed_out:
@@ -733,11 +836,11 @@ def aether(trial):
         run_single_agent(trial, address)
 
 
-def single_agent_config():
+def single_agent_config(treatment=HAIKU):
     return {
         "long_lived": False,
         "leaf": True,
-        "effort": EFFORT,
+        "effort": treatment.effort,
         "approval": {"require_for": []},
     }
 
@@ -747,7 +850,7 @@ def write_aether_model_config(config, treatment):
     assert treatment in TREATMENTS.values()
     (config / "config.toml").write_text(
         f'[model]\ndefault = "{treatment.ref}"\n'
-        f'compactor = "{treatment.ref}"\ncompactor_effort = "{EFFORT}"\n',
+        f'compactor = "{treatment.ref}"\ncompactor_effort = "{treatment.effort}"\n',
         encoding="utf-8",
     )
 
@@ -767,11 +870,18 @@ def run_single_agent(trial, address):
                     start=True,
                     objective=trial.instruction.read_bytes().decode("utf-8"),
                     model=trial.treatment.model_ref(),
-                    config=single_agent_config(),
+                    config=single_agent_config(trial.treatment),
                 )
             )["data"]
             remaining = trial.check_deadline()
-            status, detail, _ = wait_for_run_terminal(client, agent["id"], remaining)
+            options = (
+                {"check_running": trial.check_token_limit}
+                if trial.token_guard is not None
+                else {}
+            )
+            status, detail, _ = wait_for_run_terminal(
+                client, agent["id"], remaining, **options
+            )
     except AetherError as error:
         trial.log(f"Aether request failed: {error}\n")
         raise engine_failure(
@@ -893,14 +1003,14 @@ def configure_archon(trial):
     )
     (config / "config.toml").write_text(
         f'[aether]\nmode = "dedicated"\n'
-        f'[orchestrator]\nmodel = "{model_ref}"\neffort = "{EFFORT}"\nwake_on_success = false\n'
-        f'[models]\nallow = ["{model_ref}"]\nmax_effort = "{EFFORT}"\n'
+        f'[orchestrator]\nmodel = "{model_ref}"\neffort = "{trial.treatment.effort}"\nwake_on_success = false\n'
+        f'[models]\nallow = ["{model_ref}"]\nmax_effort = "{trial.treatment.effort}"\n'
         '[lavish]\nenabled = "off"\n[worktrees]\nkeep_on_success = true\n',
         encoding="utf-8",
     )
     write_aether_model_config(operator, trial.treatment)
     plan = trial.state / "model-plan.json"
-    choice = [{"model": model_ref, "effort": EFFORT}]
+    choice = [{"model": model_ref, "effort": trial.treatment.effort}]
     plan.write_text(
         json.dumps({key: choice for key in ("build", "build.workers", "build.review")}),
         encoding="utf-8",
@@ -1064,6 +1174,8 @@ ARMS = {
     "native-claude": native,
     "claude": native,
     "aether": aether,
+    "aether-noprompt": aether,
+    "aether-noprompt-bash": aether,
     "archon": archon,
 }
 
@@ -1102,22 +1214,53 @@ def write_control(path, value):
 
 def outcome(trial=None, *, category=None, detail=None, treatment=None, timed_out=False):
     selected = trial.treatment if trial else treatment
+    usage = outcome_usage(trial)
     return {
         "model": selected.model if selected else None,
         "timed_out": trial.timed_out if trial else timed_out,
-        "tokens": trial.tokens if trial else None,
+        "tokens": sum(usage.values())
+        if usage is not None
+        else trial.tokens
+        if trial
+        else None,
+        **(
+            {
+                "token_breakdown": usage,
+                "token_cap_hit": trial.token_cap_hit if trial else False,
+            }
+            if selected and selected.effort == "high"
+            else {}
+        ),
         "cost": trial.cost if trial else None,
         "error_class": category,
         "detail": detail,
     }
 
 
+def outcome_usage(trial):
+    if trial is None or trial.treatment.effort != "high":
+        return None
+    if (
+        trial.token_guard is not None
+        and (usage := trial.token_guard.breakdown()) is not None
+    ):
+        return usage
+    return trial.token_breakdown
+
+
 def evaluate(arm, trial, codex_home):
     try:
         trial.check_deadline()
         if codex_home is not None:
-            configure_codex(trial, codex_home)
+            configure_codex(
+                trial,
+                codex_home,
+                native_frontier=arm is native and trial.treatment.effort == "high",
+            )
+        if trial.treatment.effort == "high":
+            trial.token_guard = TokenGuard(trial.treatment.cli, trial.env, TOKEN_LIMIT)
         arm(trial)
+        trial.check_token_limit()
         return outcome(trial)
     except TrialError as error:
         return outcome(trial, category=error.category, detail=str(error))
@@ -1153,6 +1296,60 @@ def main(args, stdin):
     print(json.dumps(result, allow_nan=False), flush=True)
 
 
+def configure_ablation(trial, name):
+    assert name in ARMS and trial.auth is not None
+    assert "AETHER_PARITY_ABLATE" not in trial.env
+    if name in ("aether-noprompt", "aether-noprompt-bash"):
+        trial.env["AETHER_PARITY_ABLATE"] = (
+            "vendor_prompt,bash_only" if name.endswith("-bash") else "vendor_prompt"
+        )
+    if name == "aether-noprompt-bash":
+        trial.env["AETHER_PARITY_BASH_TIMEOUT_MS"] = str(agent_cap_ms())
+
+
+def agent_cap_ms():
+    value = os.environ.get("TB_AGENT_TIMEOUT_MS", "")
+    if not value.isascii() or not value.isdecimal() or int(value) <= 0:
+        raise TrialError("harness", "Invalid task agent timeout")
+    return int(value)
+
+
+def frontier_instruction(instruction, state):
+    assert instruction.is_file() and instruction.is_absolute()
+    assert state.is_dir() and state.is_absolute()
+    content = instruction.read_text(encoding="utf-8")
+    capped = state / "instruction.md"
+    capped.write_text(
+        f"{content.rstrip()}\n\nThe agent cap for this trial is {agent_cap_ms() / 1000:g} "
+        "seconds, including setup and shutdown. This cap supersedes the original task time limit.\n",
+        encoding="utf-8",
+    )
+    return capped
+
+
+def evaluate_with_wire(arm, trial, codex_home):
+    assert trial.auth is not None and trial.logs.is_dir()
+    if os.environ.get("TB_CAPTURE_WIRE") != "1":
+        return evaluate(arm, trial, codex_home)
+    import wire
+
+    wire.configure(trial)
+    result = evaluate(arm, trial, codex_home)
+    if result["error_class"] in (None, "agent"):
+        try:
+            wire.capture(trial)
+        except Exception as error:  # noqa: BLE001
+            if result["error_class"] == "agent":
+                trial.log(f"Wire capture failed ({type(error).__name__})\n")
+                return result
+            return outcome(
+                trial,
+                category="harness",
+                detail=f"Wire capture failed ({type(error).__name__})",
+            )
+    return result
+
+
 def launch_trial(name, arm, instruction, deadline, treatment, stdin):
     assert ARMS[name] is arm and treatment in TREATMENTS.values()
     assert instruction.is_absolute() and math.isfinite(deadline)
@@ -1175,6 +1372,10 @@ def launch_trial(name, arm, instruction, deadline, treatment, stdin):
             auth,
             treatment,
         )
+        if treatment.effort == "high":
+            trial.env["TB_MODEL"] = treatment.model
+            trial.instruction = frontier_instruction(instruction, state)
+        configure_ablation(trial, name)
         write_control(
             control_dir() / "active.json",
             {
@@ -1185,13 +1386,13 @@ def launch_trial(name, arm, instruction, deadline, treatment, stdin):
             },
         )
         codex_home = None
-        if treatment == LUNA:
+        if treatment.cli == "codex":
             codex_home = Path(
                 cleanup.enter_context(
                     tempfile.TemporaryDirectory(prefix="tb-codex-", dir=CODEX_STATE_DIR)
                 )
             )
-        result = evaluate(arm, trial, codex_home)
+        result = evaluate_with_wire(arm, trial, codex_home)
         if result["detail"] is not None:
             result["detail"] = trial.redact(result["detail"])
         write_control(control_dir() / "complete.json", result)

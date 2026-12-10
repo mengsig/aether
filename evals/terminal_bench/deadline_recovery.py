@@ -63,17 +63,23 @@ def archon_stage_started(trial):
 
 def recover_engine(trial, arm):
     assert trial.auth is None or trial.auth.access is None
-    assert arm in ("native", "aether", "archon")
+    assert arm in (
+        "native",
+        "aether",
+        "aether-noprompt",
+        "aether-noprompt-bash",
+        "archon",
+    )
     if arm == "native":
         if (trial.logs / "trajectory.jsonl").is_file():
-            if trial.treatment == inside.LUNA:
+            if trial.treatment.cli == "codex":
                 inside.codex_receipt(trial)
             else:
                 receipt = inside.native_receipt(trial)
                 if receipt:
                     trial.tokens = inside.native_tokens(receipt)
                 trial.cost = inside.usage_cost(receipt.get("total_cost_usd"))
-    elif arm == "aether":
+    elif arm in ("aether", "aether-noprompt", "aether-noprompt-bash"):
         inside.store_usage(trial, trial.state / "aether-data" / "aether.db")
     else:
         inside.store_usage(trial, trial.state / "archon-data" / "aether" / "aether.db")
@@ -81,10 +87,16 @@ def recover_engine(trial, arm):
 
 
 def recover(arm, treatment=inside.HAIKU, stdin=None):
-    assert arm in ("native", "aether", "archon")
+    assert arm in (
+        "native",
+        "aether",
+        "aether-noprompt",
+        "aether-noprompt-bash",
+        "archon",
+    )
     assert treatment in inside.MODELS.values()
     auth = (
-        inside.read_trial_auth(treatment, stdin) if treatment == inside.LUNA else None
+        inside.read_trial_auth(treatment, stdin) if treatment.cli == "codex" else None
     )
     control = inside.control_dir()
     finished = control / "complete.json"
@@ -137,7 +149,13 @@ def recover(arm, treatment=inside.HAIKU, stdin=None):
 
 
 def main(arm, model):
-    assert arm in ("native", "aether", "archon")
+    assert arm in (
+        "native",
+        "aether",
+        "aether-noprompt",
+        "aether-noprompt-bash",
+        "archon",
+    )
     assert model in inside.MODELS
     treatment = inside.MODELS[model]
     try:

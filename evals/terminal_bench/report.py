@@ -8,12 +8,23 @@ import statistics
 from collections import defaultdict
 from pathlib import Path
 
+from . import tb4
 from .treatment import HAIKU, TREATMENTS
 
 ARMS = ("native", "aether", "archon")
 DATASET = "terminal-bench@2.0"
 DATASET_SIZE = 89
 SCORED = {"pass", "fail"}
+PAPER_ROWS = (
+    "",
+    "Freehand v1 paper rows (direction-only comparison; different sample, 8-hour task deadlines and methods):",
+    "Model | Harness | Pass rate | Notional cost/task | Minutes/task",
+    "--- | --- | --- | --- | ---",
+    "Opus | native | 54.9% | $4.91 | 43.6",
+    "Opus | Freehand | 61.9% | $3.38 | 39.3",
+    "Astra | native | 54.6% | $5.88 | 19.0",
+    "Astra | Freehand | 57.1% | $3.12 | 18.7",
+)
 
 
 def load_manifest(run_dir):
@@ -23,9 +34,11 @@ def load_manifest(run_dir):
         raise TypeError(f"{path}: expected an object")
     tasks = manifest.get("tasks")
     excluded = manifest.get("excluded")
-    if (
-        manifest.get("dataset") != DATASET
-        or manifest.get("dataset_size") != DATASET_SIZE
+    dataset = manifest.get("dataset")
+    size = manifest.get("dataset_size")
+    if (dataset, size) not in (
+        (DATASET, DATASET_SIZE),
+        (tb4.DATASET, tb4.DATASET_SIZE),
     ):
         raise ValueError(f"{path}: expected {DATASET} with dataset_size {DATASET_SIZE}")
     if (
@@ -37,7 +50,7 @@ def load_manifest(run_dir):
         not isinstance(t, str) or not t for t in tasks
     ):
         raise ValueError(f"{path}: tasks must be a list of non-empty strings")
-    if len(set(tasks)) != len(tasks) or len(tasks) > DATASET_SIZE:
+    if len(set(tasks)) != len(tasks) or len(tasks) > size:
         raise ValueError(
             f"{path}: tasks must be unique and no more than {DATASET_SIZE}"
         )
@@ -175,41 +188,100 @@ def paired_tasks(states, excluded):
     return paired, reasons
 
 
+def notional_cost(model, breakdown):
+    if breakdown is None:
+        return None
+    if set(breakdown) != {"input", "cache_read", "cache_write", "output"}:
+        raise ValueError("invalid token breakdown")
+    if any(type(value) is not int or value < 0 for value in breakdown.values()):
+        raise ValueError("invalid token counter")
+    rates = (4, 0.2, 5, 20) if model == "claude-opus-5-5" else (10, 1, 10, 50)
+    return (
+        sum(
+            breakdown[key] * rate
+            for key, rate in zip(
+                ("input", "cache_read", "cache_write", "output"), rates, strict=True
+            )
+        )
+        / 1_000_000
+    )
+
+
+def token_lines(tasks, arms, rows, model):
+    lines = [
+        "",
+        "Per-task token counts and paper notional cost (USD; no subscription charge):",
+        "Task | Arm | Uncached input | Cache read | Cache write | Output | Notional USD",
+        "--- | --- | --- | --- | --- | --- | ---",
+    ]
+    for task in tasks:
+        for arm in arms:
+            row = rows[arm].get(task, {})
+            usage = row.get("token_breakdown")
+            cost = notional_cost(model, usage)
+            counts = (
+                [
+                    str(usage[key])
+                    for key in ("input", "cache_read", "cache_write", "output")
+                ]
+                if usage is not None
+                else ["n/a"] * 4
+            )
+            lines.append(
+                " | ".join(
+                    (task, arm, *counts, f"{cost:.4f}" if cost is not None else "n/a")
+                )
+            )
+    assert len(lines) == 4 + len(tasks) * len(arms)
+    return lines
+
+
 def render_report(manifest, rows):
     tasks = manifest["tasks"]
     excluded = manifest["excluded"]
-    assert rows.keys() == set(ARMS)
-    states = {t: {arm: outcome(rows[arm].get(t)) for arm in ARMS} for t in tasks}
+    arms = tuple(manifest.get("arms", ARMS))
+    frontier = manifest["dataset"] == tb4.DATASET
+    assert rows.keys() == set(arms)
+    states = {t: {arm: outcome(rows[arm].get(t)) for arm in arms} for t in tasks}
     paired, reasons = paired_tasks(states, excluded)
     lines = [
         f"Dataset: {manifest['dataset']} (revision {manifest['dataset_revision']})",
         f"Model: {manifest.get('model', HAIKU.model)}",
-        f"{len(tasks)} of {DATASET_SIZE} tasks selected, {len(paired)} scored in every arm.",
+        f"{len(tasks)} of {manifest['dataset_size']} tasks selected, {len(paired)} scored in every arm.",
         "Elapsed time covers trial admission through verification and cleanup.",
         "",
-        "Arm | Passes / scored | Median seconds",
-        "--- | --- | ---",
+        "Arm | Passes / scored | Median minutes | Time cap hits | Token cap hits"
+        if frontier
+        else "Arm | Passes / scored | Median seconds",
+        "--- | --- | --- | --- | ---" if frontier else "--- | --- | ---",
     ]
-    for arm in ARMS:
+    for arm in arms:
         scored = [rows[arm][t] for t in paired]
         median = (
-            f"{statistics.median(row['seconds'] for row in scored):g}"
+            f"{statistics.median(row['seconds'] for row in scored) / (60 if frontier else 1):g}"
             if scored
             else "n/a"
         )
-        lines.append(
-            f"{arm} | {sum(row['passed'] is True for row in scored)} / {len(scored)} | {median}"
-        )
+        line = f"{arm} | {sum(row['passed'] is True for row in scored)} / {len(scored)} | {median}"
+        if frontier:
+            caps = (
+                sum(bool(row.get(key)) for row in rows[arm].values())
+                for key in ("timed_out", "token_cap_hit")
+            )
+            line += "".join(f" | {hits}" for hits in caps)
+        lines.append(line)
     lines += [
         "",
-        "Task | native | aether | archon | exclusion",
-        "--- | --- | --- | --- | ---",
+        " | ".join(("Task", *arms, "exclusion")),
+        " | ".join("---" for _ in range(len(arms) + 2)),
     ]
-    for task, arms in states.items():
-        reason = excluded.get(task) or ", ".join(sorted(set(arms.values()) - SCORED))
-        lines.append(" | ".join((task, *arms.values(), reason or "-")))
+    for task, task_arms in states.items():
+        reason = excluded.get(task) or ", ".join(
+            sorted(set(task_arms.values()) - SCORED)
+        )
+        lines.append(" | ".join((task, *task_arms.values(), reason or "-")))
     lines += ["", "Exact two-sided sign tests (ties omitted from p-value):"]
-    for left, right in itertools.combinations(ARMS, 2):
+    for left, right in itertools.combinations(arms, 2):
         a, b, ties, p = pair_summary(paired, states, left, right)
         lines.append(f"{left} vs {right}: {a}–{b} wins, {ties} ties, p={p:.6g}")
     lines += ["", "Excluded from the paired set by reason"]
@@ -218,6 +290,9 @@ def render_report(manifest, rows):
     )
     if not reasons:
         lines.append("- none")
+    if manifest["dataset"] == tb4.DATASET:
+        lines.extend(token_lines(tasks, arms, rows, manifest["model"]))
+        lines.extend(PAPER_ROWS)
     assert len(paired) <= len(tasks)
     return "\n".join(lines)
 
@@ -230,7 +305,10 @@ def main():
         manifest = load_manifest(args.run_dir)
         tasks = set(manifest["tasks"])
         model = manifest["model"] if "model_option" in manifest else None
-        rows = {arm: load_results(args.run_dir, arm, tasks, model) for arm in ARMS}
+        rows = {
+            arm: load_results(args.run_dir, arm, tasks, model)
+            for arm in manifest.get("arms", ARMS)
+        }
         print(render_report(manifest, rows))
     except (OSError, ValueError, TypeError) as exc:
         parser.exit(2, f"error: {exc}\n")

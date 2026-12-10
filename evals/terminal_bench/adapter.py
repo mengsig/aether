@@ -4,6 +4,7 @@ import asyncio
 import json
 import math
 import os
+import re
 import shlex
 import signal
 import subprocess
@@ -30,7 +31,7 @@ from .common import (
     tool_versions,
 )
 from .secrets import LOG_LIMIT
-from .treatment import CODEX_AUTH_MOUNT, LUNA
+from .treatment import CODEX_AUTH_MOUNT
 
 MOUNT = "/opt/tb"
 LOGS = "/tmp/tb-logs"
@@ -63,6 +64,21 @@ async def admission():
 
 
 class AdmittedDocker(DockerEnvironment):
+    def __init__(self, *args, **kwargs):
+        if not kwargs.get("extra_docker_compose"):
+            kwargs["mounts"] = []
+            overlay = kwargs["trial_paths"].trial_dir / "verifier-compose.json"
+            atomic_json(
+                overlay,
+                {
+                    "services": {
+                        "main": {"logging": {"driver": "none"}, "pull_policy": "never"}
+                    }
+                },
+            )
+            kwargs["extra_docker_compose"] = [overlay]
+        super().__init__(*args, **kwargs)
+
     async def acquire_admission(self, lease):
         assert not self.admission_lease
         await lease.enter_async_context(admission())
@@ -72,6 +88,10 @@ class AdmittedDocker(DockerEnvironment):
     admission_lease = None
 
     async def start(self, force_build):
+        if self.admission_lease is None:
+            from contextlib import AsyncExitStack
+
+            await self.acquire_admission(AsyncExitStack())
         assert self.admission_lease is not None
         try:
             (overlay,) = self.extra_docker_compose_paths
@@ -182,7 +202,9 @@ def subnet():
 
 def docker_objects(kind, project, *, service=None):
     assert project.startswith("tb2-")
-    assert project.endswith(("__env", "__verifier"))
+    assert re.fullmatch(
+        r"tb2-[a-z0-9._-]+__(?:env|verifier|verifier__trial|[0-9a-f]{8})", project
+    )
     args = [
         "docker",
         kind,
@@ -315,10 +337,15 @@ class InstalledArm(BaseAgent):
         interrupted=None,
         *,
         treatment,
+        capture_wire=False,
     ):
-        assert arm in ("native", "aether", "archon") and timeout > 0
+        assert (
+            arm
+            in ("native", "aether", "archon", "aether-noprompt", "aether-noprompt-bash")
+            and timeout > 0
+        )
         assert output.parent.is_dir()
-        assert (treatment == LUNA) == (oauth.codex_source is not None)
+        assert (treatment.cli == "codex") == (oauth.codex_source is not None)
         self.arm = arm
         self.oauth = oauth
         self.image = image
@@ -327,6 +354,7 @@ class InstalledArm(BaseAgent):
         self.instruction_path = instruction_path
         self.interrupted = interrupted
         self.treatment = treatment
+        self.capture_wire = capture_wire
 
     @staticmethod
     def name():
@@ -334,13 +362,17 @@ class InstalledArm(BaseAgent):
 
     def version(self):
         return tool_versions(self.treatment)[
-            {"native": self.treatment.cli}.get(self.arm, self.arm)
+            {
+                "native": self.treatment.cli,
+                "aether-noprompt": "aether",
+                "aether-noprompt-bash": "aether",
+            }.get(self.arm, self.arm)
         ]
 
     async def setup(self, environment):
         assert isinstance(environment, AdmittedDocker)
         self.cid = container_id(environment.session_id, self.image)
-        if self.treatment == LUNA:
+        if self.treatment.cli == "codex":
             verify_auth_mount(self.cid, self.oauth.codex_source)
         setup = """
 set -eu
@@ -360,7 +392,11 @@ fi
             code, output = await pipe_exec(
                 self.cid, [f"{MOUNT}/bin/{binary}", "--version"]
             )
-            if code or version not in output:
+            if (
+                code
+                or (binary != "aether" or self.treatment.effort != "high")
+                and version not in output
+            ):
                 self.save(f"{binary}-version.log", output)
                 raise SetupFailed(f"Expected {binary} {version} in container")
 
@@ -401,6 +437,8 @@ fi
         args = [
             "env",
             f"PYTHONPATH={MOUNT}/evals",
+            f"TB_AGENT_TIMEOUT_MS={math.ceil(self.timeout * 1000)}",
+            f"TB_CAPTURE_WIRE={int(self.capture_wire)}",
             PYTHON,
             f"{MOUNT}/inside.py",
             self.arm,
@@ -429,12 +467,14 @@ fi
             raise SetupFailed(
                 context.metadata["detail"] or "Launcher rejected the trial"
             )
+        if context.metadata.get("token_cap_hit"):
+            await self.quiesce(environment)
 
     async def quiesce(self, environment):
         await asyncio.to_thread(
             restart_for_grade, self.cid, environment.session_id, self.image
         )
-        if self.treatment == LUNA:
+        if self.treatment.cli == "codex":
             await asyncio.to_thread(
                 verify_auth_mount, self.cid, self.oauth.codex_source
             )
@@ -447,8 +487,14 @@ fi
         await self.recover_deadline(context, cwd, user)
 
     async def recover_deadline(self, context, cwd, user):
-        assert self.arm in ("native", "aether", "archon")
-        assert (self.oauth.codex_sha256 is not None) == (self.treatment == LUNA)
+        assert self.arm in (
+            "native",
+            "aether",
+            "archon",
+            "aether-noprompt",
+            "aether-noprompt-bash",
+        )
+        assert (self.oauth.codex_sha256 is not None) == (self.treatment.cli == "codex")
         args = [PYTHON, f"{MOUNT}/deadline_recovery.py", self.arm, self.treatment.model]
         fingerprint = self.oauth.codex_sha256
         stdin = (fingerprint + "\n").encode("ascii") if fingerprint else None
@@ -473,7 +519,7 @@ fi
             ) from error
 
     async def collect_logs(self, user):
-        for name in ("cli.log", "trajectory.jsonl"):
+        for name in ("cli.log", "trajectory.jsonl", "wire.json"):
             file = f"{LOGS}/{name}"
             read = f"test ! -L {shlex.quote(file)} && if test -f {shlex.quote(file)}; then cat {shlex.quote(file)}; fi"
             log_code, log = await pipe_exec(self.cid, ["sh", "-c", read], user=user)
@@ -516,7 +562,17 @@ def launcher_result(text, model):
         raise SetupFailed(f"Launcher did not confirm the pinned model {model}")
     if type(data.get("timed_out")) is not bool:
         raise SetupFailed("Launcher did not confirm its deadline status")
+    token_cap_hit = data.get("token_cap_hit", False)
+    if type(token_cap_hit) is not bool:
+        raise SetupFailed("Invalid launcher token cap status")
     tokens, cost = data.get("tokens"), data.get("cost")
+    breakdown = data.get("token_breakdown")
+    if breakdown is not None and (
+        not isinstance(breakdown, dict)
+        or set(breakdown) != {"input", "cache_read", "cache_write", "output"}
+        or any(type(v) is not int or v < 0 for v in breakdown.values())
+    ):
+        raise SetupFailed("Invalid launcher token breakdown")
     error, detail = data.get("error_class"), data.get("detail")
     if (
         error not in (None, "harness", "agent", "infra")
@@ -532,8 +588,10 @@ def launcher_result(text, model):
         raise SetupFailed("Invalid launcher cost counter")
     return {
         "tokens": tokens,
+        "token_breakdown": breakdown,
         "cost": cost,
         "error_class": error,
         "detail": detail,
         "timed_out": data["timed_out"],
+        **({"token_cap_hit": token_cap_hit} if "token_cap_hit" in data else {}),
     }

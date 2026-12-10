@@ -12,6 +12,7 @@ class Treatment:
     cli: str
     provider: str
     model: str
+    effort: str = "low"
 
     @property
     def ref(self):
@@ -23,5 +24,14 @@ class Treatment:
 
 HAIKU = Treatment("claude", "claude-code", "claude-haiku-5-5")
 LUNA = Treatment("codex", "codex", "gpt-6-luna")
-TREATMENTS = {"haiku": HAIKU, "luna": LUNA}
+OPUS = Treatment("claude", "claude-code", "claude-opus-5-5", "high")
+ASTRA = Treatment("codex", "codex", "gpt-6-astra", "high")
+ASTRA_62 = Treatment("codex", "codex", "gpt-6.2-astra", "high")
+TREATMENTS = {
+    "haiku": HAIKU,
+    "luna": LUNA,
+    "opus": OPUS,
+    "astra": ASTRA,
+    "astra-6.2": ASTRA_62,
+}
 MODELS = {treatment.model: treatment for treatment in TREATMENTS.values()}

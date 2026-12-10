@@ -19,6 +19,16 @@ REVISION = "69671fbaac6d67a7ef0dfec016cc38a64ef7a77c"
 DATASET_URL = "https://github.com/laude-institute/terminal-bench-2.git"
 HARBOR = "0.28.0"
 ARMS = ("native", "aether", "archon")
+FRONTIER_ARMS = ("aether", "aether-noprompt", "aether-noprompt-bash")
+ALL_ARMS = tuple(dict.fromkeys((*ARMS, *FRONTIER_ARMS)))
+
+
+def arms_for(treatment):
+    assert treatment.effort in {"low", "high"}
+    assert treatment.cli in {"claude", "codex"}
+    return FRONTIER_ARMS if treatment.effort == "high" else ARMS
+
+
 VERSIONS = {"claude": "2.1.339", "aether": "1.5.3", "archon": "1.7.1"}
 CODEX_VERSION = "0.175.0"
 SMOKE = (

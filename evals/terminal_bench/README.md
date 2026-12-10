@@ -95,3 +95,77 @@ RUN_TB2_DOCKER_TEST=1 uv run --project evals/terminal_bench --locked python -m p
 The Docker tests use prepared images, synthetic verifiers and synthetic
 credentials. They check deadline recovery, the read-only Codex login
 mount, and driver interruption and resume.
+
+## Frontier TB4.1 comparison
+
+Frontier runs use the Harbor 0.28 OCI dataset
+`terminal-bench/terminal-bench-cpu-only` at immutable digest
+`sha256:ff571d9450cd190a7c4b3b5e0d53cb287943c3de493a3c443efceeaf2c7a7a73`.
+The registry reports 63 tasks. Freehand evaluated the 63-task CPU-only
+Terminal-Bench 4 set. The sample draws two tasks from each of six categories,
+using the benign candidate pools in `tb4.py` and seed 20261201 for both
+sampling and shuffling. The manifest records the pools, seed, exact order,
+model, binary hashes, images and treatment arms.
+
+The task order is fixed for all arms.
+
+1. `cad-model`
+2. `layout-config-recreation2`
+3. `risk-scorer-replay`
+4. `wal-recovery-ordering`
+5. `react-lead-form`
+6. `lake-temp-glm`
+7. `production-planning`
+8. `music-harmony`
+9. `freecad-platform-drawing`
+10. `roy-polymorph-cn`
+11. `batched-eval-parity`
+12. `heat-pump-warranty`
+
+Opus uses `claude-code/claude-opus-5-5` and Astra uses `codex/gpt-6-astra`.
+Both use high effort. `--model astra-6.2` explicitly selects the alternative
+`codex/gpt-6.2-astra`; there is no automatic model fallback. Existing Haiku and
+Luna runs retain the TB2 configuration. The three default frontier arms are
+`aether`, `aether-noprompt` and `aether-noprompt-bash`. Their daemon ablation
+environments are unset, `vendor_prompt`, and `vendor_prompt,bash_only`.
+The last uses the effective trial agent timeout for its shell timeout. Use
+`--arm native` (repeat `--arm` to select multiple arms) to include a native
+CLI baseline. Every arm uses the same sampled task order and shared host load
+admission guard. For frontier runs, `--n-concurrent` caps the total number of
+trials across the selected arms.
+
+The dataset's task instructions and metadata allow eight hours. This experiment
+limits each agent to 90 minutes, or 30 minutes for a single selected task.
+Every frontier trial also stops at 10 million observed tokens, including
+cache traffic. The guard polls completed inference receipts once per second,
+so an in-flight request can overshoot. Both cap hits count as failures and
+appear in the report. `music-harmony` is the smoke task because its one-hour
+expert estimate is the lowest of the selected twelve. Compare the result
+with the paper in direction only. Dollar figures use the paper's
+API-equivalent rates. All inference uses subscription OAuth.
+
+On x86-64 Linux, build the checked-out branch with the repository's musl
+release target and a musl C compiler. This binary can run in the task images
+regardless of their glibc version.
+
+```sh
+rustup target add x86_64-unknown-linux-musl
+CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --locked --target x86_64-unknown-linux-musl -p aether
+```
+
+Prepare and smoke one model using the absolute path to
+`target/x86_64-unknown-linux-musl/release/aether` under the configured Cargo
+target directory.
+
+```sh
+uv run --project evals/terminal_bench --locked python -m evals.terminal_bench.driver prepare --model opus --smoke
+uv run --project evals/terminal_bench --locked python -m evals.terminal_bench.driver run --run-id opus-smoke --model opus --smoke --n-concurrent 1 --aether-binary /ABS/PATH/aether --capture-wire
+uv run --project evals/terminal_bench --locked python -m evals.terminal_bench.report target/terminal-bench/runs/opus-smoke
+```
+
+Use `--task music-harmony` instead of `--smoke` for an explicit single-task
+run. For the full selection use `--subset freehand-12` in both commands and a
+new run ID. `prepare` downloads the immutable dataset and pulls both agent and
+separate verifier images; no credentials are involved. `--capture-wire` is an
+opt-in redacted prompt/tool summary for smoke inspection. Raw traces remain in
+private temporary container storage and must never be retained.

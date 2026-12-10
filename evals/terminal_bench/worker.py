@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import contextlib
+import hashlib
 import json
 import math
 import os
@@ -24,9 +25,12 @@ from harbor.models.trial.error_policy import ErrorPolicyOverride
 from harbor.trial.hooks import TrialEvent
 from harbor.trial.trial import Trial
 
+from . import tb4
 from .adapter import MOUNT, PYTHON_MOUNT, AdmittedDocker, InstalledArm, clear_project
 from .common import (
-    ARMS,
+    ALL_ARMS as ARMS,
+)
+from .common import (
     CACHE,
     PilotError,
     atomic_json,
@@ -35,7 +39,7 @@ from .common import (
 )
 from .secrets import OAuth, codex_oauth, open_codex_auth, redact, safe_text
 from .source import unpack_task
-from .treatment import CODEX_AUTH_MOUNT, HAIKU, LUNA, TREATMENTS
+from .treatment import CODEX_AUTH_MOUNT, TREATMENTS
 
 CLASS = {
     "AgentTimeoutError": "agent",
@@ -59,12 +63,20 @@ def trial_name(prefix, task, arm):
 
 
 def cleanup(name):
-    # All current dataset tasks use the shared Harbor verifier environment.
     clear_project(f"{name}__env")
+    raw = f"{name}__verifier__trial"
+    verifier = (
+        raw
+        if len(raw) <= 63
+        else f"{raw[:53].rstrip('-._')}__{hashlib.sha1(raw.encode()).hexdigest()[:8]}"
+    )
+    clear_project(verifier)
 
 
-def trial_config(task_dir, name, scratch, bundle, python, treatment, auth_source):
-    assert (treatment == LUNA) == (auth_source is not None)
+def trial_config(
+    task_dir, name, scratch, bundle, python, treatment, auth_source, timeout=None
+):
+    assert (treatment.cli == "codex") == (auth_source is not None)
     assert bundle.is_absolute() and python.is_absolute()
     overlay = scratch / "compose.json"
     atomic_json(
@@ -99,6 +111,7 @@ def trial_config(task_dir, name, scratch, bundle, python, treatment, auth_source
             import_path=InstalledArm.import_path(),
             model_name=treatment.model,
             skip_model_parsing=True,
+            override_timeout_sec=timeout,
         ),
         override_error_policy={
             kind: ErrorPolicyOverride(should_grade=False, has_valid_reward=False)
@@ -115,7 +128,7 @@ def trial_config(task_dir, name, scratch, bundle, python, treatment, auth_source
 
 def summarize(task, result, started, oauth, verified, treatment):
     assert result.finished_at is not None
-    assert result.step_results is None, "Terminal-Bench 2.0 has only single-step tasks"
+    assert result.step_results is None, "The selected tasks are single-step"
     meta = (
         result.agent_result.metadata
         if result.agent_result and result.agent_result.metadata
@@ -134,7 +147,15 @@ def summarize(task, result, started, oauth, verified, treatment):
     ):
         error_class = CLASS.get(error.exception_type, "harness")
         detail = f"{error.exception_type}: {error.exception_message}"
-    if reward is not None and not verified:
+    timed_out = bool(meta.get("timed_out")) or bool(
+        result.exception_info
+        and result.exception_info.exception_type == "AgentTimeoutError"
+    )
+    token_cap_hit = bool(meta.get("token_cap_hit"))
+    if treatment.effort == "high" and (timed_out or token_cap_hit):
+        detail = detail if token_cap_hit else "Trial hit the agent time cap"
+        reward, error_class = 0, "agent"
+    elif reward is not None and not verified:
         error_class = "infra"
         detail = "Verifier wrote a reward without a consistent completed pytest report"
         reward = None
@@ -147,7 +168,14 @@ def summarize(task, result, started, oauth, verified, treatment):
         "reward": reward,
         "seconds": round(time.monotonic() - started, 3),
         "tokens": meta.get("tokens"),
+        "token_breakdown": meta.get("token_breakdown"),
         "cost": meta.get("cost"),
+        "timed_out": timed_out,
+        **(
+            {"token_cap_hit": token_cap_hit, "verification_valid": verified}
+            if treatment.effort == "high"
+            else {}
+        ),
         "error_class": error_class,
         "detail": oauth.redact(detail)[:800] or None,
     }
@@ -195,7 +223,11 @@ async def run_harbor(args, oauth, manifest, scratch, interrupted):
     output = scratch / "retained"
     output.mkdir()
     started = time.monotonic()
-    task_dir = unpack_task(args.task, scratch / "task-source")
+    task_dir = (
+        unpack_task(args.task, scratch / "task-source", frontier=True)
+        if treatment.effort == "high"
+        else unpack_task(args.task, scratch / "task-source")
+    )
     config = trial_config(
         task_dir,
         name,
@@ -204,6 +236,7 @@ async def run_harbor(args, oauth, manifest, scratch, interrupted):
         Path(manifest["python"]["path"]),
         treatment,
         oauth.codex_source,
+        manifest.get("agent_timeout_sec"),
     )
     trial = await Trial.create(config)
     assert isinstance(trial.agent, InstalledArm)
@@ -221,6 +254,7 @@ async def run_harbor(args, oauth, manifest, scratch, interrupted):
         task_dir / "instruction.md",
         interrupted,
         treatment=treatment,
+        capture_wire=manifest.get("capture_wire", False),
     )
     result = await run_admitted(trial)
     started = getattr(trial.agent_environment, "admitted_at", started)
@@ -330,11 +364,11 @@ def manifest_treatment(manifest):
 
 @contextlib.contextmanager
 def worker_oauth(treatment, message):
-    if treatment == HAIKU:
+    if treatment.cli == "claude":
         access, values = message
         yield OAuth(access, tuple(values))
         return
-    assert treatment == LUNA
+    assert treatment.cli == "codex"
     if not isinstance(message, str) or not Path(message).is_absolute():
         raise PilotError("Expected an absolute path to the Codex ChatGPT auth.json")
     with open_codex_auth(Path(message)) as stream:
@@ -348,10 +382,15 @@ def main():
     parser.add_argument("arm", choices=ARMS)
     parser.add_argument("task")
     args = parser.parse_args()
-    choose_tasks([args.task])
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", args.run_id):
         raise PilotError("Invalid run ID")
     manifest = json.loads((CACHE / "runs" / args.run_id / "manifest.json").read_text())
+    if manifest_treatment(manifest).effort == "high":
+        tb4.choose_tasks([args.task])
+    else:
+        choose_tasks([args.task])
+    if args.arm not in manifest.get("arms", ARMS):
+        raise PilotError("Arm is not in the frozen run manifest")
     if args.task not in manifest["tasks"]:
         raise PilotError("Task is not in the frozen run manifest")
     # os.read in the watcher sees EOF on driver exit, including SIGKILL.
