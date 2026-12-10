@@ -28,6 +28,10 @@ pub(super) struct StoreReads {
     pub(super) ancestry_calls: usize,
     /// Agents decoded by `agents`, `subtree_agents` and `ancestry` together.
     pub(super) agents_decoded: usize,
+    /// The event types each `events`, `events_before`, `latest_events`,
+    /// `event_by_id` or `event_by_seq` call asked for, failed calls included;
+    /// empty for every type.
+    pub(super) event_types: Vec<Vec<String>>,
 }
 
 pub(super) struct CountingStore {
@@ -115,6 +119,8 @@ impl Store for CountingStore {
         self.inner.commits()
     }
     fn events(&self, after: u64, limit: usize, filter: &EventFilter) -> StoreResult<Vec<Event>> {
+        let types = filter.types.clone();
+        self.reads.lock().expect("reads").event_types.push(types);
         let page = self.inner.events(after, limit, filter)?;
         let mut reads = self.reads.lock().expect("reads");
         reads.rows += page.len();
@@ -124,9 +130,20 @@ impl Store for CountingStore {
         Ok(page)
     }
     fn event_by_id(&self, id: EventId) -> StoreResult<Option<Event>> {
+        // One event of any type.
+        self.reads
+            .lock()
+            .expect("reads")
+            .event_types
+            .push(Vec::new());
         self.inner.event_by_id(id)
     }
     fn event_by_seq(&self, seq: u64) -> StoreResult<Option<Event>> {
+        self.reads
+            .lock()
+            .expect("reads")
+            .event_types
+            .push(Vec::new());
         self.inner.event_by_seq(seq)
     }
     fn events_before(
@@ -135,10 +152,14 @@ impl Store for CountingStore {
         limit: usize,
         filter: &EventFilter,
     ) -> StoreResult<Vec<Event>> {
+        let types = filter.types.clone();
+        self.reads.lock().expect("reads").event_types.push(types);
         self.inner.events_before(before, limit, filter)
     }
 
     fn latest_events(&self, limit: usize, filter: &EventFilter) -> StoreResult<Vec<Event>> {
+        let types = filter.types.clone();
+        self.reads.lock().expect("reads").event_types.push(types);
         self.inner.latest_events(limit, filter)
     }
     fn tool_events(

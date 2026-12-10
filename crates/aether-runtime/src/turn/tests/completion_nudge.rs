@@ -80,10 +80,13 @@ async fn a_second_prose_only_end_completes_the_task_marked_implicit() {
     assert_eq!(nudges(&runtime, ctx.agent.id), 1, "never nudged twice");
     let task = stored_task(&runtime, &ctx);
     let result = task.result().expect("completed").clone();
-    assert!(result.implicit);
+    assert!(result.ended_without_completion);
     assert_eq!(result.summary, "Stopped here.");
     let record = serde_json::to_value(&task).unwrap();
-    assert_eq!(record["status"]["result"]["implicit"], true, "{record}");
+    assert_eq!(
+        record["status"]["result"]["ended_without_completion"], true,
+        "{record}"
+    );
     let delivered = runtime
         .store
         .inbox(creator, 0)
@@ -94,7 +97,7 @@ async fn a_second_prose_only_end_completes_the_task_marked_implicit() {
             _ => None,
         })
         .expect("the creator hears of the completion");
-    assert!(delivered.implicit, "the creator can tell");
+    assert!(delivered.ended_without_completion, "the creator can tell");
     let prompt = creator_prompt(&runtime, creator);
     assert!(prompt.contains("completed implicitly"), "{prompt}");
     assert!(prompt.contains("Stopped here."), "{prompt}");
@@ -124,10 +127,12 @@ async fn an_explicit_complete_task_is_never_nudged() {
     assert_eq!(nudges(&runtime, ctx.agent.id), 0);
     let task = stored_task(&runtime, &ctx);
     let result = task.result().expect("completed");
-    assert!(!result.implicit);
+    assert!(!result.ended_without_completion);
     let record = serde_json::to_value(&task).unwrap();
     assert!(
-        record["status"]["result"].get("implicit").is_none(),
+        record["status"]["result"]
+            .get("ended_without_completion")
+            .is_none(),
         "{record}"
     );
     let prompt = creator_prompt(&runtime, creator);

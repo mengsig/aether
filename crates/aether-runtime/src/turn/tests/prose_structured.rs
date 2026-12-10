@@ -108,7 +108,7 @@ async fn a_plain_prose_answer_still_completes_with_no_structured_result() {
     assert_eq!(
         result,
         TaskResult {
-            implicit: true,
+            ended_without_completion: true,
             ..TaskResult::summary("Reviewed it; no findings.")
         }
     );

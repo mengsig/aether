@@ -263,6 +263,8 @@ mod questions;
 mod recovery_limits;
 #[path = "kernel/recovery_support.rs"]
 mod recovery_support;
+#[path = "kernel/reopen.rs"]
+mod reopen;
 #[path = "kernel/repository_alias.rs"]
 mod repository_alias;
 #[path = "kernel/repository_alias_races.rs"]

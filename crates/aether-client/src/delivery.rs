@@ -34,6 +34,9 @@ fn key_slot(command: &mut Command) -> Option<&mut Option<String>> {
         | Command::Restart {
             idempotency_key, ..
         }
+        | Command::Wake {
+            idempotency_key, ..
+        }
         | Command::Cancel {
             idempotency_key, ..
         }
@@ -141,13 +144,25 @@ impl crate::Client {
                 .unwrap_or(welcome.protocol_version)
                 >= 18
         });
-        if !modern && !legacy_keyed_command(command) {
+        if (!modern && !legacy_keyed_command(command)) || self.drops_wake_key(command) {
             if let Some(key) = key_slot(command) {
                 *key = None;
             }
             return Ok(false);
         }
         Ok(key_command(command))
+    }
+
+    /// A `wake` to a host that does not announce `wake_key` goes unkeyed: that
+    /// host ignores the key, so a lost reply could not be resolved by it.
+    fn drops_wake_key(&self, command: &Command) -> bool {
+        matches!(command, Command::Wake { .. })
+            && self.welcome.as_ref().is_some_and(|welcome| {
+                !welcome
+                    .features
+                    .iter()
+                    .any(|feature| feature == aether_protocol::features::WAKE_KEY)
+            })
     }
 }
 

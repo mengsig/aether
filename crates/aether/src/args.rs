@@ -558,10 +558,13 @@ pub(crate) enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Wake a failed or completed agent in place: same agent, same history and context,
-    /// reachable by message again.
+    /// Wake a failed agent or reopen a completed one in place: same history
+    /// and context. It gets a new task when woken with a message or when it
+    /// had completed a task; a failed agent woken bare gets none.
     Wake {
         agent: cli::AgentRef,
+        /// What to tell it; it becomes the new task's objective.
+        message: Option<String>,
         /// Print the result as JSON.
         #[arg(long)]
         json: bool,
@@ -569,7 +572,8 @@ pub(crate) enum Cmd {
     /// Pause an agent: it takes no turns until resumed, and its inbox fills.
     Pause {
         agent: cli::AgentRef,
-        /// Pause every live agent beneath it as well.
+        /// Pause every live agent beneath it as well; a completed or failed
+        /// one is held when woken.
         #[arg(long)]
         subtree: bool,
         /// Print the result as JSON.
@@ -579,7 +583,8 @@ pub(crate) enum Cmd {
     /// Lift a pause, or clear a wait or an inspection the operator owns.
     Resume {
         agent: cli::AgentRef,
-        /// Lift the pause on every live agent beneath it as well.
+        /// Lift the pause on every live, completed or failed agent beneath
+        /// it as well.
         #[arg(long)]
         subtree: bool,
         /// Print the result as JSON.

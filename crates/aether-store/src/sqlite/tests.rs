@@ -277,3 +277,4 @@ fn fleet_usage_follows_every_commit_as_the_whole_agent_sum_does() {
 }
 
 mod engine_sessions;
+mod task_flags;

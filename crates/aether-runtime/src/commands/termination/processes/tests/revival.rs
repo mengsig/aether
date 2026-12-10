@@ -93,7 +93,7 @@ fn complete_task_child(
     task.transition(TaskStatus::Active, now()).unwrap();
     let task_id = task.id;
     let result = TaskResult {
-        implicit,
+        ended_without_completion: implicit,
         ..TaskResult::summary("Serving on port 8000.")
     };
     task.transition(TaskStatus::Completed { result }, now())
@@ -271,7 +271,7 @@ async fn parent_and_creator_each_can_revive_an_implicitly_completed_worker() {
                 .unwrap()
                 .result()
                 .unwrap()
-                .implicit
+                .ended_without_completion
         );
     }
 
@@ -295,7 +295,7 @@ async fn parent_and_creator_each_can_revive_an_implicitly_completed_worker() {
             .unwrap()
             .result()
             .unwrap()
-            .implicit
+            .ended_without_completion
     );
 }
 

@@ -507,6 +507,7 @@ impl Runtime {
             self.engine_turns.lock().keys().copied().collect();
         let resources = self.resources.holdings();
         let owners = manifest_owners(agents, parent);
+        let at = aether_core::time::now();
         let leases: HashSet<_> = self
             .store
             .leases()?
@@ -537,7 +538,9 @@ impl Runtime {
             let in_flight =
                 sched.running.contains_key(&agent.id) || engine_turns.contains(&agent.id);
             let held_resources = resources.iter().any(|holding| holding.agent == agent.id);
-            let settled = agent.status.is_terminal() || (source_gone && parent == Some(agent.id));
+            // Inside the resume window a wake resumes it here: keep its workspace.
+            let ended = agent.status.is_terminal() && !self.resumable(agent, at);
+            let settled = ended || (source_gone && parent == Some(agent.id));
             if using && (in_flight || held_resources || leases.contains(&agent.id) || !settled) {
                 return Err(invalid(format!(
                     "workspace has live or resumable agent {}",

@@ -263,6 +263,7 @@ fn inbox_becomes_the_new_user_turn() {
         kind: InboxKind::TaskCompleted {
             task: child_task,
             result: TaskResult::summary("done the thing"),
+            agent: None,
         },
         delivered_at: now(),
     }];

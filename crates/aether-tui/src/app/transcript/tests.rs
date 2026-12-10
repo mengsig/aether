@@ -430,6 +430,38 @@ fn harness_calls_stay_hidden_unless_they_fail() {
 }
 
 #[test]
+fn a_child_result_from_a_text_only_end_is_marked_in_the_parent() {
+    let mut feed = Feed::new();
+    let (root, _) = feed.spawn(None, "aether", "assistant");
+    feed.on(root, EventKind::AgentStarted { turn: 1 });
+    let (child, task) = feed.spawn(Some(root), "researcher", "explorer");
+    feed.send(
+        EventDraft::new(
+            Actor::agent(child),
+            EventKind::TaskCompleted {
+                result: TaskResult {
+                    ended_without_completion: true,
+                    ..TaskResult::summary("Found it.")
+                },
+            },
+        )
+        .agent(child)
+        .task(task)
+        .parent(Some(root)),
+    );
+    let results: Vec<_> = feed
+        .models(root)
+        .into_iter()
+        .filter_map(|m| match m {
+            CellModel::ChildResult { result, .. } => Some(result.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results, ["(ended without complete_task) Found it."]);
+    assert!(!results[0].is_empty());
+}
+
+#[test]
 fn spawn_wait_and_child_result_land_in_the_parent_transcript() {
     let mut feed = Feed::new();
     let (root, _) = feed.spawn(None, "aether", "assistant");

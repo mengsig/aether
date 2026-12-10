@@ -41,7 +41,12 @@ export class SubscriptionLaggedError extends Error {
 }
 
 const CLIENT_NAME = "aether-typescript";
-const CLIENT_VERSION = "1.5.2";
+const CLIENT_VERSION = "1.5.4";
+/** Command fields an older daemon ignores, with the feature that announces them. */
+const FEATURE_FIELDS: ReadonlyArray<readonly [string, string, string]> = [
+  ["wake", "message", "wake_message"],
+  ["wake", "idempotency_key", "wake_key"],
+];
 
 // Longest accepted line, matching the daemon's own cap (MAX_LINE in
 // crates/aether-daemon/src/connection.rs and aether-client/src/transport.rs).
@@ -296,6 +301,18 @@ export class AetherClient {
    * `AetherError`. Rejects after `timeoutMs` (default 60s, matching the
    * Python client) if no reply arrives; pass 0 to wait forever.
    */
+  /** Why `command` carries a field the daemon did not announce: an older one would drop it. */
+  private unannouncedField(command: Command): string | undefined {
+    const fields = command as unknown as Record<string, unknown>;
+    for (const [cmd, field, feature] of FEATURE_FIELDS) {
+      if (command.cmd !== cmd || fields[field] === undefined || fields[field] === null) continue;
+      if (!(this._welcome?.features ?? []).includes(feature)) {
+        return `the daemon does not announce \`${feature}\`, so it would drop \`${cmd}.${field}\``;
+      }
+    }
+    return undefined;
+  }
+
   request(command: Command, timeoutMs: number = DEFAULT_REQUEST_TIMEOUT_MS): Promise<Reply> {
     if (command.cmd === "subscribe") {
       return Promise.reject(new Error("use AetherClient.subscribe to receive subscription frames"));
@@ -306,6 +323,10 @@ export class AetherClient {
   private requestInner(command: Command, timeoutMs: number = DEFAULT_REQUEST_TIMEOUT_MS): Promise<Reply> {
     if (this.closed) {
       return Promise.reject(new Error("connection is closed"));
+    }
+    const unannounced = this.unannouncedField(command);
+    if (unannounced !== undefined) {
+      return Promise.reject(new Error(unannounced));
     }
     const req = this.nextReq++;
     let line: string;

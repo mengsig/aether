@@ -20,6 +20,16 @@ pub struct HistorySweep {
 }
 
 impl Runtime {
+    /// Days finished-run history is kept: the configured days past the resume window.
+    pub(crate) fn history_days(&self) -> u16 {
+        let config = self.models.config();
+        let configured = config
+            .storage
+            .event_history_days
+            .unwrap_or(config.retention.completed_run_days.get());
+        config.retention.history_days(configured)
+    }
+
     /// Preview current history and artifact decisions without applying any mutation.
     /// Simulate ordered expiry on an isolated snapshot; this is not a reservation.
     pub fn preview_retention(&self) -> Result<RetentionPreview> {
@@ -27,12 +37,7 @@ impl Runtime {
     }
 
     fn preview_retention_at(&self, at: Timestamp) -> Result<RetentionPreview> {
-        let days = self
-            .models
-            .config()
-            .storage
-            .event_history_days
-            .unwrap_or(self.models.config().retention.completed_run_days.get());
+        let days = self.history_days();
         let before = at - chrono::Duration::days(i64::from(days));
         let shadow = self.store.retention_snapshot()?;
         let gate = aether_store::WriteGate::new();
@@ -120,12 +125,7 @@ impl Runtime {
         at: Timestamp,
         stop_on_shutdown: bool,
     ) -> Result<HistorySweep> {
-        let days = self
-            .models
-            .config()
-            .storage
-            .event_history_days
-            .unwrap_or(self.models.config().retention.completed_run_days.get());
+        let days = self.history_days();
         let before = at - chrono::Duration::days(i64::from(days));
         // This is only candidate discovery. Expiry re-reads every agent and
         // task under the write gate and checks durable references atomically.

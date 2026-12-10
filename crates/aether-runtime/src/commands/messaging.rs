@@ -250,8 +250,10 @@ impl Runtime {
         let Some(task) = self.store.task(task)? else {
             return Ok(false);
         };
-        let implicit =
-            task.owner == Some(agent.id) && task.result().is_some_and(|result| result.implicit);
+        let implicit = task.owner == Some(agent.id)
+            && task
+                .result()
+                .is_some_and(|result| result.ended_without_completion);
         let entitled = agent.parent == Some(*sender) || task.creator == Actor::agent(*sender);
         Ok(implicit && entitled)
     }
@@ -419,6 +421,46 @@ impl Runtime {
             ));
         }
         debug_assert!(!commit.is_empty(), "a delivery records its message");
+        Ok(message)
+    }
+
+    /// Adds a wake's message from `from` to the woken `agent`'s inbox, and its
+    /// record, to `commit`. It answers no question: the wake is not a reply.
+    pub(crate) fn push_wake_message(
+        &self,
+        hold: &CommitHold<'_>,
+        commit: &mut Commit,
+        agent: &Agent,
+        content: Vec<ContentBlock>,
+        from: &Actor,
+    ) -> Result<MessageId> {
+        assert!(!agent.status.is_terminal(), "a woken agent is live");
+        let message = MessageId::new();
+        commit.push_event(
+            EventDraft::new(
+                from.clone(),
+                EventKind::MessageSent {
+                    message,
+                    from: from.clone(),
+                    to: agent.id,
+                    content: content.clone(),
+                },
+            )
+            .agent(agent.id)
+            .run(agent.run),
+        );
+        let item = self.push_inbox(
+            hold,
+            commit,
+            agent,
+            InboxKind::Message {
+                message_id: message,
+                from: from.clone(),
+                content,
+            },
+            from.clone(),
+        )?;
+        debug_assert_eq!(item.agent_id, agent.id);
         Ok(message)
     }
 

@@ -82,7 +82,7 @@ async fn a_native_prose_end_is_nudged_once_then_completes_implicitly() {
         assert_eq!(count(h.store.as_ref(), agent.id, "task.completed"), 1);
         let task = h.store.task(task.expect("task").id).unwrap().unwrap();
         let result = task.result().expect("completed");
-        assert!(result.implicit, "{provider}");
+        assert!(result.ended_without_completion, "{provider}");
         assert_eq!(result.summary, "done");
         h.runtime.shutdown().await;
     }
@@ -117,7 +117,7 @@ async fn native_completion_preserves_a_prose_answer_on_the_last_allowed_turn() {
     assert_eq!(done.stats.turns, 1);
     let result = h.store.task(task.expect("task").id).unwrap().unwrap();
     let result = result.result().expect("completed");
-    assert!(result.implicit);
+    assert!(result.ended_without_completion);
     assert_eq!(result.summary, "done");
     assert!(h.store.inbox(agent.id, 0).unwrap().is_empty());
     let refused = h.runtime.wake_agent(agent.id, Actor::user()).unwrap_err();
@@ -161,7 +161,12 @@ async fn a_woken_native_worker_uses_the_same_session_as_its_completion_reminder(
         [None, Some("original-session".into())],
     );
     let original = h.store.task(task).unwrap().unwrap();
-    assert!(original.result().expect("completed").implicit);
+    assert!(
+        original
+            .result()
+            .expect("completed")
+            .ended_without_completion
+    );
     let woken = h.runtime.wake_agent(id, Actor::user()).expect("wake");
     assert_eq!(woken.id, id);
     assert_eq!(woken.generation, 1);

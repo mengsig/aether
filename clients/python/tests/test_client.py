@@ -194,6 +194,20 @@ class MalformedFramesAreSurvived(unittest.TestCase):
         finally:
             close_cleanly(daemon, client)
 
+    def test_a_wake_message_is_refused_to_a_daemon_without_the_feature(self):
+        daemon = StubDaemon()
+        client = self._connect(daemon)
+        try:
+            with self.assertRaises(ValueError) as refused:
+                client.request(protocol.wake(agent="agt_x", message="retry"))
+            self.assertIn("wake_message", str(refused.exception))
+            with self.assertRaises(ValueError) as keyed:
+                client.request(protocol.wake(agent="agt_x", idempotency_key="wake-1"))
+            self.assertIn("wake_key", str(keyed.exception))
+            self.assertEqual(client._pending, {}, "nothing was sent")
+        finally:
+            close_cleanly(daemon, client)
+
     def test_unserializable_command_does_not_leave_a_pending_request(self):
         daemon = StubDaemon()
         client = self._connect(daemon)

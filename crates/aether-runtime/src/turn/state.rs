@@ -255,7 +255,10 @@ fn prepare_implicit_completion(
     let Next::ImplicitlyCompleted { task, result } = next else {
         return Ok((next, None));
     };
-    assert!(result.implicit, "a prose result is marked implicit");
+    assert!(
+        result.ended_without_completion,
+        "a prose result is marked implicit"
+    );
     if agent.current_task != Some(task)
         || !runtime
             .store

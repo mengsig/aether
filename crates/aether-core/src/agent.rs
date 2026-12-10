@@ -125,7 +125,8 @@ pub struct Agent {
     /// `--subtree` pause, naming the agent that pause is rooted at (possibly
     /// this one). A subtree hold reaches children created under it and is
     /// lifted by the matching subtree resume; a plain pause holds this agent
-    /// alone and leaves this `None`.
+    /// alone and leaves this `None`. Subtree pauses and resumes keep it on
+    /// finished agents too, so a reopened agent resumes under it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused_via: Option<AgentId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

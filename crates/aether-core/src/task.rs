@@ -72,10 +72,14 @@ pub struct TaskResult {
     pub artifacts: Vec<ArtifactId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structured: Option<Value>,
-    /// The agent's final prose answer was recorded as the result without a
-    /// successful `complete_task` call.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub implicit: bool,
+    /// The agent's turn ended in plain text without `complete_task`, and that
+    /// text became the result. Read as `implicit` from 1.5.1 and 1.5.2 rows.
+    #[serde(
+        default,
+        skip_serializing_if = "std::ops::Not::not",
+        alias = "implicit"
+    )]
+    pub ended_without_completion: bool,
 }
 
 impl TaskResult {
@@ -84,7 +88,7 @@ impl TaskResult {
             summary: text.into(),
             artifacts: Vec::new(),
             structured: None,
-            implicit: false,
+            ended_without_completion: false,
         }
     }
 }
@@ -189,6 +193,21 @@ impl TaskStatus {
 
     pub fn is_terminal(&self) -> bool {
         self.kind().is_terminal()
+    }
+
+    /// Completed from the agent's last text, without `complete_task`.
+    pub fn ended_without_completion(&self) -> bool {
+        matches!(self, Self::Completed { result } if result.ended_without_completion)
+    }
+}
+
+impl TaskResult {
+    /// The summary as listings show it, marked when no `complete_task` wrote it.
+    pub fn display_summary(&self) -> String {
+        if self.ended_without_completion {
+            return format!("(ended without complete_task) {}", self.summary);
+        }
+        self.summary.clone()
     }
 }
 
@@ -313,7 +332,7 @@ mod tests {
                     summary: "ok".into(),
                     artifacts: vec![art],
                     structured: None,
-                    implicit: false,
+                    ended_without_completion: false,
                 },
             },
             at,
@@ -345,5 +364,29 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn the_text_only_end_flag_is_additive_and_reads_the_older_name() {
+        let plain = serde_json::to_value(TaskResult::summary("done")).expect("encode");
+        assert!(
+            plain.get("ended_without_completion").is_none(),
+            "an explicit completion serializes as it did before: {plain}"
+        );
+        let old: TaskResult = serde_json::from_value(serde_json::json!({"summary": "done"}))
+            .expect("a pre-1.5.4 result decodes");
+        assert!(!old.ended_without_completion);
+        let earlier: TaskResult =
+            serde_json::from_value(serde_json::json!({"summary": "done", "implicit": true}))
+                .expect("a 1.5.1 result decodes");
+        assert!(earlier.ended_without_completion);
+        let flagged = TaskResult {
+            ended_without_completion: true,
+            ..TaskResult::summary("done")
+        };
+        let encoded = serde_json::to_value(&flagged).expect("encode");
+        assert_eq!(encoded["ended_without_completion"], true, "{encoded}");
+        let back: TaskResult = serde_json::from_value(encoded).expect("decode");
+        assert_eq!(back, flagged);
     }
 }

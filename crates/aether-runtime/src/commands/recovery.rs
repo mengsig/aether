@@ -298,36 +298,10 @@ impl Runtime {
         Ok(agent)
     }
 
-    /// Bring an ended agent back in place: same id, transcript, checkpoint
-    /// and engine session, so the same context. A failure stays in its
-    /// history (`agent.failed`, and the task that ended with it), and so does
-    /// a completion, whose task stays completed. A completed agent wakes as
-    /// its next run: what it left running went to an ancestor or was stopped
-    /// when it completed, and is not this run's (`ProcessOwner`).
-    ///
-    /// Unlike `restart_agent` no successor is created: the point is to talk
-    /// to the agent that ended, not to a copy of its last few messages.
-    pub fn wake_agent(&self, id: AgentId, by: Actor) -> Result<Agent> {
-        // Under the hold: a turn winding down, a restart or a second wake
-        // racing on this row must either see this write or precede it.
-        let mut hold = self.hold();
-        if let Some(agent) = self.store.agent(id)?
-            && let Some(pending) = self.prepare_reap_on_wake(&hold, &agent)?
-        {
-            drop(hold);
-            self.reap_ended_agent(pending);
-            hold = self.hold();
-        }
-        let (agent, commit) = self.prepare_wake(&hold, id, &by)?;
-        // Not inside a sweep round: one that found the agent ended has signalled
-        // before this lands, and one after spares it, as it ends again or not.
-        self.engine_spawns
-            .outside_holds(|| self.apply_held(hold, commit))?;
-        Ok(agent)
-    }
-
-    /// The woken agent and the commit that wakes it, for the caller to apply
-    /// under `hold` outside the sweep rounds, alone or with what it delivers.
+    /// The worker a message revives (`message_revives`) and the commit that
+    /// revives it as its next run, on its completed task, for the caller to
+    /// apply under `hold` outside the sweep rounds with the message it delivers.
+    /// An explicit wake goes through `wake_agent_keyed` instead.
     pub(crate) fn prepare_wake(
         &self,
         hold: &CommitHold<'_>,
@@ -344,7 +318,7 @@ impl Runtime {
                 agent.status.kind()
             ))
         })?;
-        self.refuse_unwakeable(hold, &agent)?;
+        self.refuse_unwakeable(hold, &agent, ParentCheck::Live)?;
         self.settle_deferred_descendants(hold, id)?;
         self.refuse_unsettled_end(&agent)?;
         let generation = agent.generation;
@@ -405,7 +379,7 @@ impl Runtime {
         Ok(was_archived)
     }
 
-    fn refuse_unsettled_end(&self, agent: &Agent) -> Result<()> {
+    pub(super) fn refuse_unsettled_end(&self, agent: &Agent) -> Result<()> {
         if self.wake_needs_reap(agent) {
             return Err(RuntimeError::Invalid(format!(
                 "agent {}'s process cleanup is still being settled; wake it again in a moment",
@@ -418,7 +392,12 @@ impl Runtime {
     /// Why an ended agent cannot be woken right now, if it cannot. Each
     /// refusal names what to do instead; none of them is a wake that would
     /// only be undone by the next scheduler tick.
-    fn refuse_unwakeable(&self, hold: &CommitHold<'_>, agent: &Agent) -> Result<()> {
+    pub(super) fn refuse_unwakeable(
+        &self,
+        hold: &CommitHold<'_>,
+        agent: &Agent,
+        parent: ParentCheck,
+    ) -> Result<()> {
         let id = agent.id;
         if !matches!(agent.status, AgentStatus::Completed { .. })
             && self.sched.lock().running.contains_key(&id)
@@ -437,7 +416,10 @@ impl Runtime {
         crate::cancellation::check_parent(self, hold, id)?;
         self.refuse_collected_workspace(agent)?;
         self.models.resolve(&agent.model)?;
-        self.check_recovery_parent(agent)?;
+        match parent {
+            ParentCheck::Live => self.check_recovery_parent(agent)?,
+            ParentCheck::Reopen => self.check_reopen_parent(agent)?,
+        }
         // A limit that already stopped it would stop it again on the next
         // tick: the person raises it first, then wakes. Same three checks
         // as `start_turn`, since that is where the next turn would die.
@@ -470,14 +452,22 @@ impl Runtime {
 
     /// Recovery re-admits a terminal child after changes to the live subtree
     /// could have tightened its parent without changing the child's row.
-    fn check_recovery_parent(&self, agent: &Agent) -> Result<()> {
+    pub(super) fn check_recovery_parent(&self, agent: &Agent) -> Result<()> {
         debug_assert!(agent.status.is_terminal());
         let Some(parent_id) = agent.parent else {
             return Ok(());
         };
         let parent = self.live_agent(parent_id, "parent for recovery")?;
-        debug_assert_ne!(agent.id, parent.id);
-        if let Some(field) = self.scope_widened_for_existing(&agent.scope, agent, &parent)? {
+        self.check_parent_bounds(agent, &parent)
+    }
+
+    /// `agent` stays within `parent`'s scope and the approvals above it,
+    /// whether the parent is live or ended.
+    pub(super) fn check_parent_bounds(&self, agent: &Agent, parent: &Agent) -> Result<()> {
+        let parent_id = parent.id;
+        debug_assert_eq!(agent.parent, Some(parent_id));
+        debug_assert_ne!(agent.id, parent_id);
+        if let Some(field) = self.scope_widened_for_existing(&agent.scope, agent, parent)? {
             return Err(RuntimeError::Invalid(format!(
                 "agent {}'s scope is wider than parent {parent_id}'s on `{field}`; \
                  narrow the child before recovery",
@@ -491,9 +481,28 @@ impl Runtime {
     }
 }
 
+/// Which parent check an ended agent's return makes: a message's revival
+/// needs a live parent; an explicit wake may reopen under an ended one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ParentCheck {
+    Live,
+    Reopen,
+}
+
 /// Where advice addressed to the operator starts in a failure: every such
 /// clause trails the cause and names an `aether` command for them to run.
 const OPERATOR_ADVICE: [&str; 2] = ["; run `aether ", ". Run `aether "];
+
+/// A failure without the advice addressed to the operator, which is not for
+/// the woken agent to act on.
+pub(super) fn failure_cause(error: &str) -> &str {
+    let cut = OPERATOR_ADVICE
+        .iter()
+        .filter_map(|advice| error.find(advice))
+        .min()
+        .unwrap_or(error.len());
+    error[..cut].trim_end_matches(['.', ' '])
+}
 
 /// How an agent that can be woken ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -554,12 +563,7 @@ pub(crate) fn completed_wake_note(agent: &Agent, by: &Actor) -> String {
 /// What a woken agent is told about its failure: the cause without the
 /// operator's advice, which is not for it to act on, and to retry its work.
 pub(crate) fn wake_note(error: &str) -> String {
-    let cut = OPERATOR_ADVICE
-        .iter()
-        .filter_map(|advice| error.find(advice))
-        .min()
-        .unwrap_or(error.len());
-    let cause = error[..cut].trim_end_matches(['.', ' ']);
+    let cause = failure_cause(error);
     format!(
         "Your previous turn failed: {cause}. The operator woke you to try again: retry the \
          work you were doing, from your history and any newer messages. Any task you had \

@@ -491,7 +491,7 @@ mod tests {
                 summary: "🦀 result ".repeat(1_000),
                 artifacts: vec![],
                 structured: Some(json!({"answer":42})),
-                implicit: false,
+                ended_without_completion: false,
             },
         };
         runtime

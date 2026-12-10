@@ -255,9 +255,18 @@ pub enum Command {
     },
     /// Bring a failed agent back in place, with its history and context:
     /// it becomes Ready and reachable again under the same id. Additive in
-    /// protocol 8; older daemons refuse the tag as unknown.
+    /// protocol 8; older daemons refuse the tag as unknown. From 1.5.4 a
+    /// completed agent is reopened too, on a new task.
     Wake {
         agent: AgentId,
+        /// Delivered with the wake, and the new task's objective. Announced by
+        /// [`features::WAKE_MESSAGE`](crate::features::WAKE_MESSAGE).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        /// Makes the wake retryable; see [`CreateAgent::idempotency_key`].
+        /// Announced by [`features::WAKE_KEY`](crate::features::WAKE_KEY).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idempotency_key: Option<String>,
     },
     /// Pause an agent: a durable flag, orthogonal to its status. With
     /// `subtree` it reaches every live agent beneath it too (§3.1).
@@ -921,6 +930,18 @@ impl Command {
                     agent: *agent,
                 }),
             ),
+            Self::Wake {
+                agent,
+                message,
+                idempotency_key,
+            } => (
+                idempotency_key.as_deref()?,
+                serde_json::to_value(WakeFingerprint {
+                    cmd: "wake",
+                    agent: *agent,
+                    message,
+                }),
+            ),
             _ => return self.additional_keyed_request(),
         };
         Some(fields.map(|fields| KeyedRequest { key, fields }))
@@ -1159,6 +1180,13 @@ struct ResolveApprovalFingerprint<'a> {
 struct RestartFingerprint {
     cmd: &'static str,
     agent: AgentId,
+}
+
+#[derive(Serialize)]
+struct WakeFingerprint<'a> {
+    cmd: &'static str,
+    agent: AgentId,
+    message: &'a Option<String>,
 }
 
 fn is_skip(busy: &aether_core::schedule::BusyPolicy) -> bool {

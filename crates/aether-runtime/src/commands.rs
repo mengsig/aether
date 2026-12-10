@@ -18,12 +18,14 @@ mod messaging;
 mod pause;
 mod questions;
 mod recovery;
+mod reopen;
 mod repository;
 mod status;
 mod tasks;
 mod termination;
 mod update;
 mod validation;
+mod wake_pause;
 
 pub(crate) use recovery::COMPACTION_WAKE;
 pub(crate) use repository::{checkout_repository_id, repository_id};
@@ -70,6 +72,7 @@ pub use aether_core::inbox::MessageDelivery;
 pub(crate) use messaging::{check_payload_size, check_text_size};
 pub(crate) use questions::replies_to_others;
 pub use questions::{QUESTION_ANSWERED, pending_question, pending_questions, question_is_open};
+pub use reopen::Reopened;
 
 /// What a pause moved (§3.1). `changed` is empty when every target was
 /// already paused; `mid_turn` names those still finishing a turn, so a caller

@@ -533,7 +533,11 @@ fn execute(args: Args, socket: PathBuf) -> anyhow::Result<i32> {
                 json,
             } => cli::trigger(endpoint, agent, source, payload, json).await,
             Cmd::Restart { agent, json } => cli::restart(endpoint, agent, json).await,
-            Cmd::Wake { agent, json } => cli::wake(endpoint, agent, json).await,
+            Cmd::Wake {
+                agent,
+                message,
+                json,
+            } => cli::wake(endpoint, agent, message, json).await,
             Cmd::Pause {
                 agent,
                 subtree,

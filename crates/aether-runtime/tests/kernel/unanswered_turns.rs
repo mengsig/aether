@@ -39,7 +39,7 @@ async fn an_api_prose_answer_completes_on_the_last_allowed_turn() {
         }
     );
     let task = h.store.task(task.expect("task").id).unwrap().unwrap();
-    assert!(task.result().expect("completed").implicit);
+    assert!(task.result().expect("completed").ended_without_completion);
     assert_eq!(h.client.requests().len(), 1);
     assert!(h.store.inbox(agent.id, 0).unwrap().is_empty());
 }
@@ -117,7 +117,60 @@ async fn silent_turns_in_a_row_fail_the_task_instead_of_completing_it() {
 }
 
 /// The nudge a worker got on an earlier task does not count for the next one:
-/// a first prose reply on the new task is nudged, not taken as its result.
+/// a first prose reply on the task a wake opens is nudged, not its result.
+#[tokio::test]
+async fn a_nudge_sent_before_a_wake_does_not_count_for_the_task_it_opens() {
+    let h = harness(vec![
+        ScriptedClient::text("I looked at the first task."),
+        ScriptedClient::tool_call("fail_task", json!({"error": "the index is corrupt"})),
+        ScriptedClient::text("Here is what I found on the second task."),
+        ScriptedClient::tool_call("complete_task", json!({"summary": "second task done"})),
+    ])
+    .await;
+    let (agent, first) = h
+        .runtime
+        .create_agent(spec("index the repository"), Actor::user())
+        .expect("create");
+    let first = first.expect("task");
+    h.wait_until(agent.id, |s| s.kind() == AgentStatusKind::Failed)
+        .await;
+    assert!(last_request_mentions(
+        &h,
+        &format!("Your task {} is still active", first.id)
+    ));
+
+    let woken = h
+        .runtime
+        .wake_agent_with(
+            agent.id,
+            Actor::user(),
+            Some("summarise the second finding".into()),
+        )
+        .expect("wake");
+    let second = woken.task.expect("the wake opens a new task");
+    let status = h.wait_until(agent.id, |s| s.is_terminal()).await;
+    assert_eq!(
+        status,
+        AgentStatus::Completed {
+            summary: Some("second task done".into())
+        }
+    );
+    let second = h.store.task(second).expect("task").expect("exists");
+    assert_eq!(
+        second.result().map(|r| r.summary.as_str()),
+        Some("second task done"),
+        "the first prose reply on the new task was nudged, not taken as its result"
+    );
+    assert!(last_request_mentions(
+        &h,
+        &format!("Your task {} is still active", second.id)
+    ));
+    let first = h.store.task(first.id).expect("task").expect("exists");
+    assert_eq!(first.status.kind(), TaskStatusKind::Failed);
+    assert_ne!(first.id, second.id);
+}
+
+/// A bare wake opens no task; a task assigned after it is nudged afresh.
 #[tokio::test]
 async fn a_nudge_sent_for_an_earlier_task_does_not_count_for_the_next() {
     let h = harness(vec![

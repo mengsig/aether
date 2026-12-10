@@ -322,7 +322,7 @@ fn complete_from_prose(task: &Task, summary: String) -> Next {
     Next::ImplicitlyCompleted {
         task: task.id,
         result: TaskResult {
-            implicit: true,
+            ended_without_completion: true,
             ..super::prose_result::prose_result(summary)
         },
     }
