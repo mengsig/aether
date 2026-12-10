@@ -66,7 +66,7 @@ pub(super) fn end(runtime: &Runtime, id: AgentId, status: AgentStatus, days_ago:
     agent.engine_session = Some("native-session".into());
     let mut commit = Commit::new().mutate(Mutation::UpsertTask(task));
     if super::ended_quietly(&agent) {
-        runtime.keep_stamp(&mut commit, id).unwrap();
+        runtime.keep_stamps(&mut commit, &[id]).unwrap();
     }
     runtime
         .apply(commit.mutate(Mutation::UpsertAgent(agent)))

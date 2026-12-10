@@ -296,10 +296,12 @@ impl Runtime {
             via.is_none_or(|via| via == root),
             "a pause stamps its own root"
         );
+        let ids: Vec<AgentId> = finished.iter().map(|agent| agent.id).collect();
+        let fresh = self.keep_stamps(commit, &ids)?;
+        debug_assert_eq!(fresh.len(), finished.len(), "one mark per agent");
         let mut changed = 0;
-        for mut agent in finished {
+        for (mut agent, newly_kept) in finished.into_iter().zip(fresh) {
             debug_assert!(agent.id != root && agent.status.is_terminal());
-            let newly_kept = self.keep_stamp(commit, agent.id)?;
             if agent.paused == via.is_some() && agent.paused_via == via {
                 changed += usize::from(newly_kept);
                 continue;

@@ -19,25 +19,29 @@ pub(crate) fn kept_key(id: AgentId) -> String {
 }
 
 impl Runtime {
-    /// Marks the stamp of `id`, a completed or failed agent, as kept in this
-    /// writer epoch: it is ending now, or a subtree command has just set or
-    /// confirmed its stamp. Returns whether the mark is new.
-    pub(crate) fn keep_stamp(&self, commit: &mut Commit, id: AgentId) -> Result<bool> {
-        let [marked, epoch] = self.mark_and_epoch(id)?;
+    /// Marks the stamps of `ids`, completed or failed agents, as kept in this
+    /// writer epoch: each is ending now, or a subtree command has just set or
+    /// confirmed its stamp. Returns, in order, whether each mark is new.
+    pub(crate) fn keep_stamps(&self, commit: &mut Commit, ids: &[AgentId]) -> Result<Vec<bool>> {
+        let (epoch, marks) = self.epoch_and_marks(ids)?;
         let Some(epoch) = epoch else {
-            // Every store open sets it; without one, the wake reads current state.
-            tracing::warn!(agent = %id, "the store has no {WRITER_EPOCH_META}; not marking the stamp kept");
-            return Ok(false);
+            // Every store open sets it; without one, a wake reads current state.
+            tracing::warn!("the store has no {WRITER_EPOCH_META}; not marking stamps kept");
+            return Ok(vec![false; ids.len()]);
         };
-        if marked.as_ref() == Some(&epoch) {
-            return Ok(false);
-        }
         debug_assert!(!epoch.is_empty(), "a store open sets a non-empty epoch");
-        commit.push_mutation(Mutation::SetMeta {
-            key: kept_key(id),
-            value: epoch,
-        });
-        Ok(true)
+        let mut fresh = Vec::with_capacity(ids.len());
+        for (id, marked) in ids.iter().zip(marks) {
+            let new = marked.as_ref() != Some(&epoch);
+            if new {
+                commit.push_mutation(Mutation::SetMeta {
+                    key: kept_key(*id),
+                    value: epoch.clone(),
+                });
+            }
+            fresh.push(new);
+        }
+        Ok(fresh)
     }
 
     /// The subtree pause `agent`, ended and about to be reopened, comes back
@@ -59,21 +63,32 @@ impl Runtime {
         Ok(held)
     }
 
-    /// `id`'s mark and the current writer epoch, read from one snapshot.
-    fn mark_and_epoch(&self, id: AgentId) -> Result<[Option<String>; 2]> {
-        let keys = [kept_key(id), WRITER_EPOCH_META.to_owned()];
+    /// The current writer epoch and the mark of each of `ids`, read from one
+    /// snapshot.
+    fn epoch_and_marks(&self, ids: &[AgentId]) -> Result<(Option<String>, Vec<Option<String>>)> {
+        let epoch_key = std::iter::once(WRITER_EPOCH_META.to_owned());
+        let keys: Vec<String> = epoch_key
+            .chain(ids.iter().map(|id| kept_key(*id)))
+            .collect();
         let values = self.store.metas(&keys)?;
-        <[Option<String>; 2]>::try_from(values).map_err(|values| {
-            RuntimeError::Internal(format!("read {} meta values for 2 keys", values.len()))
-        })
+        if values.len() != keys.len() {
+            return Err(RuntimeError::Internal(format!(
+                "read {} meta values for {} keys",
+                values.len(),
+                keys.len()
+            )));
+        }
+        let mut values = values.into_iter();
+        let epoch = values.next().flatten();
+        Ok((epoch, values.collect()))
     }
 
     /// Whether this daemon kept `id`'s stamp, with no write since that kept
     /// no record: an older daemon's write starts a new epoch.
     fn stamp_kept(&self, id: AgentId) -> Result<bool> {
-        let [marked, epoch] = self.mark_and_epoch(id)?;
+        let (epoch, marks) = self.epoch_and_marks(&[id])?;
         debug_assert!(epoch.is_some(), "every store open sets the writer epoch");
-        Ok(marked.is_some() && marked == epoch)
+        Ok(epoch.is_some() && marks.first() == Some(&epoch))
     }
 
     /// An older daemon's stamp is never trusted alone. The nearest ancestor
