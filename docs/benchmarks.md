@@ -12,7 +12,7 @@ otherwise, and from an audit of the v3 graders made on those runs. A block is
 one v3 task, which bundles three hard tasks, and passes only when all three
 pass. "Raw" is the grade as the v3 graders gave it.
 
-Raw grades on 76 paired blocks, run by all three harnesses:
+Raw grades on the 76 blocks all three harnesses ran:
 
 | Harness | Blocks passed | Tokens | API-equivalent USD per block |
 | --- | ---: | ---: | ---: |

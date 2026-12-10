@@ -191,8 +191,8 @@ any message from the agent owning a task the recipient waits on; the
 interrupted wait is restored after its turn. Any other message from a child
 waits until the parked wait's condition is met. A `wait_for` an engine holds
 inside its turn for live background jobs ends on any new inbox item and is not
-restored: its reply says what is still missing, and the agent calls `wait_for`
-again to keep waiting.
+restored: its reply names any awaited message that has not arrived, and the
+agent calls `wait_for` again to keep waiting.
 
 `wait_for` refuses at once a wait on the caller's own task or on an ancestor's
 task, which cannot finish while the caller waits, and a `message_from` naming
