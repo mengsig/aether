@@ -18,10 +18,9 @@ DATASET_SIZE = 89
 REVISION = "69671fbaac6d67a7ef0dfec016cc38a64ef7a77c"
 DATASET_URL = "https://github.com/laude-institute/terminal-bench-2.git"
 HARBOR = "0.28.0"
-MODEL = "claude-haiku-5-5"
-EFFORT = "low"
 ARMS = ("native", "aether", "archon")
 VERSIONS = {"claude": "2.1.339", "aether": "1.5.3", "archon": "1.7.1"}
+CODEX_VERSION = "0.175.0"
 SMOKE = (
     "constraints-scheduling",
     "custom-memory-heap-crash",
@@ -41,6 +40,18 @@ class PilotError(RuntimeError):
 
 class DiskLow(PilotError):
     """Stop before the benchmark exhausts the shared filesystem."""
+
+
+def tool_versions(treatment):
+    assert treatment.cli in {"claude", "codex"}
+    assert "aether" in VERSIONS and "archon" in VERSIONS
+    if treatment.cli == "claude":
+        return VERSIONS.copy()
+    return {
+        "codex": CODEX_VERSION,
+        "aether": VERSIONS["aether"],
+        "archon": VERSIONS["archon"],
+    }
 
 
 def host_env():

@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from evals.terminal_bench import inside
+from evals.terminal_bench.secrets import OAuth
 
 TOKEN = "sk-ant-oat01-SYNTHETIC1234567890000000"
 PROMPT = b"  Fix this thing.\n\n"
@@ -36,7 +37,12 @@ class InsideTest(unittest.TestCase):
         out = io.StringIO()
         with redirect_stdout(out):
             inside.main(
-                [arm, str(self.instruction), str(time.monotonic() + float(timeout))],
+                [
+                    arm,
+                    str(self.instruction),
+                    str(time.monotonic() + float(timeout)),
+                    inside.HAIKU.model,
+                ],
                 io.BytesIO((token + "\n").encode()),
             )
         self.assertEqual(len(out.getvalue().splitlines()), 1)
@@ -60,7 +66,7 @@ class InsideTest(unittest.TestCase):
             state,
             self.logs,
             env,
-            TOKEN,
+            OAuth(TOKEN, (TOKEN,)),
         )
 
     def test_native_gets_exact_prompt_isolated_env_and_reports_usage(self):
@@ -96,7 +102,13 @@ print(json.dumps({{"type": "result", "subtype": "success", "result": secret, "to
         ):
             self.assertEqual(
                 self.launcher(),
-                {"tokens": 6, "cost": 0.15, "error_class": None, "detail": None},
+                {
+                    "model": inside.HAIKU.model,
+                    "tokens": 6,
+                    "cost": 0.15,
+                    "error_class": None,
+                    "detail": None,
+                },
             )
         self.assertEqual(
             {path.name for path in self.logs.iterdir()}, {"trajectory.jsonl", "cli.log"}
@@ -104,11 +116,11 @@ print(json.dumps({{"type": "result", "subtype": "success", "result": secret, "to
         for path in self.logs.iterdir():
             text = path.read_text()
             self.assertNotIn(TOKEN, text)
-            self.assertIn("[REDACTED]", text)
+            self.assertIn("[redacted]", text)
 
     def test_mixed_native_model_usage_invalidates_treatment(self):
         models = {
-            inside.MODEL: {"inputTokens": 1},
+            inside.HAIKU.model: {"inputTokens": 1},
             "claude-sonnet-5-5": {"outputTokens": 1},
         }
         with self.assertRaisesRegex(inside.TrialError, "outside the pilot treatment"):
@@ -124,15 +136,19 @@ print(json.dumps({{"type": "result", "subtype": "success", "result": secret, "to
         self.fake(
             "claude",
             """
-import os, time
+import json, os, time
 from pathlib import Path
 Path("pid").write_text(str(os.getpid()))
+print(json.dumps({"type": "assistant", "message": {
+    "id": "partial", "model": "claude-haiku-5-5", "usage": {"input_tokens": 4}
+}}), flush=True)
 time.sleep(30)
 """,
         )
         result = self.launcher(timeout="0.5")
         self.assertEqual(result["error_class"], "agent")
         self.assertEqual(result["detail"], "Claude timed out")
+        self.assertEqual(result["tokens"], 4)
         with self.assertRaises(ProcessLookupError):
             os.kill(int((self.workspace / "pid").read_text()), 0)
 
@@ -204,7 +220,7 @@ else:
                                 "role": role,
                                 "model": {
                                     "provider": "claude-code",
-                                    "model": inside.MODEL,
+                                    "model": inside.HAIKU.model,
                                 },
                                 "config": {"effort": inside.EFFORT},
                             }

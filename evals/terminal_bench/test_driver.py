@@ -30,6 +30,7 @@ from evals.terminal_bench.common import (
 )
 from evals.terminal_bench.secrets import TOKEN_ENV, OAuth, read_oauth, scan_directory
 from evals.terminal_bench.source import image_id
+from evals.terminal_bench.treatment import HAIKU
 from evals.terminal_bench.worker import pass_flag, valid_ctrf
 
 ENV_TOKEN = "sk-ant-oat01-synthetic-environment-credential"
@@ -125,7 +126,7 @@ log.mkdir(exist_ok=True)
 (log / "trajectory.jsonl").write_text(json.dumps({{"known": token, "unknown": {OTHER_TOKEN!r}}}))
 if sys.argv[1] != "native" and not pathlib.Path("/opt/tb/resume").exists():
     time.sleep(120)
-print(json.dumps({{"tokens": 1, "cost": None, "error_class": None, "detail": token}}))
+print(json.dumps({{"model": sys.argv[4], "tokens": 1, "cost": None, "error_class": None, "detail": token}}))
 """
     (path / "inside.py").write_text(inside)
 
@@ -371,8 +372,15 @@ def test_cleanup_finishes_under_repeated_cancellation():
 def make_timeout_launcher(bundle):
     make_probe_bundle(bundle)
     shutil.copyfile(HERE / "inside.py", bundle / "real_inside.py")
-    shutil.copyfile(HERE / "deadline_recovery.py", bundle / "deadline_recovery.py")
-    shutil.copyfile(HERE / "archon_files.py", bundle / "archon_files.py")
+    for name in (
+        "deadline_recovery.py",
+        "archon_files.py",
+        "common.py",
+        "treatment.py",
+        "engine_gate.py",
+    ):
+        shutil.copyfile(HERE / name, bundle / name)
+    shutil.copyfile(HERE / "secrets.py", bundle / "tb_secrets.py")
     (bundle / "inside.py").write_text(
         """
 if __name__ == "inside":
@@ -388,7 +396,7 @@ else:
     for directory in (state, logs, control):
         directory.mkdir()
     (control / "active.json").write_text(json.dumps({
-        "state": str(state), "workspace": str(Path.cwd()), "arm": "native",
+        "state": str(state), "workspace": str(Path.cwd()), "arm": "native", "model": sys.argv[4],
     }))
     (logs / "trajectory.jsonl").write_text(json.dumps({
         "type": "result", "modelUsage": {"claude-haiku-5-5": {"inputTokens": 42}},
@@ -447,6 +455,8 @@ def test_docker_timeout_stops_launcher_before_grading(tmp_path, monkeypatch):
     python = command("uv", "python", "find", "--managed-python", "3.12")
     manifest = {
         "prefix": f"tb2-{uuid.uuid4().hex[:20]}",
+        "model": HAIKU.model,
+        "model_option": "haiku",
         "bundle": str(bundle),
         "python": {"path": str(Path(python).resolve().parents[1])},
         "images": {PROBE_TASK: {"id": digest}},

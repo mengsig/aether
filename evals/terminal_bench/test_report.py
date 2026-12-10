@@ -121,6 +121,20 @@ def test_missing_files_and_cli(tmp_path):
     assert "native | 0 / 0 | n/a" in result.stdout
 
 
+def test_report_requires_the_frozen_model_in_each_luna_row(tmp_path):
+    luna = "gpt-6-luna"
+    manifest = write_run(
+        tmp_path, ["a"], {"native": [dict(row("a", True), model=luna)]}
+    )
+    manifest.update(model=luna, model_option="luna")
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest))
+    assert load_manifest(tmp_path)["model"] == luna
+    rows = {arm: load_results(tmp_path, arm, {"a"}, luna) for arm in ARMS}
+    assert f"Model: {luna}" in render_report(manifest, rows)
+    with pytest.raises(ValueError, match="expected model claude-haiku-5-5"):
+        load_results(tmp_path, "native", {"a"}, "claude-haiku-5-5")
+
+
 def test_duplicate_rows_and_bad_input_are_rejected(tmp_path):
     write_run(tmp_path, ["a"], {"native": [row("a", True), row("a", False)]})
     with pytest.raises(ValueError, match="duplicate task"):

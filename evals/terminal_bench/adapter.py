@@ -19,7 +19,6 @@ from .common import (
     CACHE,
     LOAD_MAX,
     MEM_MIN,
-    VERSIONS,
     PilotError,
     atomic_json,
     atomic_text,
@@ -28,8 +27,10 @@ from .common import (
     file_lock,
     host_env,
     memory_sample,
+    tool_versions,
 )
 from .secrets import LOG_LIMIT
+from .treatment import CODEX_AUTH_MOUNT, LUNA
 
 MOUNT = "/opt/tb"
 LOGS = "/tmp/tb-logs"
@@ -94,7 +95,9 @@ class AdmittedDocker(DockerEnvironment):
         on_output=None,
     ):
         assert command
-        if command[0] not in {"up", "down", "build"}:
+        if command[0] == "build":
+            raise ContainerUnavailable("Trial builds are disabled. Run prepare first")
+        if command[0] not in {"up", "down"}:
             return await super()._run_docker_compose_command(
                 command,
                 check=check,
@@ -115,7 +118,9 @@ class AdmittedDocker(DockerEnvironment):
         ]
         for file in self._docker_compose_paths:
             args.extend(["-f", str(file.resolve())])
-        args.extend(command)
+        args.extend(
+            ["up", "--no-build", *command[1:]] if command[0] == "up" else command
+        )
         timeout = timeout_sec or (
             30 if command[0] == "down" else self.task_env_config.build_timeout_sec
         )
@@ -300,10 +305,20 @@ async def finish_cleanup(cleanup):
 
 class InstalledArm(BaseAgent):
     def configure(
-        self, arm, oauth, image, timeout, output, instruction_path, interrupted=None
+        self,
+        arm,
+        oauth,
+        image,
+        timeout,
+        output,
+        instruction_path,
+        interrupted=None,
+        *,
+        treatment,
     ):
         assert arm in ("native", "aether", "archon") and timeout > 0
         assert output.parent.is_dir()
+        assert (treatment == LUNA) == (oauth.codex_source is not None)
         self.arm = arm
         self.oauth = oauth
         self.image = image
@@ -311,17 +326,22 @@ class InstalledArm(BaseAgent):
         self.output = output
         self.instruction_path = instruction_path
         self.interrupted = interrupted
+        self.treatment = treatment
 
     @staticmethod
     def name():
         return "terminal-bench-installed"
 
     def version(self):
-        return VERSIONS[{"native": "claude"}.get(self.arm, self.arm)]
+        return tool_versions(self.treatment)[
+            {"native": self.treatment.cli}.get(self.arm, self.arm)
+        ]
 
     async def setup(self, environment):
         assert isinstance(environment, AdmittedDocker)
         self.cid = container_id(environment.session_id, self.image)
+        if self.treatment == LUNA:
+            verify_auth_mount(self.cid, self.oauth.codex_source)
         setup = """
 set -eu
 missing=
@@ -336,7 +356,7 @@ fi
         self.save("setup.log", output)
         if code:
             raise SetupFailed(f"Common runtime setup exited {code}")
-        for binary, version in VERSIONS.items():
+        for binary, version in tool_versions(self.treatment).items():
             code, output = await pipe_exec(
                 self.cid, [f"{MOUNT}/bin/{binary}", "--version"]
             )
@@ -386,11 +406,14 @@ fi
             self.arm,
             target,
             str(solve_until),
+            self.treatment.model,
         ]
+        auth_input = self.oauth.access or self.oauth.codex_sha256
+        assert auth_input and "\n" not in auth_input
         code, output = await pipe_exec(
             self.cid,
             args,
-            stdin=(self.oauth.access + "\n").encode("ascii"),
+            stdin=(auth_input + "\n").encode("ascii"),
             cwd=cwd,
             user=user,
             captured=captured,
@@ -398,8 +421,12 @@ fi
         self.save("launcher.log", output)
         if code:
             raise SetupFailed(f"Container launcher exited {code}")
-        context.metadata = launcher_result(output)
+        context.metadata = launcher_result(output, self.treatment.model)
         await self.collect_logs(user)
+        if context.metadata["error_class"] == "harness":
+            raise SetupFailed(
+                context.metadata["detail"] or "Launcher rejected the trial"
+            )
 
     async def quiesce(self, environment):
         await asyncio.to_thread(
@@ -415,14 +442,14 @@ fi
 
     async def recover_deadline(self, context, cwd, user):
         assert self.arm in ("native", "aether", "archon")
-        args = [PYTHON, f"{MOUNT}/deadline_recovery.py", self.arm]
+        args = [PYTHON, f"{MOUNT}/deadline_recovery.py", self.arm, self.treatment.model]
         try:
             async with asyncio.timeout(60):
                 code, output = await pipe_exec(self.cid, args, cwd=cwd, user=user)
                 self.save("deadline.log", output)
                 if code:
                     raise DeadlineRecoveryError(f"Deadline recovery exited {code}")
-                context.metadata = launcher_result(output)
+                context.metadata = launcher_result(output, self.treatment.model)
                 await self.collect_logs(user)
         except (ValueError, OSError, SetupFailed, TimeoutError) as error:
             raise DeadlineRecoveryError(
@@ -444,10 +471,30 @@ fi
                 self.save(name, log)
 
 
-def launcher_result(text):
+def verify_auth_mount(cid, source):
+    assert source is not None and source.is_absolute()
+    assert len(cid) >= 12 and cid.isalnum()
+    mounts = json.loads(
+        command("docker", "inspect", "--format", "{{json .Mounts}}", cid)
+    )
+    matches = [
+        mount for mount in mounts if mount.get("Destination") == str(CODEX_AUTH_MOUNT)
+    ]
+    if len(matches) != 1 or any(
+        matches[0].get(key) != value
+        for key, value in {"Type": "bind", "Source": str(source), "RW": False}.items()
+    ):
+        raise SetupFailed(
+            "Codex requires its validated auth.json as a read-only runtime bind mount"
+        )
+
+
+def launcher_result(text, model):
     data = json.loads(text)
     if not isinstance(data, dict):
         raise SetupFailed("Launcher result must be a JSON object")
+    if data.get("model") != model:
+        raise SetupFailed(f"Launcher did not confirm the pinned model {model}")
     tokens, cost = data.get("tokens"), data.get("cost")
     error, detail = data.get("error_class"), data.get("detail")
     if (

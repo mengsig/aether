@@ -8,6 +8,8 @@ import statistics
 from collections import defaultdict
 from pathlib import Path
 
+from .treatment import HAIKU, TREATMENTS
+
 ARMS = ("native", "aether", "archon")
 DATASET = "terminal-bench@2.0"
 DATASET_SIZE = 89
@@ -44,6 +46,12 @@ def load_manifest(run_dir):
         for k, v in excluded.items()
     ):
         raise ValueError(f"{path}: excluded must map task IDs to reasons")
+    if "model_option" in manifest:
+        treatment = TREATMENTS.get(manifest["model_option"])
+        if treatment is None or treatment.model != manifest.get("model"):
+            raise ValueError(f"{path}: invalid model selection")
+    elif manifest.get("model", HAIKU.model) != HAIKU.model:
+        raise ValueError(f"{path}: model_option is required for Luna results")
     assert len(tasks) == len(set(tasks))
     assert all(isinstance(reason, str) for reason in excluded.values())
     return manifest
@@ -87,7 +95,7 @@ def validate_row(row, path, line, tasks):
     assert row["seconds"] >= 0
 
 
-def load_results(run_dir, arm, tasks):
+def load_results(run_dir, arm, tasks, model=None):
     path = run_dir / arm / "results.jsonl"
     if not path.exists():
         return {}
@@ -97,6 +105,8 @@ def load_results(run_dir, arm, tasks):
             continue
         row = json.loads(line)
         validate_row(row, path, line_number, tasks)
+        if model is not None and row.get("model") != model:
+            raise ValueError(f"{path}:{line_number}: expected model {model}")
         task = row["task"]
         if task in rows:
             raise ValueError(f"{path}:{line_number}: duplicate task {task!r}")
@@ -173,7 +183,9 @@ def render_report(manifest, rows):
     paired, reasons = paired_tasks(states, excluded)
     lines = [
         f"Dataset: {manifest['dataset']} (revision {manifest['dataset_revision']})",
+        f"Model: {manifest.get('model', HAIKU.model)}",
         f"{len(tasks)} of {DATASET_SIZE} tasks selected, {len(paired)} scored in every arm.",
+        "Elapsed time covers trial admission through verification and cleanup.",
         "",
         "Arm | Passes / scored | Median seconds",
         "--- | --- | ---",
@@ -217,7 +229,8 @@ def main():
     try:
         manifest = load_manifest(args.run_dir)
         tasks = set(manifest["tasks"])
-        rows = {arm: load_results(args.run_dir, arm, tasks) for arm in ARMS}
+        model = manifest["model"] if "model_option" in manifest else None
+        rows = {arm: load_results(args.run_dir, arm, tasks, model) for arm in ARMS}
         print(render_report(manifest, rows))
     except (OSError, ValueError, TypeError) as exc:
         parser.exit(2, f"error: {exc}\n")

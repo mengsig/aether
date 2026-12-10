@@ -18,12 +18,9 @@ from .common import (
     CACHE,
     DATASET,
     DATASET_SIZE,
-    EFFORT,
     HARBOR,
     HERE,
-    MODEL,
     REVISION,
-    VERSIONS,
     PilotError,
     atomic_json,
     atomic_text,
@@ -35,9 +32,11 @@ from .common import (
     host_env,
     memory_sample,
     task_catalog,
+    tool_versions,
 )
-from .secrets import OAUTH, read_oauth, scan_directory
+from .secrets import codex_oauth, open_codex_auth, read_oauth, redact, scan_directory
 from .source import prepare, prepared_images
+from .treatment import EFFORT, HAIKU, LUNA, TREATMENTS
 
 
 def file_hash(path):
@@ -45,9 +44,9 @@ def file_hash(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def toolchain():
+def toolchain(treatment=HAIKU):
     binaries = {}
-    for binary, expected in VERSIONS.items():
+    for binary, expected in tool_versions(treatment).items():
         found = shutil.which(binary)
         if not found:
             raise PilotError(f"{binary} is required on PATH")
@@ -74,13 +73,24 @@ def toolchain():
 
 def bundle_tools(binaries):
     sdk = HERE.parents[1] / "clients" / "python" / "aether"
+    (engine,) = set(binaries) & {HAIKU.cli, LUNA.cli}
+    assert {engine, "aether", "archon"} == binaries.keys()
     files = {
         Path("inside.py"): HERE / "inside.py",
+        Path("common.py"): HERE / "common.py",
+        Path("tb_secrets.py"): HERE / "secrets.py",
+        Path("treatment.py"): HERE / "treatment.py",
+        Path("engine_gate.py"): HERE / "engine_gate.py",
+        Path("bin") / engine: HERE / "engine-entry.sh",
+        Path("engines") / engine: binaries[engine]["source"],
         Path("evals/aether_client.py"): HERE.parent / "aether_client.py",
         Path("evals/harness_bench_wait.py"): HERE.parent / "harness_bench_wait.py",
         Path("archon_files.py"): HERE / "archon_files.py",
         Path("deadline_recovery.py"): HERE / "deadline_recovery.py",
-        **{Path("bin") / name: entry["source"] for name, entry in binaries.items()},
+        **{
+            Path("bin") / name: binaries[name]["source"]
+            for name in ("aether", "archon")
+        },
         **{
             Path("clients/python") / path.relative_to(sdk.parent): path
             for path in sdk.rglob("*.py")
@@ -107,8 +117,9 @@ def bundle_tools(binaries):
     return bundle
 
 
-async def freeze_manifest(path, tasks):
-    binaries, python = toolchain()
+async def freeze_manifest(path, tasks, model_option):
+    treatment = TREATMENTS[model_option]
+    binaries, python = toolchain(treatment)
     images = prepared_images(tasks)
     async with file_lock(CACHE / "tools.lock"):
         bundle = bundle_tools(binaries)
@@ -119,7 +130,8 @@ async def freeze_manifest(path, tasks):
         "tasks": tasks,
         "excluded": task_catalog()[1],
         "harbor": HARBOR,
-        "model": MODEL,
+        "model": treatment.model,
+        "model_option": model_option,
         "effort": EFFORT,
         "harness_sha256": {
             file: file_hash(HERE / file)
@@ -130,6 +142,7 @@ async def freeze_manifest(path, tasks):
                 "adapter.py",
                 "driver.py",
                 "secrets.py",
+                "treatment.py",
             )
         },
         "images": images,
@@ -146,16 +159,14 @@ async def freeze_manifest(path, tasks):
         existing = json.loads(path.read_text())
         prefix = existing.pop("prefix")
         if existing != expected:
-            raise PilotError(
-                "Resume requires the same tasks and pinned images and tools"
-            )
+            raise PilotError("Resume requires the same model, tasks, images and tools")
     else:
         prefix = f"tb2-{uuid.uuid4().hex[:20]}"
         atomic_json(path, dict(expected, prefix=prefix))
     return dict(expected, prefix=prefix)
 
 
-def journal(path, tasks):
+def journal(path, tasks, model=None):
     if not path.exists():
         return {}
     index = {}
@@ -164,6 +175,8 @@ def journal(path, tasks):
         task = row["task"]
         if task not in tasks or task in index:
             raise PilotError(f"Unexpected or duplicate task in {path.name}")
+        if model is not None and row.get("model") != model:
+            raise PilotError(f"Result for {task} in {path.name} must use {model}")
         index[task] = row
     assert list(index) == [task for task in tasks if task in index]
     return index
@@ -248,17 +261,35 @@ async def launch_trial(run_id, arm, task, lock_fd, ordered, oauth):
         await stderr
 
 
+def read_run_auth(args):
+    if args.model == "haiku":
+        path = args.credentials or Path.home() / ".claude" / ".credentials.json"
+        return read_oauth(path)
+    assert TREATMENTS[args.model] == LUNA
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    try:
+        path = (args.credentials or home / "auth.json").resolve(strict=True)
+    except OSError as error:
+        raise PilotError("Codex ChatGPT auth.json was not found") from error
+    with open_codex_auth(path) as stream:
+        return codex_oauth(stream, path)
+
+
 async def run_arm(args, tasks, arm, out, lock_fd):
     path = out / arm / "results.jsonl"
-    rows = journal(path, tasks)
+    model = TREATMENTS[args.model].model
+    rows = journal(path, tasks, model)
     ordered = asyncio.Lock()
     slots = asyncio.Semaphore(args.n_concurrent)
 
     async def run_one(task):
         async with slots:
-            oauth = read_oauth(args.credentials)
+            oauth = read_run_auth(args)
             row = await launch_trial(args.run_id, arm, task, lock_fd, ordered, oauth)
+            if row.get("model") != model:
+                raise PilotError(f"{arm} {task} must use {model}")
             persist_row(path, rows, row, tasks, oauth)
+            reject_harness(arm, row, oauth)
             result = row["error_class"] or ("pass" if row["passed"] else "fail")
             print(f"{arm} {task} {result} {row['seconds']:.1f}s", flush=True)
 
@@ -310,10 +341,13 @@ async def run_pilot(args, tasks):
         raise PilotError("Run directory must be private and must not be a symlink")
     async with file_lock(out / "run.lock") as lock_fd:
         # Child workers hold the same open file description until they have cleaned up.
-        oauth = read_oauth(args.credentials)
-        manifest = await freeze_manifest(out / "manifest.json", tasks)
+        oauth = read_run_auth(args)
+        manifest = await freeze_manifest(out / "manifest.json", tasks, args.model)
+        print(f"Run {args.run_id} model {manifest['model']}", flush=True)
         for arm in ARMS:
-            completed = journal(out / arm / "results.jsonl", tasks)
+            completed = journal(out / arm / "results.jsonl", tasks, manifest["model"])
+            for row in completed.values():
+                reject_harness(arm, row, oauth)
             for task in tasks:
                 trial_dir = out / arm / "trials" / task
                 if trial_dir.exists() and task not in completed:
@@ -331,9 +365,18 @@ async def run_pilot(args, tasks):
             group.create_task(watch_host(docker_root(), out, done))
             group.create_task(run_all(lock_fd))
         scan_directory(out, oauth)
-        scan_directory(out, read_oauth(args.credentials))
+        scan_directory(out, read_run_auth(args))
         print(f"OAuth output scan passed for {out}")
         check_grades(out, tasks, require_grade=args.smoke)
+
+
+def reject_harness(arm, row, oauth):
+    assert arm in ARMS and row["model"] in {t.model for t in TREATMENTS.values()}
+    if row["error_class"] == "harness":
+        detail = oauth.redact(row["detail"] or "unknown error")
+        raise PilotError(
+            f"{arm}/{row['task']} harness error for {row['model']}: {detail}"
+        )
 
 
 def check_grades(out, tasks, *, require_grade):
@@ -372,12 +415,18 @@ def parser():
         )
     run.add_argument("--run-id", required=True)
     run.add_argument(
+        "--model",
+        choices=TREATMENTS,
+        default="haiku",
+        help="model for every arm (default: haiku)",
+    )
+    run.add_argument(
         "--n-concurrent", type=int, default=2, help="concurrent trials in each arm"
     )
     run.add_argument(
         "--credentials",
         type=Path,
-        default=Path.home() / ".claude" / ".credentials.json",
+        help="existing subscription login file for the selected CLI",
     )
     run.add_argument(
         "--dry-run",
@@ -392,7 +441,7 @@ def issues(error):
         for child in error.exceptions:
             yield from issues(child)
     else:
-        yield OAUTH.sub("[redacted]", str(error))
+        yield redact(str(error))
 
 
 def main():
@@ -416,6 +465,7 @@ def main():
                     {
                         "dataset": DATASET,
                         "revision": REVISION,
+                        "model": TREATMENTS[args.model].model,
                         "tasks": tasks,
                         "arms": ARMS,
                         "excluded": task_catalog()[1],

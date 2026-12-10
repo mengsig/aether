@@ -19,7 +19,12 @@ def set_state(root, monkeypatch, arm):
     inside.control_dir().mkdir()
     inside.write_control(
         inside.control_dir() / "active.json",
-        {"workspace": str(workspace), "state": str(state), "arm": arm},
+        {
+            "workspace": str(workspace),
+            "state": str(state),
+            "arm": arm,
+            "model": inside.HAIKU.model,
+        },
     )
     return workspace, state, logs
 
@@ -83,7 +88,7 @@ def test_deadline_checks_partial_native_model_evidence(tmp_path, monkeypatch):
             {
                 "type": "system",
                 "subtype": "init",
-                "model": inside.MODEL,
+                "model": inside.HAIKU.model,
             }
         )
         + "\n"
@@ -111,7 +116,7 @@ def test_deadline_checks_partial_aether_model_evidence(tmp_path, monkeypatch):
                     {
                         "id": "agent",
                         "role": "assistant",
-                        "model": {"provider": "claude-code", "model": inside.MODEL},
+                        "model": inside.HAIKU.model_ref(),
                         "config": {"effort": "low"},
                     }
                 ),

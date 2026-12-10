@@ -18,7 +18,7 @@ INSTRUCTION = Path("/tmp/tb-instruction.md")
 
 
 def recover_archon(trial):
-    assert trial.token is None
+    assert trial.auth is None or trial.auth.access is None
     assert trial.workspace.is_absolute() and trial.state.is_dir()
     snapshot = trial.state / "archon-workspace.json"
     if (
@@ -49,7 +49,7 @@ def recover_archon(trial):
 
 def archon_stage_started(trial):
     database = trial.state / "archon-data" / "aether" / "aether.db"
-    assert database.is_absolute() and trial.token is None
+    assert database.is_absolute() and (trial.auth is None or trial.auth.access is None)
     if not database.is_file():
         return False
     with closing(
@@ -62,13 +62,17 @@ def archon_stage_started(trial):
 
 
 def recover_engine(trial, arm):
-    assert trial.token is None
+    assert trial.auth is None or trial.auth.access is None
     assert arm in ("native", "aether", "archon")
     if arm == "native":
         if (trial.logs / "trajectory.jsonl").is_file():
-            receipt = inside.native_receipt(trial)
-            trial.tokens = inside.native_tokens(receipt)
-            trial.cost = inside.usage_cost(receipt.get("total_cost_usd"))
+            if trial.treatment == inside.LUNA:
+                inside.codex_receipt(trial)
+            else:
+                receipt = inside.native_receipt(trial)
+                if receipt:
+                    trial.tokens = inside.native_tokens(receipt)
+                trial.cost = inside.usage_cost(receipt.get("total_cost_usd"))
     elif arm == "aether":
         inside.store_usage(trial, trial.state / "aether-data" / "aether.db")
     else:
@@ -76,11 +80,18 @@ def recover_engine(trial, arm):
         recover_archon(trial)
 
 
-def recover(arm):
+def recover(arm, treatment=inside.HAIKU):
+    assert arm in ("native", "aether", "archon")
+    assert treatment in inside.MODELS.values()
     control = inside.control_dir()
     finished = control / "complete.json"
     if finished.exists():
-        return json.loads(finished.read_text())
+        result = json.loads(finished.read_text())
+        if result.get("model") != treatment.model:
+            raise inside.TreatmentMismatch(
+                "Stopped launcher did not confirm the pinned model"
+            )
+        return result
     marker = control / "active.json"
     if not marker.exists():
         if any(
@@ -90,12 +101,15 @@ def recover(arm):
                 "harness", "Deadline recovery state is missing for an active engine"
             )
         # The launcher publishes active state before it can use credentials.
-        return inside.outcome(category="agent", detail="Agent deadline before launch")
+        return inside.outcome(
+            category="agent", detail="Agent deadline before launch", treatment=treatment
+        )
     active = json.loads(marker.read_text())
     workspace = Path.cwd()
     state = Path(active["state"]).resolve(strict=True)
     if (
         active["arm"] != arm
+        or active.get("model") != treatment.model
         or Path(active["workspace"]) != workspace
         or state.parent != inside.STATE_DIR.resolve()
         or not state.name.startswith("tb-")
@@ -108,16 +122,19 @@ def recover(arm):
         state,
         inside.LOG_DIR,
         inside.child_environment(state, os.environ, create=False),
-        None,
+        inside.read_trial_auth(treatment, None) if treatment == inside.LUNA else None,
+        treatment,
     )
     recover_engine(trial, arm)
     return inside.outcome(trial, category="agent", detail="Agent deadline expired")
 
 
-def main(arm):
+def main(arm, model):
     assert arm in ("native", "aether", "archon")
+    assert model in inside.MODELS
+    treatment = inside.MODELS[model]
     try:
-        result = recover(arm)
+        result = recover(arm, treatment)
     except (
         inside.TrialError,
         archon_files.WorkspaceError,
@@ -127,11 +144,13 @@ def main(arm):
         sqlite3.Error,
     ) as error:
         result = inside.outcome(
-            category="harness", detail=f"Could not recover at deadline: {error}"
+            category="harness",
+            detail=f"Could not recover at deadline: {error}",
+            treatment=treatment,
         )
     print(json.dumps(result, allow_nan=False))
 
 
 if __name__ == "__main__":
-    assert len(sys.argv) == 2
-    main(sys.argv[1])
+    assert len(sys.argv) == 3
+    main(*sys.argv[1:])

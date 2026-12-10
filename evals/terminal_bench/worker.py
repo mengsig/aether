@@ -28,14 +28,14 @@ from .adapter import MOUNT, PYTHON_MOUNT, AdmittedDocker, InstalledArm, clear_pr
 from .common import (
     ARMS,
     CACHE,
-    MODEL,
     PilotError,
     atomic_json,
     atomic_text,
     choose_tasks,
 )
-from .secrets import OAUTH, OAuth, safe_text
+from .secrets import OAuth, codex_oauth, open_codex_auth, redact, safe_text
 from .source import unpack_task
+from .treatment import CODEX_AUTH_MOUNT, HAIKU, LUNA, TREATMENTS
 
 CLASS = {
     "AgentTimeoutError": "agent",
@@ -63,7 +63,9 @@ def cleanup(name):
     clear_project(f"{name}__env")
 
 
-def trial_config(task_dir, name, scratch, bundle, python):
+def trial_config(task_dir, name, scratch, bundle, python, treatment, auth_source):
+    assert (treatment == LUNA) == (auth_source is not None)
+    assert bundle.is_absolute() and python.is_absolute()
     overlay = scratch / "compose.json"
     atomic_json(
         overlay,
@@ -78,18 +80,29 @@ def trial_config(task_dir, name, scratch, bundle, python):
             "read_only": True,
         },
     ]
+    if auth_source is not None:
+        assert auth_source.is_absolute()
+        mounts.append(
+            {
+                "type": "bind",
+                "source": str(auth_source),
+                "target": str(CODEX_AUTH_MOUNT),
+                "read_only": True,
+                "bind": {"create_host_path": False},
+            }
+        )
     return TrialConfig(
         task=TaskConfig(path=task_dir),
         trial_name=name,
         trials_dir=scratch / "harbor",
         agent=AgentConfig(
             import_path=InstalledArm.import_path(),
-            model_name=MODEL,
+            model_name=treatment.model,
             skip_model_parsing=True,
         ),
         override_error_policy={
             kind: ErrorPolicyOverride(should_grade=False, has_valid_reward=False)
-            for kind in ("ContainerUnavailable", "DeadlineRecoveryError")
+            for kind in ("ContainerUnavailable", "DeadlineRecoveryError", "SetupFailed")
         },
         environment=EnvironmentConfig(
             import_path="evals.terminal_bench.adapter:AdmittedDocker",
@@ -100,7 +113,7 @@ def trial_config(task_dir, name, scratch, bundle, python):
     )
 
 
-def summarize(task, result, started, oauth, verified):
+def summarize(task, result, started, oauth, verified, treatment):
     assert result.finished_at is not None
     assert result.step_results is None, "Terminal-Bench 2.0 has only single-step tasks"
     meta = (
@@ -129,6 +142,7 @@ def summarize(task, result, started, oauth, verified):
         error_class, detail = "harness", "Harbor returned no reward or error"
     return {
         "task": task,
+        "model": treatment.model,
         "passed": pass_flag(reward, error_class),
         "reward": reward,
         "seconds": round(time.monotonic() - started, 3),
@@ -176,6 +190,7 @@ def valid_ctrf(text):
 
 
 async def run_harbor(args, oauth, manifest, scratch, interrupted):
+    treatment = manifest_treatment(manifest)
     name = trial_name(manifest["prefix"], args.task, args.arm)
     output = scratch / "retained"
     output.mkdir()
@@ -187,6 +202,8 @@ async def run_harbor(args, oauth, manifest, scratch, interrupted):
         scratch,
         Path(manifest["bundle"]),
         Path(manifest["python"]["path"]),
+        treatment,
+        oauth.codex_source,
     )
     trial = await Trial.create(config)
     assert isinstance(trial.agent, InstalledArm)
@@ -203,15 +220,23 @@ async def run_harbor(args, oauth, manifest, scratch, interrupted):
         output,
         task_dir / "instruction.md",
         interrupted,
+        treatment=treatment,
     )
+    result = await run_admitted(trial)
+    started = getattr(trial.agent_environment, "admitted_at", started)
+    return save_trial_result(args.task, trial, result, started, oauth, treatment)
+
+
+async def run_admitted(trial):
+    environment = trial.agent_environment
+    assert isinstance(environment, AdmittedDocker)
+    assert trial.agent.timeout > 0
 
     async def notify_start(event):
         assert event.event == TrialEvent.AGENT_START
         print("START", flush=True)
 
     trial.add_hook(TrialEvent.AGENT_START, notify_start)
-    environment = trial.agent_environment
-    assert isinstance(environment, AdmittedDocker)
     async with contextlib.AsyncExitStack() as lease:
 
         async def await_host(event):
@@ -219,8 +244,12 @@ async def run_harbor(args, oauth, manifest, scratch, interrupted):
             await environment.acquire_admission(lease)
 
         trial.add_hook(TrialEvent.ENVIRONMENT_START, await_host)
-        result = await trial.run()
-    started = getattr(environment, "admitted_at", started)
+        return await trial.run()
+
+
+def save_trial_result(task, trial, result, started, oauth, treatment):
+    assert trial.agent.model_name == treatment.model
+    assert result.finished_at is not None
     if result.exception_info:
         trial.agent.save("harbor-error.log", result.exception_info.exception_traceback)
     if (
@@ -232,7 +261,7 @@ async def run_harbor(args, oauth, manifest, scratch, interrupted):
     evidence = safe_text(ctrf) if ctrf.is_file() and not ctrf.is_symlink() else ""
     if evidence:
         trial.agent.save("verifier-ctrf.json", evidence)
-    return summarize(args.task, result, started, oauth, valid_ctrf(evidence))
+    return summarize(task, result, started, oauth, valid_ctrf(evidence), treatment)
 
 
 async def watch_driver(task, interrupted):
@@ -292,6 +321,27 @@ def seal_artifacts(source, destination, oauth):
         os.replace(staging, destination)
 
 
+def manifest_treatment(manifest):
+    treatment = TREATMENTS.get(manifest.get("model_option"))
+    if treatment is None or treatment.model != manifest.get("model"):
+        raise PilotError("Invalid model selection in the frozen run manifest")
+    return treatment
+
+
+@contextlib.contextmanager
+def worker_oauth(treatment, message):
+    if treatment == HAIKU:
+        access, values = message
+        yield OAuth(access, tuple(values))
+        return
+    assert treatment == LUNA
+    if not isinstance(message, str) or not Path(message).is_absolute():
+        raise PilotError("Expected an absolute path to the Codex ChatGPT auth.json")
+    with open_codex_auth(Path(message)) as stream:
+        oauth = codex_oauth(stream, Path(message))
+    yield oauth
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("run_id")
@@ -305,8 +355,12 @@ def main():
     if args.task not in manifest["tasks"]:
         raise PilotError("Task is not in the frozen run manifest")
     # os.read in the watcher sees EOF on driver exit, including SIGKILL.
-    access, values = json.loads(sys.stdin.buffer.readline(128 * 1024))
-    oauth = OAuth(access, tuple(values))
+    message = json.loads(sys.stdin.buffer.readline(128 * 1024))
+    with worker_oauth(manifest_treatment(manifest), message) as oauth:
+        return run_worker(args, oauth, manifest)
+
+
+def run_worker(args, oauth, manifest):
     try:
         row = asyncio.run(supervised(args, oauth, manifest))
         data = oauth.redact(json.dumps(row, allow_nan=False))
@@ -327,7 +381,5 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except (OSError, TypeError, ValueError, PilotError) as error:
-        print(
-            OAUTH.sub("[redacted]", f"{type(error).__name__}: {error}"), file=sys.stderr
-        )
+        print(redact(f"{type(error).__name__}: {error}"), file=sys.stderr)
         raise SystemExit(1) from None
