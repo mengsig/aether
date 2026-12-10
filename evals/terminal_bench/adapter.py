@@ -5,11 +5,14 @@ import json
 import math
 import os
 import shlex
+import signal
+import subprocess
 import time
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from ipaddress import IPv4Network
 
 from harbor.agents.base import BaseAgent
+from harbor.environments.base import ExecResult
 from harbor.environments.docker.docker import DockerEnvironment
 
 from .common import (
@@ -43,33 +46,113 @@ class ContainerUnavailable(PilotError):
     """Docker did not start or retain the expected container."""
 
 
-class AdmittedDocker(DockerEnvironment):
-    async def start(self, force_build):
-        while True:
-            async with file_lock(CACHE / "admission.lock"):
-                check_disk(CACHE)
-                if memory_sample()[1] >= MEM_MIN and os.getloadavg()[0] <= LOAD_MAX:
-                    await self._start_under_lock(force_build)
-                    return
-            await asyncio.sleep(1)
+@asynccontextmanager
+async def admission():
+    while True:
+        async with file_lock(CACHE / "admission.lock"):
+            check_disk(CACHE)
+            if memory_sample()[1] >= MEM_MIN and os.getloadavg()[0] <= LOAD_MAX:
+                yield
+                return
+        await asyncio.sleep(1)
 
-    async def _start_under_lock(self, force_build):
-        # Complete the compose transaction before cancellation can start teardown.
-        (overlay,) = self.extra_docker_compose_paths
-        config = json.loads(overlay.read_text())
-        config["networks"] = {
-            "default": {"ipam": {"config": [{"subnet": str(subnet())}]}}
-        }
-        atomic_json(overlay, config)
+
+class AdmittedDocker(DockerEnvironment):
+    async def acquire_admission(self, lease):
+        assert not self.admission_lease
+        await lease.enter_async_context(admission())
+        self.admission_lease = lease
         self.admitted_at = time.monotonic()
-        start = asyncio.create_task(super().start(force_build))
+
+    admission_lease = None
+
+    async def start(self, force_build):
+        assert self.admission_lease is not None
         try:
-            await asyncio.shield(start)
-        except asyncio.CancelledError:
-            await start
-            raise
+            (overlay,) = self.extra_docker_compose_paths
+            config = json.loads(overlay.read_text())
+            config["networks"] = {
+                "default": {"ipam": {"config": [{"subnet": str(subnet())}]}}
+            }
+            atomic_json(overlay, config)
+            await super().start(force_build)
         except RuntimeError as error:
             raise ContainerUnavailable(str(error)) from error
+        finally:
+            await self.admission_lease.aclose()
+
+    async def _run_docker_compose_command(
+        self,
+        command,
+        check=True,
+        timeout_sec=None,
+        stdin_data=None,
+        on_output=None,
+    ):
+        assert command
+        if command[0] not in {"up", "down", "build"}:
+            return await super()._run_docker_compose_command(
+                command,
+                check=check,
+                timeout_sec=timeout_sec,
+                stdin_data=stdin_data,
+                on_output=on_output,
+            )
+
+        assert stdin_data is None and on_output is None
+        assert self.session_id.startswith("tb2-")
+        runtime = type(self).runtime()
+        args = [
+            *runtime.compose,
+            "--project-name",
+            self.session_id,
+            "--project-directory",
+            str(self.environment_dir.resolve()),
+        ]
+        for file in self._docker_compose_paths:
+            args.extend(["-f", str(file.resolve())])
+        args.extend(command)
+        timeout = timeout_sec or (
+            30 if command[0] == "down" else self.task_env_config.build_timeout_sec
+        )
+        done = await compose_lifecycle(
+            args,
+            self._compose_env_vars(include_os_env=True),
+            self.environment_dir,
+            timeout,
+        )
+        if check and done.return_code:
+            raise ContainerUnavailable(
+                f"Docker compose {command[0]} exited {done.return_code}: {done.stdout}"
+            )
+        return done
+
+
+async def compose_lifecycle(args, env, cwd, timeout):
+    assert args and timeout > 0
+    process = await asyncio.create_subprocess_exec(
+        *args,
+        cwd=cwd,
+        env=env,
+        start_new_session=True,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+    )
+    try:
+        stdout, _ = await asyncio.wait_for(process.communicate(), timeout=timeout)
+    except (asyncio.CancelledError, TimeoutError):
+        # Docker CLI may still have a Compose plugin child holding the pipes.
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        await asyncio.wait_for(process.communicate(), timeout=5)
+        raise
+    assert process.returncode is not None
+    return ExecResult(
+        stdout=stdout.decode(errors="replace"),
+        stderr=None,
+        return_code=process.returncode,
+    )
 
 
 def subnet():
@@ -100,7 +183,7 @@ def docker_objects(kind, project, *, service=None):
         f"label=com.docker.compose.project={project}",
     ]
     if kind == "container":
-        args.append("--all")
+        args.extend(["--all", "--no-trunc"])
     if service:
         args.extend(["--filter", f"label=com.docker.compose.service={service}"])
     return command(*args).splitlines()
@@ -169,6 +252,45 @@ async def pipe_exec(cid, args, *, stdin=None, cwd=None, user=None):
             await process.communicate()
 
 
+def restart_for_grade(cid, project, image):
+    assert len(cid) >= 12 and cid.isalnum()
+    try:
+        if cid not in docker_objects("container", project, service="main"):
+            raise ContainerUnavailable(
+                "Trial container disappeared before verification"
+            )
+        command("docker", "stop", "--time", "0", cid, timeout=20)
+        if (
+            command(
+                "docker", "inspect", "--format", "{{.State.Running}}", cid, timeout=10
+            )
+            != "false"
+        ):
+            raise ContainerUnavailable(
+                "Trial container did not stop before verification"
+            )
+        command("docker", "start", cid, timeout=20)
+        if container_id(project, image) != cid:
+            raise ContainerUnavailable("Trial container changed during restart")
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ContainerUnavailable(
+            "Could not quiesce the trial before verification"
+        ) from error
+
+
+async def run_launcher(cid, project, image, args, *, stdin, cwd=None, user=None):
+    assert stdin.endswith(b"\n")
+    assert len(cid) >= 12 and cid.isalnum()
+    try:
+        code, output = await pipe_exec(cid, args, stdin=stdin, cwd=cwd, user=user)
+    except (asyncio.CancelledError, OSError, SetupFailed):
+        restart_for_grade(cid, project, image)
+        raise
+    if code:
+        restart_for_grade(cid, project, image)
+    return code, output
+
+
 class InstalledArm(BaseAgent):
     def configure(self, arm, oauth, image, timeout, output, instruction_path):
         assert arm in ("native", "aether", "archon") and timeout > 0
@@ -224,15 +346,27 @@ fi
         await environment.upload_file(self.instruction_path, target)
         cwd = environment.task_env_config.workdir
         user = environment.default_user
-        args = [PYTHON, f"{MOUNT}/inside.py", self.arm, target, str(self.timeout)]
-        code, output = await pipe_exec(
+        args = [
+            "env",
+            f"PYTHONPATH={MOUNT}/evals",
+            PYTHON,
+            f"{MOUNT}/inside.py",
+            self.arm,
+            target,
+            str(self.timeout),
+        ]
+        code, output = await run_launcher(
             self.cid,
+            environment.session_id,
+            self.image,
             args,
             stdin=(self.oauth.access + "\n").encode("ascii"),
             cwd=cwd,
             user=user,
         )
         self.save("launcher.log", output)
+        if code:
+            raise SetupFailed(f"Container launcher exited {code}")
         for name in ("cli.log", "trajectory.jsonl"):
             file = f"{LOGS}/{name}"
             read = f"test ! -L {shlex.quote(file)} && if test -f {shlex.quote(file)}; then cat {shlex.quote(file)}; fi"
@@ -241,8 +375,6 @@ fi
                 raise SetupFailed(f"Container could not read {name}")
             if log:
                 self.save(name, log)
-        if code:
-            raise SetupFailed(f"Container launcher exited {code}")
         context.metadata = launcher_result(output)
 
 

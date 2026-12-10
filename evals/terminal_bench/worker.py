@@ -18,11 +18,20 @@ from harbor.models.trial.config import (
     TaskConfig,
     TrialConfig,
 )
+from harbor.models.trial.error_policy import ErrorPolicyOverride
 from harbor.trial.hooks import TrialEvent
 from harbor.trial.trial import Trial
 
-from .adapter import MOUNT, PYTHON_MOUNT, InstalledArm, clear_project
-from .common import ARMS, CACHE, MODEL, PilotError, atomic_json, choose_tasks
+from .adapter import MOUNT, PYTHON_MOUNT, AdmittedDocker, InstalledArm, clear_project
+from .common import (
+    ARMS,
+    CACHE,
+    MODEL,
+    PilotError,
+    atomic_json,
+    atomic_text,
+    choose_tasks,
+)
 from .secrets import OAUTH, OAuth, safe_text
 from .source import unpack_task
 
@@ -75,6 +84,11 @@ def trial_config(task_dir, name, scratch, bundle, python):
             model_name=MODEL,
             skip_model_parsing=True,
         ),
+        override_error_policy={
+            "ContainerUnavailable": ErrorPolicyOverride(
+                should_grade=False, has_valid_reward=False
+            ),
+        },
         environment=EnvironmentConfig(
             import_path="evals.terminal_bench.adapter:AdmittedDocker",
             mounts=mounts,
@@ -110,9 +124,7 @@ def summarize(task, result, started, oauth, verified):
         error_class, detail = "harness", "Harbor returned no reward or error"
     return {
         "task": task,
-        "passed": reward == 1
-        if reward is not None
-        else (False if error_class == "agent" else None),
+        "passed": pass_flag(reward, error_class),
         "reward": reward,
         "seconds": round(time.monotonic() - started, 3),
         "tokens": meta.get("tokens"),
@@ -122,10 +134,43 @@ def summarize(task, result, started, oauth, verified):
     }
 
 
+def pass_flag(reward, error_class):
+    if error_class in ("infra", "harness"):
+        return None
+    return (
+        reward == 1
+        if reward is not None
+        else (False if error_class == "agent" else None)
+    )
+
+
+def valid_ctrf(text):
+    try:
+        results = json.loads(text)["results"]
+        summary, tests = results["summary"], results["tests"]
+        counts = [
+            summary[key] for key in ("passed", "failed", "skipped", "pending", "other")
+        ]
+        return (
+            isinstance(tests, list)
+            and len(tests) > 0
+            and type(summary["tests"]) is int
+            and all(type(count) is int and count >= 0 for count in counts)
+            and summary["tests"] == len(tests) == sum(counts)
+            and summary["start"] <= summary["stop"]
+            and all(
+                isinstance(test, dict) and isinstance(test.get("status"), str)
+                for test in tests
+            )
+        )
+    except (TypeError, KeyError, ValueError):
+        return False
+
+
 async def run_harbor(args, oauth, manifest, scratch):
     name = trial_name(manifest["prefix"], args.task, args.arm)
-    output = CACHE / "runs" / args.run_id / args.arm / "trials" / args.task
-    output.mkdir(parents=True, exist_ok=True)
+    output = scratch / "retained"
+    output.mkdir()
     started = time.monotonic()
     task_dir = unpack_task(args.task, scratch / "task-source")
     config = trial_config(
@@ -149,8 +194,17 @@ async def run_harbor(args, oauth, manifest, scratch):
         print("START", flush=True)
 
     trial.add_hook(TrialEvent.AGENT_START, notify_start)
-    result = await trial.run()
-    started = getattr(trial.agent_environment, "admitted_at", started)
+    environment = trial.agent_environment
+    assert isinstance(environment, AdmittedDocker)
+    async with contextlib.AsyncExitStack() as lease:
+
+        async def await_host(event):
+            assert event.event == TrialEvent.ENVIRONMENT_START
+            await environment.acquire_admission(lease)
+
+        trial.add_hook(TrialEvent.ENVIRONMENT_START, await_host)
+        result = await trial.run()
+    started = getattr(environment, "admitted_at", started)
     if result.exception_info:
         trial.agent.save("harbor-error.log", result.exception_info.exception_traceback)
     if (
@@ -159,10 +213,10 @@ async def run_harbor(args, oauth, manifest, scratch):
     ):
         trial.agent.save("verifier.log", safe_text(trial.paths.test_stdout_path))
     ctrf = trial.paths.verifier_dir / "ctrf.json"
-    verified = ctrf.is_file() and not ctrf.is_symlink()
-    if verified:
-        trial.agent.save("verifier-ctrf.json", safe_text(ctrf))
-    return summarize(args.task, result, started, oauth, verified)
+    evidence = safe_text(ctrf) if ctrf.is_file() and not ctrf.is_symlink() else ""
+    if evidence:
+        trial.agent.save("verifier-ctrf.json", evidence)
+    return summarize(args.task, result, started, oauth, valid_ctrf(evidence))
 
 
 async def watch_driver(task):
@@ -193,15 +247,31 @@ async def supervised(args, oauth, manifest):
     task = asyncio.create_task(run_harbor(args, oauth, manifest, scratch))
     watcher = asyncio.create_task(watch_driver(task))
     try:
-        return await task
-    finally:
-        watcher.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await watcher
         try:
-            cleanup(name)
+            row = await task
         finally:
-            shutil.rmtree(scratch)
+            watcher.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await watcher
+            cleanup(name)
+        out = CACHE / "runs" / args.run_id / args.arm / "trials" / args.task
+        seal_artifacts(scratch / "retained", out / "evidence", oauth)
+        return row
+    finally:
+        shutil.rmtree(scratch)
+
+
+def seal_artifacts(source, destination, oauth):
+    assert source.is_dir() and destination.parent.is_dir()
+    assert not destination.exists()
+    with tempfile.TemporaryDirectory(
+        prefix=".attempt-", dir=destination.parent
+    ) as staging:
+        for file in source.iterdir():
+            data = safe_text(file)
+            oauth.verify(data)
+            atomic_text(Path(staging) / file.name, data)
+        os.replace(staging, destination)
 
 
 def main():

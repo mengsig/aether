@@ -16,6 +16,7 @@ from .common import (
     DATASET,
     DATASET_URL,
     REVISION,
+    DiskLow,
     PilotError,
     atomic_json,
     check_disk,
@@ -150,32 +151,46 @@ async def prepare(tasks):
     started = time.monotonic()
     root = docker_root()
     before = shutil.disk_usage(root)
-    async with file_lock(CACHE / "prepare.lock"):
-        check_disk(root, CACHE)
-        ensure_dataset()
-        images = load_images()
-        for task in tasks:
+    ready = 0
+    stopped = None
+    try:
+        async with file_lock(CACHE / "prepare.lock"):
             check_disk(root, CACHE)
-            name = task_image(task)
-            found = image_id(name)
-            if found is None:
-                await pull(name, root)
+            ensure_dataset()
+            images = load_images()
+            for task in tasks:
+                check_disk(root, CACHE)
+                name = task_image(task)
                 found = image_id(name)
-            if found is None:
-                raise PilotError(f"Pulled image unavailable for {task}")
-            images[task] = {"tag": name, "id": found}
-            atomic_json(
-                PREPARED,
-                {"dataset": DATASET, "dataset_revision": REVISION, "images": images},
-            )
-        check_disk(root, CACHE)
+                if found is None:
+                    await pull(name, root)
+                    found = image_id(name)
+                if found is None:
+                    raise PilotError(f"Pulled image unavailable for {task}")
+                images[task] = {"tag": name, "id": found}
+                ready += 1
+                atomic_json(
+                    PREPARED,
+                    {
+                        "dataset": DATASET,
+                        "dataset_revision": REVISION,
+                        "images": images,
+                    },
+                )
+            check_disk(root, CACHE)
+    except DiskLow as error:
+        stopped = str(error)
+    assert 0 <= ready <= len(tasks)
+    assert stopped is not None or ready == len(tasks)
     after = shutil.disk_usage(root)
     disk = json.loads(
         command("docker", "system", "df", "--format", "{{json .}}").splitlines()[0]
     )
     assert disk["Type"] == "Images", "expected the Docker image cache summary"
     result = {
-        "images": len(tasks),
+        "images": ready,
+        "requested_images": len(tasks),
+        "stopped": stopped,
         "seconds": round(time.monotonic() - started, 2),
         "docker_image_cache": disk["Size"],
         "docker_filesystem_used_delta_bytes": after.used - before.used,

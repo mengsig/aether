@@ -4,8 +4,9 @@ Compare stock Claude Code 2.1.339, Aether 1.5.3 using Claude Code, and
 Archon 1.7.1 using Aether 1.5.3 and Claude Code. Each arm uses
 `claude-haiku-5-5` at low effort. Archon uses its adaptive pipeline and
 standard review with the model pinned for the orchestrator and build stage.
-The launcher starts Archon's dedicated Aether in the foreground so the
-container needs no systemd user session.
+The native and Aether arms each run one solver. The launcher starts Archon's
+dedicated Aether in the foreground so the container needs no systemd user
+session. The run rejects model drift when the CLI or engine reports it.
 Harbor 0.28.0 runs the task and verifier in local Docker using the task's
 timeouts and resource settings. The
 [official registry](https://github.com/harbor-framework/harbor/blob/v0.28.0/registry.json)
@@ -33,10 +34,13 @@ of at most 10. Image preparation and runs stop below 15 GiB free disk.
 
 Reissue the same run command to resume it. Each arm atomically rewrites
 its `results.jsonl` as trials finish. The driver skips those rows and
-retries interrupted trials. Worker processes watch the driver's pipe and
+retries interrupted trials with fresh evidence. Use a new run ID to replay
+a completed row. Worker processes watch the driver's pipe and
 retain its run lock through container cleanup, including after driver
 SIGKILL. Each trial uses its own Docker bridge network. Cleanup is scoped to
-that run's exact Compose projects.
+that run's exact Compose projects. On an agent timeout, the driver stops
+the trial container and restarts it for verification. Filesystem changes
+remain available to the grader.
 `host.json` records sampled peak host RAM use, including other workloads.
 
 Authenticate the host Claude Code CLI with a subscription account. The
@@ -44,7 +48,8 @@ driver reads `~/.claude/.credentials.json` or the file named by
 `--credentials`. A subscription `CLAUDE_CODE_OAUTH_TOKEN` takes precedence.
 Only the OAuth access token is sent to the launcher, through Docker exec's
 stdin. It becomes an environment variable for the in-container CLI only.
-Use a freshly logged-in host account for a long run. Aether and Archon
+Keep the host login current for a long run. The driver reads the current
+access token before each trial. Aether and Archon
 use private homes, data stores, sockets and daemons in their trial
 containers.
 
@@ -63,7 +68,8 @@ uv run --project evals/terminal_bench --locked python -m pytest -q evals/termina
 RUN_TB2_DOCKER_TEST=1 uv run --project evals/terminal_bench --locked python -m pytest -q evals/terminal_bench/test_driver.py -k docker_interrupt
 ```
 
-The last test uses the prepared smoke images and synthetic credentials.
+The last test uses a prepared image, a synthetic verifier fixture and
+synthetic credentials.
 It kills the driver with an active trial, resumes the run, checks that
 the first committed result survives, and verifies Docker cleanup and
 redaction.

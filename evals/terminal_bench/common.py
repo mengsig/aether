@@ -39,6 +39,10 @@ class PilotError(RuntimeError):
     """Configuration or host failure that requires stopping the pilot."""
 
 
+class DiskLow(PilotError):
+    """Stop before the benchmark exhausts the shared filesystem."""
+
+
 def host_env():
     keys = ("HOME", "PATH", "LANG", "LC_ALL", "SSL_CERT_FILE", "SSL_CERT_DIR")
     env = {key: os.environ[key] for key in keys if key in os.environ}
@@ -120,9 +124,10 @@ def docker_root():
 
 def check_disk(*paths):
     for path in paths:
-        if shutil.disk_usage(path).free < DISK_MIN:
-            raise PilotError(
-                f"Free disk below 15 GiB on the filesystem containing {path}"
+        free = shutil.disk_usage(path).free
+        if free < DISK_MIN:
+            raise DiskLow(
+                f"{free / GIB:.2f} GiB free on the filesystem containing {path}. The pilot floor is 15 GiB."
             )
 
 

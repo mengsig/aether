@@ -74,8 +74,7 @@ assert sys.argv[sys.argv.index("--effort") + 1] == "low"
 print(secret, file=sys.stderr)
 print(json.dumps({{"type": "result", "subtype": "success", "result": secret, "total_cost_usd": 0.15,
                    "usage": {{"input_tokens": 1}},
-                   "modelUsage": {{"haiku": {{"inputTokens": 1, "outputTokens": 2, "cacheReadInputTokens": 3}},
-                                   "helper": {{"inputTokens": 4, "outputTokens": 5}}}}}}))
+                   "modelUsage": {{"claude-haiku-5-5": {{"inputTokens": 1, "outputTokens": 2, "cacheReadInputTokens": 3}}}}}}))
 """,
         )
         with patch.dict(
@@ -90,7 +89,7 @@ print(json.dumps({{"type": "result", "subtype": "success", "result": secret, "to
         ):
             self.assertEqual(
                 self.launcher(),
-                {"tokens": 15, "cost": 0.15, "error_class": None, "detail": None},
+                {"tokens": 6, "cost": 0.15, "error_class": None, "detail": None},
             )
         self.assertEqual(
             {path.name for path in self.logs.iterdir()}, {"trajectory.jsonl", "cli.log"}
@@ -99,6 +98,14 @@ print(json.dumps({{"type": "result", "subtype": "success", "result": secret, "to
             text = path.read_text()
             self.assertNotIn(TOKEN, text)
             self.assertIn("[REDACTED]", text)
+
+    def test_mixed_native_model_usage_invalidates_treatment(self):
+        models = {
+            inside.MODEL: {"inputTokens": 1},
+            "claude-sonnet-5-5": {"outputTokens": 1},
+        }
+        with self.assertRaisesRegex(inside.TrialError, "outside the pilot treatment"):
+            inside.native_tokens({"modelUsage": models})
 
     def test_bad_token_and_timeout_return_classified_results(self):
         result = self.launcher(token="sk-ant-api03-not-an-oauth-token")
@@ -137,7 +144,7 @@ sys.exit(1)
     def test_private_aether_daemon_gets_token_but_control_cli_does_not(self):
         self.fake(
             "aether",
-            f"""
+            """
 import json, os, socket, sys
 from pathlib import Path
 address = os.environ["AETHER_SOCKET"]
@@ -154,11 +161,7 @@ if sys.argv[1] == "daemon":
     Path(address).unlink()
 else:
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in os.environ
-    if sys.argv[1] == "run":
-        assert Path(sys.argv[sys.argv.index("--file") + 1]).read_bytes() == {PROMPT!r}
-        assert sys.argv[sys.argv.index("--model") + 1] == "claude-code/claude-haiku-5-5"
-        print(json.dumps({{"outcome": "completed"}}))
-    elif sys.argv[1] == "stop":
+    if sys.argv[1] == "stop":
         with socket.socket(socket.AF_UNIX) as client:
             client.connect(address)
             client.sendall(b"stop")
@@ -166,7 +169,13 @@ else:
         sys.exit(2)
 """,
         )
-        self.assertIsNone(self.launcher("aether")["error_class"])
+        with patch.object(inside, "run_single_agent") as run:
+            self.assertIsNone(self.launcher("aether")["error_class"])
+        trial, address = run.call_args.args
+        self.assertEqual(trial.instruction.read_bytes(), PROMPT)
+        self.assertEqual(address, Path(trial.env["AETHER_SOCKET"]))
+        self.assertTrue(inside.single_agent_config()["leaf"])
+        self.assertEqual(inside.single_agent_config()["effort"], "low")
         self.assertTrue((self.workspace / "stopped").exists())
 
     def test_store_exports_events_and_counts_latest_agent_totals(self):
@@ -176,6 +185,25 @@ else:
             db.execute(
                 "CREATE TABLE events(seq INTEGER PRIMARY KEY, agent_id TEXT, type TEXT, body TEXT)"
             )
+            db.execute("CREATE TABLE agents(created_at TEXT, body TEXT)")
+            for agent_id, role in (("root", "assistant"), ("child", "reviewer")):
+                db.execute(
+                    "INSERT INTO agents VALUES (?, ?)",
+                    (
+                        role,
+                        json.dumps(
+                            {
+                                "id": agent_id,
+                                "role": role,
+                                "model": {
+                                    "provider": "claude-code",
+                                    "model": inside.MODEL,
+                                },
+                                "config": {"effort": inside.EFFORT},
+                            }
+                        ),
+                    ),
+                )
             totals = [
                 ("root", {"input_tokens": 2, "output_tokens": 1}),
                 (

@@ -73,14 +73,27 @@ def toolchain():
 
 
 def bundle_tools(binaries):
-    launcher = HERE / "inside.py"
-    hashes = [file_hash(launcher), *(entry["sha256"] for entry in binaries.values())]
-    bundle = CACHE / "tools" / hashlib.sha256("".join(hashes).encode()).hexdigest()
-    files = {bundle / "inside.py": launcher}
-    files.update(
-        {bundle / "bin" / name: entry["source"] for name, entry in binaries.items()}
+    sdk = HERE.parents[1] / "clients" / "python" / "aether"
+    files = {
+        Path("inside.py"): HERE / "inside.py",
+        Path("evals/aether_client.py"): HERE.parent / "aether_client.py",
+        Path("evals/harness_bench_wait.py"): HERE.parent / "harness_bench_wait.py",
+        Path("archon_files.py"): HERE / "archon_files.py",
+        **{Path("bin") / name: entry["source"] for name, entry in binaries.items()},
+        **{
+            Path("clients/python") / path.relative_to(sdk.parent): path
+            for path in sdk.rglob("*.py")
+        },
+    }
+    assert sdk.is_dir() and Path("clients/python/aether/client.py") in files
+    hashes = {str(name): file_hash(source) for name, source in files.items()}
+    bundle = (
+        CACHE
+        / "tools"
+        / hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
     )
-    for (target, source), expected in zip(files.items(), hashes, strict=True):
+    for relative, source in files.items():
+        target, expected = bundle / relative, hashes[str(relative)]
         if not target.exists() or file_hash(target) != expected:
             target.parent.mkdir(parents=True, exist_ok=True)
             staging = target.with_name(f".{target.name}-{os.getpid()}")
@@ -89,10 +102,6 @@ def bundle_tools(binaries):
                 staging.unlink()
                 raise PilotError(f"{source.name} changed during the copy")
             os.replace(staging, target)
-    assert set(files) == {
-        bundle / "inside.py",
-        *(bundle / "bin" / name for name in binaries),
-    }
     assert (bundle / "bin").is_dir()
     return bundle
 
@@ -179,6 +188,8 @@ def persist_row(path, rows, row, tasks, oauth):
 
 
 async def launch_trial(run_id, arm, task, lock_fd, ordered, oauth):
+    trial_dir = CACHE / "runs" / run_id / arm / "trials" / task
+    trial_dir.mkdir(parents=True, exist_ok=False)
     async with ordered:
         process = await asyncio.create_subprocess_exec(
             sys.executable,
@@ -216,7 +227,14 @@ async def launch_trial(run_id, arm, task, lock_fd, ordered, oauth):
         if diagnostics:
             oauth.verify(diagnostics)
             atomic_text(
-                CACHE / "runs" / run_id / arm / "trials" / task / "worker.log",
+                CACHE
+                / "runs"
+                / run_id
+                / arm
+                / "trials"
+                / task
+                / "evidence"
+                / "worker.log",
                 diagnostics,
             )
         row = json.loads(remainder if first == b"START\n" else first + remainder)
@@ -294,9 +312,12 @@ async def run_pilot(args, tasks):
         oauth = read_oauth(args.credentials)
         manifest = await freeze_manifest(out / "manifest.json", tasks)
         for arm in ARMS:
+            completed = journal(out / arm / "results.jsonl", tasks)
             for task in tasks:
-                if (out / arm / "trials" / task).exists():
+                trial_dir = out / arm / "trials" / task
+                if trial_dir.exists() and task not in completed:
                     cleanup(trial_name(manifest["prefix"], task, arm))
+                    shutil.rmtree(trial_dir)
         done = asyncio.Event()
 
         async def run_all(lock_fd):
@@ -323,7 +344,10 @@ def check_grades(out, tasks, *, require_grade):
             f"{arm}/{task}"
             for task, row in rows.items()
             if row["error_class"] == "harness"
-            or (require_grade and row["reward"] is None)
+            or (
+                require_grade
+                and (row["reward"] is None or row["error_class"] == "infra")
+            )
         )
     if failures:
         raise PilotError(
@@ -375,7 +399,9 @@ def main():
     try:
         tasks = choose_tasks(args.task, smoke=args.smoke)
         if args.action == "prepare":
-            print(json.dumps(asyncio.run(prepare(tasks)), indent=2))
+            result = asyncio.run(prepare(tasks))
+            print(json.dumps(result, indent=2))
+            return 1 if result["stopped"] else 0
         elif (
             not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", args.run_id)
             or args.n_concurrent < 1

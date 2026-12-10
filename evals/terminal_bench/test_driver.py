@@ -9,9 +9,20 @@ import uuid
 import pytest
 
 from . import driver
-from .adapter import docker_objects
-from .common import ARMS, CACHE, VERSIONS, PilotError, choose_tasks, file_lock, host_env
+from .adapter import clear_project, compose_lifecycle, docker_objects, run_launcher
+from .common import (
+    ARMS,
+    CACHE,
+    VERSIONS,
+    PilotError,
+    choose_tasks,
+    command,
+    file_lock,
+    host_env,
+)
 from .secrets import TOKEN_ENV, OAuth, read_oauth, scan_directory
+from .source import image_id, task_image
+from .worker import pass_flag, valid_ctrf
 
 ENV_TOKEN = "sk-ant-oat01-synthetic-environment-credential"
 FILE_TOKEN = "sk-ant-oat01-synthetic-file-credential"
@@ -105,10 +116,53 @@ log.mkdir(exist_ok=True)
 (log / "cli.log").write_text(" ".join([token, {FILE_TOKEN!r}, {FILE_REFRESH!r}]))
 (log / "trajectory.jsonl").write_text(json.dumps({{"known": token, "unknown": {OTHER_TOKEN!r}}}))
 if sys.argv[1] != "native" and not pathlib.Path("/opt/tb/resume").exists():
-    time.sleep(55)
+    time.sleep(120)
 print(json.dumps({{"tokens": 1, "cost": None, "error_class": None, "detail": token}}))
 """
     (path / "inside.py").write_text(inside)
+
+
+def make_probe_worker(path):
+    # Keep the end-to-end interruption probe independent of package download latency.
+    report = {
+        "results": {
+            "tests": [{"status": "failed"}],
+            "summary": {
+                "tests": 1,
+                "passed": 0,
+                "failed": 1,
+                "skipped": 0,
+                "pending": 0,
+                "other": 0,
+                "start": 1,
+                "stop": 2,
+            },
+        }
+    }
+    verifier = (
+        "#!/bin/bash\n"
+        "printf '0\\n' > /logs/verifier/reward.txt\n"
+        f"printf '%s\\n' '{json.dumps(report)}' > /logs/verifier/ctrf.json\n"
+    )
+    path.write_text(
+        f"#!{sys.executable}\n"
+        + f"""
+from pathlib import Path
+import sys
+sys.path.insert(0, str(Path.cwd()))
+from evals.terminal_bench import worker
+assert sys.argv[1:3] == ["-m", "evals.terminal_bench.worker"]
+del sys.argv[1:3]
+unpack = worker.unpack_task
+def unpack_fixture(task, root):
+    path = unpack(task, root)
+    (path / "tests" / "test.sh").write_text({verifier!r})
+    return path
+worker.unpack_task = unpack_fixture
+raise SystemExit(worker.main())
+"""
+    )
+    path.chmod(0o700)
 
 
 def start_probe(run_id, bundle, credentials):
@@ -117,6 +171,7 @@ from pathlib import Path
 import sys
 from evals.terminal_bench import driver
 bundle = Path(sys.argv.pop(1))
+sys.executable = str(bundle / "probe-worker")
 driver.bundle_tools = lambda binaries: bundle
 raise SystemExit(driver.main())
 """
@@ -151,7 +206,7 @@ def trial_projects(out):
 
 
 def wait_for_interruption_point(process, out):
-    deadline = time.monotonic() + 45
+    deadline = time.monotonic() + 65
     first = out / "native" / "results.jsonl"
     while time.monotonic() < deadline:
         if process.poll() is not None:
@@ -180,6 +235,7 @@ def stop_probe(process):
 def test_docker_interrupt_replays_only_missing(tmp_path):
     bundle = tmp_path / "bundle"
     make_probe_bundle(bundle)
+    make_probe_worker(bundle / "probe-worker")
     creds = credentials_file(tmp_path / "credentials.json")
     run_id = f"interrupt-test-{uuid.uuid4().hex[:12]}"
     out = CACHE / "runs" / run_id
@@ -189,11 +245,15 @@ def test_docker_interrupt_replays_only_missing(tmp_path):
         original = wait_for_interruption_point(first, out)
         first.kill()
         first.communicate(timeout=10)
+        stale = out / "archon" / "trials" / PROBE_TASK / "evidence"
+        stale.mkdir()
+        (stale / "stale.log").write_text("Earlier attempt")
         (bundle / "resume").touch()
         resumed = start_probe(run_id, bundle, creds)
-        stdout, stderr = resumed.communicate(timeout=60)
+        stdout, stderr = resumed.communicate(timeout=90)
         assert resumed.returncode == 0, (stdout, stderr)
         assert (out / "native" / "results.jsonl").read_bytes() == original
+        assert not (stale / "stale.log").exists()
         for arm, project in trial_projects(out).items():
             rows = driver.journal(out / arm / "results.jsonl", [PROBE_TASK])
             assert rows.keys() == {PROBE_TASK}
@@ -204,7 +264,9 @@ def test_docker_interrupt_replays_only_missing(tmp_path):
             )
             assert (
                 "[redacted]"
-                in (out / arm / "trials" / PROBE_TASK / "cli.log").read_text()
+                in (
+                    out / arm / "trials" / PROBE_TASK / "evidence" / "cli.log"
+                ).read_text()
             )
         scan_directory(
             out, OAuth(ENV_TOKEN, (ENV_TOKEN, FILE_TOKEN, FILE_REFRESH, OTHER_TOKEN))
@@ -213,3 +275,126 @@ def test_docker_interrupt_replays_only_missing(tmp_path):
     finally:
         stop_probe(first)
         stop_probe(resumed)
+
+
+def test_smoke_rejects_grade_after_infra_error(tmp_path):
+    task = "test-task"
+    for arm in ARMS:
+        journal = tmp_path / arm / "results.jsonl"
+        journal.parent.mkdir()
+        journal.write_text(
+            json.dumps({"task": task, "reward": 0, "error_class": "infra"}) + "\n"
+        )
+    with pytest.raises(PilotError, match="Ungraded smoke"):
+        driver.check_grades(tmp_path, [task], require_grade=True)
+    assert pass_flag(1, "infra") is None
+    assert pass_flag(0, "agent") is False
+
+
+def test_ctrf_validates_completed_report():
+    report = {
+        "results": {
+            "tests": [{"status": "failed"}],
+            "summary": {
+                "tests": 1,
+                "passed": 0,
+                "failed": 1,
+                "skipped": 0,
+                "pending": 0,
+                "other": 0,
+                "start": 1,
+                "stop": 2,
+            },
+        }
+    }
+    assert valid_ctrf(json.dumps(report))
+    assert not valid_ctrf("")
+    assert not valid_ctrf('{"results":')
+    report["results"]["summary"]["tests"] = 2
+    assert not valid_ctrf(json.dumps(report))
+
+
+def test_compose_deadline_reaps_process_group(tmp_path):
+    async def check():
+        # A descendant owning the pipe would keep communicate alive after killing the shell alone.
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(
+                compose_lifecycle(
+                    ["sh", "-c", "sleep 10 & wait"], host_env(), tmp_path, 0.05
+                ),
+                timeout=2,
+            )
+
+    started = time.monotonic()
+    asyncio.run(check())
+    assert time.monotonic() - started < 1
+
+
+async def docker_file_present(cid, path):
+    run = await asyncio.create_subprocess_exec(
+        "docker",
+        "exec",
+        cid,
+        "test",
+        "-f",
+        path,
+        env=host_env(),
+    )
+    return await run.wait() == 0
+
+
+@pytest.mark.skipif(
+    os.environ.get("RUN_TB2_DOCKER_TEST") != "1",
+    reason="requires prepared smoke images",
+)
+def test_docker_timeout_stops_launcher_before_grading():
+    project = f"tb2-{uuid.uuid4().hex[:20]}-cancel-probe__env"
+    image = task_image(PROBE_TASK)
+    digest = image_id(image)
+    assert digest is not None
+    cid = command(
+        "docker",
+        "run",
+        "--detach",
+        "--network",
+        "none",
+        "--log-driver",
+        "none",
+        "--label",
+        f"com.docker.compose.project={project}",
+        "--label",
+        "com.docker.compose.service=main",
+        image,
+        "sleep",
+        "infinity",
+    )
+
+    async def abort_running_launcher():
+        launched = asyncio.create_task(
+            run_launcher(
+                cid,
+                project,
+                digest,
+                ["sh", "-c", "touch /tmp/started; sleep 4; touch /tmp/late"],
+                stdin=b"test\n",
+            )
+        )
+        try:
+            async with asyncio.timeout(2):
+                while not await docker_file_present(cid, "/tmp/started"):
+                    await asyncio.sleep(0.05)
+            launched.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await launched
+            await asyncio.sleep(4)
+            assert await docker_file_present(cid, "/tmp/started")
+            assert not await docker_file_present(cid, "/tmp/late")
+        finally:
+            if not launched.done():
+                launched.cancel()
+                await asyncio.gather(launched, return_exceptions=True)
+
+    try:
+        asyncio.run(abort_running_launcher())
+    finally:
+        clear_project(project)

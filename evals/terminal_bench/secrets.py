@@ -8,8 +8,8 @@ from dataclasses import dataclass
 
 from .common import PilotError
 
-OAUTH = re.compile(r"sk-ant-o(?:at|rt)[0-9]{2}-[A-Za-z0-9_+/=.-]+", re.ASCII)
-ACCESS = re.compile(r"sk-ant-oat[0-9]{2}-[A-Za-z0-9_+/=.-]{16,}", re.ASCII)
+OAUTH = re.compile(r"sk-ant-o(?:at|rt)[0-9]{2}-[A-Za-z0-9_~+/=.-]+", re.ASCII)
+ACCESS = re.compile(r"sk-ant-oat[0-9]{2}-[A-Za-z0-9_~+/=.-]{20,}", re.ASCII)
 MARKER = "[redacted]"
 TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
 LOG_LIMIT = 32 * 1024**2

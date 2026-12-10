@@ -24,7 +24,7 @@ MODEL = "claude-haiku-5-5"
 MODEL_REF = f"claude-code/{MODEL}"
 EFFORT = "low"
 TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
-OAUTH = re.compile(rb"sk-ant-oat01-[A-Za-z0-9._~+=-]{20,}")
+OAUTH = re.compile(rb"sk-ant-oat[0-9]{2}-[A-Za-z0-9_~+/=.-]{20,}")
 INFRA_ERROR = re.compile(
     r"authentication failed|authentication_error|invalid (?:oauth|bearer) token|"
     r"not logged in|please run /login|oauth token (?:has )?expired|"
@@ -42,6 +42,11 @@ class TrialError(Exception):
         assert detail
         super().__init__(detail)
         self.category = category
+
+
+class TreatmentMismatch(TrialError):
+    def __init__(self, detail):
+        super().__init__("harness", detail)
 
 
 @dataclass
@@ -283,7 +288,7 @@ def usage_cost(*amounts):
 def store_usage(trial, database):
     if not database.exists():
         return
-    totals = {}
+    totals, sessions = {}, {}
     uri = database.as_uri() + "?mode=ro"
     with (
         closing(sqlite3.connect(uri, uri=True, timeout=2)) as db,
@@ -293,6 +298,12 @@ def store_usage(trial, database):
             "SELECT agent_id, type, body FROM events ORDER BY seq"
         ):
             trajectory.write(trial.redact(body) + "\n")
+            if kind == "custom":
+                event = trial.object_from(body, "Aether custom event").get("kind", {})
+                if event.get("name") == "engine.session":
+                    resolved = event.get("payload", {}).get("model")
+                    if resolved is not None:
+                        sessions.setdefault(agent, set()).add(resolved)
             if kind == "agent.usage_updated":
                 event = trial.object_from(body, "Aether usage event")
                 payload = event.get("kind")
@@ -302,6 +313,7 @@ def store_usage(trial, database):
                         "harness", "Aether usage event has no agent or counters"
                     )
                 totals[agent] = total
+        audit_agent_treatments(trial, db, totals.keys() | sessions.keys(), sessions)
     counts = [
         usage_tokens(total, ("input_tokens", "output_tokens"))
         for total in totals.values()
@@ -319,6 +331,32 @@ def store_usage(trial, database):
     )
 
 
+def audit_agent_treatments(trial, db, active_agents, sessions):
+    for (body,) in db.execute("SELECT body FROM agents ORDER BY created_at"):
+        agent = trial.object_from(body, "Aether agent")
+        agent_id = agent["id"]
+        if agent_id not in active_agents:
+            continue
+        model = agent["model"]
+        effort = agent["config"].get("effort")
+        role = agent.get("role")
+        resolved = sorted(sessions.get(agent_id, ()))
+        trial.log(
+            json.dumps(
+                {"role": role, "model": model, "effort": effort, "resolved": resolved}
+            )
+            + "\n"
+        )
+        if model != {"provider": "claude-code", "model": MODEL} or effort != EFFORT:
+            raise TreatmentMismatch(
+                "Aether or Archon agent had a different model or effort"
+            )
+        if not all(treated_model(name) for name in resolved):
+            raise TreatmentMismatch(
+                "Aether engine resolved a model outside the pilot treatment"
+            )
+
+
 @contextmanager
 def capture_store(trial, database):
     assert database.is_absolute()
@@ -329,6 +367,8 @@ def capture_store(trial, database):
         primary = sys.exception()
         try:
             store_usage(trial, database)
+        except TreatmentMismatch:
+            raise
         except (OSError, sqlite3.Error, TrialError) as error:
             if primary is None:
                 raise
@@ -353,6 +393,8 @@ def native(trial):
         "--verbose",
         "--dangerously-skip-permissions",
         "--strict-mcp-config",
+        "--disallowedTools",
+        "Agent,Task",
         "--model",
         MODEL,
         "--effort",
@@ -391,6 +433,12 @@ def native(trial):
         )
 
 
+def treated_model(model):
+    return isinstance(model, str) and bool(
+        re.fullmatch(rf"{MODEL}(?:-[0-9]{{8}})?", model)
+    )
+
+
 def native_tokens(receipt):
     models = receipt.get("modelUsage")
     if models:
@@ -398,6 +446,10 @@ def native_tokens(receipt):
             not isinstance(total, dict) for total in models.values()
         ):
             raise TrialError("harness", "Claude returned malformed model usage")
+        if not all(treated_model(model) for model in models):
+            raise TrialError(
+                "harness", "Claude reported a model outside the pilot treatment"
+            )
         counts = [
             usage_tokens(
                 total,
@@ -434,7 +486,15 @@ def native_receipt(trial):
             except json.JSONDecodeError:
                 trial.log("Excluded malformed Claude stream record from usage\n")
                 continue
-            if isinstance(event, dict) and event.get("type") == "result":
+            if not isinstance(event, dict):
+                continue
+            if event.get("type") == "system" and event.get("subtype") == "init":
+                resolved = event.get("model")
+                if resolved is not None and not treated_model(resolved):
+                    raise TreatmentMismatch(
+                        "Claude initialized with a model outside the pilot treatment"
+                    )
+            if event.get("type") == "result":
                 receipt = event
     return receipt
 
@@ -452,33 +512,47 @@ def aether(trial):
         AETHER_CONFIG_DIR=str(config),
         AETHER_SOCKET=str(address),
     )
-    args = [
-        str(BIN / "aether"),
-        "run",
-        "--json",
-        "--file",
-        str(trial.instruction),
-        "--model",
-        MODEL_REF,
-        "--role",
-        "assistant",
-        "--effort",
-        EFFORT,
-    ]
     with capture_store(trial, data / "aether.db"), daemon(trial, "aether", address):
-        try:
-            done = trial.command(args, timeout=trial.timeout, allowed=(0, 1, 3))
-        except TrialError as error:
-            if isinstance(error.__cause__, subprocess.TimeoutExpired):
-                raise engine_failure(trial, "Aether agent timed out") from error
-            raise
-        if not done.stdout.strip():
-            raise engine_failure(
-                trial, "Aether returned no run outcome; see cli.log", "harness"
+        run_single_agent(trial, address)
+
+
+def single_agent_config():
+    return {
+        "long_lived": False,
+        "leaf": True,
+        "effort": EFFORT,
+        "approval": {"require_for": []},
+    }
+
+
+def run_single_agent(trial, address):
+    from aether_client import AetherClient, AetherError, protocol
+    from harness_bench_wait import wait_for_run_terminal
+
+    assert address.is_socket() and trial.instruction.is_file()
+    try:
+        with closing(AetherClient(str(address))) as client:
+            client.subscribe()
+            agent = client.request(
+                protocol.create_agent(
+                    role="assistant",
+                    start=True,
+                    objective=trial.instruction.read_bytes().decode("utf-8"),
+                    model={"provider": "claude-code", "model": MODEL},
+                    config=single_agent_config(),
+                )
+            )["data"]
+            status, detail, _ = wait_for_run_terminal(
+                client, agent["id"], trial.timeout
             )
-        run = trial.object_from(done.stdout, "Aether run")
-        if done.returncode or run.get("outcome") != "completed":
-            raise engine_failure(trial, "Aether run did not complete; see cli.log")
+    except AetherError as error:
+        trial.log(f"Aether request failed: {error}\n")
+        raise engine_failure(
+            trial, "Aether could not start or track the agent", "harness"
+        ) from error
+    if status != "completed":
+        trial.log(f"Aether agent {status}: {detail}\n")
+        raise engine_failure(trial, f"Aether agent {status}; see cli.log")
 
 
 def git(trial, *args, allowed=(0,)):
@@ -508,7 +582,7 @@ def dirty_repo(trial):
     return bool(git(trial, "status", "--porcelain", "--untracked-files=all").stdout)
 
 
-def materialize_run(trial, detail, baseline):
+def materialize_run(trial, detail, baseline, files=None):
     runs = detail.get("runs", [])
     if not isinstance(runs, list) or any(not isinstance(run, dict) for run in runs):
         raise TrialError("harness", "Archon returned malformed runs")
@@ -524,8 +598,17 @@ def materialize_run(trial, detail, baseline):
             f"refs/heads/{branch}",
             allowed=(0, 1),
         )
-        if ref.returncode == 0 and ref.stdout.strip() != baseline:
-            apply_run(trial, ref.stdout.strip(), baseline)
+        target = ref.stdout.strip() if ref.returncode == 0 else baseline
+
+        def apply_commit(commit=target):
+            if commit != baseline:
+                apply_run(trial, commit, baseline)
+
+        if files is not None:
+            if files.apply(branch, apply_commit) or target != baseline:
+                return
+        elif target != baseline:
+            apply_commit()
             return
 
 
@@ -536,7 +619,7 @@ def apply_run(trial, ref, baseline):
     )
     head = git(trial, "rev-parse", "HEAD").stdout.strip()
     if head == baseline and not dirty_repo(trial):
-        git(trial, "reset", "--hard", ref)
+        git(trial, "merge", "--ff-only", "--no-overwrite-ignore", ref)
     else:
         # Absolute-path edits land in the original checkout, outside the run worktree.
         if dirty_repo(trial):
@@ -548,7 +631,14 @@ def apply_run(trial, ref, baseline):
                 "Preserve Terminal-Bench workspace edits",
                 "--allow-empty",
             )
-        merge = git(trial, "merge", "--no-edit", ref, allowed=(0, 1, 2, 128))
+        merge = git(
+            trial,
+            "merge",
+            "--no-edit",
+            "--no-overwrite-ignore",
+            ref,
+            allowed=(0, 1, 2, 128),
+        )
         if merge.returncode:
             if git(trial, "ls-files", "--unmerged").stdout:
                 git(trial, "merge", "--abort")
@@ -698,22 +788,35 @@ def wait_archon(trial, item):
 
 
 def archon(trial):
+    if __package__:
+        from .archon_files import WorkspaceConflict, WorkspaceError, workspace_files
+    else:
+        from archon_files import WorkspaceConflict, WorkspaceError, workspace_files
+
     branch = prepare_repo(trial)
     baseline = git(trial, "rev-parse", "HEAD").stdout.strip()
     data, address, plan = configure_archon(trial)
     trial.command([str(BIN / "archon"), "setup", "--json"])
-    with capture_store(trial, data / "aether" / "aether.db"):
-        with archon_daemons(trial, data, address):
-            item = queue_archon(trial, branch, plan)
-            status, detail = wait_archon(trial, item)
-        materialize_run(trial, detail, baseline)
-        if status != 0:
-            reason = (
-                "Archon item timed out"
-                if status == 4
-                else "Archon item did not complete"
-            )
-            raise engine_failure(trial, reason)
+    try:
+        with (
+            capture_store(trial, data / "aether" / "aether.db"),
+            workspace_files(trial.workspace, trial.state, trial.env) as files,
+        ):
+            with archon_daemons(trial, data, address):
+                item = queue_archon(trial, branch, plan)
+                status, detail = wait_archon(trial, item)
+            materialize_run(trial, detail, baseline, files)
+            if status != 0:
+                reason = (
+                    "Archon item timed out"
+                    if status == 4
+                    else "Archon item did not complete"
+                )
+                raise engine_failure(trial, reason)
+    except WorkspaceConflict as error:
+        raise TrialError("agent", str(error)) from error
+    except WorkspaceError as error:
+        raise TrialError("harness", str(error)) from error
 
 
 ARMS = {
