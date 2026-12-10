@@ -6,7 +6,7 @@ release is also the text of its GitHub release.
 
 ## 1.5.4
 
-Released YYYY-MM-DD. The runtime from the 1.5.1/1.5.2 line, which scores best
+Released 2026-12-10. The runtime from the 1.5.1/1.5.2 line, which scores best
 on the corrected v3.1 grader, plus explicit wake and reopen of finished agents.
 1.5.4 carries the runtime changes of 1.5.1 and 1.5.2 that 1.5.3 left out; the
 three wait fixes of 1.5.3 (#474, #475 and #507) shipped in 1.5.1 and are in it
@@ -22,7 +22,12 @@ against 1.5.3, p=0.09 against native). It uses about 13% more tokens than
 1.5.3 (1.20M against 1.06M per block) at about the same dollar cost
 ([benchmarks](docs/benchmarks.md)).
 
-Release bench (>=110 blocks): pending.
+**Release bench.** The 1.5.4 release bench on the hard set v3.1 with Claude
+Haiku 5.5, 110 paired blocks, passed 102 for Aether 1.5.4, 95 for Aether 1.5.3
+and 94 for native Claude Code; 1.5.4 against 1.5.3 is not significant
+(p=0.17). The trade-off: more passes for slightly more cost and time, a median
+of $0.0402 per block against 1.5.3's $0.0372 (+8%) and 159 s against 145 s
+([benchmarks](docs/benchmarks.md#aether-154-on-the-hard-set-v31)).
 
 ### Before updating from 1.5.3
 

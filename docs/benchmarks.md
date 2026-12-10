@@ -4,6 +4,26 @@ These measurements were moved from the README. They describe the named trials,
 not a guarantee of parity for other tasks, models, or CLI versions. The
 repeatable pre-release comparison is the [release bench](release-bench.md).
 
+## Aether 1.5.4 on the hard set v3.1
+
+These figures come from the 1.5.4 release bench: the hard set v3.1
+([set v3.1](release-bench.md#set-v31), v3 with its two grader bugs fixed) run
+with Claude Haiku 5.5 on 110 paired blocks, every block run by all three
+harnesses. A block bundles three hard tasks and passes only when all three
+pass. Cost is the API-equivalent USD per block, not a charge.
+
+| Harness | Blocks passed | Median cost per block | Median wall time per block |
+| --- | ---: | ---: | ---: |
+| Aether 1.5.4 | 102 of 110 | $0.0402 | 159 s |
+| Aether 1.5.3 | 95 of 110 | $0.0372 | 145 s |
+| Native Claude Code | 94 of 110 | | |
+
+- **1.5.4 against 1.5.3:** 7 more blocks passed; the difference is not
+  significant (p=0.17).
+- **Trade-off:** 1.5.4 passes more blocks at a slightly higher cost and time,
+  a median 8 % more per block ($0.0402 against $0.0372) and 159 s against
+  145 s of wall time.
+
 ## Aether 1.5.3 on the hard set v3
 
 These figures come from the 1.5.3 release bench runs on the hard set v3
