@@ -15,8 +15,9 @@ statistically indistinguishable accuracy. The raw v3 grader had two bugs (the
 reorder `missing` check and the migrate reference's pairwise fold of extra
 keys); v3.1 fixes them. Re-graded under v3.1 (same runs, no rerun), 1.5.0
 passed 311 of 353 blocks (88.1%) and 1.5.3 330 of 378 (87.3%), unpaired and
-not significant; on the 76 blocks every arm ran, 1.5.0 passed 65 (85.5%) and
-1.5.3 68 (89.5%) ([benchmarks](docs/benchmarks.md)). The
+not significant; on the 76 blocks every arm ran, 1.5.0 passed 65 (85.5%),
+1.5.3 68 (89.5%) and native Claude Code 65 (85.5%)
+([benchmarks](docs/benchmarks.md)). The
 workspace and Python and TypeScript clients are 1.5.3. The wire protocol is
 version 26 and the store schema version 33, as in 1.5.0.
 

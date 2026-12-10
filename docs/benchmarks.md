@@ -26,11 +26,9 @@ Raw grades on the 76 blocks all three harnesses ran:
   difference is not significant.
 - **GPT-6 Luna**, 40 paired blocks raw: native Codex 18, Aether 1.5.3 15.
 
-The grader audit read the 180 failing 1.5.0 blocks: 167 failed on two v3
-grader bugs, 2 were killed by the memory guard and 11 were real misses. The
-two bugs are a reorder task that asserts an attribute the task's docs
-describe only for skip mode, and a migrate reference that merges extra keys
-pairwise, against the per-key rule of its own doc. The corrected set, v3.1
+A grader audit found two v3 grader bugs: a reorder task that asserts an
+attribute the task's docs describe only for skip mode, and a migrate reference
+that merges extra keys pairwise, against the per-key rule of its own doc. The corrected set, v3.1
 (`bench/release-set/v3.1`, on `next` in #540), fixes both. Its grader re-graded
 the same frozen runs, with no rerun:
 
