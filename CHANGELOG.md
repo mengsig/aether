@@ -156,7 +156,7 @@ The runtime changes of 1.5.1 and 1.5.2 are not in 1.5.3, among them #476,
 
 ## 1.5.2
 
-Released YYYY-MM-DD. A sandboxed Codex turn can commit again, completed
+Not released: 1.5.3 ships the 1.5.0 runtime instead. A sandboxed Codex turn can commit again, completed
 workers can be revived in the same session, long runs keep more of their tool
 evidence through compaction, and the TUI marks posted notices and new entries.
 The workspace and Python and TypeScript clients are 1.5.2. The wire protocol

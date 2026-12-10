@@ -51,7 +51,8 @@ The release bench is a release-time regression check, not a calibrated gate.
 
 ## What runs
 
-Every task in the set runs once (by default) on nine arms, three per model tier:
+Every task in the set runs twice by default (`REPEATS ?= 2`) on nine arms,
+three per model tier:
 
 | Arm | Harness | Model, effort |
 | --- | --- | --- |
@@ -351,7 +352,10 @@ per-tier gates, the parity results and the native parity (`native_parity`).
 
 To find which of Aether's additions costs accuracy against the plain CLI, a
 run can add arms that run the candidate with some of them switched off, by
-the opt-in daemon variable `AETHER_PARITY_ABLATE` (unset, nothing changes):
+the opt-in daemon variable `AETHER_PARITY_ABLATE` (unset, nothing changes).
+Only a candidate whose daemon reads that variable honours it. Aether 1.5.3
+does not: on it these arms run the unchanged candidate under an ablation
+label, so do not add them to a 1.5.3 run.
 
 | Arm | Switched off |
 | --- | --- |
