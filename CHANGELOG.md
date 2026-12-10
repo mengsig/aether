@@ -6,86 +6,115 @@ release is also the text of its GitHub release.
 
 ## 1.5.4
 
-Released YYYY-MM-DD. Finished agents can be woken and reopened in their own
-conversation, a child's message reaches a waiting parent, a parent no longer
-completes over running children, and a text-only end is marked as such. It
-replaces #513 and #515. The workspace and Python and TypeScript clients are
-1.5.4. The wire protocol is still version 26 and the store schema version
-33; the new fields are additive.
+Released YYYY-MM-DD. The runtime from the 1.5.1/1.5.2 line, which scores best
+on the corrected v3.1 grader, plus explicit wake and reopen of finished agents.
+1.5.4 carries the runtime changes of 1.5.1 and 1.5.2 that 1.5.3 left out; the
+three wait fixes of 1.5.3 (#474, #475 and #507) shipped in 1.5.1 and are in it
+too. The workspace and Python and TypeScript clients are 1.5.4. The wire
+protocol is version 26 (oldest accepted client 17) and the store schema
+version 33, as in 1.5.0 to 1.5.3; the new wire fields are additive.
+
+**Measured.** On the hard set v3.1, which re-grades the same v3 runs with two
+grader bugs fixed, the 76 paired Haiku blocks every arm ran passed: this
+runtime 72 (94.7%), Aether 1.5.3 68 (89.5%), Aether 1.5.0 65 and native Claude
+Code 65. The differences are not statistically significant (McNemar p=0.39
+against 1.5.3, p=0.09 against native). It uses about 13% more tokens than
+1.5.3 (1.20M against 1.06M per block) at about the same dollar cost
+([benchmarks](docs/benchmarks.md)).
+
+Release bench (>=110 blocks): pending.
+
+### Before updating from 1.5.3
+
+- **The 1.5.1 and 1.5.2 changes come back;** read those sections. Agent
+  memory throttling is off by default again (#500): with
+  `[resources] agents_memory_high` unset the agents' slice gets
+  `MemoryHigh=infinity`, not 1.5.3's 8G. `[model] claude_oauth_token_file`
+  (#477) is accepted again.
+- **A 1.5.3 store opens as is.** Both use store schema 33, so 1.5.4 runs no
+  migration and takes no backup.
 
 ### Added
 
-- **Wake a failed agent with a message.** `aether wake AGENT_ID [MESSAGE]`,
-  or the parent, wakes a failed agent in the same conversation on a new
-  task; the failed task stays failed. Feature `wake_message`; the Rust
-  client refuses a message to a daemon that does not announce it.
-- **Reopen a completed agent.** A `send_message` to a completed agent, or a
-  wake from its parent or a person, puts it on a new task in the same
-  conversation. The old result stands, the new result goes to the old
-  task's creator, and the creator can `wait_for` the new task.
+- **Wake a failed or completed agent.** `aether wake AGENT_ID [MESSAGE]`, or
+  the protocol `wake` command with an optional `message`, brings the agent
+  back in the same conversation; no successor is created. With a message, the message becomes
+  a new task's objective and the agent's next input. A completed agent woken
+  without one gets a new task with its old objective; a failed agent woken
+  without one opens no task, as before; 1.5.2's `aether wake` kept a
+  completed agent on its old task. The ended task keeps its outcome. The
+  new task reports to the old task's creator, and the live creator and parent
+  are told of it. Feature `wake_message`: the Rust, Python and TypeScript
+  clients refuse a wake message to a daemon that does not announce it.
 - **A keyed `wake` converges.** `wake` takes an `idempotency_key` (feature
-  `wake_key`): a retry with the same key and message returns the first
-  wake's agent and opens no second task, even after the woken work ended.
-  The Rust client keys a wake it sends over SSH, and `wake_keyed` takes one.
+  `wake_key`): a retry with the same key and message returns the first wake's
+  agent and task and opens no second task, even after the woken work ended. A
+  different message under the same key is refused. The Rust client keys a
+  wake it sends over SSH, and `wake_keyed` takes a key.
 - **`[retention] resume_window_days`, 30 by default.** Within it a wake
-  resumes the agent's own session. Run history is kept `completed_run_days`
-  beyond it; engine sessions and the workspaces of agents that can still be
-  woken are kept at least as long as it. Past it the wake starts a new session from the checkpoint and tells
-  the agent so. `0` always resumes from the checkpoint.
+  resumes the agent's own engine session. Finished-run history is kept
+  `completed_run_days` (or `event_history_days`) beyond it, engine sessions at
+  least as long as it, and the workspace of an agent that can still be woken
+  is not collected. Past it the wake drops the session, folds the transcript
+  into a checkpoint first, and tells the agent it starts from that. `0`
+  always resumes from the checkpoint.
+- **Additive wire fields.** A `task_completed` inbox item names the `agent`
+  whose task ended. `TaskResult.ended_without_completion` marks a result
+  taken from a turn that ended in plain text; 1.5.1 and 1.5.2 wrote it as
+  `implicit`, which is still read.
 
 ### Changed
 
-- **`complete_task` is refused while the agent has live children**, naming
-  them, unless it passes `cancel_children: true`. `fail_task` still ends the
-  task. Long-lived agents are not exempt, and a refused completion cancels
-  nothing. A parent whose task has settled but which has not yet ended
-  admits no new, restarted or reopened child; once it has completed or
-  failed, its finished children can be reopened again.
-- **A subtree pause or resume covers finished agents.** It stamps or
-  clears the completed and failed agents beneath its root without moving
-  them. Its reply names the live agents it moved and, as before, an ended
-  root it unpaused, which now keeps the time it ended. A reopened agent
-  keeps that stamp, so it is held exactly like its live siblings;
-  `aether agents` shows `paused` on such finished agents. This daemon marks
-  each stamp it keeps, as the agent ends and whenever a subtree pause or
-  resume covers it, with the store's writer epoch; an open that finds the
-  event log advanced by an older release, which does not record its writes,
-  starts a new epoch. An agent without a mark of the current epoch, as one an
-  older daemon ended or passed by, fails safe: its nearest live ancestor's
-  subtree stamp settles the pauses rooted at or above that ancestor, and below
-  it a wake holds the agent under the nearest of its ancestors whose subtree
-  pause a live, completed or failed agent of its tree still records, or of
-  itself if its own stamp does. With none, a row of the tree that does not
-  decode holds it under its parent. So it never runs while a live agent there
-  is held by a pause rooted above it. Such a hold can outlast a pause an older
-  daemon lifted; one `aether resume ROOT --subtree` clears it. Nothing is
-  migrated and no start reads the event history for it. A wake that comes
-  back paused names the agent whose pause holds it and how to lift it.
-- **A text-only end with live children** is told once that its text reached
-  none of them; the next text-only end, or one on the last allowed turn,
-  completes the task.
-- **`aether update` accepts completed agents**, so a worker that reached a
-  limit can be raised before it is reopened.
-- **Waking is narrower than reopening.** An explicit wake comes from the
-  parent or a person; a bare wake of a failed agent opens no new task, as in
-  1.5.3. The Python and TypeScript clients refuse a wake message to a daemon
-  that does not announce `wake_message`. A child whose parent ended reopens
-  within the scope of each ended ancestor and of its nearest live one, and a
-  wake is refused while processes it handed up still run, judged by what its
-  next end would stop, so processes kept with `AETHER_KEEP_PROCESS=1` do not
-  count.
-- **A child's message to its parent wakes the parent in any `wait_for`**,
-  including a wait on a sibling's task or on a message from another agent.
-- **A text-only end is marked.** The result carries
-  `ended_without_completion: true` (read from `implicit: true` in 1.5.1 and
-  1.5.2 records). `aether tasks` stars it, the TUI marks it, and the
-  creator's inbox event names the agent, the task and the last message.
+- **A subtree pause or resume covers finished agents.** It stamps or clears
+  the completed and failed agents beneath its root without moving them, so an
+  agent woken later is held exactly like its live siblings; `aether agents`
+  shows `paused` on such finished agents. This daemon marks each stamp it
+  keeps, as the agent ends and whenever a subtree pause or resume covers it,
+  with the store's writer epoch; an open that finds the event log advanced by
+  an older release, which does not record its writes, starts a new epoch. A
+  finished agent without a mark of the current epoch, as one an older daemon
+  ended or passed by, fails safe when woken: it is held under the nearest
+  ancestor whose subtree pause its tree still records, so it never runs while
+  a live agent there is held by a pause rooted above it. Such a hold can
+  outlast a pause an older daemon lifted; one `aether resume ROOT --subtree`
+  clears it. Nothing is migrated and no start reads the event history for it.
+  A wake that comes back paused names the agent whose pause holds it and how
+  to lift it.
+- **`aether update` accepts completed agents**, as in 1.5.2, so a worker that
+  reached a limit can be raised before it is woken.
+
+### Not included
+
+The wake/reopen work of #537 and #539 was written for the 1.5.0 runtime. These
+parts of it change how normal runs behave and are left out of 1.5.4:
+
+- **(a)** `complete_task` is not refused while the agent has live children,
+  and it takes no `cancel_children` argument.
+- **(b)** A text-only end with live children is not told that its text
+  reached none of them; 1.5.2's text-only end (#513) is kept as it was.
+- **(c)** A child's message does not wake its parent in every `wait_for`; it
+  does so only as 1.5.2 does, when the parent waits on that child's task.
+- **(d)** Creating, restarting or waking a child is not refused while its
+  parent's task has settled but the parent is still running.
+- **(e)** A `send_message` to a completed agent does not reopen it on a new
+  task. It revives the agent on the same task, as in 1.5.2 (#521), because a
+  parent may be waiting on that task. Only an explicit wake (`wake`,
+  `aether wake`) reopens a completed or failed agent on a new task.
 
 ## 1.5.3
 
-Released YYYY-MM-DD. The 1.5.0 runtime plus three wait fixes, nothing else.
+Released 2026-12-10. The 1.5.0 runtime plus three wait fixes, nothing else.
 On the hard set v3, 220 paired Haiku trials passed 105 for 1.5.0 and 98 for
-the 1.5.1 candidate (see 1.5.1), so later runtime changes are left out. The
+the 1.5.1 candidate (see 1.5.1), and the 1.5.2 runtime changes cost tokens
+with no accuracy gain, so later runtime changes are left out and 1.5.2 is not
+released. On the same set 1.5.3 uses about 15% fewer tokens than 1.5.0 at
+statistically indistinguishable accuracy. The raw v3 grader had two bugs (the
+reorder `missing` check and the migrate reference's pairwise fold of extra
+keys); v3.1 fixes them. Re-graded under v3.1 (same runs, no rerun), 1.5.0
+passed 311 of 353 blocks (88.1%) and 1.5.3 330 of 378 (87.3%), unpaired and
+not significant; on the 76 blocks every arm ran, 1.5.0 passed 65 (85.5%),
+1.5.3 68 (89.5%) and native Claude Code 65 (85.5%)
+([benchmarks](docs/benchmarks.md)). The
 workspace and Python and TypeScript clients are 1.5.3. The wire protocol is
 version 26 and the store schema version 33, as in 1.5.0.
 
@@ -99,6 +128,9 @@ version 26 and the store schema version 33, as in 1.5.0.
   `[resources] agents_memory_high` unset, the agents' slice gets the 1.5.0
   default `MemoryHigh=8G`, not the `infinity` of 1.5.1 (#500). Set
   `agents_memory_high = "off"` to keep it unlimited.
+- **A 1.5.1 or 1.5.2 store opens as is.** All three use store schema 33, so
+  1.5.3 runs no migration and takes no backup. Settings only those versions
+  write, such as a delegated agent's preamble, are ignored.
 
 ### Fixed
 
