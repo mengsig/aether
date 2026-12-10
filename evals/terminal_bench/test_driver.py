@@ -504,7 +504,8 @@ def test_docker_timeout_stops_launcher_before_grading(
     oauth = OAuth(ENV_TOKEN, (ENV_TOKEN,))
     try:
         run = worker.run_harbor(args, oauth, manifest, tmp_path, interrupted=None)
-        row = asyncio.run(asyncio.wait_for(run, timeout=25))
+        # This cap includes Docker startup and cleanup around the 3-second deadline.
+        row = asyncio.run(asyncio.wait_for(run, timeout=45))
         out = tmp_path / "retained"
         assert row["error_class"] == "agent", row
         assert "AgentTimeoutError" in row["detail"]
