@@ -866,6 +866,7 @@ mod tests {
             idle_timeout_secs: None,
             device: None,
             submission_horizon: None,
+            managed_by: None,
         };
         let json = serde_json::to_value(&welcome).expect("ser");
         assert_eq!(json["protocol_version"], MIN_PROTOCOL_VERSION);
@@ -875,6 +876,15 @@ mod tests {
         let bare = r#"{"protocol_version":1,"daemon_version":"t","instance_id":"i","schema_version":1,"pid":1}"#;
         let back: Welcome = serde_json::from_str(bare).expect("de");
         assert_eq!(back.daemon_protocol_version, None);
+        assert_eq!(back.managed_by, None);
+        assert!(json.get("managed_by").is_none(), "absent when unmanaged");
+        let managed = Welcome {
+            managed_by: Some("archon".into()),
+            ..welcome
+        };
+        let json = serde_json::to_string(&managed).expect("ser");
+        let back: Welcome = serde_json::from_str(&json).expect("de");
+        assert_eq!(back.managed_by.as_deref(), Some("archon"));
     }
 
     fn reply(result: Reply) -> ServerFrame {

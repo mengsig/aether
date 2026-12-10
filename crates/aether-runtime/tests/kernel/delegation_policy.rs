@@ -1,6 +1,6 @@
-//! The delegation policy and the no-policy tier rules on `delegate`.
+//! Model admission on `delegate`.
 use super::*;
-use aether_core::delegation::DelegationPolicy;
+use aether_core::delegation::{DelegationPolicy, ModelTier};
 use aether_model::testing::ScriptedResponse;
 
 const FABLE: &str = "anthropic/claude-fable-5-2";
@@ -55,22 +55,24 @@ fn children(h: &Harness, parent: AgentId) -> Vec<Agent> {
 }
 
 #[tokio::test]
-async fn without_a_policy_a_child_above_the_parents_tier_is_refused() {
-    let h = harness(vec![delegate_call(OPUS, "low", json!({}))]).await;
-    let (parent, _) = h
-        .runtime
-        .create_agent(lead(SONNET, None), Actor::user())
-        .expect("lead");
-    let told = tool_answers(&h, parent.id, 1).await.remove(0);
-    assert!(
-        told.contains("strong-tier model, above your own balanced tier"),
-        "{told}"
-    );
-    assert!(
-        children(&h, parent.id).is_empty(),
-        "a refusal created a child"
-    );
-    h.runtime.shutdown().await;
+async fn a_balanced_parent_can_delegate_to_strong_and_frontier_without_a_tier_ceiling() {
+    for (model, policy) in [
+        (OPUS, None),
+        (FABLE, None),
+        (FABLE, Some(DelegationPolicy::default())),
+    ] {
+        let h = harness(vec![delegate_call(model, "low", json!({}))]).await;
+        let (parent, _) = h
+            .runtime
+            .create_agent(lead(SONNET, policy), Actor::user())
+            .expect("lead");
+        let told = tool_answers(&h, parent.id, 1).await.remove(0);
+        assert!(told.starts_with("Delegated to agent"), "{told}");
+        let created = children(&h, parent.id);
+        assert_eq!(created.len(), 1, "{model}");
+        assert_eq!(created[0].model, ModelRef::parse(model).unwrap());
+        h.runtime.shutdown().await;
+    }
 }
 
 #[tokio::test]
@@ -112,27 +114,31 @@ async fn a_clone_of_the_frontier_lead_needs_a_reason_that_is_recorded() {
 }
 
 #[tokio::test]
-async fn superseded_pins_keep_the_parent_ceiling_and_frontier_clone_rule() {
+async fn superseded_pins_keep_the_explicit_ceiling_and_frontier_clone_rule() {
     let fable = "anthropic/claude-fable-5-1";
+    let capped = DelegationPolicy {
+        default_tier: Some(ModelTier::Balanced),
+        ..DelegationPolicy::default()
+    };
     for (parent, child, policy, expected) in [
         (
             SONNET,
             "openai/gpt-6-astra",
-            None,
-            "above your own balanced tier",
+            Some(capped.clone()),
+            "tier strong is above",
         ),
         (
             SONNET,
             fable,
-            Some(DelegationPolicy::default()),
-            "above your own balanced tier",
+            Some(capped.clone()),
+            "tier frontier is above",
         ),
         (fable, fable, None, "is your own frontier-tier model"),
         (
             "openai/gpt-6.1-sol",
             OPUS,
-            None,
-            "above your own balanced tier",
+            Some(capped),
+            "tier strong is above",
         ),
     ] {
         let h = harness(vec![delegate_call(child, "low", json!({}))]).await;

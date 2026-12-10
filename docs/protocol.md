@@ -323,6 +323,43 @@ effective `compaction.threshold_tokens`. An older daemon ignores the field
 and the agent compacts at its model's threshold, so check the feature first;
 the Rust client refuses such a create itself.
 
+`wake_message` means `wake` accepts an optional `message`: the woken agent
+gets it as an inbox message, and its new task takes it as the objective. A
+`wake` without one works on every daemon; the Rust client refuses a message
+to a daemon that does not announce the feature. From 1.5.4 a `wake` with a
+`message`, or a bare `wake` of a completed agent that had a task, puts it on
+a new task whose result goes to the old task's creator, or to the waker when
+there was none. That creator and a live parent, unless one of them sent the
+wake, get a `wake` inbox item naming the new task. A bare `wake` of a failed
+agent opens no task and tells nobody, as before.
+
+`wake_key` means `wake` accepts an `idempotency_key`; see
+[remote.md](remote.md) for how a keyed retry converges. A completed task's `result` carries
+`"ended_without_completion": true` when the agent's text became the result
+without `complete_task`, and the creator's `task_completed` inbox item names
+the `agent`. Older clients ignore both fields.
+
+`child_preamble` means `create_agent` accepts `config.child_preamble`: text
+every child that agent delegates is shown, verbatim, before its own
+instructions, between the lines `--- Preamble set for every delegated agent in
+this tree ---` and `--- End of preamble ---`. A host uses it to give every
+delegated agent the same context from its first turn, such as the request a
+stage serves. Children inherit the field, whether delegated or created by a
+host under a parent, so grandchildren and deeper descendants get the same
+preamble; an agent created with its own `child_preamble` passes that one on
+instead. It is set at creation only and must not be blank or longer than
+16 KiB (`MAX_CHILD_PREAMBLE_BYTES`); a longer one refuses the create.
+
+A delegated child holds the preamble it was given in
+`config.inherited_preamble`, apart from `config.instructions`, and its prompt
+composes the two each turn, so an `update_agent` that replaces its
+instructions keeps the preamble. `create_agent` accepts `inherited_preamble`
+under the same bounds. `get_agent` returns both fields in `config`. An older
+daemon ignores both and children start without the preamble, so check the
+feature first; the Rust client refuses a `create_agent`, or a
+`create_schedule` whose `spawn.config` names either field, to a daemon that
+does not announce it, whether through a typed helper or `Client::request`.
+
 `remote_mounts` means `configure_remote` accepts `settings.mounts` (see
 [remote settings](remote.md#runtime-settings-remotesettings)). An older
 daemon drops the field and saves no mounts; the Rust client refuses such a

@@ -78,6 +78,7 @@ async fn settlement_notifications_wait_but_other_inbox_work_remains_reachable() 
         InboxKind::TaskCompleted {
             task,
             result: TaskResult::summary("done"),
+            agent: None,
         },
         InboxKind::TaskFailed {
             task,

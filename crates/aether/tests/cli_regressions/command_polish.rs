@@ -119,8 +119,14 @@ async fn malformed_config_fails_auto_start_before_creating_the_store() {
         .spawn()
         .unwrap();
     let began = Instant::now();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while !startup_log.exists() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match std::fs::read_to_string(&startup_log) {
+                Ok(log) if log.contains("AETHER_STARTUP_ERROR_V1 ") => break,
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => panic!("reading startup log: {error}"),
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -137,6 +143,9 @@ async fn malformed_config_fails_auto_start_before_creating_the_store() {
         failure_seen.elapsed()
     );
     assert!(!output.status.success());
+    let log = std::fs::read_to_string(startup_log).unwrap();
+    assert!(log.contains("AETHER_STARTUP_V1 ") && log.contains("\"phase\":\"config\""));
+    assert!(log.contains("AETHER_STARTUP_ERROR_V1 ") && log.contains("bad_startup_key"));
     let message = stderr(&output);
     assert!(message.contains("bad_startup_key"), "{message}");
     assert!(message.contains("before it listened"), "{message}");
@@ -181,9 +190,15 @@ fn a_held_socket_lock_preserves_stop_behavior_and_has_a_distinct_start_exit() {
         .open(root.path().join("a.sock.lock"))
         .unwrap();
     lock.try_lock().unwrap();
-    let stopped = run_isolated(root.path(), &["stop"]);
+    let stopped = run_isolated(root.path(), &["stop", "--timeout", "0"]);
     assert!(stopped.status.success(), "{}", stderr(&stopped));
     assert_eq!(stdout(&stopped).trim(), "aetherd already stopping");
+    // Waiting on a lock that is never released is a stop past its limit.
+    let waited = run_isolated(root.path(), &["stop", "--timeout", "1", "--json"]);
+    assert_eq!(waited.status.code(), Some(124), "{}", stderr(&waited));
+    let report: serde_json::Value = serde_json::from_slice(&waited.stdout).unwrap();
+    assert_eq!(report["already"], true, "{report}");
+    assert_eq!(report["timed_out"], true, "{report}");
     let started = run_isolated(root.path(), &["daemon", "--foreground"]);
     assert_eq!(
         started.status.code(),

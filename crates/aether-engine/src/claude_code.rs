@@ -6,13 +6,14 @@
 //! echo is the acknowledgement the runtime waits for before recording the
 //! message as consumed.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use crate::detect::{self, DetectError, EngineVersion};
-use crate::offline::{self, executable_on_path};
+use crate::offline::SandboxHelpers;
 use crate::{
     Engine, EngineError, EngineImage, EngineKind, EngineLaunchContext, EngineRun, EngineTurn,
     run_process_with_env,
@@ -48,6 +49,7 @@ pub struct ClaudeCodeEngine {
     program: String,
     version: String,
     prompt_cache_ttl: Option<aether_core::model::PromptCacheTtl>,
+    oauth_token_file: Option<PathBuf>,
 }
 
 impl ClaudeCodeEngine {
@@ -56,7 +58,15 @@ impl ClaudeCodeEngine {
             program: program.into(),
             version: version.into(),
             prompt_cache_ttl: None,
+            oauth_token_file: None,
         }
+    }
+
+    /// Give every spawned `claude` the long-lived token in `path` as
+    /// `CLAUDE_CODE_OAUTH_TOKEN`, so children never refresh a shared login.
+    pub fn with_oauth_token_file(mut self, path: PathBuf) -> Self {
+        self.oauth_token_file = Some(path);
+        self
     }
 
     /// Override the cache-write tier every launched turn requests.
@@ -95,36 +105,40 @@ impl ClaudeCodeEngine {
                 "network-denied turns require claude >= {MIN_VERSION} (found {version})"
             ));
         }
-        if let Some(reason) =
-            offline::dependency_limitation("Claude", |program| executable_on_path(program, path))
+        if cfg!(target_os = "linux")
+            && let Err(reason) = SandboxHelpers::resolve("Claude", path)
         {
             limitations.push(reason);
         }
         (!limitations.is_empty()).then(|| limitations.join("; "))
     }
 
-    fn validate_offline_support(
-        &self,
-        has_executable: impl Fn(&str) -> bool,
-    ) -> Result<(), EngineError> {
+    fn validate_offline_support(&self, path: Option<&std::ffi::OsStr>) -> Result<(), EngineError> {
         let supported = EngineVersion::parse(&self.version).is_some_and(|v| v >= MIN_VERSION);
         if !supported {
             return Err(EngineError::Unsupported("Network-denied Claude turns require Claude Code 2.1.219 or newer for strict sandbox network enforcement".into()));
         }
-        if let Some(reason) = offline::dependency_limitation("Claude", has_executable) {
+        if cfg!(target_os = "linux")
+            && let Err(reason) = SandboxHelpers::resolve("Claude", path)
+        {
             return Err(EngineError::Unsupported(reason));
         }
         Ok(())
     }
 
     pub fn args(&self, turn: &EngineTurn) -> Vec<String> {
-        self.args_with_git_dir(turn, None)
+        self.args_with_git_dir(turn, None, crate::parity_ablated("settings"))
     }
 
     /// `args`, with `git_dir` (the repository's shared Git directory outside
     /// the workspace) writable in the network-denied sandbox, so a linked
     /// worktree can commit.
-    fn args_with_git_dir(&self, turn: &EngineTurn, git_dir: Option<&Path>) -> Vec<String> {
+    fn args_with_git_dir(
+        &self,
+        turn: &EngineTurn,
+        git_dir: Option<&Path>,
+        ablate_settings: bool,
+    ) -> Vec<String> {
         debug_assert!(
             git_dir.is_none_or(|dir| dir.is_absolute() && sandboxed(turn)),
             "only a sandboxed turn is given an absolute Git directory"
@@ -159,19 +173,23 @@ impl ClaudeCodeEngine {
                 args.push("--strict-mcp-config".into());
             }
         }
-        let mut settings = json!({"env": {}});
-        if let Some(ttl) = self.prompt_cache_ttl {
-            settings["env"]["CLAUDE_CODE_PROMPT_CACHE_TTL"] = json!(ttl.as_str());
-        }
-        if let Some(window) = turn.auto_compact_tokens.map(auto_compact_window) {
-            settings["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = json!(window.to_string());
-        }
-        // Hooks can perform their own I/O outside the requested sandbox.
         let toolless = turn.summary_only || turn.compact_session;
+        let drop_tuning = ablate_settings && can_ablate_launch_tuning(turn);
+        let mut settings = json!({});
+        if !drop_tuning {
+            settings["env"] = json!({});
+            if let Some(ttl) = self.prompt_cache_ttl {
+                settings["env"]["CLAUDE_CODE_PROMPT_CACHE_TTL"] = json!(ttl.as_str());
+            }
+            if let Some(window) = turn.auto_compact_tokens.map(auto_compact_window) {
+                settings["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = json!(window.to_string());
+            }
+        }
         if !toolless {
             settings["env"]["BASH_MAX_TIMEOUT_MS"] =
                 json!(BASH_MAX_TIMEOUT.as_millis().to_string());
         }
+        // Hooks can perform their own I/O outside the requested sandbox.
         if toolless || !turn.network_access {
             settings["disableAllHooks"] = json!(true);
         }
@@ -272,6 +290,11 @@ impl ClaudeCodeEngine {
     }
 }
 
+/// Launch tuning can be omitted on regular turns with network and no approval gate.
+fn can_ablate_launch_tuning(turn: &EngineTurn) -> bool {
+    turn.network_access && turn.bypass_permissions && !turn.summary_only && !turn.compact_session
+}
+
 /// Whether the turn runs its tools in Claude Code's network-denied sandbox.
 fn sandboxed(turn: &EngineTurn) -> bool {
     !turn.network_access && !turn.summary_only && !turn.compact_session
@@ -283,7 +306,7 @@ async fn sandbox_git_dir(turn: &EngineTurn) -> Option<PathBuf> {
     if !sandboxed(turn) {
         return None;
     }
-    git_dir::outside_common_dir(&turn.cwd).await
+    crate::git_dir::outside_common_dir(&turn.cwd).await
 }
 
 /// Claude Code compacts this many tokens below `CLAUDE_CODE_AUTO_COMPACT_WINDOW`
@@ -358,8 +381,7 @@ impl Engine for ClaudeCodeEngine {
         if network_access {
             return Ok(());
         }
-        let path = std::env::var_os("PATH");
-        self.validate_offline_support(|program| executable_on_path(program, path.as_deref()))
+        self.validate_offline_support(std::env::var_os("PATH").as_deref())
     }
 
     fn compacts_natively(&self) -> bool {
@@ -403,26 +425,51 @@ impl ClaudeCodeEngine {
             self.validate_network_policy(turn.network_access)?;
         }
         let git_dir = sandbox_git_dir(&turn).await;
-        let args = self.args_with_git_dir(&turn, git_dir.as_deref());
+        let args =
+            self.args_with_git_dir(&turn, git_dir.as_deref(), crate::parity_ablated("settings"));
+        let build_env = if can_ablate_launch_tuning(&turn) && crate::parity_ablated("engine_env") {
+            &[][..]
+        } else {
+            &turn.build_env
+        };
         let cwd: PathBuf = turn.cwd.clone();
         let mut state = ParseState::for_turn(&turn);
         let outstanding = state.outstanding.clone();
-        let environment = telemetry::environment(context.as_ref(), &turn.hidden_env);
+        let mut held = token_mask::HeldDeltas::default();
+        let mut environment = telemetry::environment(context.as_ref(), &turn.hidden_env);
+        let token = self
+            .oauth_token_file
+            .as_deref()
+            .map(token_file::Token::read)
+            .transpose()?;
+        let redactor = match &token {
+            Some(token) => {
+                environment.push(token.environment());
+                Cow::Owned(token.redactor(turn.redactor.clone())?)
+            }
+            None => Cow::Borrowed(&turn.redactor),
+        };
         let mut process = run_process_with_env(
             &self.program,
             args,
             cwd,
             &turn.hidden_env,
             turn.temp_dir.as_deref(),
-            &turn.build_env,
+            build_env,
             &environment,
             context.as_ref(),
-            &turn.redactor,
+            &redactor,
             user_message_line(&turn.prompt, &turn.images),
             true,
             Some(input::interrupt_line()),
             cancel.clone(),
-            move |line| parse_line(line, &mut state),
+            move |line| match &token {
+                Some(token) => {
+                    let events = parse_line(&token.mask_line(line), &mut state);
+                    token.mask_events(&mut held, events)
+                }
+                None => parse_line(line, &mut state),
+            },
         )
         .await?;
         if let Err(error) =
@@ -448,10 +495,11 @@ impl ClaudeCodeEngine {
     }
 }
 
-mod git_dir;
 mod input;
 mod ownership;
 mod telemetry;
+mod token_file;
+mod token_mask;
 use ownership::session_log_paths;
 mod session_cost;
 mod stream;

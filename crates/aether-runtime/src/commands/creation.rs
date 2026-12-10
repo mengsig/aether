@@ -283,10 +283,22 @@ impl Runtime {
         }
         self.check_backend_supported(&model, &fallbacks, &scope)?;
         let mut config = spec.config.unwrap_or_default();
+        // Inherited instructions keep the preamble they were shown with.
         if let Some(p) = &parent
             && config.instructions.is_none()
         {
             config.instructions.clone_from(&p.config.instructions);
+            if config.inherited_preamble.is_none() {
+                config
+                    .inherited_preamble
+                    .clone_from(&p.config.inherited_preamble);
+            }
+        }
+        // A preamble reaches every descendant unless one sets its own.
+        if let Some(p) = &parent
+            && config.child_preamble.is_none()
+        {
+            config.child_preamble.clone_from(&p.config.child_preamble);
         }
         crate::build_cache::settle(&mut config, parent.as_ref(), by)?;
         // Only a stated `true` passes down: a parent stored before the field
@@ -348,6 +360,9 @@ impl Runtime {
             // ARCHITECTURE on Codex exec mode).
             config.approval = ApprovalPolicy::none();
         }
+        if parent.is_some() {
+            self.check_engine_workspace(&model, &fallbacks, &scope, &config.approval)?;
+        }
         // NaN and infinity pass every comparison the enforcement makes, so a
         // budget that can never fire would be stored as if it were a limit.
         if config.token_budget == Some(0)
@@ -407,6 +422,7 @@ impl Runtime {
             resume_wait: None,
             restarted_from: None,
             restarted_as: None,
+            generation: 0,
             engine_alive: false,
             last_event_at: None,
             config,
@@ -601,7 +617,7 @@ fn narrower_limit<T: PartialOrd + Copy>(requested: Option<T>, parent: Option<T>)
 mod tests;
 
 /// A recorded reason belongs to the initial task, so it needs an objective;
-/// a policy a client sent must be well formed.
+/// a policy and the preambles a client sent must be well formed.
 fn check_task_delegation(spec: &CreateAgentSpec) -> Result<()> {
     let has_objective = spec
         .objective
@@ -618,12 +634,11 @@ fn check_task_delegation(spec: &CreateAgentSpec) -> Result<()> {
             "references are attached to the initial task: set an objective too".into(),
         ));
     }
-    let policy = spec
-        .config
-        .as_ref()
-        .and_then(|c| c.delegation_policy.as_ref());
-    if let Some(policy) = policy {
+    let Some(config) = &spec.config else {
+        return Ok(());
+    };
+    if let Some(policy) = &config.delegation_policy {
         policy.validate().map_err(RuntimeError::Invalid)?;
     }
-    Ok(())
+    config.validate_preambles().map_err(RuntimeError::Invalid)
 }

@@ -311,7 +311,7 @@ class HiddenOrderChecks(unittest.TestCase):
                 if rng.random() < 0.3:
                     mine = OrderedBuffer.restore(json.loads(json.dumps(mine.snapshot())))
                     theirs = reference.restore(json.loads(json.dumps(theirs.snapshot())))
-            self.assertEqual(mine.missing, theirs.missing)
+@@MISSING_CHECK@@
 '''
 
 FIRST_CHECKS = {
@@ -348,6 +348,11 @@ OVERFLOW_CHECKS = {
         self.assertEqual(keys(other.push([ev("a", B + W + 2)])), [("a", B + 2)])
         self.assertEqual(other.missing, [["a", B + 1]])
         self.assertEqual(keys(other.push([ev("a", B + 1)])), [])''',
+}
+# Only skip mode documents `buffer.missing`; in raise mode it is undocumented state a solution may drop.
+MISSING_CHECKS = {
+    "raise": "            # Raise mode documents no `missing` list: only deliveries and errors are compared.",
+    "skip": "            self.assertEqual(mine.missing, theirs.missing)",
 }
 REJECT_CHECKS = {
     "raise": '''        buffer = primed("a", "b")
@@ -410,7 +415,8 @@ def generate(seed, rng):
     hidden = fill(HIDDEN, PKG=pkg, IMPORTS="GapError, OrderedBuffer" if overflow == "raise" else "OrderedBuffer",
                   REFERENCE=reference_block(solution), BASE=base, FIRST=repr(first), WINDOW=window, SEED=seed,
                   FIRST_CHECK=FIRST_CHECKS["seen" if first is None else "fixed"],
-                  OVERFLOW_CHECK=OVERFLOW_CHECKS[overflow], REJECT_CHECK=REJECT_CHECKS[overflow])
+                  OVERFLOW_CHECK=OVERFLOW_CHECKS[overflow], REJECT_CHECK=REJECT_CHECKS[overflow],
+                  MISSING_CHECK=MISSING_CHECKS[overflow])
     files = {"README.md": f"# {pkg}\n\nOrdered delivery of event streams. Rules: `docs/ordering.md`.\n",
              f"{pkg}/__init__.py": "", f"{pkg}/buffer.py": starter, "tests/__init__.py": "",
              "tests/test_buffer.py": fill(VISIBLE_TESTS, PKG=pkg, BASE=base), "docs/ordering.md": doc}

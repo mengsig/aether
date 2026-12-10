@@ -154,6 +154,7 @@ impl Engine for ScriptedEngine {
                              AETHER_TOKEN={LISTEN_TOKEN}\nNOTES_TOKEN={MCP_TOKEN}"
                         ),
                         is_error: false,
+                        exit_code: None,
                     })
                     .await;
                 let _ = events.send(say("two directories")).await;

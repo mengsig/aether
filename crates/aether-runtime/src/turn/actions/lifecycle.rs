@@ -106,6 +106,7 @@ fn complete_task(
         summary,
         artifacts,
         structured,
+        ended_without_completion: false,
     };
     mark_completed(&mut task, result.clone(), now())?;
     let mut commit = Commit::new()
@@ -120,6 +121,7 @@ fn complete_task(
         InboxKind::TaskCompleted {
             task: task.id,
             result: result.clone(),
+            agent: Some(ctx.agent.id),
         },
         ctx.base_actor.clone(),
     )?;

@@ -159,11 +159,23 @@ pub(super) fn explain(theme: &Theme, error: &ClientError, then: Then, command: &
 
 fn failure_hint(theme: &Theme, error: &ClientError, command: &str) -> String {
     match error {
-        ClientError::Incompatible(_) => crate::ui_format!(
-            theme,
-            "the daemon is a different version · `{command} stop`, then start it again",
-            "the daemon is a different version | `{command} stop`, then start it again"
-        ),
+        ClientError::Incompatible(_) => match error.managed_by() {
+            Some(manager) => {
+                let restart = aether_client::manager_restart_hint(manager);
+                crate::ui_format!(
+                    theme,
+                    "the daemon is a different version · {restart}",
+                    "the daemon is a different version | {restart}"
+                )
+            }
+            None => crate::ui_format!(
+                theme,
+                "the daemon is a different version · if a launcher manages it, restart it \
+                 there; otherwise `{command} stop`, then start it again",
+                "the daemon is a different version | if a launcher manages it, restart it \
+                 there; otherwise `{command} stop`, then start it again"
+            ),
+        },
         ClientError::Disconnected | ClientError::Io(_) => crate::ui_format!(
             theme,
             "lost the daemon · reconnecting · `{command} daemon` starts one",

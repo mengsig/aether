@@ -22,6 +22,7 @@ class HeldOutTests(unittest.TestCase):
         with patch("release_bench.Path.exists", return_value=False):
             self.assertEqual(parse_args([*args, "--set", "held-out"]).set, HELD_OUT)
             self.assertEqual(parse_args([*args, "--set", "v3"]).set, SET_ROOT / "v3")
+            self.assertEqual(parse_args([*args, "--set", "v3.1"]).set, SET_ROOT / "v3.1")
             self.assertEqual(parse_args([*args, "--set", "custom/held-out"]).set, Path("custom/held-out"))
         with patch("release_bench.Path.exists", return_value=True):
             self.assertEqual(parse_args([*args, "--set", "held-out"]).set, Path("held-out"))

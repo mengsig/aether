@@ -202,9 +202,15 @@ recording and speech are off by default.
 
 Closing the TUI (`/quit`, Ctrl+D on an empty composer, or Ctrl+C once there is
 nothing left to close or interrupt) disconnects the client and leaves agents
-running. `aether stop` stops the daemon and
-interrupts its attached processes. The next start retries interrupted turns
-whose tools are safe to retry. In a tree started from the TUI, turns with
+running. `aether stop` asks the daemon to shut down and interrupt its attached
+processes. It waits for a local daemon to exit and returns as soon as a remote
+daemon accepts the request. The command has `--timeout` seconds (10 by
+default) for all steps and exits with code 124 if it reaches that deadline.
+Use `--timeout 0` to allow 10 seconds for acceptance and skip waiting for
+local exit. It exits with code 1 if a local daemon exited but its stop left
+agent processes or unsynced writes behind. Run `aether doctor` in that case.
+The next start retries interrupted turns whose tools are safe to retry. In a
+tree started from the TUI, turns with
 uncertain tool effects wait for inspection and `aether resume AGENT_ID`. A
 headless agent, such as one an orchestrator or `aether run` started, resumes
 on its own on Linux and is told to check the state before repeating those calls. These
@@ -395,10 +401,25 @@ warnings say what it waited on:
 If the timeout comes with none of these, the daemon is hung. Save the log
 before stopping it and report it.
 
-`aether wake AGENT_ID` restarts a failed agent. The failure the operator reads
+`aether wake AGENT_ID [MESSAGE]` wakes a failed or completed agent in its
+existing conversation, on a new task whose objective is the message (or the
+old objective; a failed agent woken without a message gets no new task). The
+failed task stays failed and a completed task keeps its result; the new
+task's result goes to the old task's creator. The failure the operator reads
 ends with what to run (`aether doctor`, `aether diagnose`); the agent is told
 only the cause and to retry its work, and its woken turn takes the next turn
-number.
+number. Agents have no wake tool. A parent or task creator can also resume an implicitly completed
+worker by sending it a message; that opens no new task. A worker
+whose parent already ended can still be woken by a person, within its
+ancestors' scopes. What a worker handed to an ancestor stays with that
+ancestor. A worker under a subtree pause comes back paused; `aether wake`
+names the agent whose pause holds it and the `aether resume` that lifts it
+(see [engines](engines.md)). Raise a limit with `aether set` before waking a
+worker that reached it. An agent that ended more than `[retention]
+resume_window_days` ago (30 by default) is woken in a new session rebuilt
+from its checkpoint and history, and is told so. A wake is refused while a
+cancellation of the agent or an ancestor is pending, or once its workspace or
+history has been collected.
 
 Run exports preserve evidence; imports do not automatically restart work.
 `aether task --owner AGENT_ID` requires a live agent without a current task.

@@ -25,6 +25,10 @@ pub const CONFIG_TEMPLATE: &str = r#"# Aether configuration. Every setting is op
 # harness configuration. Supported overrides are "5m" and "1h".
 # prompt_cache_ttl = "5m"
 
+# Optional file with a long-lived Claude Code token from `claude setup-token`,
+# mode 0600, read at every Claude launch. See docs/configuration.md.
+# claude_oauth_token_file = "~/.config/aether/claude-oauth-token"
+
 # Optional TUI token customization; /theme preferences stay in ui.toml.
 # See docs/theme-overrides.md for colors, modifiers and all semantic tokens.
 # [theme.tokens.accent]
@@ -137,6 +141,8 @@ pub const CONFIG_TEMPLATE: &str = r#"# Aether configuration. Every setting is op
 
 # [retention]
 # completed_run_days = 7  # positive days; 0 is invalid
+# resume_window_days = 30 # wake or reopen a finished agent in its own session;
+#                         # history is kept completed_run_days past it; 0 resumes cold
 
 # On launch `aether` looks for a newer release (cached for a day, silent offline)
 # and asks before updating. Set false to stop looking.
@@ -171,14 +177,15 @@ pub const CONFIG_TEMPLATE: &str = r#"# Aether configuration. Every setting is op
 # name = "CARGO_TARGET_DIR"
 # dir = "cargo-target"
 
-# On Linux, agents' engines run in the systemd user slice aether-agents.slice,
-# so their builds and tests yield CPU and disk to your own programs and are
-# throttled, never killed, above memory_high. "off" turns one limit off.
+# On Linux, every aetherd under the same systemd user manager shares
+# aether-agents.slice and its limits. Use the same settings across daemons.
+# CPU and IO weights let other programs have priority under contention.
+# Memory throttling is off by default. Opt in with a size such as "16G".
 #
 # [resources]
 # agents_cpu_weight = 20
 # agents_io_weight = 20
-# agents_memory_high = "8G"
+# agents_memory_high = "off"
 
 # The GitHub watcher's review sweep reads at most this many pull requests per
 # pass and resumes where it stopped on the next one; a pass's 60-request

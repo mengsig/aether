@@ -87,6 +87,7 @@ mod tests {
     fn unset_keys_take_the_defaults() {
         assert_eq!(parsed(""), Ok(AgentSliceLimits::default()));
         assert_eq!(parsed("[resources]\n"), Ok(AgentSliceLimits::default()));
+        assert_eq!(parsed("").unwrap().memory_high, None);
     }
 
     #[test]

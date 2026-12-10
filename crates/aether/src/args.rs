@@ -139,6 +139,12 @@ pub(crate) enum Cmd {
         #[arg(long)]
         allow_remote: bool,
     },
+    /// List local Aether daemons with their versions, sockets and managers.
+    Daemons {
+        /// Print the inventory as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Run the `[serve]` doors: webhooks in, event subscriptions out.
     Serve {
         /// Bind the inbound listener outside loopback. Aether terminates no
@@ -184,12 +190,21 @@ pub(crate) enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Stop the daemon. Agents resume when it starts again; a turn with uncertain
-    /// tool effects waits for `aether resume AGENT_ID`.
+    /// Stop the daemon. Wait for a local daemon to exit or a remote daemon to
+    /// accept the request. Agents resume when the daemon starts again. A turn
+    /// with uncertain tool effects waits for `aether resume AGENT_ID`.
+    #[command(
+        after_help = "Exit codes: 0 = local daemon exited or was already absent, or the request was accepted (remote or --timeout 0); 1 = the stop failed, or the local daemon exited but its stop left agent processes or unsynced writes behind; 124 = the command reached its deadline before confirming local exit or obtaining acceptance, as applicable. An accepted stop continues in the daemon after the command returns."
+    )]
     Stop {
         /// Print the result as JSON.
         #[arg(long)]
         json: bool,
+        /// Seconds the command may take, at most 3600. Use 0 to allow 10
+        /// seconds for acceptance and skip waiting for local exit.
+        #[arg(long, value_name = "SECS", default_value_t = 10,
+              value_parser = clap::value_parser!(u64).range(0..=3600))]
+        timeout: u64,
     },
     /// Create an agent with an objective and stream its work to stdout (starts
     /// the daemon if needed).
@@ -293,7 +308,7 @@ pub(crate) enum Cmd {
     /// offered by the check `aether` makes on launch (`[update] check`).
     #[command(
         override_usage = "aether update [OPTIONS]",
-        after_help = "Exit codes: 0 = updated, or nothing to do; 1 = error, or a migration not confirmed, with the installed binary left as it was; 2 = invalid command-line arguments. With --check: 0 = up to date, 10 = a newer release exists. A network failure exits 1 with the error code `network_error` under --json. --json prints the outcome as one object and no progress lines; the exit codes are the same.\n\nBefore an upgrade the release's summary is printed with the \"Before updating\" notes of every release it crosses. When one of them migrates the store one way, the update asks before anything is downloaded; --yes skips the question, and with --json the notes and the question go to stderr.\n\nOnly a binary that install.sh installed in a directory you can write is replaced; for any other, the command that updates it is printed. A running daemon keeps the old build until `aether stop` and the next `aether`; on a headless host (no TUI), use `aether stop && aether daemon`. Where a daemon that refuses a newer build cannot be signalled (macOS, and Linux before 6.5), a running daemon is not left behind: nothing is installed until `aether stop` has been run. Assets come from GitHub releases, or from AETHER_INSTALL_BASE_URL, and their SHA-256 is checked before anything is replaced."
+        after_help = "Exit codes: 0 = updated, or nothing to do; 1 = error, or a migration not confirmed. A failure before the install leaves the installed binary as it was. A failed daemon restart comes last and leaves whatever binary is then installed: the new release only if this run printed `Installed aether <version>` (--json: `binary` is set); an update that found the binary current, or newer than the latest release, replaced nothing. Check with `aether --version`, then restart the daemon by hand or, if this run replaced the binary, go back with `aether update --version <previous tag>`. 2 = invalid command-line arguments. With --check: 0 = up to date, 10 = a newer release exists. A network failure exits 1 with the error code `network_error` under --json. --json prints the outcome as one object and no progress lines; the exit codes are the same.\n\nBefore an upgrade the release's summary is printed with the \"Before updating\" notes of every release it crosses. When one of them migrates the store one way, the update asks before anything is downloaded; --yes skips the question, and with --json the notes and the question go to stderr.\n\nOnly a binary that install.sh installed in a directory you can write is replaced. The update checks local daemons for older versions and offers to restart unmanaged daemons. Managed daemons are handed to their managers. Use `aether daemons` to list them.\n\nAssets come from GitHub releases, or from AETHER_INSTALL_BASE_URL, and their SHA-256 is checked before anything is replaced."
     )]
     Update {
         /// Only report whether a newer release exists (see the exit codes).
@@ -306,8 +321,7 @@ pub(crate) enum Cmd {
         /// Print the outcome as one JSON object, with no progress lines.
         #[arg(long)]
         json: bool,
-        /// Install a release whose notes announce a one-way migration
-        /// without asking first.
+        /// Confirm one-way migrations and restarts of older unmanaged daemons.
         #[arg(long, conflicts_with = "check")]
         yes: bool,
     },
@@ -544,10 +558,13 @@ pub(crate) enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Wake a failed agent in place: same agent, same history and context,
-    /// reachable by message again.
+    /// Wake a failed agent or reopen a completed one in place: same history
+    /// and context. It gets a new task when woken with a message or when it
+    /// had completed a task; a failed agent woken bare gets none.
     Wake {
         agent: cli::AgentRef,
+        /// What to tell it; it becomes the new task's objective.
+        message: Option<String>,
         /// Print the result as JSON.
         #[arg(long)]
         json: bool,
@@ -555,7 +572,8 @@ pub(crate) enum Cmd {
     /// Pause an agent: it takes no turns until resumed, and its inbox fills.
     Pause {
         agent: cli::AgentRef,
-        /// Pause every live agent beneath it as well.
+        /// Pause every live agent beneath it as well; a completed or failed
+        /// one is held when woken.
         #[arg(long)]
         subtree: bool,
         /// Print the result as JSON.
@@ -565,7 +583,8 @@ pub(crate) enum Cmd {
     /// Lift a pause, or clear a wait or an inspection the operator owns.
     Resume {
         agent: cli::AgentRef,
-        /// Lift the pause on every live agent beneath it as well.
+        /// Lift the pause on every live, completed or failed agent beneath
+        /// it as well.
         #[arg(long)]
         subtree: bool,
         /// Print the result as JSON.

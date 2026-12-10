@@ -35,8 +35,9 @@ use hard_stop::enforce_hard_stops;
 use lineage::Lineage;
 pub(crate) use lineage::{CapHolder, ResumeLimits, cap_holder, on_provider_descendants};
 pub(crate) use providers::{
-    QUOTA_BACKOFF, backoff, clear_bench, clear_probe_claim, provider_recovered_by_probe,
-    record_error, record_fallback, record_quota, release_probe_claim_of,
+    QUOTA_BACKOFF, auth_answered_event, auth_marked, backoff, clear_bench, clear_probe_claim,
+    credentials_benched, mark_auth_failed, provider_recovered_by_probe, record_error,
+    record_fallback, record_quota, release_probe_claim_of, settle_auth_answer,
 };
 use providers::{due_canaries, expire_backoff};
 pub(crate) use wake::{has_transcript_work, has_unread_inbox, has_work, urgent_inbox};
@@ -238,11 +239,7 @@ fn pass(runtime: &Arc<Runtime>, faults: &mut Faults) -> Result<()> {
     let mut ready: Vec<Runnable> = Vec::new();
     let at = now();
     let canaries = due_canaries(runtime, &live, at);
-    let mut cycles = HashMap::new();
-    isolated(runtime, faults, "detect wait cycles", || {
-        cycles = crate::wait::detect_cycles(runtime, &live)?;
-        Ok(())
-    });
+    let cycles = wait_cycles(runtime, faults, &live);
     for agent in live {
         // VISION §3.8: a paused agent receives no turns; its inbox fills.
         if agent.paused
@@ -274,6 +271,18 @@ fn pass(runtime: &Arc<Runtime>, faults: &mut Faults) -> Result<()> {
     }
     reserve.finish(runtime);
     Ok(())
+}
+
+/// The notice ending each parked wait a wait cycle holds. A wait that could
+/// not be read fails the step visibly; every cycle not through it still ends.
+fn wait_cycles(runtime: &Runtime, faults: &mut Faults, live: &[Agent]) -> HashMap<AgentId, String> {
+    let mut cycles = HashMap::new();
+    isolated(runtime, faults, "detect wait cycles", || {
+        let found = crate::wait::detect_cycles(runtime, live);
+        cycles = found.notices;
+        found.failed.map_or(Ok(()), Err)
+    });
+    cycles
 }
 
 /// An agent's problems end with it: a cancelled agent's stall or a failed

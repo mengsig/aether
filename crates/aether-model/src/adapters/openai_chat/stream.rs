@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use aether_core::model::{BlockStart, ModelError, ModelErrorClass, StopReason, StreamEvent, Usage};
 use serde_json::Value;
 
+use crate::adapters::set_openai_input_usage;
 use crate::adapters::streaming::EventMapper;
 use crate::http::{classify_openai_error, interrupted_stream, safe_provider_text};
 use crate::sse::SseEvent;
@@ -69,12 +70,7 @@ impl OpenAiChatMapper {
         let get = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64);
         let mut changed = false;
         if let Some(v) = get(usage, "prompt_tokens") {
-            let cached = usage
-                .get("prompt_tokens_details")
-                .and_then(|d| get(d, "cached_tokens"))
-                .unwrap_or(0);
-            self.usage.input_tokens = v.saturating_sub(cached);
-            self.usage.cache_read_tokens = cached;
+            set_openai_input_usage(&mut self.usage, v, usage.get("prompt_tokens_details"));
             changed = true;
         }
         if let Some(v) = get(usage, "completion_tokens") {
@@ -348,7 +344,7 @@ mod tests {
                 json!({"id":"chatcmpl-1","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
             ),
             chunk(
-                json!({"id":"chatcmpl-1","choices":[],"usage":{"prompt_tokens":30,"completion_tokens":12,"prompt_tokens_details":{"cached_tokens":10},"completion_tokens_details":{"reasoning_tokens":4}}}),
+                json!({"id":"chatcmpl-1","choices":[],"usage":{"prompt_tokens":30,"completion_tokens":12,"prompt_tokens_details":{"cached_tokens":10,"cache_write_tokens":5},"completion_tokens_details":{"reasoning_tokens":4}}}),
             ),
             done(),
         ];
@@ -366,8 +362,10 @@ mod tests {
                 ("call_def", "get_time", &json!({}))
             ]
         );
-        assert_eq!(resp.usage.input_tokens, 20);
+        assert_eq!(resp.usage.input_tokens, 15);
         assert_eq!(resp.usage.cache_read_tokens, 10);
+        assert_eq!(resp.usage.cache_write_tokens, 5);
+        assert_eq!(resp.usage.context_tokens(), 30);
         assert_eq!(resp.usage.output_tokens, 12);
         assert_eq!(resp.usage.reasoning_tokens, Some(4));
     }

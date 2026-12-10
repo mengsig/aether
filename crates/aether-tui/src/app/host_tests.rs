@@ -92,6 +92,7 @@ async fn changed_daemon_discards_cursor_drafts_queue_and_stale_tree() {
                     idle_timeout_secs: None,
                     device: None,
                     submission_horizon: None,
+                    managed_by: None,
                 })),
             })
             .await

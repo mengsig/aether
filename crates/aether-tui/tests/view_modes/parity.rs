@@ -127,6 +127,7 @@ fn representative(kind: &str) -> CellModel {
         },
         "post" => CellModel::Post {
             text: "**Item shipped**".into(),
+            level: aether_core::note::NoteLevel::Info,
         },
         "reasoning" => CellModel::Reasoning {
             title: None,

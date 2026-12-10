@@ -96,6 +96,7 @@ pub async fn wait_for(what: &str, mut observe: impl FnMut() -> Observed) {
 pub fn ctx_in(root: &Path) -> ToolContext {
     ToolContext {
         agent_id: AgentId::new(),
+        generation: 0,
         task_id: None,
         instance_id: "test-instance".into(),
         scope: Scope {

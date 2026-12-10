@@ -394,3 +394,37 @@ async fn stalled_error_body_read_is_cancellable_after_headers() {
         .unwrap_err();
     assert_eq!(err.class, ModelErrorClass::Cancelled);
 }
+
+#[test]
+fn responses_http_classification_sees_message_text_beyond_the_public_limit() {
+    let message = format!("{} context window exceeded", "x ".repeat(1100));
+    for body in [
+        serde_json::json!({"error": {"message": message}}),
+        serde_json::json!({"error": message}),
+        serde_json::json!({"message": message}),
+    ] {
+        let error = map_http_error(400, &HeaderMap::new(), &body.to_string());
+        assert_eq!(error.class, ModelErrorClass::ContextLimit);
+        assert_eq!(error.status, Some(400));
+        assert!(!error.message.contains("context window"));
+    }
+}
+
+#[test]
+fn an_outer_quota_code_outranks_a_nested_rate_limit() {
+    for body in [
+        r#"{"code":"insufficient_quota","error":{"type":"rate_limit_error","message":"Try again later"}}"#,
+        r#"{"type":"insufficient_quota","error":{"type":"rate_limit_error","code":"slow_down"}}"#,
+    ] {
+        let error = map_http_error(429, &HeaderMap::new(), body);
+        assert_eq!(error.class, ModelErrorClass::QuotaExhausted, "{body}");
+        assert!(!error.is_retryable(), "{body}");
+    }
+    let plain = map_http_error(
+        429,
+        &HeaderMap::new(),
+        r#"{"error":{"type":"rate_limit_error","message":"Try again later"}}"#,
+    );
+    assert_eq!(plain.class, ModelErrorClass::RateLimit);
+    assert!(plain.is_retryable());
+}

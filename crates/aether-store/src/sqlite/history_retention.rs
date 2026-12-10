@@ -10,6 +10,10 @@ pub use screen::HistoryScreen;
 
 const MAX_RETENTION_SNAPSHOT_BYTES: u64 = 256 * 1024 * 1024;
 
+/// The runtime's mark that it kept a finished agent's pause stamp, a meta key
+/// per agent as `<prefix><agent id>`; it is deleted with the agent.
+pub const PAUSE_STAMP_KEPT_META_PREFIX: &str = "runtime.pause_stamp_kept.";
+
 const AGENT_HISTORY_TABLES: &[&str] = &[
     "inbox",
     "snapshots",
@@ -100,6 +104,11 @@ impl SqliteStore {
             )?;
         }
         rows += tx.execute("DELETE FROM tasks WHERE run=?1", [id])?;
+        // Bookkeeping, not history, so not counted with the rows.
+        tx.execute(
+            "DELETE FROM meta WHERE key IN (SELECT ?2 || id FROM agents WHERE run=?1)",
+            params![id, PAUSE_STAMP_KEPT_META_PREFIX],
+        )?;
         engine_sessions::preserve_expired_owners(&tx, id)?;
         rows += tx.execute("DELETE FROM agents WHERE run=?1", [id])?;
         debug_assert!(rows > 0, "an expired run had at least its agents");

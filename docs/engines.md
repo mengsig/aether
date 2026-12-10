@@ -19,12 +19,89 @@ Native Claude and Codex agents retain their own guidance even when profiles
 are enabled globally; task instructions and Aether orchestration tools remain
 available.
 
-For a one-shot agent with an active task, a nonblank native final answer
-completes that task directly. Aether does not spend another native turn asking
-for `complete_task`. An outstanding wait still takes precedence, and long-lived
-agents return to waiting for input without implicitly closing their task.
-Blank or unanswered turns retain bounded recovery rather than being reported
-as successful completion. Explicit Aether task-completion tools remain available.
+The first time a one-shot agent ends a turn in nonblank prose with its task
+still active, Aether schedules a turn in the same conversation with a
+reminder to call `complete_task` or `fail_task`. A queued reminder must reach
+the agent before its prose can complete the task. A first prose answer on
+the last allowed turn is used immediately because there is no turn left for
+a reminder. In either case, Aether records the final answer as the result
+with `"ended_without_completion": true` (1.5.1 and 1.5.2 wrote it as
+`"implicit": true`, which is still read) and labels the completion as
+implicit in the creator's inbox prompt. The worker then reaches its terminal
+`Completed` state. Its parent or task creator can send a follow-up to resume
+the same conversation; no new task is opened. The completed task keeps its
+result.
+The worker takes its next turn in a new process generation and reports
+follow-up results with `send_message`. Processes it already handed to an
+ancestor stay with the ancestor.
+
+Both native and API agents follow this rule. Aether uses the task's state
+without interpreting the prose. An outstanding wait takes precedence, and
+long-lived agents return to waiting for input with their task open. Blank
+or unanswered turns retain bounded recovery.
+
+`aether wake AGENT_ID [MESSAGE]`, or the protocol `wake`, reopens a completed or failed agent in the same
+conversation on a new task; a message is the new task's objective. The old
+task keeps its result, or stays failed, and the new task's result goes to
+the old task's creator, who can `wait_for` it; a live parent other than the
+creator is told too. A bare wake of a failed agent resumes it without a new
+task, as in 1.5.3. Past the resume window (`[retention] resume_window_days`,
+30 days by default) the wake starts a new session rebuilt from the agent's
+checkpoint and history, and tells the agent so: as on a model change, its
+first turn folds the dropped native session's transcript into a new
+checkpoint. A completed worker takes its next turn in a new process
+generation. The reopened worker counts toward its parent's `max_parallel`,
+ended or not. A worker whose parent already ended can still be woken by a
+person, within the scope of each ended ancestor and of its nearest live one.
+A subtree pause or resume also stamps or clears the completed and failed
+agents beneath its root, without moving them, so a reopened worker keeps the
+pause its row holds: the one that holds its live siblings, whichever
+ancestors ended in between; a message that revives a completed worker keeps
+that pause too. A plain pause of the worker itself lapses when it is
+reopened.
+
+Older daemons moved only live agents, so the stamp of an agent one ended,
+or whose subtree one paused or resumed, may be stale. This daemon marks each
+stamp it keeps with the store's writer epoch: as the agent ends, and
+whenever a subtree pause or resume covers it, even one that leaves the
+stamp as it was. Every commit records the event sequence it reached; an
+older release advances the sequence without that record, so the next open
+starts a new epoch, and every earlier mark stops counting. Nothing is
+migrated, and no start reads the event history for pauses. A wake reads the
+pause over an agent without a mark of the current epoch from current state
+alone, and fails safe, since an older daemon may have left any finished
+agent's stamp stale either way. Its nearest live ancestor's stamp is
+current, so a subtree pause that ancestor carries settles every pause rooted
+at it or above. Otherwise, and for the roots below that ancestor, the agent
+comes back paused under the nearest of itself and its ancestors whose
+subtree pause a row of its tree still records: the stamp of a live agent,
+or of a completed or failed one, its own included. A pause rooted at the
+agent itself counts only from its own stamp, since a plain resume lifts it
+there alone. A cancelled or imported descendant's stamp never counts: it
+cannot be woken, so subtree pauses and resumes pass it by. If none holds
+it but the read of its tree left out a row that does not decode, that row
+may be the one that records the pause, so the agent comes back held under
+its parent, and the daemon logs the unreadable rows. Otherwise it runs. So
+it never runs while a live agent of its tree is held by a subtree pause
+rooted at one of its ancestors. A subtree pause or resume run after the
+update marks the agents it covers, so it decides for them as for any other.
+Running an older release again ends every mark the same way; a subtree
+pause or resume after returning marks the agents it covers again.
+
+Failing safe has a cost. An older daemon's subtree resume passed finished
+agents by: one that ended while paused still records the pause the resume
+lifted, and a resume of an inner agent left the outer pause recorded on the
+rest of the tree. An agent beneath that pause's root then comes back held by
+it, even where its live siblings run. The wake's reply, `aether wake` and
+the `agent.resumed` event name the root; `aether resume ROOT --subtree`
+lifts it and marks every completed or failed agent beneath, or `aether
+resume AGENT_ID` lifts it for the woken agent alone. Where traces of more
+than one pause remain below the live ancestor, the nearest names the hold,
+which may be an inner pause an outer one has since replaced; resuming it
+lifts the woken agent all the same. One case goes the other way: if an older
+daemon's subtree pause passed the agent by and a plain resume then lifted
+the pause's root, and no other row of the tree still records that pause, the
+agent runs, as an agent created there now would.
 
 A final answer given while native background jobs still ran (a `make ci`
 started in the background, then "I'll report when it finishes") does not
@@ -33,8 +110,9 @@ naming the task: at once when the jobs finished after the answer without the
 engine answering again, and 2 minutes after the turn
 (`RuntimeConfig::native_job_wake_after`) when they were still running as it
 ended, since the ended turn no longer tracks them. A task gets at most 2 such
-wakes; after that such an answer completes it as before. Long-lived agents,
-and answers given once every job had finished, are unaffected.
+wakes; after that such an answer gets the single completion reminder above
+like any other. Long-lived agents, and answers given once every job had
+finished, get no job wakes.
 
 ## Which tools Aether owns
 
@@ -71,9 +149,19 @@ the model only loopback is reachable; a later network-allowed turn on that threa
 retracts it. Playwright's default `chrome-headless-shell` works; full Chrome's
 unix-socket process singleton aborts, exactly as in Claude's sandbox.
 These turns need Codex 0.159.0 or newer (its experimental `environment/add`
-and per-turn `environments`) plus `bwrap` and `socat`, or they fail; other
-platforms keep Codex's network-disabled workspace sandbox. Legacy `codex exec`
-cannot enforce that scope and refuses the turn.
+and per-turn `environments`) plus `bwrap` and `socat` on the daemon's `PATH`.
+Aether launches both helpers by their resolved absolute paths. A missing
+helper is reported with the daemon's search path. Other platforms keep Codex's
+network-disabled workspace sandbox. Legacy `codex exec` cannot enforce that
+scope and refuses the turn.
+
+For a Linux Codex workspace-write sandbox, an `allowed_paths` entry adds a
+writable root only when it names an existing directory. Codex can already
+read regular files, including a linked worktree's Git metadata. Passing a file
+as a writable root makes Codex try to mount protected children beneath it.
+Aether preserves the delegated scope for its own tools, including paths that
+will be created later. Delegation refuses invalid sandbox paths before it
+creates the child.
 
 Claude uses its native sandbox with a strict empty network allowlist,
 no unsandboxed retries, and isolated settings/MCP configuration so inherited
@@ -208,6 +296,14 @@ depends on who runs the model loop.
 | `/compact` and `aether compact` on a direct Anthropic agent | The API's summarize compaction, asked for once on request. Its signed summary replaces the history and the fold is recorded as `compaction.native`. If the API cannot compact, Aether's own checkpoint runs instead. | Now, or as soon as a running turn ends. | Nothing; it uses the agent's model. |
 | `/compact` and `aether compact` on other agents, and an agent's `request_checkpoint` | The same Aether checkpoint, on any agent. The compactor model writes the summary: `model.compactor` when it is set, otherwise a model of the agent's own provider, which for a native agent is a model of the same CLI. A Claude Code or Codex compactor writes it in a fresh, isolated CLI session; this is not the CLI's own `/compact`. An API compactor writes it with an API request, for a native agent too. A native compactor cannot run for an agent in a container backend, which needs an API compactor. | Only on request, before the agent's next turn. | The compactor model and effort. |
 
+Aether checkpoints carry up to 48 older tool results in a 16 KiB JSON budget.
+Each record can include the tool, a preview of its arguments, the recorded
+exit code, excerpts from the result, and a pointer to an artifact or output
+log. Results marked as errors get priority, then newer results within each
+group. The checkpoint counts omitted results when the budget fills. Pressure
+folds keep recent tool calls and results verbatim. Each prompt uses the space
+left after the recent transcript for this evidence.
+
 An agent created with `config.compaction_tokens` (at least 100,000) compacts
 at that size on every automatic path above, in place of its model's
 threshold. A value at or above the model's context window is capped at the
@@ -289,7 +385,11 @@ Each engine run gets the agent's own temp directory (see
   `include_only` after `set`, so if your `shell_environment_policy` allowlists
   variables, add `TMPDIR`, `TMP` and `TEMP` to it or its commands will not get
   them. Aether does not add include filters itself. The directory is also added
-  to the workspace-write sandbox's writable roots.
+  to the workspace-write sandbox's writable roots, as are the workspace's own
+  Git directory (`git rev-parse --absolute-git-dir`) and its shared one
+  (`--git-common-dir`): Codex keeps a Git directory read-only unless it is
+  named, even inside the workspace, so a commit fails without them. A Git
+  directory that holds the workspace is never added.
 - **Container backends** keep the container's own `/tmp`.
 
 ## Antigravity (agy)
@@ -470,6 +570,24 @@ that sees no running job therefore waits up to 500 ms for one to be
 reported. It goes ahead as soon as a job starts or the window passes, so
 a turn with no command pays at most 500 ms per such call and never hangs.
 
+With no job running, a `wait_for`, an `ask_user` or a waiting `delegate`
+parks the turn, which ends the engine's session. So one sent while another
+call of the same turn has had no result yet (a foreground shell command in
+the same parallel batch, or a harness call still queued behind it) is
+refused with an error that names those calls, and nothing parks. The agent
+collects their results and makes the call again. Refusing rather than
+waiting for them keeps the bridge's one call at a time free for the very
+calls the wait would otherwise block.
+
+A call is open from the first the engine says of it: Claude's streamed tool
+start, ahead of the message that carries the call, and Codex's start of an
+MCP tool call, ahead of its completion. Only its own result closes it.
+Everything the engine reported before it asked is taken into account first,
+and a call spent past the token grant still ends the turn on the grant. A
+call the engine has not reported yet is not known to Aether. A question or
+waiting `delegate` held beside background jobs parks when the last job
+finishes only once every such call has returned as well.
+
 The agent's final answer still ends the turn and stops the session's jobs
 with it; for a one-shot agent, an answer given while jobs ran keeps its
 task open and wakes the agent instead of completing it
@@ -505,6 +623,12 @@ Anthropic bills a 1-hour cache write at twice the input price, against 1.25x
 for a 5-minute one. Claude Code reports the split per request, and Aether prices
 each tier at its own rate wherever it prices tokens itself: list-price costs,
 API-equivalent estimates, and tokens a closing receipt left out.
+
+To keep concurrent Claude children from racing on login refresh-token rotation,
+set `[model] claude_oauth_token_file` to a `0600` file holding a
+`claude setup-token` token. Each child launch reads it into
+`CLAUDE_CODE_OAUTH_TOKEN`. See
+[Claude long-lived token](configuration.md#claude-long-lived-token).
 
 ## How many engine turns run at once
 
@@ -1041,13 +1165,47 @@ without waiting for the schedule.
 
 A native engine whose sign-in the provider refused is suspended the same way,
 with class `credentials`, instead of failing the agent. Claude Code's
-`authentication_error`, "Invalid API key", "Please run /login", "OAuth token
-has expired" and a result with `api_error_status` 401, and Codex's
-"401 Unauthorized" and "access token could not be refreshed" count. The
-operator is told once per episode, not once per probe, and the suspension
-names the fix (`claude auth login`, `codex login`). Once the CLI is signed in
-again, the next probe answers and every agent suspended on that provider is
-released. A configured fallback link takes the turn first, as for an exhausted
+`authentication_error`, "Failed to authenticate", "Invalid API key", "Please
+run /login", "OAuth token has expired", "OAuth session expired", an OAuth
+token that "could not be refreshed" and a result with `api_error_status` 401,
+and Codex's "401 Unauthorized" and "access token could not be refreshed"
+count. The operator is told once per episode, not once per probe, and the
+suspension names the fix (`claude auth login`, `codex login`).
+
+Before suspending, a Claude Code turn relaunches a fresh CLI up to four times
+after jittered waits of about 10, 30, 60 and 80 seconds (±30%, about three
+minutes in all), each announced by an `engine.auth_retry` event: CLIs that
+share one login can read a refresh token another just rotated, and a new
+launch reads the current one. Once one turn on the provider has given up,
+others refused on it suspend at once, a turn waiting to relaunch on it
+suspends without relaunching, and the canary probe alone tests the sign-in. A
+probe is never relaunched, and after a daemon restart an agent still suspended
+on the provider counts as a turn that gave up. A [long-lived token](configuration.md#claude-long-lived-token)
+avoids the shared refresh altogether.
+
+Clients match a refused sign-in on the stable kind `provider_auth`:
+
+- the `exhaustion.suspended` event and the `ChildSuspended` inbox detail
+  carry `"kind": "provider_auth"` and `"provider"` (for example
+  `"claude-code"`), beside `"class": "credentials"`;
+- the agent's block reason reads `provider_auth: <provider> refused the
+  sign-in; next probe HH:MM`, with `class: credentials` in its row;
+- `provider_usage` gives the provider an `auth` entry, `{"status":
+  "auth_failed", "kind": "provider_auth", "since": …}`, and `inspect_state`
+  the same as `provider_auth` for the agent's own provider, until a turn on
+  that provider is answered;
+- a task that fails on a refused sign-in where it cannot suspend carries
+  `structured: {"kind": "provider_auth", "provider": …, "model": …,
+  "class": "auth"}` in its `failed` status, `task.failed` event and
+  `TaskFailed` inbox item, naming the link whose typed failure ended the turn.
+
+Once the CLI is signed in again, the next probe - or any other turn on that
+provider - answers, the provider's credentials bench is lifted, and every
+agent suspended on it is released. That answer is recorded as a
+`provider.auth_answered.<provider>` event that belongs to no run, so expiring
+the answering run's history keeps it, and after a restart a row suspended
+before it no longer reports the provider refused. A refusal that comes after
+the answer was read keeps the provider marked refused. A configured fallback link takes the turn first, as for an exhausted
 quota, and the engine it leaves is benched for a minute (as an HTTP provider
 is), so other turns go straight to their fallback instead of relaunching it. A stalled engine that names a refused sign-in or a spent plan as it is
 stopped is suspended on that, not retried as a stall. Models reached over HTTP

@@ -101,6 +101,7 @@ fn tree() -> AgentTree {
         resume_wait: None,
         restarted_from: None,
         restarted_as: None,
+        generation: 0,
         engine_alive: false,
         last_event_at: None,
         config: AgentConfig::default(),
@@ -153,6 +154,7 @@ fn reply_to(command: &Command, mock: &Mock) -> Result<Reply, ErrorReply> {
                 idle_timeout_secs: None,
                 device: None,
                 submission_horizon: None,
+                managed_by: None,
             }))
         }
         Command::Providers => {

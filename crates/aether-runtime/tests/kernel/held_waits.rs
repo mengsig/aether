@@ -1,5 +1,7 @@
 //! held waits scenarios and fixtures.
 use super::*;
+use aether_core::agent::{Agent, WaitCondition};
+use aether_core::id::TaskId;
 
 /// VISION §3.6: an approval wait is never bounded or interrupted, so the
 /// dependency gate must not overwrite it. The owner keeps the wait it chose
@@ -34,6 +36,7 @@ async fn the_gate_keeps_a_wait_the_owner_chose() {
             resume_wait: None,
             restarted_from: None,
             restarted_as: None,
+            generation: 0,
             engine_alive: false,
             last_event_at: None,
             config: AgentConfig::default(),
@@ -196,10 +199,9 @@ async fn pausing_a_running_turn_says_when_it_takes_effect() {
 #[tokio::test]
 async fn answering_a_person_keeps_the_wait_a_blocked_agent_chose() {
     let worker = AgentId::new();
-    let failed_child = aether_core::id::TaskId::new();
-    let still_running = aether_core::id::TaskId::new();
-    let condition = aether_core::agent::WaitCondition::all_tasks([failed_child, still_running]);
-    let parked = condition.clone();
+    let failed_child = TaskId::new();
+    let still_running = TaskId::new();
+    let condition = WaitCondition::all_tasks([failed_child, still_running]);
     let h = harness_configured(
         vec![
             // Long enough to hold the only turn slot while the gate blocks
@@ -207,76 +209,7 @@ async fn answering_a_person_keeps_the_wait_a_blocked_agent_chose() {
             turn_of_length(400, "slot held"),
             ScriptedClient::text("I hear you."),
         ],
-        move |store| {
-            let at = now();
-            let mut agent = aether_core::agent::Agent {
-                archived: false,
-                id: worker,
-                parent: None,
-                role: "worker".into(),
-                name: "w".into(),
-                scope: Scope::default(),
-                model: ModelRef::new("anthropic", "claude-sonnet-5-5"),
-                fallbacks: Vec::new(),
-                status: AgentStatus::Created,
-                paused: false,
-                paused_via: None,
-                current_task: None,
-                inbox_cursor: 0,
-                checkpoint: None,
-                engine_session: None,
-                engine_usage: None,
-                engine_sent: None,
-                status_since: None,
-                resume_wait: None,
-                restarted_from: None,
-                restarted_as: None,
-                engine_alive: false,
-                last_event_at: None,
-                config: AgentConfig {
-                    approval: ApprovalPolicy::none(),
-                    ..Default::default()
-                },
-                stats: Default::default(),
-                run: Default::default(),
-                created_at: at,
-                updated_at: at,
-            };
-            agent.transition(AgentStatus::Ready, at).expect("ready");
-            agent.transition(AgentStatus::Running, at).expect("running");
-            agent
-                .transition(
-                    AgentStatus::Waiting {
-                        condition: parked.clone(),
-                    },
-                    at,
-                )
-                .expect("waiting for its children");
-            let seeded = |id, objective: &str| {
-                let mut t =
-                    aether_core::task::Task::new(objective, Actor::user(), Default::default(), at);
-                t.id = id;
-                t
-            };
-            let mut failed = seeded(failed_child, "the child that failed");
-            failed.status = aether_core::task::TaskStatus::Failed {
-                error: "boom".into(),
-                structured: None,
-            };
-            let running = seeded(still_running, "the child still going");
-            let mut gated = seeded(aether_core::id::TaskId::new(), "runs after the child");
-            gated.owner = Some(worker);
-            gated.dependencies = vec![still_running];
-            store
-                .commit(
-                    Commit::new()
-                        .mutate(Mutation::UpsertTask(failed))
-                        .mutate(Mutation::UpsertTask(running))
-                        .mutate(Mutation::UpsertTask(gated))
-                        .mutate(Mutation::UpsertAgent(agent)),
-                )
-                .expect("seed");
-        },
+        move |store| seed_waiting_worker(store, worker, failed_child, still_running),
         |c| c.max_concurrent_turns = 1,
     )
     .await;
@@ -288,8 +221,130 @@ async fn answering_a_person_keeps_the_wait_a_blocked_agent_chose() {
     h.wait_until(hog.id, |s| matches!(s, AgentStatus::Running))
         .await;
 
-    // The failed child reaches it while it is still waiting for the other.
-    h.store
+    deliver_child_failure(h.store.as_ref(), worker, failed_child);
+    h.wait_until(worker, |s| {
+        matches!(
+            s,
+            AgentStatus::Blocked {
+                reason: BlockReason::Dependency { .. }
+            }
+        )
+    })
+    .await;
+    let blocked = h.store.agent(worker).expect("read worker").expect("worker");
+    assert_eq!(
+        blocked.resume_wait.as_ref(),
+        Some(&condition),
+        "the early wake must record the wait it interrupted"
+    );
+
+    h.runtime
+        .send_message(
+            worker,
+            vec![ContentBlock::text("what is going on?")],
+            Actor::user(),
+        )
+        .expect("send");
+    h.wait_until(worker, |s| matches!(s, AgentStatus::Waiting { .. }))
+        .await;
+    let after = h.store.agent(worker).expect("read worker").expect("worker");
+    assert_eq!(
+        after.status,
+        AgentStatus::Waiting {
+            condition: WaitCondition::all_tasks([still_running]),
+        },
+        "answering the person must preserve the outstanding child task"
+    );
+}
+
+fn seed_waiting_worker(
+    store: &dyn Store,
+    worker: AgentId,
+    failed_child: TaskId,
+    still_running: TaskId,
+) {
+    let at = now();
+    let parked = WaitCondition::all_tasks([failed_child, still_running]);
+    let agent = waiting_worker(worker, parked, at);
+    let seeded = |id, objective: &str| {
+        let mut task =
+            aether_core::task::Task::new(objective, Actor::user(), Default::default(), at);
+        task.id = id;
+        task
+    };
+    let mut failed = seeded(failed_child, "the child that failed");
+    failed.status = aether_core::task::TaskStatus::Failed {
+        error: "boom".into(),
+        structured: None,
+    };
+    let running = seeded(still_running, "the child still going");
+    assert!(
+        failed.status.is_terminal(),
+        "the failed child already settled"
+    );
+    assert!(
+        !running.status.is_terminal(),
+        "the other child still holds the wait"
+    );
+    let mut gated = seeded(TaskId::new(), "runs after the child");
+    gated.owner = Some(worker);
+    gated.dependencies = vec![still_running];
+    store
+        .commit(
+            Commit::new()
+                .mutate(Mutation::UpsertTask(failed))
+                .mutate(Mutation::UpsertTask(running))
+                .mutate(Mutation::UpsertTask(gated))
+                .mutate(Mutation::UpsertAgent(agent)),
+        )
+        .expect("seed");
+}
+
+fn waiting_worker(worker: AgentId, parked: WaitCondition, at: Timestamp) -> Agent {
+    let mut agent = Agent {
+        archived: false,
+        id: worker,
+        parent: None,
+        role: "worker".into(),
+        name: "w".into(),
+        scope: Scope::default(),
+        model: ModelRef::new("anthropic", "claude-sonnet-5-5"),
+        fallbacks: Vec::new(),
+        status: AgentStatus::Created,
+        paused: false,
+        paused_via: None,
+        current_task: None,
+        inbox_cursor: 0,
+        checkpoint: None,
+        engine_session: None,
+        engine_usage: None,
+        engine_sent: None,
+        status_since: None,
+        resume_wait: None,
+        restarted_from: None,
+        restarted_as: None,
+        generation: 0,
+        engine_alive: false,
+        last_event_at: None,
+        config: AgentConfig {
+            approval: ApprovalPolicy::none(),
+            ..Default::default()
+        },
+        stats: Default::default(),
+        run: Default::default(),
+        created_at: at,
+        updated_at: at,
+    };
+    agent.transition(AgentStatus::Ready, at).expect("ready");
+    agent.transition(AgentStatus::Running, at).expect("running");
+    agent
+        .transition(AgentStatus::Waiting { condition: parked }, at)
+        .expect("waiting for its children");
+    agent
+}
+
+fn deliver_child_failure(store: &dyn Store, worker: AgentId, failed_child: TaskId) {
+    store
         .commit(
             Commit::new().mutate(Mutation::DeliverInbox(aether_core::inbox::InboxItem {
                 id: Default::default(),
@@ -304,44 +359,4 @@ async fn answering_a_person_keeps_the_wait_a_blocked_agent_chose() {
             })),
         )
         .expect("deliver");
-    // Woken early, held back by the limit, then blocked by the gate.
-    h.wait_until(worker, |s| {
-        matches!(
-            s,
-            AgentStatus::Blocked {
-                reason: BlockReason::Dependency { .. }
-            }
-        )
-    })
-    .await;
-    assert_eq!(
-        h.store
-            .agent(worker)
-            .expect("a")
-            .expect("exists")
-            .resume_wait
-            .as_ref(),
-        Some(&condition),
-        "the early wake must record the wait it interrupted"
-    );
-
-    h.runtime
-        .send_message(
-            worker,
-            vec![ContentBlock::text("what is going on?")],
-            Actor::user(),
-        )
-        .expect("send");
-    h.wait_until(worker, |s| matches!(s, AgentStatus::Waiting { .. }))
-        .await;
-    let after = h.store.agent(worker).expect("a").expect("exists");
-    let AgentStatus::Waiting { condition: back } = &after.status else {
-        panic!("{:?}", after.status);
-    };
-    let expected: std::collections::BTreeSet<_> = [failed_child, still_running].into();
-    assert_eq!(
-        back.task_ids(),
-        expected,
-        "answering the person discarded the wait the agent chose: {back:?}"
-    );
 }

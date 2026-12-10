@@ -234,6 +234,7 @@ async fn a_tool_that_runs_longer_than_the_timeout_is_not_a_stall() {
         tool_use_id: "slow".into(),
         content: "done".into(),
         is_error: false,
+        exit_code: None,
     }];
     finish.extend(answered("built"));
     let (h, _engine, id) = stalling(vec![(

@@ -8,8 +8,8 @@ use aether_core::id::AgentId;
 use aether_core::inbox::InboxKind;
 use aether_core::model::ModelResponse;
 use aether_core::task::{Task, TaskResult, TaskStatus, TaskStatusKind};
-use aether_core::time::{Timestamp, now};
-use aether_store::{Commit, Mutation};
+use aether_core::time::Timestamp;
+use aether_store::Commit;
 
 use super::{Next, TurnCtx};
 use crate::{Result, Runtime, RuntimeError};
@@ -32,12 +32,13 @@ pub(crate) enum AnswerJobs {
     Running,
 }
 
-/// How many times a task's agent is woken for an answer it gave while its
-/// native jobs ran, before such an answer completes the task as any other.
+/// How many job-specific wakes a task can get before the usual completion
+/// reminder applies.
 const MAX_JOB_WAKES: usize = 2;
+const COMPLETION_REMINDER: &str = "task.completion_reminder";
 
-/// A response without tool calls: answer delivered, or a worker that forgot
-/// to close its task. `ran_tools`: the turn called tools before this final reply.
+/// Settle a worker's prose after one reminder when another turn is available.
+/// `ran_tools` says whether this turn called tools before the final reply.
 pub(crate) fn prose_only_next(
     runtime: &Runtime,
     ctx: &TurnCtx,
@@ -47,13 +48,11 @@ pub(crate) fn prose_only_next(
 ) -> Result<Next> {
     // Woken early from a wait and merely replied: go back to waiting.
     if let Some(interrupted) = ctx.agent.resume_wait.clone() {
-        let oracle = crate::wait::RuntimeOracle {
-            runtime,
-            agent: ctx.agent.id,
-            inbox_cursor: ctx.agent.inbox_cursor,
-        };
-        if !interrupted.is_satisfied(&oracle) {
-            return Ok(Next::Waiting(interrupted));
+        debug_assert!(ctx.resume_since <= ctx.agent.inbox_cursor);
+        let reads = (ctx.agent.id, ctx.resume_since);
+        // Parts met since it began stay met, though the turn moved the cursor past them.
+        if let Some(rest) = crate::wait::unmet_part(runtime, reads, &interrupted)? {
+            return Ok(Next::Waiting(rest));
         }
     }
     let Some(task) = ctx.task.as_ref().filter(|t| !t.status.is_terminal()) else {
@@ -67,32 +66,127 @@ pub(crate) fn prose_only_next(
     if summary.trim().is_empty() {
         return silent_turn(runtime, ctx, task, ran_tools);
     }
-    // Native engines already own the tool loop and have ended it. Asking
-    // them to close the same task again adds an otherwise unnecessary turn.
-    if let CompletionSource::NativeTurn(jobs) = source {
-        if jobs != AnswerJobs::Idle
-            && let Some(next) = wake_for_jobs(runtime, ctx, task, jobs)?
-        {
-            return Ok(next);
-        }
-        return complete_from_prose(runtime, ctx, task, summary);
+    if let CompletionSource::NativeTurn(jobs) = source
+        && jobs != AnswerJobs::Idle
+        && let Some(next) = wake_for_jobs(runtime, ctx, task, jobs)?
+    {
+        return Ok(next);
     }
-    let nudge = completion_nudge(task);
-    if !wake_reasons(runtime, ctx.agent.id)?.contains(&nudge) {
-        push_wake(runtime, ctx, nudge)?;
+    if remind_before_completing(runtime, ctx, task)? {
         return Ok(Next::Ready);
     }
-    // Second prose-only answer: treat it as the result rather than looping.
-    complete_from_prose(runtime, ctx, task, summary)
+    Ok(complete_from_prose(task, summary))
+}
+
+/// Queue a reminder if a turn is available. Return true while delivery is pending.
+fn remind_before_completing(runtime: &Runtime, ctx: &TurnCtx, task: &Task) -> Result<bool> {
+    debug_assert_eq!(task.owner, Some(ctx.agent.id));
+    debug_assert!(!task.status.is_terminal());
+    if let Some(seq) = completion_reminder_seq(runtime, ctx, task)? {
+        return Ok(seq > ctx.agent.inbox_cursor);
+    }
+
+    let hold = runtime.hold();
+    if stored_task_is_terminal(runtime, task)? {
+        return Ok(false);
+    }
+    let agent = runtime
+        .store
+        .agent(ctx.agent.id)?
+        .ok_or_else(|| RuntimeError::NotFound(ctx.agent.id.to_string()))?;
+    if agent.config.max_turns.is_some_and(|max| ctx.turn >= max) {
+        return Ok(false);
+    }
+
+    let mut commit = Commit::new();
+    let item = runtime.push_inbox(
+        &hold,
+        &mut commit,
+        &agent,
+        InboxKind::Wake {
+            reason: completion_nudge(task),
+        },
+        Actor::System,
+    )?;
+    debug_assert!(item.seq > ctx.agent.inbox_cursor);
+    let mut marker = ctx.draft(EventKind::Custom {
+        name: COMPLETION_REMINDER.into(),
+        payload: serde_json::json!({ "inbox_seq": item.seq }),
+    });
+    debug_assert_eq!(marker.task_id, Some(task.id));
+    marker.actor = Actor::System;
+    commit.push_event(marker);
+    runtime.apply_held(hold, commit)?;
+    Ok(true)
+}
+
+fn completion_reminder_seq(runtime: &Runtime, ctx: &TurnCtx, task: &Task) -> Result<Option<u64>> {
+    if let Some(event) = runtime
+        .store
+        .latest_agent_custom_event(ctx.agent.id, COMPLETION_REMINDER)?
+        && event.task_id == Some(task.id)
+    {
+        debug_assert_eq!(event.agent_id, Some(ctx.agent.id));
+        debug_assert_eq!(event.actor, Actor::System);
+        let seq = match event.kind {
+            EventKind::Custom { payload, .. } => payload["inbox_seq"].as_u64(),
+            _ => None,
+        };
+        return seq.filter(|&seq| seq > 0).map(Some).ok_or_else(|| {
+            RuntimeError::Internal(format!(
+                "completion reminder {} lacks an inbox sequence",
+                event.id
+            ))
+        });
+    }
+
+    // A reminder queued before the marker existed is known by its wording alone.
+    let legacy = legacy_completion_nudges(task);
+    Ok(runtime
+        .store
+        .inbox(ctx.agent.id, 0)?
+        .into_iter()
+        .find_map(|item| match item.kind {
+            InboxKind::Wake { reason } if legacy.contains(&reason) => Some(item.seq),
+            _ => None,
+        }))
+}
+
+/// The reminders releases sent before each one had a marker event, word for
+/// word: v1.5.1's, then the one after it. Never derived from
+/// [`completion_nudge`], whose wording is free to change.
+fn legacy_completion_nudges(task: &Task) -> [String; 2] {
+    let v1_5_1 = format!(
+        "Your task {} is still active. Call `complete_task` with a summary if it is done, `fail_task` if it cannot be done, or keep working.",
+        task.id
+    );
+    let pre_marker = format!(
+        "Your task {} is still active: you have not completed it. Finish the work and call `complete_task` with a summary, or `fail_task` if you are blocked. Ending another turn without either records your final answer as the result.",
+        task.id
+    );
+    [v1_5_1, pre_marker]
 }
 
 /// Names its task, so a nudge sent while working on an earlier one never
 /// counts as this task's.
 fn completion_nudge(task: &Task) -> String {
     format!(
-        "Your task {} is still active. Call `complete_task` with a summary if it is done, `fail_task` if it cannot be done, or keep working.",
+        "Your task {} is still active: you have not completed it. Finish the work and call \
+         `complete_task` with a summary, or `fail_task` if you are blocked. Ending another turn \
+         without either records your final answer as the result.",
         task.id
     )
+}
+
+/// The stored copy settled while the turn ran (a cancel, a budget stop):
+/// nothing is left to remind the agent of.
+fn stored_task_is_terminal(runtime: &Runtime, task: &Task) -> Result<bool> {
+    let stored = runtime
+        .store
+        .task(task.id)?
+        .ok_or_else(|| RuntimeError::NotFound(task.id.to_string()))?;
+    debug_assert_eq!(stored.id, task.id, "the store returns the task asked for");
+    Ok(stored.status.is_terminal())
 }
 
 /// Names its task and how many such wakes it has had, so the bound counts
@@ -108,10 +202,8 @@ fn job_wake_notice(task: &Task, wake: usize) -> String {
     )
 }
 
-/// A native turn answered in prose while its background jobs ran: keep the
-/// task open and wake the agent: at once when the jobs are over, and after the
-/// configured bound when they still ran, as the ended turn tracks them no
-/// more. `None` once the task had [`MAX_JOB_WAKES`]: the answer completes it.
+/// Wake after a reply given over native jobs: now if finished, later if running.
+/// After [`MAX_JOB_WAKES`], return `None` to apply the ordinary reminder policy.
 fn wake_for_jobs(
     runtime: &Runtime,
     ctx: &TurnCtx,
@@ -125,11 +217,7 @@ fn wake_for_jobs(
     );
     // Settled while the turn ran (a cancel): nothing is left to wake for, and
     // `complete_from_prose` leaves such a task as it is.
-    let stored = runtime
-        .store
-        .task(task.id)?
-        .ok_or_else(|| RuntimeError::NotFound(task.id.to_string()))?;
-    if stored.status.is_terminal() {
+    if stored_task_is_terminal(runtime, task)? {
         return Ok(None);
     }
     let reasons = wake_reasons(runtime, ctx.agent.id)?;
@@ -137,7 +225,7 @@ fn wake_for_jobs(
         .take_while(|wake| reasons.contains(&job_wake_notice(task, *wake)))
         .count();
     if sent >= MAX_JOB_WAKES {
-        tracing::info!(task = %task.id, "native jobs outlived the answer again; completing from it");
+        tracing::info!(task = %task.id, "native job wakes exhausted; applying completion reminder policy");
         return Ok(None);
     }
     push_wake(runtime, ctx, job_wake_notice(task, sent + 1))?;
@@ -213,7 +301,7 @@ fn push_wake(runtime: &Runtime, ctx: &TurnCtx, reason: String) -> Result<()> {
 
 /// Completes the stored copy of the turn's task. Still Assigned or Blocked
 /// there, it is the task this turn works, so it is activated first.
-pub(super) fn mark_completed(task: &mut Task, result: TaskResult, at: Timestamp) -> Result<()> {
+pub(crate) fn mark_completed(task: &mut Task, result: TaskResult, at: Timestamp) -> Result<()> {
     if matches!(
         task.status.kind(),
         TaskStatusKind::Assigned | TaskStatusKind::Blocked
@@ -224,53 +312,27 @@ pub(super) fn mark_completed(task: &mut Task, result: TaskResult, at: Timestamp)
     Ok(())
 }
 
-fn complete_from_prose(
-    runtime: &Runtime,
-    ctx: &TurnCtx,
-    task: &Task,
-    summary: String,
-) -> Result<Next> {
+/// Prepare the task result for the same commit that ends the worker.
+fn complete_from_prose(task: &Task, summary: String) -> Next {
     debug_assert!(
         !summary.trim().is_empty(),
         "a blank reply is never a result"
     );
-    let hold = runtime.hold();
-    let mut task = runtime
-        .store
-        .task(task.id)?
-        .ok_or_else(|| RuntimeError::NotFound(task.id.to_string()))?;
-    if task.status.is_terminal() {
-        tracing::info!(task = %task.id, status = %task.status.kind(), "ignoring prose completion of a terminal task");
-        return Ok(Next::Waiting(WaitCondition::Inbox));
-    }
-    let mut commit = Commit::new();
-    let result = super::prose_result::prose_result(summary);
-    if result.structured.is_some() {
-        tracing::info!(task = %task.id, "the prose answer is a JSON object; kept as the structured result");
-    }
-    mark_completed(&mut task, result.clone(), now())?;
-    commit.push_event(ctx.draft(EventKind::TaskCompleted {
-        result: result.clone(),
-    }));
-    commit.push_mutation(Mutation::UpsertTask(task.clone()));
-    runtime.notify_task_creator(
-        &hold,
-        &mut commit,
-        &task,
-        InboxKind::TaskCompleted {
-            task: task.id,
-            result: result.clone(),
+    debug_assert!(!task.status.is_terminal(), "only an open task can complete");
+    Next::ImplicitlyCompleted {
+        task: task.id,
+        result: TaskResult {
+            ended_without_completion: true,
+            ..super::prose_result::prose_result(summary)
         },
-        ctx.base_actor.clone(),
-    )?;
-    runtime.apply_held(hold, commit)?;
-    Ok(Next::Completed(Some(result.summary)))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use aether_core::id::RunId;
+    use aether_core::time::now;
     #[test]
     fn completion_activates_stored_assigned_and_blocked_tasks() {
         for status in [

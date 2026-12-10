@@ -61,6 +61,15 @@ referenced by durable state such as artifacts or memory. These protections can
 keep a run beyond the configured window. Requests for expired event history fail
 explicitly rather than returning an apparently complete empty history.
 
+A finished agent can be woken or reopened in its own session for
+`resume_window_days` (30 by default). A run's history is kept
+`completed_run_days` (or `storage.event_history_days`) beyond the window, so
+a wake just past it can still start a new session from the checkpoint and
+history. Engine sessions, and the managed workspaces of agents that ended
+inside the window, are kept at least the window. Set it to `0` to keep
+only `completed_run_days`; a wake then always starts a new session from the
+agent's checkpoint. A wake after the run expired is refused as not found.
+
 Large strings in events (tool output, long messages) are stored once,
 compressed, in a side table; expiring the last event that refers to one
 removes it. The store uses SQLite's incremental auto-vacuum, and each

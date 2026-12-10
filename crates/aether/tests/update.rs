@@ -395,84 +395,375 @@ fn check_as_json_is_one_object_with_the_same_exit_codes() {
     }
 }
 
-/// Whether `aether stop` here can signal a daemon that refuses its build: it
-/// needs the socket peer's pidfd, which only Linux 6.5 and newer hand out.
-#[cfg(target_os = "linux")]
-fn signals_a_refusing_daemon() -> bool {
-    let (ours, _theirs) = std::os::unix::net::UnixStream::pair().expect("socket pair");
-    nix::sys::socket::getsockopt(&ours, nix::sys::socket::sockopt::PeerPidfd).is_ok()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn signals_a_refusing_daemon() -> bool {
-    false
-}
-
-/// Refused before any asset is fetched, with the daemon's own stop command
-/// and the same update to run after it. Returns the whole error.
-fn assert_stop_first(fixture: &Fixture, output: &Output, rerun: &str) -> String {
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    let error = stderr(output);
-    let socket = fixture.socket();
-    let aether = format!("aether --socket '{}'", socket.display());
-    assert!(
-        error.contains(&format!(
-            "aether was not updated: the daemon on {} has to be stopped first",
-            socket.display()
-        )),
-        "{error}"
-    );
-    assert!(
-        error.contains(&format!(
-            "Run `{aether} stop`, then `{aether} {rerun}` again"
-        )),
-        "{error}"
-    );
-    assert!(
-        fixture
-            .server
-            .requested()
-            .iter()
-            .all(|path| path == "/latest/download/VERSION"),
-        "no asset is fetched"
-    );
-    fixture.assert_unchanged();
-    error
-}
-
 #[test]
-fn update_as_json_reports_what_was_installed_and_what_to_restart() {
+fn update_as_json_reports_an_unverified_socket_without_a_restart_command() {
     let fixture = Fixture::installed();
     fixture.latest_is("v99.0.0");
     fixture.publish("v99.0.0", "99.0.0");
-    let _daemon = std::os::unix::net::UnixListener::bind(fixture.socket()).expect("daemon socket");
+    let _listener = std::os::unix::net::UnixListener::bind(fixture.socket()).expect("socket");
     let output = fixture.update(&["--json"]);
-    if !signals_a_refusing_daemon() {
-        let error = assert_stop_first(&fixture, &output, "update");
-        let message = json(&output)["error"]["message"].to_string();
-        assert!(message.contains("has to be stopped first"), "{message}");
-        assert!(error.contains("aether was not updated"), "{error}");
-        return;
-    }
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert_eq!(fixture.installed_version(), "aether 99.0.0");
-    let aether = format!("aether --socket '{}'", fixture.socket().display());
-    let binary = std::fs::canonicalize(&fixture.binary).expect("installed binary");
-    assert_eq!(
-        json(&output),
-        serde_json::json!({
-            "current": RUNNING,
-            "version": "99.0.0",
-            "action": "upgraded",
-            "binary": binary,
-            "daemon_running": true,
-            "restart": [format!("{aether} stop"), aether],
-            "release_notes": {
-                "published": false,
-                "url": format!("{}/tag/v99.0.0", fixture.server.base),
-            },
-        })
+    let outcome = json(&output);
+    assert_eq!(outcome["daemon_running"], true);
+    assert_eq!(outcome["action"], "upgraded");
+    let daemons = outcome["daemons"].as_array().expect("daemon inventory");
+    let row = daemons
+        .iter()
+        .find(|row| row["socket"] == fixture.socket().to_string_lossy().as_ref())
+        .expect("selected socket is accounted for");
+    assert_eq!(row["action"], "manual");
+    assert!(row["version"].is_null());
+    assert_eq!(row["manager_known"], false);
+    assert!(
+        row["hint"]
+            .as_str()
+            .expect("hint")
+            .contains("Could not check this daemon's version")
     );
+}
+
+#[tokio::test]
+async fn a_fatal_restart_exits_one_and_writes_a_single_json_report() {
+    let fixture = Fixture::installed();
+    fixture.publish_binary(
+        "v0.0.1",
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'aether 0.0.1'; else echo --foreground; fi\n",
+    );
+    let mut daemon = start_restart_fixture(&fixture).await;
+    let pid = daemon.id().expect("daemon PID");
+    let args = ["--version", "v0.0.1", "--json"];
+    let mut update =
+        tokio::process::Command::from(fixture.update_command(&fixture.server.base, &args))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("aether update");
+    let output = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        let stderr = confirm_fixture_restart(&mut update, pid, &fixture.socket()).await;
+        let (output, tail) = tokio::join!(update.wait_with_output(), read_diagnostic_tail(stderr));
+        let mut output = output.expect("update exits");
+        output.stderr = tail;
+        output
+    })
+    .await
+    .expect("bounded update");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(fixture.installed_version(), "aether 0.0.1");
+    let outcome = json(&output);
+    let row = daemon_row(&outcome, pid);
+    assert_eq!(outcome["action"], "downgraded");
+    assert_eq!(row["action"], "failed", "{outcome}");
+    assert_eq!(row["shutdown"], "unconfirmed", "{outcome}");
+    assert!(row.get("stopped").is_some_and(serde_json::Value::is_null));
+    assert!(
+        outcome["error"]["message"]
+            .as_str()
+            .expect("error")
+            .contains("exit was not confirmed")
+    );
+    assert!(
+        daemon.try_wait().expect("status").is_none(),
+        "fixture stayed up"
+    );
+    daemon.kill().await.expect("reap test daemon");
+}
+
+async fn start_restart_fixture(fixture: &Fixture) -> tokio::process::Child {
+    use std::time::Duration;
+
+    let binary = fixture.socket_dir.path().join("old-aether");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/update_daemon.rs");
+    let compiled = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio::process::Command::new(option_env!("RUSTC").unwrap_or("rustc"))
+            .arg("--edition=2024")
+            .arg(source)
+            .arg("-o")
+            .arg(&binary)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("bounded fixture build")
+    .expect("rustc");
+    assert!(compiled.status.success(), "{}", stderr(&compiled));
+    let socket = fixture.socket();
+    let mut child = tokio::process::Command::new(&binary)
+        .arg("--socket")
+        .arg(&socket)
+        .args(["daemon", "--foreground"])
+        .env_remove("AETHER_MANAGED_BY")
+        .env("AETHER_FIXTURE_ZERO_VERSION", "1")
+        .env("AETHER_FIXTURE_STOP_BEHAVIOR", "disconnect_on_shutdown")
+        .kill_on_drop(true)
+        .spawn()
+        .expect("fixture");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !socket.exists() {
+            assert!(
+                child.try_wait().expect("status").is_none(),
+                "fixture exited"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("fixture bound its socket");
+    child
+}
+
+async fn confirm_fixture_restart(
+    child: &mut tokio::process::Child,
+    pid: u32,
+    socket: &Path,
+) -> tokio::io::BufReader<tokio::process::ChildStderr> {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    let mut stderr = BufReader::new(child.stderr.take().expect("update stderr"));
+    let mut prompt = Vec::new();
+    while !prompt.ends_with(b"[y/N] ") {
+        let read = stderr
+            .read_until(b' ', &mut prompt)
+            .await
+            .expect("restart prompt");
+        assert!(
+            read != 0,
+            "update exited without prompting: {}",
+            String::from_utf8_lossy(&prompt)
+        );
+    }
+    let prompt = String::from_utf8(prompt).expect("prompt is UTF-8");
+    let expected = format!(
+        "aetherd pid {pid} · socket {} · version 0.0.0",
+        socket.display()
+    );
+    assert!(prompt.contains("Restart 1 older unmanaged"), "{prompt}");
+    assert!(prompt.contains(&expected), "{prompt}");
+    let mut stdin = child.stdin.take().expect("update stdin");
+    stdin
+        .write_all(b"y\n")
+        .await
+        .expect("confirm only the fixture restart");
+    stderr
+}
+
+async fn read_diagnostic_tail(
+    mut stderr: tokio::io::BufReader<tokio::process::ChildStderr>,
+) -> Vec<u8> {
+    use tokio::io::AsyncReadExt as _;
+
+    let mut tail = Vec::new();
+    stderr
+        .read_to_end(&mut tail)
+        .await
+        .expect("update diagnostics");
+    tail
+}
+
+#[tokio::test]
+async fn update_yes_hands_off_a_managed_daemon_on_another_socket() {
+    let fixture = Fixture::installed();
+    let managed = Fixture::installed();
+    let socket = managed.socket();
+    let mut child = start_managed_daemon(&managed, &socket).await;
+    let pid = child.id().expect("pid");
+    assert_managed_refusal(&socket).await;
+
+    let inventory = Command::new(&fixture.binary)
+        .arg("--socket")
+        .arg(fixture.socket())
+        .args(["daemons", "--json"])
+        .output()
+        .expect("list daemon inventory");
+    assert_eq!(inventory.status.code(), Some(0), "{inventory:?}");
+    let row = daemon_row(&json(&inventory), pid);
+    assert_eq!(row["socket"], socket.to_string_lossy().as_ref());
+    assert_eq!(row["version"], RUNNING);
+    assert_eq!(row["manager"], "archon");
+
+    fixture.latest_is("v99.0.0");
+    fixture.publish("v99.0.0", "99.0.0");
+    let output = fixture.update(&["--json", "--yes"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let row = daemon_row(&json(&output), pid);
+    assert_eq!(row["action"], "manual");
+    assert!(
+        row["hint"]
+            .as_str()
+            .expect("hint")
+            .contains("`archon daemon restart`")
+    );
+    assert!(
+        child.try_wait().expect("status").is_none(),
+        "managed daemon stayed up"
+    );
+    child.kill().await.expect("reap test daemon");
+}
+
+async fn start_managed_daemon(fixture: &Fixture, socket: &Path) -> tokio::process::Child {
+    use std::time::Duration;
+
+    let mut child = tokio::process::Command::new(&fixture.binary)
+        .arg("--socket")
+        .arg(socket)
+        .args(["daemon", "--foreground"])
+        .env("AETHER_MANAGED_BY", "archon")
+        .env("AETHER_DATA_DIR", fixture.dir.path().join("data"))
+        .env("AETHER_CONFIG_DIR", fixture.dir.path().join("config"))
+        .env_remove("AETHER_REMOTE")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start managed daemon");
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !socket.exists() {
+            assert!(child.try_wait().expect("status").is_none(), "daemon died");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let client = aether_client::Client::connect(socket)
+            .await
+            .expect("daemon handshake");
+        let welcome = client.welcome().expect("welcome");
+        assert_eq!(welcome.pid, child.id().expect("pid"));
+        assert_eq!(welcome.managed_by.as_deref(), Some("archon"));
+    })
+    .await
+    .expect("managed daemon ready");
+    child
+}
+
+async fn assert_managed_refusal(socket: &Path) {
+    use aether_protocol::{ClientFrame, Command, ErrorCode, Hello, ServerFrame, decode, encode};
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufStream};
+    use tokio::net::UnixStream;
+
+    let refusal = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let stream = UnixStream::connect(socket).await.expect("connect");
+        let mut stream = BufStream::new(stream);
+        let mut hello = Hello::new("mismatched test client", RUNNING);
+        hello.protocol_version = u32::MAX;
+        let request = ClientFrame {
+            id: 1,
+            command: Command::Hello(hello),
+        };
+        stream
+            .write_all(encode(&request).expect("encode").as_bytes())
+            .await
+            .expect("hello");
+        stream.flush().await.expect("flush");
+        let mut line = String::new();
+        stream.read_line(&mut line).await.expect("reply");
+        decode::<ServerFrame>(&line).expect("refusal")
+    })
+    .await
+    .expect("declined greeting is bounded");
+    let ServerFrame::Reply {
+        id: 1,
+        result: Err(error),
+    } = refusal
+    else {
+        panic!("expected a refused greeting: {refusal:?}");
+    };
+    assert_eq!(error.code, ErrorCode::Incompatible);
+    assert_eq!(error.managed_by.as_deref(), Some("archon"));
+}
+
+#[tokio::test]
+async fn a_bare_launch_shows_older_daemons_and_reopens_after_an_accepted_update() {
+    use tokio::io::AsyncWriteExt as _;
+
+    let fixture = Fixture::installed();
+    let managed = Fixture::installed();
+    let socket = managed.socket();
+    let mut daemon = start_managed_daemon(&managed, &socket).await;
+    fixture.publish_binary(
+        "v99.0.0",
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'aether 99.0.0'; else echo \"Reopened with $*\"; fi\n",
+    );
+    cache_available_release(&fixture, "99.0.0");
+    let (mut pty, pts) = pty_process::open().expect("PTY");
+    pty.resize(pty_process::Size::new(24, 80)).expect("size");
+    let mut launch = pty_process::Command::new(&fixture.binary)
+        .arg("--socket")
+        .arg(&socket)
+        .env("AETHER_DATA_DIR", fixture.dir.path().join("data"))
+        .env("AETHER_CONFIG_DIR", fixture.dir.path().join("config"))
+        .env("AETHER_INSTALL_BASE_URL", &fixture.server.base)
+        .env("NO_PROXY", "127.0.0.1")
+        .env("TERM", "xterm-256color")
+        .env_remove("AETHER_MANAGED_BY")
+        .env_remove("AETHER_UPDATE_RESTARTED")
+        .env_remove("AETHER_REMOTE")
+        .kill_on_drop(true)
+        .spawn(pts)
+        .expect("bare aether");
+    let before = read_terminal_through(&mut pty, "Update now? [Y/n]").await;
+    assert!(
+        before.contains(socket.to_str().expect("socket path")),
+        "{before}"
+    );
+    assert!(before.contains("`archon daemon restart`"), "{before}");
+    pty.write_all(b"y\n").await.expect("confirm");
+    let reopened = format!("Reopened with --socket {}", socket.display());
+    read_terminal_through(&mut pty, &reopened).await;
+    let status = tokio::time::timeout(std::time::Duration::from_secs(3), launch.wait())
+        .await
+        .expect("reopened build exits")
+        .expect("exit status");
+    assert!(status.success());
+    assert_eq!(fixture.installed_version(), "aether 99.0.0");
+    assert!(daemon.try_wait().expect("daemon status").is_none());
+    daemon.kill().await.expect("reap test daemon");
+}
+
+fn cache_available_release(fixture: &Fixture, release: &str) {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let state = fixture.dir.path().join("data");
+    std::fs::create_dir_all(&state).expect("data dir");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    let version = serde_json::json!({"checked_at": now, "latest": release});
+    std::fs::write(state.join("update-check.json"), version.to_string()).expect("cached release");
+}
+
+async fn read_terminal_through(pty: &mut pty_process::Pty, cue: &str) -> String {
+    use tokio::io::AsyncReadExt as _;
+
+    assert!(!cue.is_empty());
+    let mut output = Vec::new();
+    let read = tokio::time::timeout(std::time::Duration::from_secs(12), async {
+        let mut chunk = [0; 1024];
+        loop {
+            let count = pty.read(&mut chunk).await.expect("terminal read");
+            assert!(count > 0, "terminal closed before {cue}");
+            output.extend_from_slice(&chunk[..count]);
+            if String::from_utf8_lossy(&output).contains(cue) {
+                return;
+            }
+        }
+    })
+    .await;
+    let output = String::from_utf8_lossy(&output).into_owned();
+    assert!(read.is_ok(), "terminal did not say {cue}: {output}");
+    output
+}
+
+fn daemon_row(outcome: &serde_json::Value, pid: u32) -> serde_json::Value {
+    outcome["daemons"]
+        .as_array()
+        .expect("inventory")
+        .iter()
+        .find(|row| row["pid"] == pid)
+        .expect("daemon was discovered")
+        .clone()
 }
 
 #[test]
@@ -481,10 +772,10 @@ fn nothing_to_do_and_a_refusal_are_json_too() {
     fixture.latest_is(&format!("v{RUNNING}"));
     let output = fixture.update(&["--json"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
-    assert_eq!(
-        json(&output),
-        serde_json::json!({"current": RUNNING, "version": RUNNING, "action": "none"})
-    );
+    let outcome = json(&output);
+    assert_eq!(outcome["current"], RUNNING);
+    assert_eq!(outcome["version"], RUNNING);
+    assert_eq!(outcome["action"], "none");
 
     let foreign = Fixture::without_receipt();
     let output = foreign.update(&["--json"]);
@@ -510,10 +801,6 @@ fn update_installs_the_latest_release_over_the_running_binary() {
         "{said}"
     );
     assert!(said.contains("Installed aether 99.0.0"), "{said}");
-    assert!(
-        said.contains("No daemon is running: the next `aether --socket"),
-        "{said}"
-    );
     assert!(
         said.contains("99.0.0 publishes no release notes for `aether update`"),
         "{said}"
@@ -568,7 +855,7 @@ fn staging_that_cannot_be_removed_is_a_warning_on_an_update_that_happened() {
     );
     // Root empties a locked directory, so there nothing is left to warn about.
     if staged.is_empty() {
-        assert_eq!(stderr(&output), "");
+        assert!(!stderr(&output).contains("Warning: aether was updated, but"));
         return;
     }
     let warning = stderr(&output);
@@ -584,72 +871,26 @@ fn staging_that_cannot_be_removed_is_a_warning_on_an_update_that_happened() {
 }
 
 #[test]
-fn a_running_daemon_is_named_with_the_commands_that_restart_it() {
+fn an_inaccessible_socket_is_reported_after_installing() {
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
     let fixture = Fixture::installed();
     fixture.latest_is("v99.0.0");
     fixture.publish("v99.0.0", "99.0.0");
-    let _daemon = std::os::unix::net::UnixListener::bind(fixture.socket()).expect("daemon socket");
-    let output = fixture.update(&[]);
-    if !signals_a_refusing_daemon() {
-        assert_stop_first(&fixture, &output, "update");
-        return;
-    }
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
-    assert_eq!(fixture.installed_version(), "aether 99.0.0");
-    let said = stdout(&output);
-    let aether = format!("aether --socket '{}'", fixture.socket().display());
-    assert!(
-        said.contains(&format!("The running daemon is still aether {RUNNING}")),
-        "{said}"
-    );
-    assert!(said.contains(&format!("run `{aether} stop`")), "{said}");
-    assert!(
-        said.contains(&format!("{aether} stop && {aether} daemon")),
-        "{said}"
-    );
-    assert!(
-        said.contains(&format!("then `{aether}` to start 99.0.0")),
-        "{said}"
-    );
-}
-
-#[test]
-fn a_pinned_update_with_a_running_daemon_names_the_same_pin_to_run_again() {
-    let fixture = Fixture::installed();
-    fixture.publish("v0.0.0", "0.0.0");
-    let _daemon = std::os::unix::net::UnixListener::bind(fixture.socket()).expect("daemon socket");
-    let output = fixture.update(&["--version", "0.0.0"]);
-    if !signals_a_refusing_daemon() {
-        assert_stop_first(&fixture, &output, "update --version v0.0.0");
-        return;
-    }
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
-    assert_eq!(fixture.installed_version(), "aether 0.0.0");
-    assert!(
-        stdout(&output).contains(&format!("The running daemon is still aether {RUNNING}")),
-        "{output:?}"
-    );
-}
-
-/// The refusal on every platform: a socket this user cannot reach is never
-/// taken for "no daemon", and it cannot be pinned either.
-#[test]
-fn a_daemon_that_cannot_be_confirmed_stoppable_stops_the_update_before_any_download() {
-    let fixture = Fixture::installed();
-    fixture.latest_is("v99.0.0");
-    fixture.publish("v99.0.0", "99.0.0");
-    let _daemon = std::os::unix::net::UnixListener::bind(fixture.socket()).expect("daemon socket");
+    let _listener = std::os::unix::net::UnixListener::bind(fixture.socket()).expect("socket");
     let socket_dir = fixture.socket_dir.path();
     std::fs::set_permissions(socket_dir, std::fs::Permissions::from_mode(0o000)).expect("lock");
     let output = fixture.update(&[]);
     std::fs::set_permissions(socket_dir, std::fs::Permissions::from_mode(0o700)).expect("unlock");
-    // Root reaches every socket, so there the update goes the platform's usual way.
-    if nix::unistd::geteuid().is_root() {
-        return;
-    }
-    let error = assert_stop_first(&fixture, &output, "update");
-    assert!(error.contains("its socket could not be reached"), "{error}");
-    assert_eq!(fixture.server.requested(), ["/latest/download/VERSION"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(fixture.installed_version(), "aether 99.0.0");
+    let error = stderr(&output);
+    assert!(error.contains("Daemon discovery incomplete"), "{error}");
+    assert!(
+        error.contains(&fixture.socket().display().to_string()),
+        "{error}"
+    );
 }
 
 #[test]
@@ -660,7 +901,7 @@ fn a_running_daemon_is_no_obstacle_when_there_is_nothing_to_install() {
     let output = fixture.update(&[]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert!(
-        stdout(&output).contains("is already installed; nothing to do"),
+        stdout(&output).contains("is already installed"),
         "{output:?}"
     );
     fixture.assert_unchanged();
@@ -734,7 +975,7 @@ fn the_installed_version_is_not_downloaded_again() {
         let output = fixture.update(args);
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         assert!(
-            stdout(&output).contains("is already installed; nothing to do"),
+            stdout(&output).contains("is already installed"),
             "{output:?}"
         );
         assert!(
@@ -931,6 +1172,10 @@ fn usage_errors_and_help_follow_the_documented_exit_codes() {
     let help = stdout(&help);
     assert!(help.contains("10 = a newer release exists"), "{help}");
     assert!(help.contains("AETHER_INSTALL_BASE_URL"), "{help}");
+    assert!(
+        help.contains("`aether update --version <previous tag>`"),
+        "{help}"
+    );
     assert_eq!(fixture.server.requested(), Vec::<String>::new());
 }
 
@@ -1007,7 +1252,7 @@ fn yes_installs_a_one_way_migration_without_asking() {
         stdout(&output).contains("Before updating to 99.0.0:"),
         "{output:?}"
     );
-    assert!(!stderr(&output).contains("[y/N]"), "{output:?}");
+    assert!(!stderr(&output).contains("Update? [y/N]"), "{output:?}");
     assert_eq!(fixture.installed_version(), "aether 99.0.0");
 
     let fixture = migrating_release();
@@ -1051,7 +1296,7 @@ fn notes_without_a_migration_are_shown_and_the_update_goes_ahead() {
         "{said}"
     );
     assert!(!said.contains("Before updating"), "{said}");
-    assert!(!stderr(&output).contains("[y/N]"), "{output:?}");
+    assert!(!stderr(&output).contains("Update? [y/N]"), "{output:?}");
     assert_eq!(fixture.installed_version(), "aether 99.0.0");
 }
 

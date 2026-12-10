@@ -30,6 +30,7 @@ pub(super) fn welcome() -> Welcome {
         idle_timeout_secs: None,
         device: None,
         submission_horizon: None,
+        managed_by: None,
     }
 }
 
@@ -101,6 +102,25 @@ fn fake_daemon(
             }
         }
     })
+}
+
+/// A caller holding one deadline, as `aether stop` does, is not cut short by
+/// the client's own request timeout, in the handshake or after it.
+#[tokio::test(start_paused = true)]
+async fn an_unbounded_client_waits_past_the_default_request_timeout() {
+    let long_after = DEFAULT_REQUEST_TIMEOUT * 10;
+    let (transport, _silent) = Transport::memory(16);
+    let greeting = tokio::time::timeout(long_after, Client::open_unbounded(transport)).await;
+    assert!(
+        greeting.is_err(),
+        "the handshake keeps waiting: {greeting:?}"
+    );
+
+    let (transport, peer) = Transport::memory(16);
+    let _daemon = fake_daemon(peer, |_, _| Box::pin(async { true }));
+    let client = Client::open_unbounded(transport).await.expect("open");
+    let stop = tokio::time::timeout(long_after, client.shutdown()).await;
+    assert!(stop.is_err(), "the stop request keeps waiting: {stop:?}");
 }
 
 #[tokio::test]
@@ -201,6 +221,107 @@ async fn a_compaction_threshold_is_refused_by_a_daemon_without_the_feature() {
         panic!("expected Incompatible: {error:?}");
     };
     assert!(message.contains("compaction_tokens"), "{message}");
+    assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+/// A config naming `child_preamble` or `inherited_preamble`, the two fields
+/// a daemon without the feature would drop while creating the agent anyway.
+fn preamble_configs() -> [aether_core::agent::AgentConfig; 2] {
+    [
+        aether_core::agent::AgentConfig {
+            child_preamble: Some("Original request: make the build green.".into()),
+            ..Default::default()
+        },
+        aether_core::agent::AgentConfig {
+            inherited_preamble: Some("Original request: make the build green.".into()),
+            ..Default::default()
+        },
+    ]
+}
+
+/// A spawn schedule whose every run starts an agent with `config`.
+fn spawn_schedule(
+    config: aether_core::agent::AgentConfig,
+) -> aether_core::schedule::CreateScheduleSpec {
+    use aether_core::schedule::{
+        BusyPolicy, CreateScheduleSpec, MissedRunPolicy, Recurrence, ScheduleTarget, SpawnSpec,
+    };
+    CreateScheduleSpec {
+        name: "nightly".into(),
+        target: ScheduleTarget::Spawn(SpawnSpec {
+            role: "coordinator".into(),
+            name: None,
+            objective: "Summarise overnight failures".into(),
+            model: None,
+            fallbacks: Vec::new(),
+            scope: None,
+            config: Some(config),
+            approval: None,
+        }),
+        recurrence: Recurrence::Interval {
+            seconds: std::num::NonZeroU64::new(3600).expect("nonzero"),
+        },
+        missed: MissedRunPolicy::Coalesce,
+        busy: BusyPolicy::Skip,
+        payload: serde_json::Value::Null,
+        max_deliveries: None,
+    }
+}
+
+/// Every command shape that carries an agent config is refused before it is
+/// written: the typed helpers and a raw `request` alike.
+#[tokio::test]
+async fn a_preamble_is_refused_by_a_daemon_without_the_feature() {
+    let (transport, peer) = Transport::memory(16);
+    let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = sent.clone();
+    let _daemon = fake_daemon(peer, move |_, _| {
+        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { true })
+    });
+    let client = Client::open(transport).await.expect("open");
+    assert!(
+        !client
+            .welcome()
+            .expect("handshake")
+            .features
+            .iter()
+            .any(|f| f == aether_protocol::features::CHILD_PREAMBLE),
+        "the fake daemon is one from before the feature"
+    );
+    for (config, field) in preamble_configs()
+        .into_iter()
+        .zip(["child_preamble", "inherited_preamble"])
+    {
+        let create = aether_protocol::CreateAgent {
+            role: "stage".into(),
+            config: Some(config.clone()),
+            ..Default::default()
+        };
+        let typed = client.create_agent(create.clone()).await.map(|_| ());
+        let raw = client
+            .request(Command::CreateAgent(create))
+            .await
+            .map(|_| ());
+        let scheduled = client
+            .create_schedule(spawn_schedule(config))
+            .await
+            .map(|_| ());
+        for (shape, outcome) in [
+            ("create_agent", typed),
+            ("request", raw),
+            ("schedule", scheduled),
+        ] {
+            let Err(ClientError::Incompatible(message)) = outcome else {
+                panic!("{shape} with {field}: expected Incompatible, got {outcome:?}");
+            };
+            assert!(message.contains(field), "{shape}: {message}");
+            assert!(
+                message.contains("child_preamble"),
+                "names the feature: {message}"
+            );
+        }
+    }
     assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 

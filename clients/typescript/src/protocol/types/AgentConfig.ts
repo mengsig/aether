@@ -16,6 +16,7 @@ import type {
 export interface AgentConfig {
   "approval"?: ApprovalPolicy;
   "build_cache"?: string | null;
+  "child_preamble"?: string | null;
   "compaction_tokens"?: number | null;
   "concurrency"?: number | null;
   "cost_budget"?: number | null;
@@ -23,6 +24,7 @@ export interface AgentConfig {
   "delegation_policy"?: DelegationPolicy | null;
   "effort"?: Effort | null;
   "host_context"?: HostContext;
+  "inherited_preamble"?: string | null;
   "instructions"?: string | null;
   "interactive"?: boolean | null;
   "leaf"?: boolean;

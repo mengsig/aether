@@ -138,6 +138,7 @@ async fn engine_snapshots_never_duplicate_the_durable_transcript() {
                 state: "two questions are answered".into(),
                 ..Default::default()
             },
+            tool_evidence: Default::default(),
             provenance: CheckpointProvenance {
                 from_seq: 0,
                 to_seq: folded_up_to,

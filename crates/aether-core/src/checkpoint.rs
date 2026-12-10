@@ -78,6 +78,42 @@ pub struct CheckpointProvenance {
     pub trigger: Option<crate::event::CompactionTrigger>,
 }
 
+/// Tool results extracted from folded history by the harness.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ToolEvidence {
+    pub results: Vec<ToolEvidenceRecord>,
+    /// Results left out across all folds when the evidence budget filled.
+    pub omitted_results: usize,
+}
+
+impl ToolEvidence {
+    pub fn is_empty(&self) -> bool {
+        self.results.is_empty() && self.omitted_results == 0
+    }
+}
+
+/// Bounded excerpts and retrieval metadata for one recorded tool result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ToolEvidenceRecord {
+    /// Sequence and content index of the result in the original event log.
+    pub result_seq: u64,
+    pub block_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    /// UTF-8 prefix of the call's JSON arguments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments_preview: Option<String>,
+    pub is_error: bool,
+    /// Present when the tool recorded a numeric process exit code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    pub key_lines: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<ArtifactId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_log: Option<String>,
+}
+
 /// A durable, validated checkpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Checkpoint {
@@ -85,6 +121,8 @@ pub struct Checkpoint {
     pub agent_id: AgentId,
     pub version: u32,
     pub draft: CheckpointDraft,
+    #[serde(default, skip_serializing_if = "ToolEvidence::is_empty")]
+    pub tool_evidence: ToolEvidence,
     pub provenance: CheckpointProvenance,
     pub created_at: Timestamp,
 }

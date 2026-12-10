@@ -465,21 +465,21 @@ async fn call(h: &Harness, turn: &TurnStarted, name: &str, input: Value) -> (Str
             .expect("native tool request");
     }
     let reply = raw_call(h, turn, name, input).await;
-    if parks && !reply.1 {
-        if let Some(events) = turn.events.upgrade() {
-            // A zero-grace park may already have closed the stream.
-            if events
-                .send(EngineEvent::ToolResult {
-                    tool_use_id: id,
-                    content: reply.0.clone(),
-                    is_error: reply.1,
-                })
-                .await
-                .is_err()
-            {
-                assert!(turn.observed.cancelled());
-            }
+    // An engine reports the result of every call, refused ones included.
+    if parks && let Some(events) = turn.events.upgrade() {
+        let result = EngineEvent::ToolResult {
+            tool_use_id: id,
+            content: reply.0.clone(),
+            is_error: reply.1,
+            exit_code: None,
+        };
+        // A zero-grace park, or a refusal that ended the turn, may already
+        // have closed the stream.
+        if events.send(result).await.is_err() && !reply.1 {
+            assert!(turn.observed.cancelled());
         }
+    }
+    if parks && !reply.1 {
         wait_until_asked_to_stop(&turn.observed, Duration::from_secs(2)).await;
     }
     reply
@@ -559,6 +559,8 @@ use engine_fixture::{Observed, OnKill, ParkEngine, Script, TurnStarted, cancelle
 #[path = "engine_wait/wait_sources.rs"]
 mod wait_sources;
 
+#[path = "engine_wait/open_calls.rs"]
+mod open_calls;
 #[path = "engine_wait/parking.rs"]
 mod parking;
 #[path = "engine_wait/reply_boundary.rs"]
@@ -574,8 +576,14 @@ mod approvals;
 
 #[path = "engine_wait/background.rs"]
 mod background;
+#[path = "engine_wait/held_cycles.rs"]
+mod held_cycles;
+#[path = "engine_wait/held_interrupts.rs"]
+mod held_interrupts;
 #[path = "engine_wait/held_questions.rs"]
 mod held_questions;
+#[path = "engine_wait/kept_waits.rs"]
+mod kept_waits;
 
 #[path = "engine_wait/budgets.rs"]
 mod budgets;

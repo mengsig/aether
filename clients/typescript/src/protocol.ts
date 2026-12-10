@@ -356,6 +356,8 @@ export * from "./protocol/types/ThinkingMode.ts";
 export * from "./protocol/types/ThinkingSupport.ts";
 export * from "./protocol/types/ToolCall.ts";
 export * from "./protocol/types/ToolCallId.ts";
+export * from "./protocol/types/ToolEvidence.ts";
+export * from "./protocol/types/ToolEvidenceRecord.ts";
 export * from "./protocol/types/ToolExposure.ts";
 export * from "./protocol/types/ToolLine.ts";
 export * from "./protocol/types/ToolOutcome.ts";

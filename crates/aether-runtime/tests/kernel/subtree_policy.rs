@@ -188,7 +188,10 @@ async fn subtree_pause_reaches_past_a_completed_intermediate() {
         .pause_agent(tree[0].id, true, Actor::user())
         .unwrap();
     assert!(h.store.agent(tree[2].id).unwrap().unwrap().paused);
-    assert!(!h.store.agent(tree[1].id).unwrap().unwrap().paused);
+    // The completed middle is stamped too, so a reopen resumes under it.
+    let middle = h.store.agent(tree[1].id).unwrap().unwrap();
+    assert_eq!(middle.paused_via, Some(tree[0].id));
+    assert_eq!(middle.status, AgentStatus::Completed { summary: None });
 }
 
 #[tokio::test]

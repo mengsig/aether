@@ -232,10 +232,9 @@ pub(crate) fn policy_refusal(
     request: &ChildRequest,
     slots: Slots,
 ) -> Result<Option<String>> {
-    use aether_core::delegation::{Candidate, admits_without_policy};
+    use aether_core::delegation::Candidate;
     let models = &runtime.models;
     let parent_model = models.canonical(&parent.model);
-    let parent_tier = models.delegation_tier(&parent_model);
     let role = request.role.trim();
     let policy = parent
         .config
@@ -265,10 +264,9 @@ pub(crate) fn policy_refusal(
             tier: models.delegation_tier(&model),
             effort: request.effort,
         };
-        let admitted = match &policy {
-            Some(policy) => policy.admits(&child, parent_tier, unfinished),
-            None => admits_without_policy(&child, parent_tier),
-        };
+        let admitted = policy
+            .as_ref()
+            .map_or(Ok(()), |policy| policy.admits(&child, unfinished));
         let verdict = admitted.and_then(|()| {
             if independent {
                 check_vendor(runtime, link, parent_vendor)?;
@@ -298,8 +296,7 @@ fn check_frontier_reason(
         && !matches!(reason, ChildReason::Given(_))
     {
         return Err(format!(
-            "delegation refused: {} is your own frontier-tier model. Workers default to the \
-             balanced or fast tier (list_models shows each model's tier); {}",
+            "delegation refused: {} is your own frontier-tier model. {}",
             child.model,
             reason.remedy()
         ));
@@ -371,6 +368,11 @@ pub(crate) fn child_spec(parent: &Agent, request: ChildRequest) -> CreateAgentSp
     // None at create_agent means inherit. Delegation instructions belong to
     // this task: an inherited "spawn a child" would repeat down the tree.
     config.instructions = Some(request.instructions.unwrap_or_default());
+    // Apart from `instructions`, so an update to those keeps it. The child
+    // keeps `child_preamble` too, so its own children get it.
+    config
+        .inherited_preamble
+        .clone_from(&parent.config.child_preamble);
     config.effort = Some(request.effort);
     config.long_lived = false;
     config.leaf = request.leaf;

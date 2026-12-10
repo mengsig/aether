@@ -1,7 +1,12 @@
 //! Fail-closed signalling for a daemon that refuses the shutdown protocol.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use anyhow::Context as _;
+#[cfg(target_os = "macos")]
+use nix::sys::{
+    event::{EvFlags, EventFilter, FilterFlag, KEvent, Kqueue},
+    time::TimeSpec,
+};
 
 pub struct Peer {
     #[cfg(target_os = "linux")]
@@ -37,8 +42,14 @@ impl Peer {
         unreachable!("identification is unsupported on this platform")
     }
 
+    /// SIGTERM the pinned daemon and return its exit to wait for. It is
+    /// never killed: a daemon that has not exited may still be stopping.
     #[cfg(target_os = "linux")]
-    pub async fn terminate(self) -> anyhow::Result<()> {
+    pub fn terminate(self) -> anyhow::Result<Exit> {
+        assert!(
+            self.pid > 1,
+            "an identified peer is neither init nor invalid"
+        );
         // `register` is unsafe (forbidden here); an owned pidfd moved in stays the
         // same open fd for the AsyncFd's life, which is the contract it asks for.
         #[allow(deprecated)]
@@ -46,16 +57,152 @@ impl Peer {
             .context("watching the pinned daemon for exit before signalling")?;
         rustix::process::pidfd_send_signal(pidfd.get_ref(), rustix::process::Signal::TERM)
             .with_context(|| format!("sending SIGTERM to the pinned daemon (pid {})", self.pid))?;
-        let _ready = tokio::time::timeout(std::time::Duration::from_secs(5), pidfd.readable())
-            .await
-            .context("SIGTERM was sent but the daemon has not exited within 5s; no forced kill or socket removal attempted")?
-            .context("waiting for the signalled daemon to exit")?;
-        Ok(())
+        Ok(Exit { pidfd })
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub async fn terminate(self) -> anyhow::Result<()> {
+    pub fn terminate(self) -> anyhow::Result<Exit> {
         anyhow::bail!("race-free signalling is unsupported on this platform")
+    }
+}
+
+/// The daemon process a stop waits for, pinned by its pid while it still
+/// answered, so a replacement that takes its lock is never mistaken for it.
+/// Linux uses a pidfd and macOS uses a process exit event. Other platforms
+/// probe the numeric PID, which can be reused.
+pub struct Exit {
+    #[cfg(target_os = "linux")]
+    pidfd: tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
+    #[cfg(target_os = "macos")]
+    event_queue: Kqueue,
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pid: rustix::process::Pid,
+}
+
+/// How often to check for an exit where no pidfd exists.
+#[cfg(not(target_os = "linux"))]
+const EXIT_PROBE: std::time::Duration = std::time::Duration::from_millis(25);
+
+fn daemon_pid(pid: u32) -> anyhow::Result<rustix::process::Pid> {
+    use anyhow::Context as _;
+    let raw = i32::try_from(pid).context("daemon pid out of range")?;
+    anyhow::ensure!(raw > 1, "refusing to watch invalid or init pid {pid}");
+    rustix::process::Pid::from_raw(raw).context("daemon pid is not positive")
+}
+
+impl Exit {
+    /// Pin `pid`; `None` when no such process is running.
+    #[cfg(target_os = "linux")]
+    pub fn pin(pid: u32) -> anyhow::Result<Option<Self>> {
+        let pid = daemon_pid(pid)?;
+        match rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()) {
+            Ok(fd) => {
+                // As in `terminate`: an owned fd moved in stays open for the AsyncFd's life.
+                #[allow(deprecated)]
+                let pidfd =
+                    tokio::io::unix::AsyncFd::new(fd).context("watching the daemon for exit")?;
+                Ok(Some(Self { pidfd }))
+            }
+            Err(rustix::io::Errno::SRCH) => Ok(None),
+            Err(error) => Err(anyhow::Error::new(error).context("pinning the daemon process")),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn pin(pid: u32) -> anyhow::Result<Option<Self>> {
+        let pid = usize::try_from(daemon_pid(pid)?.as_raw_pid()).context("invalid daemon PID")?;
+        debug_assert!(pid > 1);
+        let event = KEvent::new(
+            pid,
+            EventFilter::EVFILT_PROC,
+            EvFlags::EV_ADD | EvFlags::EV_ONESHOT,
+            FilterFlag::NOTE_EXIT,
+            0,
+            0,
+        );
+        let event_queue = Kqueue::new().context("creating an exit watch for the daemon")?;
+        let immediate = *TimeSpec::new(0, 0).as_ref();
+        match event_queue.kevent(&[event], &mut [], Some(immediate)) {
+            Ok(count) => {
+                assert_eq!(
+                    count, 0,
+                    "registering without an output buffer returns no events"
+                );
+                Ok(Some(Self { event_queue }))
+            }
+            Err(nix::errno::Errno::ESRCH) => Ok(None),
+            Err(error) => {
+                Err(anyhow::Error::new(error).context("registering the daemon exit watch"))
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub fn pin(pid: u32) -> anyhow::Result<Option<Self>> {
+        let pid = daemon_pid(pid)?;
+        match rustix::process::test_kill_process(pid) {
+            Ok(()) => Ok(Some(Self { pid })),
+            Err(rustix::io::Errno::SRCH) => Ok(None),
+            Err(error) => Err(anyhow::Error::new(error).context("probing the daemon process")),
+        }
+    }
+
+    /// Resolves once the pinned process has exited.
+    #[cfg(target_os = "linux")]
+    pub async fn exited(&self) -> anyhow::Result<()> {
+        let _ready = self
+            .pidfd
+            .readable()
+            .await
+            .context("waiting for the daemon to exit")?;
+        Ok(())
+    }
+
+    /// NOTE_EXIT is delivered even if the process's parent has yet to reap it.
+    #[cfg(target_os = "macos")]
+    pub async fn exited(&self) -> anyhow::Result<()> {
+        let mut events = [KEvent::new(
+            0,
+            EventFilter::EVFILT_PROC,
+            EvFlags::empty(),
+            FilterFlag::empty(),
+            0,
+            0,
+        )];
+        let immediate = *TimeSpec::new(0, 0).as_ref();
+        loop {
+            let count = self
+                .event_queue
+                .kevent(&[], &mut events, Some(immediate))
+                .context("waiting for the daemon exit event")?;
+            assert!(count <= events.len());
+            if count == 0 {
+                tokio::time::sleep(EXIT_PROBE).await;
+                continue;
+            }
+            let event = events[0];
+            anyhow::ensure!(
+                !event.flags().contains(EvFlags::EV_ERROR)
+                    && event.filter()? == EventFilter::EVFILT_PROC
+                    && event.fflags().contains(FilterFlag::NOTE_EXIT),
+                "unexpected daemon exit event: {event:?}"
+            );
+            return Ok(());
+        }
+    }
+
+    /// Resolves once the probed pid is gone.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub async fn exited(&self) -> anyhow::Result<()> {
+        loop {
+            match rustix::process::test_kill_process(self.pid) {
+                Err(rustix::io::Errno::SRCH) => return Ok(()),
+                Ok(()) => tokio::time::sleep(EXIT_PROBE).await,
+                Err(error) => {
+                    return Err(anyhow::Error::new(error).context("probing the daemon process"));
+                }
+            }
+        }
     }
 }
 
@@ -96,12 +243,13 @@ mod tests {
     #[tokio::test]
     async fn a_pinned_process_receives_sigterm() {
         let (mut child, peer) = owned_child();
-        let result = peer.terminate().await;
-        if result.is_err() && child.try_wait().expect("status").is_none() {
+        let exit = peer.terminate().expect("SIGTERM");
+        let seen = tokio::time::timeout(std::time::Duration::from_secs(5), exit.exited()).await;
+        if seen.is_err() && child.try_wait().expect("status").is_none() {
             child.kill().expect("clean up child");
         }
         let status = child.wait().expect("reap child");
-        result.expect("SIGTERM and exit");
+        seen.expect("the child exits on SIGTERM").expect("readable");
         assert_eq!(
             std::os::unix::process::ExitStatusExt::signal(&status),
             Some(15)
@@ -115,12 +263,31 @@ mod tests {
         child.wait().expect("reap owned child");
         let error = peer
             .terminate()
-            .await
-            .expect_err("cannot signal an exited peer");
+            .err()
+            .expect("cannot signal an exited peer");
         assert_eq!(
             error.downcast_ref::<rustix::io::Errno>(),
             Some(&rustix::io::Errno::SRCH)
         );
+    }
+
+    #[tokio::test]
+    async fn a_pinned_exit_resolves_only_once_the_process_ends() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("child");
+        let exit = Exit::pin(child.id()).expect("pin").expect("the child runs");
+        let early =
+            tokio::time::timeout(std::time::Duration::from_millis(100), exit.exited()).await;
+        child.kill().expect("stop owned child");
+        assert!(early.is_err(), "a running process has not exited");
+        tokio::time::timeout(std::time::Duration::from_secs(5), exit.exited())
+            .await
+            .expect("the exit is seen")
+            .expect("readable");
+        child.wait().expect("reap owned child");
+        assert!(Exit::pin(1).is_err(), "init is never watched");
     }
 
     #[test]

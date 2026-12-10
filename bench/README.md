@@ -7,6 +7,7 @@ The frozen task sets and the recorded results of the release bench
 | --- | --- |
 | `release-set/v1`, `release-set/v2` | the earlier sets; v2 stays the default `SET` |
 | `release-set/v3` | the hard set, calibrated on plain Aether (`new`), not on the native CLIs |
+| `release-set/v3.1` | v3 with two grader bugs fixed; re-grade v3 runs with it ([set v3.1](../docs/release-bench.md#set-v31)) |
 | `release-set/held-out` | the opt-in native-parity set, selected with `SET=held-out` |
 | `results-release-*` | reports of past release runs |
 | `memory-set` | the memory bench's set |
@@ -122,3 +123,9 @@ one template; the parts mix all six hard templates.
 `--release-arms shared` sizes the set for the ten-arm run. `--arms` also
 takes `native` and `archon-new` arms, with `--archon-new`.
 `release-set/v3/calibration.md` records the exact run.
+
+`release-set/v3.1` was not calibrated again. Each v3 task was regenerated from
+its template and seed with the fixed families and frozen with v3's manifest
+fields plus `derived_from`; `evals/test_release_bench_v3_1.py` checks that it
+still equals that regeneration and differs from v3 only in the fixed tasks' checks
+and references.
