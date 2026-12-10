@@ -217,7 +217,8 @@ impl Runtime {
         let (targets, finished) = self.subtree_targets(root)?;
         let at = now();
         let mut commit = Commit::new();
-        let restamped = self.restamp_finished(&mut commit, finished, root, None, &by)?;
+        let restamped = self.restamp_finished(&mut commit, finished, root, None, &by)?
+            + self.keep_ended_root(&mut commit, &targets)?;
         let mut changed = Vec::new();
         let mut probing = BTreeSet::new();
         for mut agent in targets {
@@ -326,6 +327,18 @@ impl Runtime {
             changed += 1;
         }
         Ok(changed)
+    }
+
+    /// Marks the stamp of a completed or failed subtree resume root kept, as
+    /// the resume clears it or finds it clear. Returns 1 when the mark is new.
+    fn keep_ended_root(&self, commit: &mut Commit, targets: &[Agent]) -> Result<usize> {
+        let root = targets.first().expect("a subtree read starts at its root");
+        if !super::reopen::ended_quietly(root) {
+            return Ok(0);
+        }
+        let fresh = self.keep_stamps(commit, &[root.id])?;
+        assert_eq!(fresh.len(), 1, "one mark for the root");
+        Ok(usize::from(fresh[0]))
     }
 }
 

@@ -371,8 +371,8 @@ async fn a_newer_inner_resume_frees_an_older_agent() {
     assert_eq!((woken.paused, woken.paused_via), (false, None));
 }
 
-/// A newer subtree resume that finds an older agent's stamp already clear
-/// still records that nothing holds it, so it is not refused for that.
+/// A newer subtree resume that finds the stamps of older agents, its ended
+/// root's among them, already clear still records that nothing holds them.
 #[tokio::test]
 async fn a_newer_resume_frees_an_older_agent_whose_stamp_was_already_clear() {
     let (runtime, _dir) = runtime().await;
@@ -391,6 +391,67 @@ async fn a_newer_resume_frees_an_older_agent_whose_stamp_was_already_clear() {
     let again = runtime.resume_agent(parent, true, Actor::user());
     assert!(again.is_err(), "nothing left to record");
     assert_eq!(wake(&runtime, child), (false, None));
+    assert_eq!(wake(&runtime, parent), (false, None), "its root runs too");
+}
+
+/// A newer subtree resume rooted at an agent an older daemon ended clears
+/// that root's stamp for good: the live ancestor's pause no longer holds it.
+#[tokio::test]
+async fn a_newer_resume_of_an_older_ended_root_frees_it() {
+    let (runtime, _dir) = runtime().await;
+    let outer = create(&runtime, None).id;
+    let inner = create(&runtime, Some(outer)).id;
+    legacy_subtree(&runtime, outer, true);
+    end(&runtime, inner, failed(), 0);
+    upgraded_now(&runtime);
+    assert_eq!(stamp(&runtime, inner), (true, Some(outer)));
+
+    let resumed = runtime.resume_agent(inner, true, Actor::user()).unwrap();
+
+    assert_eq!(resumed.len(), 1, "the ended root is unpaused");
+    assert_eq!(stamp(&runtime, inner), (false, None));
+    assert_eq!(wake(&runtime, inner), (false, None));
+}
+
+/// A newer subtree resume of an older ended root whose stamp is already clear,
+/// with nothing beneath it, records that and is not refused.
+#[tokio::test]
+async fn a_newer_resume_confirms_an_older_ended_roots_clear_stamp() {
+    let (runtime, _dir) = runtime().await;
+    let outer = create(&runtime, None).id;
+    let inner = create(&runtime, Some(outer)).id;
+    end(&runtime, inner, completed(), 0);
+    legacy_subtree(&runtime, outer, true);
+    upgraded_now(&runtime);
+    assert_eq!(stamp(&runtime, inner), (false, None), "passed by");
+
+    let resumed = runtime.resume_agent(inner, true, Actor::user()).unwrap();
+
+    assert!(resumed.is_empty(), "nothing live moved: {resumed:?}");
+    let again = runtime.resume_agent(inner, true, Actor::user());
+    assert!(again.is_err(), "nothing left to record");
+    assert_eq!(wake(&runtime, inner), (false, None));
+}
+
+/// An agent ending through the shared end path marks its stamp kept, so after
+/// a plain resume of its pause root it stays held like a live sibling.
+#[tokio::test]
+async fn an_end_here_keeps_the_stamp_it_ends_with() {
+    let (runtime, _dir) = runtime().await;
+    let parent = create(&runtime, None).id;
+    let child = create(&runtime, Some(parent)).id;
+    runtime.pause_agent(parent, true, Actor::user()).unwrap();
+    let hold = runtime.hold();
+    let mut commit = Commit::new();
+    let ending = row(&runtime, child);
+    let reap = runtime
+        .terminate_agent(&hold, &mut commit, ending, failed(), Actor::System)
+        .unwrap();
+    runtime.apply_held(hold, commit).unwrap();
+    runtime.reap_ended_agent(reap);
+    runtime.resume_agent(parent, false, Actor::user()).unwrap();
+
+    assert_eq!(wake(&runtime, child), (true, Some(parent)));
 }
 
 /// An older release only advances `last_seq`, as its own start does.

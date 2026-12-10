@@ -87,8 +87,14 @@ impl Runtime {
     /// no record: an older daemon's write starts a new epoch.
     fn stamp_kept(&self, id: AgentId) -> Result<bool> {
         let (epoch, marks) = self.epoch_and_marks(&[id])?;
-        debug_assert!(epoch.is_some(), "every store open sets the writer epoch");
-        Ok(epoch.is_some() && marks.first() == Some(&epoch))
+        if epoch.is_none() {
+            // As in `keep_stamps`: without an epoch no stamp counts as kept.
+            tracing::warn!(
+                "the store has no {WRITER_EPOCH_META}; reading stamps from current state"
+            );
+            return Ok(false);
+        }
+        Ok(marks.first() == Some(&epoch))
     }
 
     /// An older daemon's stamp is never trusted alone. The nearest ancestor
