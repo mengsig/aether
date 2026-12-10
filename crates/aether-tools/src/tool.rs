@@ -204,6 +204,9 @@ pub enum HarnessAction {
         summary: String,
         artifacts: Vec<ArtifactId>,
         structured: Option<Value>,
+        /// Cancel the caller's live descendants first, instead of being
+        /// refused while any is live.
+        cancel_children: bool,
     },
     FailTask {
         error: String,

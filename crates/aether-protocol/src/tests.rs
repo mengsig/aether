@@ -244,7 +244,10 @@ fn every_command_survives_the_frame_roundtrip() {
             agent,
             idempotency_key: None,
         },
-        Command::Wake { agent },
+        Command::Wake {
+            agent,
+            message: Some("try again".into()),
+        },
         Command::EngineTool {
             agent,
             token: "t".into(),

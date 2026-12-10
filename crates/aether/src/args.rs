@@ -544,10 +544,12 @@ pub(crate) enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Wake a failed agent in place: same agent, same history and context,
-    /// reachable by message again.
+    /// Wake a failed agent or reopen a completed one in place: same agent,
+    /// same history and context, on a new task.
     Wake {
         agent: cli::AgentRef,
+        /// What to tell it; it becomes the new task's objective.
+        message: Option<String>,
         /// Print the result as JSON.
         #[arg(long)]
         json: bool,

@@ -323,6 +323,16 @@ effective `compaction.threshold_tokens`. An older daemon ignores the field
 and the agent compacts at its model's threshold, so check the feature first;
 the Rust client refuses such a create itself.
 
+`wake_message` means `wake` accepts an optional `message`: the woken agent
+gets it as an inbox message, and its new task takes it as the objective. A
+`wake` without one works on every daemon; the Rust client refuses a message
+to a daemon that does not announce the feature. From 1.5.4 a `wake` of a
+failed or completed agent puts it on a new task whose result goes to the old
+task's creator. A completed task's `result` carries
+`"ended_without_completion": true` when the agent's text became the result
+without `complete_task`, and the creator's `task_completed` inbox item names
+the `agent`. Older clients ignore both fields.
+
 `child_preamble` means `create_agent` accepts `config.child_preamble`: text
 every child that agent delegates is shown, verbatim, before its own
 instructions, between the lines `--- Preamble set for every delegated agent in

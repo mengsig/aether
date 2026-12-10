@@ -251,11 +251,11 @@ impl AgentStatusKind {
             // where it stopped. Blocked -> Blocked: recovery re-classifies a
             // lease wait whose table died with the daemon.
             Blocked => matches!(to, Ready | Running | Blocked | Cancelled | Failed),
-            // Failed -> Ready: an operator wakes the same agent in place. The
-            // failure stays in its history; nothing else leaves Failed.
-            Failed => matches!(to, Ready),
+            // Failed or Completed -> Ready: a wake or a message reopens the
+            // same agent on a new task. The ended task stays in its history.
+            Failed | Completed => matches!(to, Ready),
             // Imported never leaves: the run is an archive, not a fleet.
-            Completed | Cancelled | Imported => false,
+            Cancelled | Imported => false,
         }
     }
 }

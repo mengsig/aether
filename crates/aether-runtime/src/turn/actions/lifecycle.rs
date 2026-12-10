@@ -76,6 +76,55 @@ fn foreign_artifacts_refusal(
     ))))
 }
 
+/// The caller's direct children that have not ended.
+pub(crate) fn live_children(runtime: &Runtime, parent: AgentId) -> Result<Vec<AgentId>> {
+    let children = runtime.store.agents(&aether_store::AgentFilter {
+        parent: Some(parent),
+        ..Default::default()
+    })?;
+    debug_assert!(children.iter().all(|child| child.parent == Some(parent)));
+    Ok(children
+        .into_iter()
+        .filter(|child| !child.status.is_terminal())
+        .map(|child| child.id)
+        .collect())
+}
+
+/// Refuses completion while children run, or cancels them first when asked.
+/// A long_lived agent only parks on settling, so its children are left alone.
+fn settle_children(
+    runtime: &Arc<Runtime>,
+    ctx: &TurnCtx,
+    cancel_children: bool,
+) -> Result<Option<ToolOutcome>> {
+    if ctx.agent.config.long_lived {
+        return Ok(None);
+    }
+    let live = live_children(runtime, ctx.agent.id)?;
+    if live.is_empty() {
+        return Ok(None);
+    }
+    if !cancel_children {
+        let names = live.iter().map(ToString::to_string).collect::<Vec<_>>();
+        return Ok(Some(ToolOutcome::error(format!(
+            "complete_task refused: live children {}. Wait for them, cancel them, or pass \
+             cancel_children: true.",
+            names.join(", ")
+        ))));
+    }
+    // A child mid-turn is cancelled cooperatively: its request is durable
+    // now, while its turn may still be winding down.
+    for child in live {
+        debug_assert_ne!(child, ctx.agent.id, "an agent is not its own child");
+        runtime.cancel_agent(
+            child,
+            Some("its parent completed its task".into()),
+            ctx.base_actor.clone(),
+        )?;
+    }
+    Ok(None)
+}
+
 fn complete_task(
     runtime: &Arc<Runtime>,
     ctx: &mut TurnCtx,
@@ -83,8 +132,12 @@ fn complete_task(
     summary: String,
     artifacts: Vec<ArtifactId>,
     structured: Option<serde_json::Value>,
+    cancel_children: bool,
 ) -> Result<ToolOutcome> {
     if let Some(refusal) = foreign_artifacts_refusal(runtime, ctx, &artifacts)? {
+        return Ok(refusal);
+    }
+    if let Some(refusal) = settle_children(runtime, ctx, cancel_children)? {
         return Ok(refusal);
     }
     let hold = runtime.hold();
@@ -106,6 +159,7 @@ fn complete_task(
         summary,
         artifacts,
         structured,
+        ended_without_completion: false,
     };
     mark_completed(&mut task, result.clone(), now())?;
     let mut commit = Commit::new()
@@ -120,6 +174,7 @@ fn complete_task(
         InboxKind::TaskCompleted {
             task: task.id,
             result: result.clone(),
+            agent: Some(ctx.agent.id),
         },
         ctx.base_actor.clone(),
     )?;
@@ -294,7 +349,16 @@ pub(super) fn apply(
             summary,
             artifacts,
             structured,
-        } => complete_task(runtime, ctx, effects, summary, artifacts, structured),
+            cancel_children,
+        } => complete_task(
+            runtime,
+            ctx,
+            effects,
+            summary,
+            artifacts,
+            structured,
+            cancel_children,
+        ),
         HarnessAction::FailTask { error, structured } => {
             fail_task(runtime, ctx, effects, error, structured)
         }

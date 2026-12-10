@@ -267,6 +267,9 @@ pub mod features {
     /// The daemon applies `AgentConfig.compaction_tokens`. A daemon without it
     /// ignores the field and the agent compacts at its model's threshold.
     pub const COMPACTION_TOKENS: &str = "compaction_tokens";
+    /// The daemon applies `Command::Wake.message` and wakes or reopens a
+    /// completed agent. A daemon without it ignores the message.
+    pub const WAKE_MESSAGE: &str = "wake_message";
 }
 
 mod handshake;

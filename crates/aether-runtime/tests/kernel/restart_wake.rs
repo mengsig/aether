@@ -147,15 +147,13 @@ async fn a_failed_agent_restarts_from_its_checkpoint() {
 }
 
 /// A failed agent is woken in place: the same id, its transcript intact, its
-/// failure still on the record, and reachable by message again. Before the
-/// wake a message is refused, as it always was; the wake is what a person
-/// does about it.
+/// failure still on the record, on a new task. Only its parent or a person
+/// wakes it: a message from anyone else is refused.
 #[tokio::test]
-async fn a_failed_agent_is_woken_in_place_and_answers_again() {
+async fn a_failed_agent_is_woken_in_place_on_a_new_task() {
     let h = harness(vec![
         ScriptedClient::tool_call("fail_task", json!({"error": "the index is corrupt"})),
-        ScriptedClient::text("Back; the index is still corrupt. Waiting for instructions."),
-        ScriptedClient::text("Rebuilding the index now."),
+        ScriptedClient::tool_call("complete_task", json!({"summary": "rebuilt the index"})),
     ])
     .await;
     let (agent, task) = h
@@ -165,22 +163,32 @@ async fn a_failed_agent_is_woken_in_place_and_answers_again() {
     let task = task.expect("task");
     h.wait_until(agent.id, |s| s.kind() == AgentStatusKind::Failed)
         .await;
+    let stranger = Actor::agent(aether_core::id::AgentId::new());
     let err = h
         .runtime
-        .send_message(agent.id, vec![ContentBlock::text("hello?")], Actor::user())
-        .expect_err("a failed agent is not reachable");
-    assert!(err.to_string().contains("failed"), "{err}");
+        .send_message(agent.id, vec![ContentBlock::text("hello?")], stranger)
+        .expect_err("a stranger does not wake a failed agent");
+    assert!(
+        err.to_string().contains("only its parent or a person"),
+        "{err}"
+    );
     let before = h.store.transcript(agent.id, 0).expect("transcript");
     assert!(!before.is_empty(), "the failure left a history to keep");
 
-    let woken = h.runtime.wake_agent(agent.id, Actor::user()).expect("wake");
-    assert_eq!(woken.id, agent.id, "the same agent, not a successor");
-    assert_eq!(woken.status.kind(), AgentStatusKind::Ready);
-    assert_eq!(woken.restarted_as, None);
-    assert_eq!(
-        woken.current_task, None,
-        "the task that ended with the failure is not carried as current"
-    );
+    let gate = h.client.hold_next_response();
+    let woken = h
+        .runtime
+        .wake_agent_with(agent.id, Actor::user(), Some("rebuild the index".into()))
+        .expect("wake");
+    assert_eq!(woken.agent.id, agent.id, "the same agent, not a successor");
+    assert_eq!(woken.agent.status.kind(), AgentStatusKind::Ready);
+    assert_eq!(woken.agent.restarted_as, None);
+    let follow_up = woken.task.expect("a new task");
+    assert_ne!(follow_up, task.id);
+    assert_eq!(woken.agent.current_task, Some(follow_up));
+    let fresh = h.store.task(follow_up).expect("task").expect("exists");
+    assert_eq!(fresh.objective, "rebuild the index");
+    assert_eq!(fresh.owner, Some(agent.id));
     let ended = h.store.task(task.id).expect("task").expect("exists");
     assert_eq!(
         ended.status.kind(),
@@ -200,38 +208,24 @@ async fn a_failed_agent_is_woken_in_place_and_answers_again() {
         failed_at < resumed_at,
         "the wake follows the failure: {t:?}"
     );
-    // Waking it again is refused: it is no longer failed.
+    // Waking it again is refused: it is no longer ended.
     let err = h
         .runtime
         .wake_agent(agent.id, Actor::user())
-        .expect_err("only a failed agent is woken");
-    assert!(err.to_string().contains("only a failed agent"), "{err}");
+        .expect_err("a live agent is not woken");
+    assert!(
+        err.to_string().contains("only a failed or completed agent"),
+        "{err}"
+    );
+    gate.cancel();
 
-    // The wake item gives it a turn, after which it parks like any chat agent.
-    h.wait_for("the woken agent took its wake turn", || {
-        h.client.remaining() == 1
-    })
-    .await;
-    h.wait_until(agent.id, |s| s.kind() == AgentStatusKind::Waiting)
-        .await;
-
-    // Reachable again, and it acts on the message with its history intact.
-    h.runtime
-        .send_message(
-            agent.id,
-            vec![ContentBlock::text("rebuild the index")],
-            Actor::user(),
-        )
-        .expect("a woken agent is reachable");
-    h.wait_for("the woken agent answered", || h.client.remaining() == 0)
-        .await;
-    h.wait_until(agent.id, |s| s.kind() == AgentStatusKind::Waiting)
+    h.wait_until(agent.id, |s| s.kind() == AgentStatusKind::Completed)
         .await;
     let request = h.client.requests().pop().expect("request");
     let texts: Vec<String> = request.messages.iter().map(|m| m.text()).collect();
     assert!(
         texts.iter().any(|m| m.contains("rebuild the index")),
-        "the new message reached it: {texts:?}"
+        "the wake's message reached it: {texts:?}"
     );
     assert!(
         texts
@@ -240,10 +234,6 @@ async fn a_failed_agent_is_woken_in_place_and_answers_again() {
         "the wake and its reason are part of the history it works from: {texts:?}"
     );
     let after = h.store.transcript(agent.id, 0).expect("transcript");
-    assert!(
-        after.len() > before.len(),
-        "the history grew, not restarted"
-    );
     let text = |entries: &[aether_store::TranscriptEntry]| -> Vec<String> {
         entries.iter().map(|e| e.message.text()).collect()
     };
@@ -252,6 +242,10 @@ async fn a_failed_agent_is_woken_in_place_and_answers_again() {
         text(&before),
         "everything from before the failure is still there"
     );
+    let done = h.store.task(follow_up).expect("task").expect("exists");
+    assert_eq!(done.status.kind(), TaskStatusKind::Completed);
+    let ended = h.store.task(task.id).expect("task").expect("exists");
+    assert_eq!(ended.status.kind(), TaskStatusKind::Failed);
 }
 
 /// A wake is refused where it would only be undone, or where a restart has
@@ -283,7 +277,10 @@ async fn a_wake_is_refused_where_a_restart_carried_the_agent_on() {
         .runtime
         .wake_agent(fresh.id, Actor::user())
         .expect_err("a live agent is not woken");
-    assert!(err.to_string().contains("only a failed agent"), "{err}");
+    assert!(
+        err.to_string().contains("only a failed or completed agent"),
+        "{err}"
+    );
     // Nor is the row patched: any update belongs to the successor.
     let err = h
         .runtime
@@ -309,7 +306,7 @@ async fn a_wake_is_refused_where_a_restart_carried_the_agent_on() {
 async fn a_wake_lifts_the_archive_it_finds() {
     let h = harness(vec![
         ScriptedClient::tool_call("fail_task", json!({"error": "the index is corrupt"})),
-        ScriptedClient::text("Back."),
+        ScriptedClient::tool_call("complete_task", json!({"summary": "back"})),
     ])
     .await;
     let (agent, _) = h
@@ -327,12 +324,10 @@ async fn a_wake_lifts_the_archive_it_finds() {
     let woken = h.runtime.wake_agent(agent.id, Actor::user()).expect("wake");
     assert!(!woken.archived);
     assert!(woken.is_live());
-    let status = h
-        .wait_until(agent.id, |s| s.kind() == AgentStatusKind::Waiting)
+    h.wait_until(agent.id, |s| s.kind() == AgentStatusKind::Completed)
         .await;
-    assert!(!status.is_terminal(), "{status:?}");
     let stored = h.store.agent(agent.id).expect("agent").expect("exists");
-    assert!(!stored.archived, "a live agent is never archived");
+    assert!(!stored.archived, "the wake's unarchive stands");
     let archive_events = types(h.store.as_ref(), agent.id)
         .into_iter()
         .filter(|t| t == "agent.archived")

@@ -67,6 +67,10 @@ pub(crate) fn prose_only_next(
     if summary.trim().is_empty() {
         return silent_turn(runtime, ctx, task, ran_tools);
     }
+    // Text is no result while children still run: wait for their reports.
+    if !super::actions::live_children(runtime, ctx.agent.id)?.is_empty() {
+        return Ok(Next::Waiting(WaitCondition::Inbox));
+    }
     // Native engines already own the tool loop and have ended it. Asking
     // them to close the same task again adds an otherwise unnecessary turn.
     if let CompletionSource::NativeTurn(jobs) = source {
@@ -244,7 +248,10 @@ fn complete_from_prose(
         return Ok(Next::Waiting(WaitCondition::Inbox));
     }
     let mut commit = Commit::new();
-    let result = super::prose_result::prose_result(summary);
+    let result = TaskResult {
+        ended_without_completion: true,
+        ..super::prose_result::prose_result(summary)
+    };
     if result.structured.is_some() {
         tracing::info!(task = %task.id, "the prose answer is a JSON object; kept as the structured result");
     }
@@ -260,6 +267,7 @@ fn complete_from_prose(
         InboxKind::TaskCompleted {
             task: task.id,
             result: result.clone(),
+            agent: Some(ctx.agent.id),
         },
         ctx.base_actor.clone(),
     )?;

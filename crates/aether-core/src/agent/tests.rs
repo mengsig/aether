@@ -371,36 +371,35 @@ fn terminal_states_are_final() {
     let err = a.transition(AgentStatus::Ready, now()).unwrap_err();
     assert_eq!(err.from, "cancelled");
     assert_eq!(err.to, "ready");
-    for status in [
-        AgentStatus::Completed { summary: None },
-        AgentStatus::Imported {
-            was: AgentStatusKind::Running,
-        },
-    ] {
-        let mut a = agent(status);
-        assert!(a.transition(AgentStatus::Ready, now()).is_err());
-    }
+    let mut a = agent(AgentStatus::Imported {
+        was: AgentStatusKind::Running,
+    });
+    assert!(a.transition(AgentStatus::Ready, now()).is_err());
 }
 
-/// Failed is terminal, and the one terminal state a person may leave: a
-/// wake puts the same agent back to Ready, and only to Ready.
+/// Failed and Completed are terminal, and the two terminal states an agent
+/// may leave: a wake or a reopen puts it back to Ready, and only to Ready.
 #[test]
-fn a_failed_agent_can_be_woken_to_ready_and_nothing_else() {
-    let failed = || {
-        agent(AgentStatus::Failed {
+fn a_failed_or_completed_agent_can_be_woken_to_ready_and_nothing_else() {
+    let ended = [
+        AgentStatus::Failed {
             error: "provider down".into(),
-        })
-    };
-    assert!(failed().status.is_terminal());
-    let mut a = failed();
-    a.transition(AgentStatus::Ready, now()).expect("woken");
-    assert!(a.is_live());
-    for kind in AgentStatusKind::ALL {
-        assert_eq!(
-            AgentStatusKind::Failed.can_transition_to(kind),
-            kind == AgentStatusKind::Ready,
-            "failed -> {kind}"
-        );
+        },
+        AgentStatus::Completed { summary: None },
+    ];
+    for status in ended {
+        let from = status.kind();
+        assert!(status.is_terminal());
+        let mut a = agent(status);
+        a.transition(AgentStatus::Ready, now()).expect("woken");
+        assert!(a.is_live());
+        for kind in AgentStatusKind::ALL {
+            assert_eq!(
+                from.can_transition_to(kind),
+                kind == AgentStatusKind::Ready,
+                "{from} -> {kind}"
+            );
+        }
     }
 }
 

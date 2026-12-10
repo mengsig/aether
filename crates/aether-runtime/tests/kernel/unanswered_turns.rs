@@ -95,13 +95,12 @@ async fn silent_turns_in_a_row_fail_the_task_instead_of_completing_it() {
 }
 
 /// The nudge a worker got on an earlier task does not count for the next one:
-/// a first prose reply on the new task is nudged, not taken as its result.
+/// a first prose reply on the task a wake opens is nudged, not its result.
 #[tokio::test]
 async fn a_nudge_sent_for_an_earlier_task_does_not_count_for_the_next() {
     let h = harness(vec![
         ScriptedClient::text("I looked at the first task."),
         ScriptedClient::tool_call("fail_task", json!({"error": "the index is corrupt"})),
-        ScriptedClient::text("Back, and waiting."),
         ScriptedClient::text("Here is what I found on the second task."),
         ScriptedClient::tool_call("complete_task", json!({"summary": "second task done"})),
     ])
@@ -113,34 +112,20 @@ async fn a_nudge_sent_for_an_earlier_task_does_not_count_for_the_next() {
     let first = first.expect("task");
     h.wait_until(agent.id, |s| s.kind() == AgentStatusKind::Failed)
         .await;
-    h.runtime.wake_agent(agent.id, Actor::user()).expect("wake");
-    h.wait_for("the woken agent took its wake turn", || {
-        h.client.remaining() == 2
-    })
-    .await;
-    h.wait_until(agent.id, |s| s.kind() == AgentStatusKind::Waiting)
-        .await;
+    assert!(last_request_mentions(
+        &h,
+        &format!("Your task {} is still active", first.id)
+    ));
 
-    let second = h
+    let woken = h
         .runtime
-        .create_task(
-            aether_runtime::CreateTaskSpec {
-                objective: "summarise the second finding".into(),
-                owner: Some(agent.id),
-                parent_task: None,
-                dependencies: Vec::new(),
-                priority: Default::default(),
-            },
-            Actor::user(),
-        )
-        .expect("assign a second task");
-    h.runtime
-        .send_message(
+        .wake_agent_with(
             agent.id,
-            vec![ContentBlock::text("please take the new task")],
             Actor::user(),
+            Some("summarise the second finding".into()),
         )
-        .expect("send");
+        .expect("wake");
+    let second = woken.task.expect("the wake opens a new task");
     let status = h.wait_until(agent.id, |s| s.is_terminal()).await;
     assert_eq!(
         status,
@@ -148,7 +133,7 @@ async fn a_nudge_sent_for_an_earlier_task_does_not_count_for_the_next() {
             summary: Some("second task done".into())
         }
     );
-    let second = h.store.task(second.id).expect("task").expect("exists");
+    let second = h.store.task(second).expect("task").expect("exists");
     assert_eq!(
         second.result().map(|r| r.summary.as_str()),
         Some("second task done"),
@@ -158,5 +143,7 @@ async fn a_nudge_sent_for_an_earlier_task_does_not_count_for_the_next() {
         &h,
         &format!("Your task {} is still active", second.id)
     ));
+    let first = h.store.task(first.id).expect("task").expect("exists");
+    assert_eq!(first.status.kind(), TaskStatusKind::Failed);
     assert_ne!(first.id, second.id);
 }

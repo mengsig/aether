@@ -127,6 +127,7 @@ section and key. Omitted settings use the shipped defaults.
 | `scheduler.run_hard_stop_tokens` | Unset | The same stop in total tokens, for engines that report no dollar cost. |
 | `approval.default` | `"yolo"` | `"ask"` gates external effects; local mutations need an explicit agent policy. |
 | `retention.completed_run_days` | `7` | Retain eligible completed runs this many days. |
+| `retention.resume_window_days` | `30` | Wake or reopen a finished agent in its own session within this many days; its history is kept at least as long. `0` always resumes from the checkpoint. |
 
 ### Claude long-lived token
 

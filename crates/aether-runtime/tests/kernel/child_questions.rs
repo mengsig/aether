@@ -194,7 +194,7 @@ async fn a_childs_report_wakes_its_parent_and_the_wait_resumes() {
             _ => None,
         })
         .collect::<Vec<_>>();
-    let woke = format!("message from {}, whose task you are waiting on", child.id);
+    let woke = format!("message from your child {}", child.id);
     assert!(reasons.contains(&woke), "{reasons:?}");
 }
 

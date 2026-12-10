@@ -107,7 +107,10 @@ impl App {
             },
             SlashCommand::Wake => match self.need_agent() {
                 Some(agent) => vec![Effect::Request {
-                    command: Command::Wake { agent },
+                    command: Command::Wake {
+                        agent,
+                        message: None,
+                    },
                     then: Then::Woken,
                 }],
                 None => Vec::new(),

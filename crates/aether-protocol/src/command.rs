@@ -255,9 +255,14 @@ pub enum Command {
     },
     /// Bring a failed agent back in place, with its history and context:
     /// it becomes Ready and reachable again under the same id. Additive in
-    /// protocol 8; older daemons refuse the tag as unknown.
+    /// protocol 8; older daemons refuse the tag as unknown. From 1.5.4 a
+    /// completed agent is reopened too, on a new task.
     Wake {
         agent: AgentId,
+        /// Delivered with the wake, and the new task's objective. Announced by
+        /// [`features::WAKE_MESSAGE`](crate::features::WAKE_MESSAGE).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
     },
     /// Pause an agent: a durable flag, orthogonal to its status. With
     /// `subtree` it reaches every live agent beneath it too (§3.1).

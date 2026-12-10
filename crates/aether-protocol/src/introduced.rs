@@ -57,6 +57,7 @@ impl Command {
             Self::ConfigureRemote { settings, .. } if settings.mounts.is_some() => {
                 Introduced::Feature(features::REMOTE_MOUNTS)
             }
+            Self::Wake { message: Some(_), .. } => Introduced::Feature(features::WAKE_MESSAGE),
             Self::AppendNote { level, .. } if !level.is_info() => Introduced::Version(24),
             Self::AppendNote { .. } => Introduced::Feature(features::NOTES),
             Self::PostNotification { .. } | Self::ListNotifications { .. }
@@ -203,6 +204,27 @@ mod tests {
             command(plain).introduced(),
             Introduced::Version(FIRST_VERSION)
         );
+    }
+
+    /// Only a wake carrying a message needs `wake_message`: an older daemon
+    /// would wake the agent and drop the words.
+    #[test]
+    fn a_wake_with_a_message_needs_the_wake_message_feature() {
+        let agent = aether_core::id::AgentId::new();
+        let said = json!({"cmd": "wake", "agent": agent, "message": "try again"});
+        assert_eq!(
+            command(said).introduced(),
+            Introduced::Feature(features::WAKE_MESSAGE)
+        );
+        let bare = json!({"cmd": "wake", "agent": agent});
+        assert_eq!(
+            command(bare.clone()).introduced(),
+            Introduced::Version(FIRST_VERSION)
+        );
+        let Command::Wake { message, .. } = command(bare) else {
+            unreachable!()
+        };
+        assert_eq!(message, None, "a 1.5.3 client's wake still decodes");
     }
 
     /// Only an important note needs the `conversation` feature; a plain one

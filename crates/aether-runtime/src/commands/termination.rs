@@ -288,6 +288,7 @@ impl Runtime {
                         InboxKind::TaskCompleted {
                             task: task_id,
                             result,
+                            agent: Some(agent.id),
                         },
                     )
                 }

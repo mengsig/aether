@@ -476,7 +476,7 @@ impl AgentTranscript {
 
 fn own_result(t: &mut AgentTranscript, agent: AgentId, event: &Event, look: &Lookup<'_>) {
     let (outcome, result) = match &event.kind {
-        EventKind::TaskCompleted { result } => (ChildOutcome::Finished, result.summary.clone()),
+        EventKind::TaskCompleted { result } => (ChildOutcome::Finished, result.display_summary()),
         EventKind::AgentCompleted { summary } => {
             (ChildOutcome::Finished, summary.clone().unwrap_or_default())
         }
@@ -2739,7 +2739,7 @@ fn child_result(transcripts: &mut Transcripts, child: AgentId, event: &Event, ct
     };
     let (outcome, result) = match &event.kind {
         EventKind::TaskCompleted { result } => {
-            (ChildOutcome::Finished, Some(result.summary.clone()))
+            (ChildOutcome::Finished, Some(result.display_summary()))
         }
         EventKind::AgentCompleted { summary } => (ChildOutcome::Finished, summary.clone()),
         EventKind::TaskFailed { error, .. } | EventKind::AgentFailed { error } => {

@@ -216,7 +216,7 @@ async fn a_wait_the_other_side_can_end_is_no_cycle() {
 }
 
 #[tokio::test]
-async fn a_childs_message_reaches_a_parent_waiting_on_its_task() {
+async fn a_childs_message_reaches_its_parent_in_any_wait() {
     let (runtime, _dir) = runtime().await;
     let (parent, child, child_task) = family(&runtime);
     let awaiting = WaitCondition::Task { id: child_task };
@@ -228,27 +228,18 @@ async fn a_childs_message_reaches_a_parent_waiting_on_its_task() {
         .expect("read")
         .expect("agent");
 
-    let reason = scheduler::urgent_inbox(&runtime, &parent, Some(&awaiting)).expect("urgent");
-    assert_eq!(
-        reason.as_deref(),
-        Some(format!("message from {}, whose task you are waiting on", child.id).as_str())
-    );
-    let unrelated = WaitCondition::Inbox;
-    assert!(
-        scheduler::urgent_inbox(&runtime, &parent, Some(&unrelated))
-            .expect("urgent")
-            .is_none(),
-        "a wait on no task of the child still defers its report"
-    );
+    let expected = format!("message from your child {}", child.id);
+    let deadline = WaitCondition::Deadline {
+        at: aether_core::time::now() + chrono::Duration::hours(1),
+    };
+    // Every form of wait hears its child: on its task, on anything, on a time.
+    for condition in [&awaiting, &WaitCondition::Inbox, &deadline] {
+        let reason = scheduler::urgent_inbox(&runtime, &parent, Some(condition)).expect("urgent");
+        assert_eq!(reason.as_deref(), Some(expected.as_str()), "{condition:?}");
+    }
 
     scheduler::tick(&runtime).expect("tick");
-    assert_eq!(
-        resumed(&runtime, parent.id),
-        [format!(
-            "message from {}, whose task you are waiting on",
-            child.id
-        )]
-    );
+    assert_eq!(resumed(&runtime, parent.id), [expected]);
     let woken = runtime
         .store
         .agent(parent.id)

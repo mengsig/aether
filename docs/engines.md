@@ -19,25 +19,35 @@ Native Claude and Codex agents retain their own guidance even when profiles
 are enabled globally; task instructions and Aether orchestration tools remain
 available.
 
-The first time a one-shot agent ends a turn in nonblank prose with its task
-still active, Aether schedules a turn in the same conversation with a
-reminder to call `complete_task` or `fail_task`. A queued reminder must reach
-the agent before its prose can complete the task. A first prose answer on
-the last allowed turn is used immediately because there is no turn left for
-a reminder. In either case, Aether records the final answer as the result
-with `"implicit": true` and labels the completion as implicit in the
-creator's inbox prompt. The worker then reaches its terminal `Completed`
-state. Its parent or task creator can send a follow-up to resume the same
-conversation. The operator can use `aether wake AGENT_ID`, including after
-an explicit completion. The completed task keeps its result. The worker
-takes its next turn in a new process generation and reports follow-up
-results with `send_message`. Processes it already handed to an ancestor
-stay with the ancestor.
+A one-shot agent that ends a turn in nonblank text with its task still
+active, and no live children, completes the task with that text. A native
+engine has already ended its own tool loop, so its task completes at once.
+An API agent is first reminded once, in the same conversation, to call
+`complete_task` or `fail_task`; a second text-only answer completes the
+task, as does a first one on the last allowed turn. The result carries
+`"ended_without_completion": true` (read from the `"implicit": true` of
+1.5.1 and 1.5.2 records), `aether tasks` stars it, and the creator's inbox
+event names the agent, the task and the last message, with a hint to
+`send_message` the agent to resume it. While the agent's children still run,
+a text-only end waits for their reports instead.
 
-Both native and API agents follow this rule. Aether uses the task's state
-without interpreting the prose. An outstanding wait takes precedence, and
-long-lived agents return to waiting for input with their task open. Blank
-or unanswered turns retain bounded recovery.
+The worker then reaches its terminal `Completed` state. A `send_message` to
+it from any agent, or `aether wake AGENT_ID [MESSAGE]` from its parent or a
+person, reopens it in the same conversation on a new task; the old task
+keeps its result, and the new task's result goes to the old task's creator,
+who can `wait_for` it. A failed agent is woken the same way, but only by its
+parent or a person; its failed task stays failed. Past the resume window
+(`[retention] resume_window_days`, 30 days by default) the wake starts a new
+session rebuilt from the agent's checkpoint and history, and tells the agent
+so. The worker takes its next turn in a new process generation. Processes it
+already handed to an ancestor stay with the ancestor.
+
+A parent's `complete_task` is refused while it has live children, naming
+them, unless it passes `cancel_children: true`; `fail_task` still ends it.
+Long-lived agents are exempt. Aether uses the task's state without
+interpreting the prose. An outstanding wait takes precedence, and long-lived
+agents return to waiting for input with their task open. Blank or unanswered
+turns retain bounded recovery.
 
 A final answer given while native background jobs still ran (a `make ci`
 started in the background, then "I'll report when it finishes") does not

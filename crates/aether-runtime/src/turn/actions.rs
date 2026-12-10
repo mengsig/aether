@@ -7,6 +7,8 @@ mod memory;
 mod notify;
 mod schedules;
 
+pub(crate) use lifecycle::live_children;
+
 use crate::workspace::review::path_text as workspace_path_for_reply;
 
 /// Apply a harness action: validate, transition, record. Returns what the

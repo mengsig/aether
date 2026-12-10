@@ -290,7 +290,13 @@ impl Client {
     /// Bring a failed agent back in place, keeping its history and context.
     /// Returns the agent, now Ready.
     pub async fn wake(&self, agent: AgentId) -> Result<Agent> {
-        match self.request(Command::Wake { agent }).await? {
+        self.wake_with(agent, None).await
+    }
+
+    /// Wake a failed agent or reopen a completed one, with `message` as its
+    /// next input and new task. A message needs a daemon serving `wake_message`.
+    pub async fn wake_with(&self, agent: AgentId, message: Option<String>) -> Result<Agent> {
+        match self.request(Command::Wake { agent, message }).await? {
             Reply::Agent(a) => Ok(a),
             other => Err(unexpected("agent", &other)),
         }

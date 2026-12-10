@@ -365,18 +365,22 @@ pub async fn restart(
 pub async fn wake(
     socket: impl Into<aether_client::Endpoint>,
     agent: super::AgentRef,
+    message: Option<String>,
     json: bool,
 ) -> anyhow::Result<()> {
     let socket = socket.into();
     let client = connect(&socket).await?;
     let id = agent.resolve(&client, &socket).await?;
-    let woken = client.wake(id).await?;
+    let woken = client.wake_with(id, message).await?;
     if json {
         println!("{}", serde_json::to_string_pretty(&woken)?);
         return Ok(());
     }
+    let task = woken
+        .current_task
+        .map_or_else(String::new, |task| format!(" on task {task}"));
     println!(
-        "{} ({}) woken: now {}",
+        "{} ({}) woken{task}: now {}",
         woken.id,
         sane(&woken.name),
         woken.status.kind()

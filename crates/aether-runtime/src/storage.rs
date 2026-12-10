@@ -81,7 +81,7 @@ impl Runtime {
             "artifacts": {"policy": "existing payload retention; storage.artifacts_days overrides age",
                 "retention_days": self.config.retention.max_age_days, "max_total_bytes": self.config.retention.max_total_bytes},
             "event_history": {"policy": "existing completed-run retention; storage.event_history_days overrides age",
-                "retention_days": config.event_history_days.unwrap_or(self.models.config().retention.completed_run_days.get())},
+                "retention_days": self.history_days()},
         });
         if let Some(paths) = &self.config.storage_paths {
             let root = paths
