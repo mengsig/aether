@@ -117,23 +117,25 @@ pub async fn live_processes(agents: &[AgentId]) -> Vec<AgentProcess> {
         .collect()
 }
 
-/// Live processes tagged with `agent`, by pid, found without awaiting: what a
-/// reap of `agent` would signal outside its engine scope, less the kept ones. Sorted.
+/// The pids a reap of `agent` alone would signal now: [`live_processes`]'
+/// selection, kept processes aside, for a caller that cannot await. The scope
+/// lookup runs on a thread of its own, so any caller may block on it. Sorted.
 #[cfg(target_os = "linux")]
-pub fn tagged_pids(agent: AgentId) -> Vec<u32> {
-    let Some(tag) = linux::tag_entry(agent) else {
-        return Vec::new();
+pub fn reap_selection_blocking(agent: AgentId) -> std::io::Result<Vec<u32>> {
+    let lookup = || -> std::io::Result<Vec<u32>> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        Ok(runtime.block_on(async { linux::Sweep::new(&[agent]).await.members() }))
     };
-    let uid = nix::unistd::geteuid().as_raw();
-    let proc_root = std::path::Path::new("/proc");
-    let mut pids = linux::tagged(proc_root, &[tag], std::process::id(), uid);
-    pids.retain(|pid| !linux::kept(proc_root, *pid, uid));
+    let pids = std::thread::scope(|scope| scope.spawn(lookup).join())
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
     debug_assert!(pids.windows(2).all(|pair| pair[0] < pair[1]));
     debug_assert!(
         !pids.contains(&std::process::id()),
-        "the daemon is never tagged"
+        "the daemon is never swept"
     );
-    pids
+    Ok(pids)
 }
 
 /// The agents some live process of this user is tagged with, or that still
@@ -243,8 +245,8 @@ pub async fn live_processes(_agents: &[AgentId]) -> Vec<AgentProcess> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn tagged_pids(_agent: AgentId) -> Vec<u32> {
-    Vec::new()
+pub fn reap_selection_blocking(_agent: AgentId) -> std::io::Result<Vec<u32>> {
+    Ok(Vec::new())
 }
 
 /// Nothing can be found again on this platform.

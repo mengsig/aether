@@ -57,6 +57,8 @@ impl Command {
             Self::ConfigureRemote { settings, .. } if settings.mounts.is_some() => {
                 Introduced::Feature(features::REMOTE_MOUNTS)
             }
+            // A daemon announcing `wake_key` announces `wake_message` too.
+            Self::Wake { idempotency_key: Some(_), .. } => Introduced::Feature(features::WAKE_KEY),
             Self::Wake { message: Some(_), .. } => Introduced::Feature(features::WAKE_MESSAGE),
             Self::AppendNote { level, .. } if !level.is_info() => Introduced::Version(24),
             Self::AppendNote { .. } => Introduced::Feature(features::NOTES),
@@ -225,6 +227,31 @@ mod tests {
             unreachable!()
         };
         assert_eq!(message, None, "a 1.5.3 client's wake still decodes");
+    }
+
+    /// A keyed wake needs `wake_key`, and its fingerprint covers the message:
+    /// the same key with other words is a different request, not a retry.
+    #[test]
+    fn a_keyed_wake_needs_the_wake_key_feature_and_digests_its_message() {
+        let agent = aether_core::id::AgentId::new();
+        let keyed = |message: &str| {
+            command(json!({"cmd": "wake", "agent": agent, "message": message,
+                "idempotency_key": "wake-1"}))
+        };
+        let bare_keyed = command(json!({"cmd": "wake", "agent": agent, "idempotency_key": "k"}));
+        assert_eq!(
+            bare_keyed.introduced(),
+            Introduced::Feature(features::WAKE_KEY)
+        );
+        let first = keyed("try again");
+        assert_eq!(first.introduced(), Introduced::Feature(features::WAKE_KEY));
+        let digest = |command: &Command| {
+            let request = command.keyed_request().expect("keyed").expect("fields");
+            assert_eq!(request.key, "wake-1");
+            request.fields
+        };
+        assert_eq!(digest(&first), digest(&keyed("try again")));
+        assert_ne!(digest(&first), digest(&keyed("something else")));
     }
 
     /// Only an important note needs the `conversation` feature; a plain one

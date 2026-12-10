@@ -263,6 +263,10 @@ pub enum Command {
         /// [`features::WAKE_MESSAGE`](crate::features::WAKE_MESSAGE).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,
+        /// Makes the wake retryable; see [`CreateAgent::idempotency_key`].
+        /// Announced by [`features::WAKE_KEY`](crate::features::WAKE_KEY).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idempotency_key: Option<String>,
     },
     /// Pause an agent: a durable flag, orthogonal to its status. With
     /// `subtree` it reaches every live agent beneath it too (§3.1).
@@ -926,6 +930,18 @@ impl Command {
                     agent: *agent,
                 }),
             ),
+            Self::Wake {
+                agent,
+                message,
+                idempotency_key,
+            } => (
+                idempotency_key.as_deref()?,
+                serde_json::to_value(WakeFingerprint {
+                    cmd: "wake",
+                    agent: *agent,
+                    message,
+                }),
+            ),
             _ => return self.additional_keyed_request(),
         };
         Some(fields.map(|fields| KeyedRequest { key, fields }))
@@ -1164,6 +1180,13 @@ struct ResolveApprovalFingerprint<'a> {
 struct RestartFingerprint {
     cmd: &'static str,
     agent: AgentId,
+}
+
+#[derive(Serialize)]
+struct WakeFingerprint<'a> {
+    cmd: &'static str,
+    agent: AgentId,
+    message: &'a Option<String>,
 }
 
 fn is_skip(busy: &aether_core::schedule::BusyPolicy) -> bool {

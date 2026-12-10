@@ -326,10 +326,15 @@ the Rust client refuses such a create itself.
 `wake_message` means `wake` accepts an optional `message`: the woken agent
 gets it as an inbox message, and its new task takes it as the objective. A
 `wake` without one works on every daemon; the Rust client refuses a message
-to a daemon that does not announce the feature. From 1.5.4 a `wake` of a
-completed agent, or of a failed one with a `message`, puts it on a new task
-whose result goes to the old task's creator; a bare `wake` of a failed agent
-opens no task, as before. A completed task's `result` carries
+to a daemon that does not announce the feature. From 1.5.4 a `wake` with a
+`message`, or a bare `wake` of a completed agent that had a task, puts it on
+a new task whose result goes to the old task's creator, or to the waker when
+there was none. That creator and a live parent, unless one of them sent the
+wake, get a `wake` inbox item naming the new task. A bare `wake` of a failed
+agent opens no task and tells nobody, as before.
+
+`wake_key` means `wake` accepts an `idempotency_key`; see
+[remote.md](remote.md) for how a keyed retry converges. A completed task's `result` carries
 `"ended_without_completion": true` when the agent's text became the result
 without `complete_task`, and the creator's `task_completed` inbox item names
 the `agent`. Older clients ignore both fields.

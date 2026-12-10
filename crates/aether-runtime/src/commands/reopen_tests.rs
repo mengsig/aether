@@ -560,3 +560,153 @@ async fn a_wake_is_refused_while_processes_it_handed_up_still_run() {
     kept.wait().expect("reaped kept");
     woken.expect("only a kept process runs now");
 }
+
+fn wake_key(key: &str, agent: AgentId, message: &str) -> aether_core::idempotency::Submission {
+    let fields = serde_json::json!({"cmd": "wake", "agent": agent, "message": message});
+    aether_core::idempotency::Submission::new(key, &fields).expect("submission")
+}
+
+fn owned_tasks(runtime: &Runtime, agent: AgentId) -> usize {
+    let tasks = runtime
+        .store
+        .tasks(&aether_store::TaskFilter {
+            owner: Some(agent),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(tasks.iter().all(|task| task.owner == Some(agent)));
+    tasks.len()
+}
+
+/// A keyed wake retried after the woken work ended returns the first wake
+/// and opens no second task; the same key with other words is refused.
+#[tokio::test]
+async fn a_keyed_wake_retried_after_the_work_ended_converges_on_the_first() {
+    let (runtime, _dir) = runtime().await;
+    let agent = create(&runtime, None);
+    end(&runtime, agent.id, completed(), 1);
+    let key = wake_key("wake-1", agent.id, "chart it");
+    let first = runtime
+        .wake_agent_keyed(
+            agent.id,
+            Actor::user(),
+            Some("chart it".into()),
+            Some(key.clone()),
+        )
+        .expect("woken");
+    let task = first.task.expect("a new task");
+    end(&runtime, agent.id, completed(), 0);
+    assert_eq!(owned_tasks(&runtime, agent.id), 2);
+
+    let retry = runtime
+        .wake_agent_keyed(agent.id, Actor::user(), Some("chart it".into()), Some(key))
+        .expect("the retry converges");
+    assert_eq!(retry.task, Some(task));
+    assert_eq!(retry.agent.id, agent.id);
+    assert_eq!(owned_tasks(&runtime, agent.id), 2, "no second task");
+    let row = runtime.store.agent(agent.id).unwrap().unwrap();
+    assert_eq!(
+        row.status.kind(),
+        AgentStatusKind::Completed,
+        "not woken again"
+    );
+
+    let other = wake_key("wake-1", agent.id, "something else");
+    let err = runtime
+        .wake_agent_keyed(
+            agent.id,
+            Actor::user(),
+            Some("something else".into()),
+            Some(other),
+        )
+        .expect_err("a different request under the same key");
+    assert!(
+        err.to_string()
+            .contains("a different request needs a new key"),
+        "{err}"
+    );
+    assert_eq!(owned_tasks(&runtime, agent.id), 2);
+}
+
+/// Neither an imported nor a cancelled agent is woken, and neither panics.
+#[tokio::test]
+async fn an_imported_agent_is_refused_a_wake_without_a_panic() {
+    let (runtime, _dir) = runtime().await;
+    let agent = create(&runtime, None);
+    let mut row = runtime.store.agent(agent.id).unwrap().unwrap();
+    row.status = AgentStatus::Imported {
+        was: AgentStatusKind::Completed,
+    };
+    upsert(&runtime, row.clone());
+    let err = runtime
+        .wake_agent_with(agent.id, Actor::user(), Some("again".into()))
+        .expect_err("an imported record is not woken");
+    assert!(
+        err.to_string().contains("only a failed or completed agent"),
+        "{err}"
+    );
+    let err = runtime
+        .send_message(agent.id, vec![ContentBlock::text("back?")], Actor::user())
+        .expect_err("nor reopened by a message");
+    assert!(err.to_string().contains("imported"), "{err}");
+    assert_eq!(runtime.store.agent(agent.id).unwrap().unwrap(), row);
+}
+
+/// Under an ended parent the reopened child still nests in every ancestor up
+/// to the nearest live one, though that one narrowed after the parent ended.
+#[tokio::test]
+async fn a_reopen_under_an_ended_parent_stays_inside_a_narrowed_live_ancestor() {
+    let (runtime, _dir) = runtime().await;
+    let root = create(&runtime, None);
+    let parent = create(&runtime, Some(root.id));
+    let child = create(&runtime, Some(parent.id));
+    end(&runtime, child.id, completed(), 1);
+    end(&runtime, parent.id, completed(), 1);
+    let mut narrowed = runtime.store.agent(root.id).unwrap().unwrap();
+    assert_eq!(
+        narrowed.scope.network,
+        aether_core::agent::NetworkPolicy::Allowed
+    );
+    narrowed.scope.network = aether_core::agent::NetworkPolicy::Denied;
+    upsert(&runtime, narrowed);
+
+    let before = runtime.store.agent(child.id).unwrap().unwrap();
+    let err = runtime
+        .wake_agent(child.id, Actor::user())
+        .expect_err("wider than the live root");
+    let text = err.to_string();
+    assert!(
+        text.contains(&root.id.to_string()) && text.contains("network"),
+        "{text}"
+    );
+    let err = runtime
+        .send_message(child.id, vec![ContentBlock::text("more")], Actor::user())
+        .expect_err("a message is held to the same bounds");
+    assert!(err.to_string().contains("network"), "{err}");
+    assert_eq!(runtime.store.agent(child.id).unwrap().unwrap(), before);
+}
+
+/// An agent that handed processes up after the scan before the hold is
+/// refused as winding down, never reopened unchecked.
+#[tokio::test]
+async fn a_hand_up_after_the_process_scan_refuses_the_reopen() {
+    let (runtime, _dir) = runtime().await;
+    let parent = create(&runtime, None);
+    let child = create(&runtime, Some(parent.id));
+    end(&runtime, child.id, completed(), 1);
+    let row = runtime.store.agent(child.id).unwrap().unwrap();
+    let unscanned = super::HandedScan::default();
+    runtime
+        .refuse_handed_processes(&row, &unscanned)
+        .expect("nothing handed up");
+    runtime.handed_to.lock().insert(child.id, parent.id);
+    let err = runtime
+        .refuse_handed_processes(&row, &unscanned)
+        .expect_err("handed up since the scan");
+    assert!(err.to_string().contains("winding down"), "{err}");
+    let scanned = runtime.scan_handed_processes(child.id).expect("scan");
+    assert!(scanned.looked && scanned.pids.is_empty(), "{scanned:?}");
+    runtime
+        .refuse_handed_processes(&row, &scanned)
+        .expect("scanned, and nothing of it runs");
+}

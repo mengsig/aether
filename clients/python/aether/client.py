@@ -29,7 +29,10 @@ CLIENT_NAME = "aether-python"
 CLIENT_VERSION = "1.5.4"
 
 # Command fields an older daemon ignores, keyed to the feature that announces them.
-FEATURE_FIELDS = {("wake", "message"): "wake_message"}
+FEATURE_FIELDS = {
+    ("wake", "message"): "wake_message",
+    ("wake", "idempotency_key"): "wake_key",
+}
 
 # Longest accepted frame, matching the daemon's own cap.
 MAX_LINE = 64 * 1024 * 1024

@@ -113,6 +113,7 @@ test("a wake message is refused to a daemon that does not announce wake_message"
   const client = await AetherClient.connectTcp("127.0.0.1", daemon.port, "test-token");
   try {
     await assert.rejects(() => client.request(wake({ agent: "agt_x", message: "retry" })), /wake_message/);
+    await assert.rejects(() => client.request(wake({ agent: "agt_x", idempotency_key: "wake-1" })), /wake_key/);
     assert.equal((client as unknown as { pending: Map<number, unknown> }).pending.size, 0);
   } finally {
     client.close();

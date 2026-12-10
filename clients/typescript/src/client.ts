@@ -45,6 +45,7 @@ const CLIENT_VERSION = "1.5.4";
 /** Command fields an older daemon ignores, with the feature that announces them. */
 const FEATURE_FIELDS: ReadonlyArray<readonly [string, string, string]> = [
   ["wake", "message", "wake_message"],
+  ["wake", "idempotency_key", "wake_key"],
 ];
 
 // Longest accepted line, matching the daemon's own cap (MAX_LINE in

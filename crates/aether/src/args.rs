@@ -545,7 +545,8 @@ pub(crate) enum Cmd {
         json: bool,
     },
     /// Wake a failed agent or reopen a completed one in place: same history
-    /// and context. A new task, unless a failed agent is woken without a message.
+    /// and context. It gets a new task when woken with a message or when it
+    /// had completed a task; a failed agent woken bare gets none.
     Wake {
         agent: cli::AgentRef,
         /// What to tell it; it becomes the new task's objective.

@@ -296,7 +296,24 @@ impl Client {
     /// Wake a failed agent or reopen a completed one, with `message` as its
     /// next input and new task. A message needs a daemon serving `wake_message`.
     pub async fn wake_with(&self, agent: AgentId, message: Option<String>) -> Result<Agent> {
-        match self.request(Command::Wake { agent, message }).await? {
+        self.wake_keyed(agent, message, None).await
+    }
+
+    /// [`Self::wake_with`] under `idempotency_key`: a retry with the same key
+    /// and message returns the first wake's agent and opens no second task.
+    /// A key needs a daemon serving `wake_key`.
+    pub async fn wake_keyed(
+        &self,
+        agent: AgentId,
+        message: Option<String>,
+        idempotency_key: Option<String>,
+    ) -> Result<Agent> {
+        let command = Command::Wake {
+            agent,
+            message,
+            idempotency_key,
+        };
+        match self.request(command).await? {
             Reply::Agent(a) => Ok(a),
             other => Err(unexpected("agent", &other)),
         }

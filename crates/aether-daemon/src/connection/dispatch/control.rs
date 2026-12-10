@@ -73,8 +73,8 @@ pub(super) async fn dispatch(
             rt.restart_agent_keyed(agent, by, submission)
                 .map_err(map_err)?,
         )),
-        Command::Wake { agent, message } => Ok(Reply::Agent(
-            rt.wake_agent_with(agent, by, message)
+        Command::Wake { agent, message, .. } => Ok(Reply::Agent(
+            rt.wake_agent_keyed(agent, by, message, submission)
                 .map_err(map_err)?
                 .agent,
         )),

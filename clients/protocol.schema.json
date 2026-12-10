@@ -3020,6 +3020,13 @@
               "const": "wake",
               "type": "string"
             },
+            "idempotency_key": {
+              "description": "Makes the wake retryable; see [`CreateAgent::idempotency_key`].\nAnnounced by [`features::WAKE_KEY`](crate::features::WAKE_KEY).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "message": {
               "description": "Delivered with the wake, and the new task's objective. Announced by\n[`features::WAKE_MESSAGE`](crate::features::WAKE_MESSAGE).",
               "type": [

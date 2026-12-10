@@ -14,6 +14,7 @@ import type {
 export interface WakeCommand {
   "cmd": "wake";
   "agent": AgentId;
+  "idempotency_key"?: string | null;
   "message"?: string | null;
 }
 

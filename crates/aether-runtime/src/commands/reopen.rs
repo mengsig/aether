@@ -16,7 +16,7 @@ const OBJECTIVE_CHARS: usize = 300;
 const NOTE_QUOTE_CHARS: usize = 500;
 
 /// An agent brought back by a wake or a message, and the task it now has.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Reopened {
     pub agent: Agent,
     /// `None` when the agent had no ended task to follow up on.
@@ -57,13 +57,34 @@ impl Runtime {
         by: Actor,
         message: Option<String>,
     ) -> Result<Reopened> {
+        self.wake_agent_keyed(id, by, message, None)
+    }
+
+    /// [`Runtime::wake_agent_with`] a client can retry: under `submission`'s
+    /// key a second identical wake returns the first one's outcome and opens
+    /// no second task, even after the woken work ended.
+    pub fn wake_agent_keyed(
+        &self,
+        id: AgentId,
+        by: Actor,
+        message: Option<String>,
+        submission: Option<aether_core::idempotency::Submission>,
+    ) -> Result<Reopened> {
         let message = message.filter(|text| !text.trim().is_empty());
         if let Some(text) = &message {
             super::messaging::check_text_size("message", text.len())?;
         }
+        let handed = self.scan_handed_processes(id)?;
         // Under the hold: a turn winding down, a restart, a cancellation or a
         // second wake racing on this row must either see this write or precede it.
         let hold = self.hold();
+        if let Some(receipt) = self.replay_receipt::<Reopened>(&hold, submission.as_ref())? {
+            debug_assert_eq!(
+                receipt.agent.id, id,
+                "a key is fingerprinted with its agent"
+            );
+            return Ok(receipt);
+        }
         let agent = self
             .store
             .agent(id)?
@@ -84,13 +105,14 @@ impl Runtime {
             )));
         }
         let mut commit = Commit::new();
-        let reopened = self.reopen_held(&hold, agent, &by, message.as_deref(), &mut commit)?;
+        let reopened =
+            self.reopen_held(&hold, agent, &by, message.as_deref(), &handed, &mut commit)?;
         if let Some(text) = message {
             let content = vec![aether_core::model::ContentBlock::text(text)];
             self.push_message(&hold, &mut commit, &reopened.agent, content, &by)?;
         }
         self.engine_spawns
-            .outside_holds(|| self.apply_held(hold, commit))?;
+            .outside_holds(|| self.commit_receipt(hold, commit, submission.as_ref(), &reopened))?;
         Ok(reopened)
     }
 
@@ -103,6 +125,7 @@ impl Runtime {
         mut agent: Agent,
         by: &Actor,
         message: Option<&str>,
+        handed: &HandedScan,
         commit: &mut Commit,
     ) -> Result<Reopened> {
         let ended = agent.status.clone();
@@ -113,7 +136,7 @@ impl Runtime {
             ),
             "only a failed or completed agent is reopened"
         );
-        self.refuse_unwakeable(hold, &agent)?;
+        self.refuse_unwakeable(hold, &agent, handed)?;
         let at = now();
         let ended_at = agent.status_since.unwrap_or(agent.updated_at);
         let ended_task = self.ended_task(&agent)?;
@@ -359,7 +382,12 @@ impl Runtime {
     /// Why an ended agent cannot be brought back right now, if it cannot.
     /// Each refusal names what to do instead; none of them is a wake that
     /// would only be undone by the next scheduler tick.
-    fn refuse_unwakeable(&self, hold: &CommitHold<'_>, agent: &Agent) -> Result<()> {
+    fn refuse_unwakeable(
+        &self,
+        hold: &CommitHold<'_>,
+        agent: &Agent,
+        handed: &HandedScan,
+    ) -> Result<()> {
         let id = agent.id;
         if self.sched.lock().running.contains_key(&id) {
             return Err(RuntimeError::Invalid(format!(
@@ -377,14 +405,14 @@ impl Runtime {
         self.refuse_collected_workspace(agent)?;
         self.models.resolve(&agent.model)?;
         self.check_reopen_parent(agent)?;
-        self.refuse_handed_processes(agent)?;
+        self.refuse_handed_processes(agent, handed)?;
         self.refuse_spent_limits(agent)
     }
 
     /// The parent must still admit the child: its scope, the approvals above
     /// it and its `max_parallel`. A live one-shot parent must not be finishing.
-    /// A parent that completed or failed still bounds it; a cancelled one's
-    /// subtree stays ended.
+    /// A parent that completed or failed still bounds it, as does each ended
+    /// ancestor up to the nearest live one; a cancelled one's subtree stays ended.
     fn check_reopen_parent(&self, agent: &Agent) -> Result<()> {
         let Some(parent_id) = agent.parent else {
             return Ok(());
@@ -393,12 +421,8 @@ impl Runtime {
             .store
             .agent(parent_id)?
             .ok_or_else(|| RuntimeError::NotFound(parent_id.to_string()))?;
-        let ended_quietly = matches!(
-            parent.status,
-            AgentStatus::Completed { .. } | AgentStatus::Failed { .. }
-        );
-        if ended_quietly {
-            self.check_parent_bounds(agent, &parent)?;
+        if ended_quietly(&parent) {
+            self.check_ended_ancestry(agent, &parent)?;
         } else {
             self.check_recovery_parent(agent)?;
         }
@@ -408,18 +432,88 @@ impl Runtime {
         }
     }
 
-    /// What it handed to an ancestor at its end carries its tag, so its next
-    /// end would stop it: refused while any of it still runs.
-    fn refuse_handed_processes(&self, agent: &Agent) -> Result<()> {
+    /// Under an ended parent, each link up to the nearest live ancestor must
+    /// still nest: a live ancestor narrowed since never checked the ended ones.
+    fn check_ended_ancestry(&self, agent: &Agent, parent: &Agent) -> Result<()> {
+        let mut seen = std::collections::HashSet::from([agent.id]);
+        self.check_parent_bounds(agent, parent)?;
+        let mut child = parent.clone();
+        while ended_quietly(&child) {
+            assert!(
+                seen.insert(child.id),
+                "agent {} is its own ancestor",
+                child.id
+            );
+            let Some(up) = child.parent else {
+                return Ok(());
+            };
+            let ancestor = self
+                .store
+                .agent(up)?
+                .ok_or_else(|| RuntimeError::NotFound(up.to_string()))?;
+            // Cancelled or imported: its subtree stays ended.
+            if ancestor.status.is_terminal() && !ended_quietly(&ancestor) {
+                return Err(RuntimeError::Invalid(format!(
+                    "agent {up} is {} and cannot be a parent for recovery",
+                    ancestor.status.kind()
+                )));
+            }
+            if let Some(field) = self.scope_widened_for_existing(&child.scope, &child, &ancestor)? {
+                return Err(RuntimeError::Invalid(format!(
+                    "agent {}'s scope is wider than its ancestor {up}'s on `{field}`; \
+                     narrow the child before recovery",
+                    agent.id,
+                )));
+            }
+            child = ancestor;
+        }
+        debug_assert!(
+            !child.status.is_terminal(),
+            "the walk ends at a live ancestor"
+        );
+        Ok(())
+    }
+
+    /// What an ended agent handed to an ancestor at its end carries its tag,
+    /// so its next end would stop it. Read before the hold, since finding what
+    /// a reap would stop may wait on systemd; only an agent that handed some up
+    /// is looked at.
+    pub(crate) fn scan_handed_processes(&self, id: AgentId) -> Result<HandedScan> {
+        if !self.handed_to.lock().contains_key(&id) {
+            return Ok(HandedScan::default());
+        }
+        let ended = self
+            .store
+            .agent(id)?
+            .is_some_and(|agent| ended_quietly(&agent));
+        if !ended {
+            return Ok(HandedScan::default());
+        }
+        let pids = aether_engine::reap::reap_selection_blocking(id).map_err(|error| {
+            RuntimeError::Internal(format!("list the processes agent {id} handed up: {error}"))
+        })?;
+        Ok(HandedScan { looked: true, pids })
+    }
+
+    /// Refused while anything it handed up still runs, by the very selection
+    /// its next reap would stop, so a process kept past its owner does not count.
+    fn refuse_handed_processes(&self, agent: &Agent, handed: &HandedScan) -> Result<()> {
         let Some(holder) = self.handed_to.lock().get(&agent.id).copied() else {
             return Ok(());
         };
         debug_assert_ne!(holder, agent.id, "nothing is handed to itself");
-        let pids = aether_engine::reap::tagged_pids(agent.id);
-        if pids.is_empty() {
+        // Handed up after the scan: it has only just ended.
+        if !handed.looked {
+            return Err(RuntimeError::Invalid(format!(
+                "agent {}'s last turn is still winding down; try again in a moment",
+                agent.id
+            )));
+        }
+        if handed.pids.is_empty() {
             return Ok(());
         }
-        let pids = pids
+        let pids = handed
+            .pids
             .iter()
             .map(u32::to_string)
             .collect::<Vec<_>>()
@@ -462,6 +556,23 @@ impl Runtime {
         }
         Ok(())
     }
+}
+
+/// What a reap of an ended agent would stop of the processes it handed up,
+/// as [`Runtime::scan_handed_processes`] found them before the hold.
+#[derive(Debug, Default)]
+pub(crate) struct HandedScan {
+    /// False when it had handed nothing up, or had not ended, at the scan.
+    looked: bool,
+    pids: Vec<u32>,
+}
+
+/// Completed or Failed: an end a wake or a message may undo.
+fn ended_quietly(agent: &Agent) -> bool {
+    matches!(
+        agent.status,
+        AgentStatus::Completed { .. } | AgentStatus::Failed { .. }
+    )
 }
 
 /// Who brought the agent back, as the agent is told.

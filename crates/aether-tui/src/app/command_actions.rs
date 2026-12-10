@@ -110,6 +110,7 @@ impl App {
                     command: Command::Wake {
                         agent,
                         message: None,
+                        idempotency_key: None,
                     },
                     then: Then::Woken,
                 }],

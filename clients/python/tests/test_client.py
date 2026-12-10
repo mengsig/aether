@@ -201,6 +201,9 @@ class MalformedFramesAreSurvived(unittest.TestCase):
             with self.assertRaises(ValueError) as refused:
                 client.request(protocol.wake(agent="agt_x", message="retry"))
             self.assertIn("wake_message", str(refused.exception))
+            with self.assertRaises(ValueError) as keyed:
+                client.request(protocol.wake(agent="agt_x", idempotency_key="wake-1"))
+            self.assertIn("wake_key", str(keyed.exception))
             self.assertEqual(client._pending, {}, "nothing was sent")
         finally:
             close_cleanly(daemon, client)

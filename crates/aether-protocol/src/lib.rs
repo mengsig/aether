@@ -270,6 +270,9 @@ pub mod features {
     /// The daemon applies `Command::Wake.message` and wakes or reopens a
     /// completed agent. A daemon without it ignores the message.
     pub const WAKE_MESSAGE: &str = "wake_message";
+    /// The daemon keys `Command::Wake.idempotency_key`: a retry returns the
+    /// first wake's agent. A daemon without it ignores the key.
+    pub const WAKE_KEY: &str = "wake_key";
 }
 
 mod handshake;

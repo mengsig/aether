@@ -16,6 +16,7 @@ fn commands() -> Vec<Command> {
         json!({"cmd":"trigger", "agent":agent, "source":"test"}),
         json!({"cmd":"create_schedule", "spec": {"name":"timer", "target":agent, "recurrence":{"kind":"interval", "seconds":60}, "missed":"skip", "busy":"skip", "payload":null, "max_deliveries":null}}),
         json!({"cmd":"restart", "agent":agent}),
+        json!({"cmd":"wake", "agent":agent}),
         json!({"cmd":"resolve_approval", "id":approval, "decision":"approved"}),
         json!({"cmd":"cancel", "agent":agent}),
         json!({"cmd":"interrupt", "agent":agent}),

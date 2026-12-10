@@ -408,7 +408,8 @@ result; the new task's result goes to the old task's creator. The failure
 the operator reads ends with what to run (`aether doctor`, `aether
 diagnose`); the agent is told only the cause and to retry its work. Only a
 parent or a person wakes an agent; any agent's `send_message` also reopens
-a completed one. A person may wake a worker whose parent already ended.
+a completed one. A worker whose parent already ended can still be woken by
+a person or reopened by a message, within its ancestors' scopes.
 What a worker handed to an ancestor stays with that ancestor, and the wake
 is refused while any of it still runs. Raise a limit with `aether set` before waking a worker that
 reached it. An agent that ended more than `[retention] resume_window_days`

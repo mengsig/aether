@@ -1706,6 +1706,7 @@ gone while the ledger still vouches for it.
 | `create_schedule` | `idempotency_key` | creates a second schedule |
 | `resolve_approval` | `idempotency_key` | fails with "already resolved" |
 | `restart` | `idempotency_key` | fails if the agent already has a successor |
+| `wake` | `idempotency_key` | can wake it again, on a second new task |
 | `cancel` | `idempotency_key` | repeats the cancellation request |
 | `interrupt` | `idempotency_key` | can stop a newer turn |
 | `pause` | `idempotency_key` | can pause work resumed since the first request |
@@ -1742,9 +1743,12 @@ The remaining convergent commands do not accept keys: `compact`,
 `unsubscribe_push`. A resend may answer `invalid_transition`; read the target
 state before deciding whether another action is needed.
 
-`wake` accepts no key and is not convergent: a wake of a completed agent opens
-a new task, so a resend after the woken work ended opens another one. Never
-resend a `wake` blindly; read the agent's state and current task first.
+A keyed `wake` needs the feature `wake_key`. Its fingerprint is the agent and
+the message, and a retry returns the first wake's agent even after the woken
+work ended, so it never opens a second task. A daemon without the feature
+ignores the key: the Rust client refuses a key given to it there, and sends
+the wake it keys itself over SSH unkeyed. An unkeyed `wake` is not
+convergent: a resend after the woken work ended wakes the agent again.
 
 ### Client state
 

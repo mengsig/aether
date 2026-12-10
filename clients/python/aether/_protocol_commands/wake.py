@@ -7,7 +7,7 @@ from ..protocol import (
     Any,
 )
 
-def wake(*, agent: AgentId, message: str | None = None) -> dict[str, Any]:
+def wake(*, agent: AgentId, idempotency_key: str | None = None, message: str | None = None) -> dict[str, Any]:
     """Bring a failed agent back in place, with its history and context:
     it becomes Ready and reachable again under the same id. Additive in
     protocol 8; older daemons refuse the tag as unknown. From 1.5.4 a
@@ -15,6 +15,8 @@ def wake(*, agent: AgentId, message: str | None = None) -> dict[str, Any]:
     """
     frame: dict[str, Any] = {"cmd": "wake"}
     frame["agent"] = agent
+    if idempotency_key is not None:
+        frame["idempotency_key"] = idempotency_key
     if message is not None:
         frame["message"] = message
     return frame

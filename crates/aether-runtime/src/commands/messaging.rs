@@ -221,6 +221,7 @@ impl Runtime {
     ) -> Result<Delivered> {
         debug_assert!(refers_to_each(&content, images), "an image nobody is sent");
         check_content_size(&content)?;
+        let handed = self.scan_handed_processes(to)?;
         // Before the liveness read, keyed or not: a recipient ending in
         // between would otherwise get a delivery committed after its end.
         let hold = self.hold();
@@ -243,7 +244,7 @@ impl Runtime {
             agent
         } else if super::reopen::may_reopen(&agent, &from) {
             let text = message_text(&content);
-            let back = self.reopen_held(&hold, agent, &from, Some(&text), &mut commit)?;
+            let back = self.reopen_held(&hold, agent, &from, Some(&text), &handed, &mut commit)?;
             reopened = Some(back.task);
             back.agent
         } else {

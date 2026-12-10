@@ -23,6 +23,10 @@ replaces #513 and #515. The workspace and Python and TypeScript clients are
   wake from its parent or a person, puts it on a new task in the same
   conversation. The old result stands, the new result goes to the old
   task's creator, and the creator can `wait_for` the new task.
+- **A keyed `wake` converges.** `wake` takes an `idempotency_key` (feature
+  `wake_key`): a retry with the same key and message returns the first
+  wake's agent and opens no second task, even after the woken work ended.
+  The Rust client keys a wake it sends over SSH, and `wake_keyed` takes one.
 - **`[retention] resume_window_days`, 30 by default.** Within it a wake
   resumes the agent's own session. Run history is kept `completed_run_days`
   beyond it; engine sessions and the workspaces of agents that can still be
@@ -44,11 +48,11 @@ replaces #513 and #515. The workspace and Python and TypeScript clients are
 - **Waking is narrower than reopening.** An explicit wake comes from the
   parent or a person; a bare wake of a failed agent opens no new task, as in
   1.5.3. The Python and TypeScript clients refuse a wake message to a daemon
-  that does not announce `wake_message`. `wake` is not convergent: a resend
-  can open a second task, so read the agent's state before resending. A
-  child whose parent ended reopens under the bounds of its nearest live
-  ancestor, and a wake is refused while processes it handed up still run,
-  unless they are kept with `AETHER_KEEP_PROCESS=1`.
+  that does not announce `wake_message`. A child whose parent ended reopens
+  within the scope of each ended ancestor and of its nearest live one, and a
+  wake is refused while processes it handed up still run, judged by what its
+  next end would stop, so processes kept with `AETHER_KEEP_PROCESS=1` do not
+  count.
 - **A child's message to its parent wakes the parent in any `wait_for`**,
   including a wait on a sibling's task or on a message from another agent.
 - **A text-only end is marked.** The result carries
