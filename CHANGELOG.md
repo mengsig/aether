@@ -10,11 +10,13 @@ Released 2026-12-10. The 1.5.0 runtime plus three wait fixes, nothing else.
 On the hard set v3, 220 paired Haiku trials passed 105 for 1.5.0 and 98 for
 the 1.5.1 candidate (see 1.5.1), and the 1.5.2 runtime changes cost tokens
 with no accuracy gain, so later runtime changes are left out and 1.5.2 is not
-released. On the same set 1.5.3 uses about 15% fewer tokens than 1.5.0. Raw,
-it passed fewer blocks than 1.5.0 (154 against 169 of 349, not significant);
-re-graded faithfully to the task docs after an audit found two grader bugs,
-it passed as many or more (92.1% against 91.2%)
-([benchmarks](docs/benchmarks.md)). The
+released. On the same set 1.5.3 uses about 15% fewer tokens than 1.5.0 at
+statistically indistinguishable accuracy. The raw v3 grader had two bugs (the
+reorder `missing` check and the migrate reference's pairwise fold of extra
+keys); v3.1 fixes them. Re-graded under v3.1 (same runs, no rerun), 1.5.0
+passed 311 of 353 blocks (88.1%) and 1.5.3 330 of 378 (87.3%), unpaired and
+not significant; on the 76 blocks every arm ran, 1.5.0 passed 65 (85.5%) and
+1.5.3 68 (89.5%) ([benchmarks](docs/benchmarks.md)). The
 workspace and Python and TypeScript clients are 1.5.3. The wire protocol is
 version 26 and the store schema version 33, as in 1.5.0.
 

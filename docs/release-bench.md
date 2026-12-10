@@ -49,7 +49,8 @@ The release bench is a release-time regression check, not a calibrated gate.
 
 ## What runs
 
-Every task in the set runs once (by default) on nine arms, three per model tier:
+Every task in the set runs twice by default (`REPEATS ?= 2`) on nine arms,
+three per model tier:
 
 | Arm | Harness | Model, effort |
 | --- | --- | --- |

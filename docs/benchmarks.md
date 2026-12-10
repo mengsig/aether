@@ -30,14 +30,23 @@ The grader audit read the 180 failing 1.5.0 blocks: 167 failed on two v3
 grader bugs, 2 were killed by the memory guard and 11 were real misses. The
 two bugs are a reorder task that asserts an attribute the task's docs
 describe only for skip mode, and a migrate reference that merges extra keys
-pairwise, against the per-key rule of its own doc. Graded faithfully to the
-docs, 1.5.0 passed 322 of 353 blocks (91.2 %) and 1.5.3 passed 348 of 378
-(92.1 %). These are the audit's re-grade of the same runs, not a new run; a
-corrected set, v3.1, follows.
+pairwise, against the per-key rule of its own doc. The corrected set, v3.1
+(`bench/release-set/v3.1`, on `next` in #540), fixes both. Its grader re-graded
+the same frozen runs, with no rerun:
 
-So 1.5.3 uses about 15 % fewer tokens than 1.5.0 at the same or better
-accuracy on the doc-faithful re-grade; on the raw grades it passed fewer
-blocks than 1.5.0, a difference that is not significant.
+| Rows | Aether 1.5.0 | Aether 1.5.3 | Native Claude Code |
+| --- | ---: | ---: | ---: |
+| Raw v3 grader (buggy) | 173 of 353 | 171 of 378 | |
+| v3.1, all graded rows (unpaired) | 311 of 353 (88.1 %) | 330 of 378 (87.3 %) | |
+| v3.1, the 76 blocks every arm ran (paired) | 65 of 76 (85.5 %) | 68 of 76 (89.5 %) | 65 of 76 (85.5 %) |
+
+The unpaired rows differ in set and size, and the 0.8-point gap is not
+significant. The audit's own counts were higher because it also passed 11
+(1.5.0) and 18 (1.5.3) blocks that break migrate's documented per-key rule for
+extra keys.
+
+So 1.5.3 uses about 15 % fewer tokens than 1.5.0 at statistically
+indistinguishable accuracy.
 
 ## Measured against the native harnesses
 
