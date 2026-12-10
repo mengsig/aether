@@ -4,6 +4,42 @@ What each release of Aether brings, newest first. Aether follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The section of a
 release is also the text of its GitHub release.
 
+## 1.5.4
+
+Released YYYY-MM-DD. Finished agents can be woken and reopened in their own
+conversation, a child's message reaches a waiting parent, a parent no longer
+completes over running children, and a text-only end is marked as such. It
+replaces #513 and #515. The workspace and Python and TypeScript clients are
+1.5.4. The wire protocol is still version 26 and the store schema version
+33; the new fields are additive.
+
+### Added
+
+- **Wake a failed agent with a message.** `aether wake AGENT_ID [MESSAGE]`,
+  or the parent, wakes a failed agent in the same conversation on a new
+  task; the failed task stays failed. Feature `wake_message`; the Rust
+  client refuses a message to a daemon that does not announce it.
+- **Reopen a completed agent.** A `send_message` to a completed agent, or a
+  wake from its parent or a person, puts it on a new task in the same
+  conversation. The old result stands, the new result goes to the old
+  task's creator, and the creator can `wait_for` the new task.
+- **`[retention] resume_window_days`, 30 by default.** Within it a wake
+  resumes the agent's own session, and run history is kept at least that
+  long. Past it the wake starts a new session from the checkpoint and tells
+  the agent so. `0` always resumes from the checkpoint.
+
+### Changed
+
+- **`complete_task` is refused while the agent has live children**, naming
+  them, unless it passes `cancel_children: true`. `fail_task` still ends the
+  task. Long-lived agents are exempt.
+- **A child's message to its parent wakes the parent in any `wait_for`**,
+  including a wait on a sibling's task or on a message from another agent.
+- **A text-only end is marked.** The result carries
+  `ended_without_completion: true` (read from `implicit: true` in 1.5.1 and
+  1.5.2 records). `aether tasks` stars it, the TUI marks it, and the
+  creator's inbox event names the agent, the task and the last message.
+
 ## 1.5.3
 
 Released YYYY-MM-DD. The 1.5.0 runtime plus three wait fixes, nothing else.
