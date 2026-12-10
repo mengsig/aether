@@ -127,10 +127,7 @@ impl Store for SqliteStore {
                 &mut tally,
             )?);
         }
-        tx.execute(
-            "UPDATE meta SET value = ?1 WHERE key = 'last_seq'",
-            [seq.to_string()],
-        )?;
+        Self::set_last_seq(&tx, seq)?;
         tx.commit()?;
         self.writes.merge(tally);
         self.commits.fetch_add(1, Ordering::Relaxed);
@@ -163,10 +160,7 @@ impl Store for SqliteStore {
         for mutation in mutations {
             Self::apply(&tx, mutation, &mut tally)?;
         }
-        tx.execute(
-            "UPDATE meta SET value = ?1 WHERE key = 'last_seq'",
-            [seq.to_string()],
-        )?;
+        Self::set_last_seq(&tx, seq)?;
         tx.commit()?;
         self.writes.merge(tally);
         self.commits.fetch_add(1, Ordering::Relaxed);

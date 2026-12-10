@@ -48,7 +48,10 @@ use aether_core::memory_feedback::{FeedbackTally, MemoryFeedback};
 pub use migration_backup::backup_database;
 pub use schema::SCHEMA_VERSION;
 pub use sqlite::usage_totals::register as register_sql_functions;
-pub use sqlite::{HistoryScreen, PushSubscriptionRow, RunExpiry, SqliteStore};
+pub use sqlite::{
+    HistoryScreen, PAUSE_STAMP_KEPT_META_PREFIX, PushSubscriptionRow, RunExpiry, SqliteStore,
+    WRITER_EPOCH_META,
+};
 pub use tree_query::{
     TREE_PAGE_MAX, TreePage, TreeQuery, TreeUsage, UsageNode, tree_page_of, tree_usages_of,
 };
