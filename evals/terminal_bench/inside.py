@@ -1373,7 +1373,7 @@ def launch_trial(name, arm, instruction, deadline, treatment, stdin):
             treatment,
         )
         if treatment.effort == "high":
-            trial.env["TB_MODEL"] = treatment.model
+            trial.env.update(TB_MODEL=treatment.model, TB_TRIAL_STATE=str(state))
             trial.instruction = frontier_instruction(instruction, state)
         configure_ablation(trial, name)
         write_control(

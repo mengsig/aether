@@ -65,7 +65,7 @@ def private_file(value):
     raw = json.loads(value)
     if not isinstance(raw, str) or not Path(raw).is_absolute():
         raise ModelRefused(f"{REFUSED}; expected a private config path")
-    state = Path(os.environ["AETHER_DATA_DIR"]).parent.resolve(strict=True)
+    state = Path(os.environ["TB_TRIAL_STATE"]).resolve(strict=True)
     path = Path(raw).resolve(strict=True)
     if not path.is_relative_to(state) or not path.is_file():
         raise ModelRefused(f"{REFUSED}; config path escaped trial state")

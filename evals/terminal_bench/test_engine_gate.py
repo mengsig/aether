@@ -36,7 +36,8 @@ def test_bash_catalog_can_change_tools_without_changing_model_metadata(
     data.mkdir(parents=True)
     home = tmp_path / "codex"
     home.mkdir()
-    monkeypatch.setenv("AETHER_DATA_DIR", str(data))
+    monkeypatch.delenv("AETHER_DATA_DIR", raising=False)
+    monkeypatch.setenv("TB_TRIAL_STATE", str(data.parent))
     monkeypatch.setenv("CODEX_HOME", str(home))
     monkeypatch.setenv("AETHER_PARITY_ABLATE", "vendor_prompt,bash_only")
     baseline = {"slug": ASTRA.model, "base_instructions": "Baseline"}

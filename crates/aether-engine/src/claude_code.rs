@@ -161,8 +161,12 @@ impl ClaudeCodeEngine {
         Ok(())
     }
 
+    /// Base argv with the existing settings toggle. Prompt and shell ablations apply at launch.
     pub fn args(&self, turn: &EngineTurn) -> Vec<String> {
-        let ablations = LaunchAblations::from_env().expect("invalid Claude launch ablation");
+        let ablations = LaunchAblations {
+            settings: crate::parity_ablated("settings"),
+            ..Default::default()
+        };
         self.args_with_git_dir(turn, None, ablations)
     }
 

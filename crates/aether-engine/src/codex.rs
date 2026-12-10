@@ -135,9 +135,9 @@ impl CodexEngine {
         Ok(Self::new("codex", version.to_string()))
     }
 
+    /// Base argv. The launch adds any parity experiment's validated overrides.
     pub fn args(&self, turn: &EngineTurn) -> Vec<String> {
-        let ablations = LaunchAblations::from_env().expect("invalid Codex launch ablation");
-        self.args_with_ablation(turn, ablations)
+        self.args_with_ablation(turn, LaunchAblations::default())
     }
 
     fn args_with_ablation(&self, turn: &EngineTurn, ablations: LaunchAblations) -> Vec<String> {

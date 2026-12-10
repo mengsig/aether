@@ -115,11 +115,9 @@ impl CodexAppEngine {
         SandboxHelpers::resolve("Codex", path).map_err(EngineError::Unsupported)
     }
 
-    /// Process arguments: the server plus Aether's MCP bridge as an override.
+    /// Base server argv, including Aether's MCP bridge. Parity overrides apply at launch.
     pub fn args(&self, turn: &EngineTurn) -> Vec<String> {
-        let ablations =
-            crate::codex::LaunchAblations::from_env().expect("invalid Codex launch ablation");
-        self.args_with_ablation(turn, ablations)
+        self.args_with_ablation(turn, crate::codex::LaunchAblations::default())
     }
 
     fn args_with_ablation(
