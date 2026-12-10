@@ -1,6 +1,6 @@
 //! Agents an older daemon ended or passed by: its subtree pauses and resumes
 //! moved only live agents, so a wake reads the pause over such an agent from
-//! current state, never from its own stamp alone and never from the event
+//! the current rows of its tree, failing safe, and never from the event
 //! history.
 
 use super::pause_scenarios::{row, tree, wake_like_sibling};
@@ -143,11 +143,12 @@ async fn a_live_ancestors_subtree_pause_holds_and_a_plain_one_does_not() {
     assert_eq!(wake(&runtime, plain_child), (false, None));
 }
 
-/// Probe 1 of the last review: an older subtree resume of the ended parent
-/// moved only the parent and left the child's stamp stale. Nothing holds it
-/// now, so it wakes unpaused.
+/// An older subtree resume of the ended parent moved only the parent and may
+/// have left the child's stamp stale, or a plain resume before the parent
+/// ended lifted the parent alone: the rows read the same. The wake fails
+/// safe, names the parent, and one subtree resume of the parent lifts it.
 #[tokio::test]
-async fn an_older_resume_of_an_ended_root_frees_what_it_passed_by() {
+async fn an_older_resume_of_an_ended_root_leaves_what_it_passed_by_held_until_resumed() {
     let (runtime, _dir) = runtime().await;
     let root = create(&runtime, None).id;
     let parent = create(&runtime, Some(root)).id;
@@ -160,27 +161,36 @@ async fn an_older_resume_of_an_ended_root_frees_what_it_passed_by() {
     upgraded_now(&runtime);
     assert_eq!(stamp(&runtime, child), (true, Some(parent)), "stale");
 
-    assert_eq!(wake(&runtime, child), (false, None));
+    assert_eq!(wake(&runtime, child), (true, Some(parent)));
+
+    let lifted = runtime.resume_agent(parent, true, Actor::user()).unwrap();
+    assert!(lifted.iter().any(|a| a.id == child), "{lifted:?}");
+    assert_eq!(stamp(&runtime, child), (false, None));
 }
 
-/// Its own stale stamp never holds an agent an older daemon ended: not a
-/// plain pause, not its own subtree record, not an ancestor no longer paused.
+/// An older agent's own stamp holds it when it names a subtree pause, its
+/// own or an ancestor's, even one no longer paused: the stamp may be stale or
+/// may match what holds its siblings. A plain pause lapses with the end.
 #[tokio::test]
-async fn an_older_agents_own_stamp_never_holds_it_alone() {
+async fn an_older_agents_own_subtree_stamp_holds_it_and_a_plain_one_lapses() {
     for named in [None, Some("self"), Some("parent")] {
         let (runtime, _dir) = runtime().await;
         let tree = tree(&runtime);
-        let mut child = row(&runtime, tree.child);
-        child.paused = true;
-        child.paused_via = match named {
+        let via = match named {
             None => None,
             Some("self") => Some(tree.child),
             Some(_) => Some(tree.parent),
         };
+        let mut child = row(&runtime, tree.child);
+        (child.paused, child.paused_via) = (true, via);
         upsert(&runtime, child);
         upgraded_now(&runtime);
 
-        assert_eq!(wake(&runtime, tree.child), (false, None), "{named:?}");
+        assert_eq!(
+            wake(&runtime, tree.child),
+            (via.is_some(), via),
+            "{named:?}"
+        );
     }
 }
 
@@ -241,11 +251,11 @@ async fn archiving_after_an_older_pause_keeps_the_pause() {
     assert_eq!((woken.paused, woken.paused_via), (true, Some(tree.parent)));
 }
 
-/// This daemon trusts a stamp it kept: after a plain resume of the pause
-/// root a reopened child stays held with its sibling. An older daemon's
-/// stamp naming that root no longer holds anything.
+/// F3 after a plain resume: after a plain resume of the pause root a
+/// reopened child stays held with its sibling, by the stamp this daemon kept,
+/// or, once an older release wrote, by its own stamp naming that root.
 #[tokio::test]
-async fn a_kept_stamp_is_trusted_and_an_older_one_is_read_from_its_ancestors() {
+async fn a_kept_or_older_stamp_holds_the_child_like_its_sibling_past_a_plain_resume() {
     for older in [false, true] {
         let (runtime, _dir) = runtime().await;
         let tree = tree(&runtime);
@@ -260,14 +270,10 @@ async fn a_kept_stamp_is_trusted_and_an_older_one_is_read_from_its_ancestors() {
             upgraded_now(&runtime);
         }
 
-        let woken = wake(&runtime, tree.child);
+        let woken = wake_like_sibling(&runtime, &tree);
 
-        let expected = if older {
-            (false, None)
-        } else {
-            stamp(&runtime, tree.sibling)
-        };
-        assert_eq!(woken, expected, "older: {older}");
+        let held = (woken.paused, woken.paused_via);
+        assert_eq!(held, (true, Some(tree.parent)), "older: {older}");
     }
 }
 
@@ -332,9 +338,9 @@ async fn a_restart_with_an_expired_run_elsewhere_recovers_and_wakes() {
     assert_eq!((woken.paused, woken.paused_via), (true, Some(tree.parent)));
 }
 
-/// Probe 1 of the last review: this daemon's subtree pause stamps an agent an
-/// older daemon ended, so after a plain resume of the pause root it stays
-/// held with its live sibling.
+/// F2a: this daemon's subtree pause stamps an agent an older daemon ended,
+/// so after a plain resume of the pause root it stays held with its live
+/// sibling.
 #[tokio::test]
 async fn a_newer_subtree_pause_holds_an_older_agent_past_a_plain_resume() {
     let (runtime, _dir) = runtime().await;
@@ -353,8 +359,28 @@ async fn a_newer_subtree_pause_holds_an_older_agent_past_a_plain_resume() {
     assert_eq!((woken.paused, woken.paused_via), (true, Some(tree.parent)));
 }
 
-/// Probe 2 of the last review: an inner subtree resume frees an older agent
-/// the outer pause stamped, as it frees its live sibling.
+/// F2a under an older pause: it passed the ended child by and a plain resume
+/// then lifted the parent alone. Only the live sibling still records the
+/// pause, and it holds the child too.
+#[tokio::test]
+async fn an_older_subtree_pause_holds_an_older_agent_past_a_plain_resume() {
+    let (runtime, _dir) = runtime().await;
+    let tree = tree(&runtime);
+    legacy_subtree(&runtime, tree.parent, true);
+    upgraded_now(&runtime);
+    runtime
+        .resume_agent(tree.parent, false, Actor::user())
+        .unwrap();
+    assert_eq!(stamp(&runtime, tree.child), (false, None), "passed by");
+    assert_eq!(stamp(&runtime, tree.parent), (false, None));
+
+    let woken = wake_like_sibling(&runtime, &tree);
+
+    assert_eq!((woken.paused, woken.paused_via), (true, Some(tree.parent)));
+}
+
+/// F2b: an inner subtree resume frees an older agent the outer pause
+/// stamped, as it frees its live sibling.
 #[tokio::test]
 async fn a_newer_inner_resume_frees_an_older_agent() {
     let (runtime, _dir) = runtime().await;
@@ -371,46 +397,63 @@ async fn a_newer_inner_resume_frees_an_older_agent() {
     assert_eq!((woken.paused, woken.paused_via), (false, None));
 }
 
-/// A newer subtree resume that finds the stamps of older agents, its ended
-/// root's among them, already clear still records that nothing holds them.
+/// The end each of `ids` records, which the resume window and retention read.
+fn ends(runtime: &Runtime, ids: &[AgentId]) -> Vec<Option<aether_core::time::Timestamp>> {
+    ids.iter()
+        .map(|id| row(runtime, *id).status_since)
+        .collect()
+}
+
+/// F1, confirming: a newer subtree resume that finds the stamps of older
+/// agents, its ended root's among them, already clear still records that
+/// nothing holds them, and keeps their ends.
 #[tokio::test]
 async fn a_newer_resume_frees_an_older_agent_whose_stamp_was_already_clear() {
     let (runtime, _dir) = runtime().await;
     let root = create(&runtime, None).id;
     let parent = create(&runtime, Some(root)).id;
     let child = create(&runtime, Some(parent)).id;
-    end(&runtime, child, completed(), 0);
-    end(&runtime, parent, failed(), 0);
+    end(&runtime, child, completed(), 2);
+    end(&runtime, parent, failed(), 1);
     legacy_subtree(&runtime, root, true);
     upgraded_now(&runtime);
     assert_eq!(stamp(&runtime, child), (false, None), "passed by");
+    let ended = ends(&runtime, &[parent, child]);
 
     let resumed = runtime.resume_agent(parent, true, Actor::user()).unwrap();
 
     assert!(resumed.is_empty(), "no live agent moved: {resumed:?}");
+    assert_eq!(ends(&runtime, &[parent, child]), ended);
     let again = runtime.resume_agent(parent, true, Actor::user());
     assert!(again.is_err(), "nothing left to record");
     assert_eq!(wake(&runtime, child), (false, None));
     assert_eq!(wake(&runtime, parent), (false, None), "its root runs too");
 }
 
-/// A newer subtree resume rooted at an agent an older daemon ended clears
-/// that root's stamp for good: the live ancestor's pause no longer holds it.
+/// F1, clearing: a newer subtree resume rooted at an agent an older daemon
+/// ended clears its stamp and its finished child's for good, keeps their ends
+/// and replies with the root alone: the live ancestor's pause holds neither.
 #[tokio::test]
 async fn a_newer_resume_of_an_older_ended_root_frees_it() {
     let (runtime, _dir) = runtime().await;
     let outer = create(&runtime, None).id;
     let inner = create(&runtime, Some(outer)).id;
+    let leaf = create(&runtime, Some(inner)).id;
     legacy_subtree(&runtime, outer, true);
-    end(&runtime, inner, failed(), 0);
+    end(&runtime, leaf, completed(), 2);
+    end(&runtime, inner, failed(), 1);
     upgraded_now(&runtime);
     assert_eq!(stamp(&runtime, inner), (true, Some(outer)));
+    let ended = ends(&runtime, &[inner, leaf]);
 
     let resumed = runtime.resume_agent(inner, true, Actor::user()).unwrap();
 
-    assert_eq!(resumed.len(), 1, "the ended root is unpaused");
-    assert_eq!(stamp(&runtime, inner), (false, None));
+    let ids: Vec<AgentId> = resumed.iter().map(|agent| agent.id).collect();
+    assert_eq!(ids, [inner], "the ended root is unpaused");
+    assert_eq!(ends(&runtime, &[inner, leaf]), ended);
+    assert_eq!(stamp(&runtime, leaf), (false, None));
     assert_eq!(wake(&runtime, inner), (false, None));
+    assert_eq!(wake(&runtime, leaf), (false, None));
 }
 
 /// A newer subtree resume of an older ended root whose stamp is already clear,
@@ -461,9 +504,9 @@ fn older_release_wrote(path: &Path) {
     assert_eq!(conn.execute(sql, []).unwrap(), 1);
 }
 
-/// Probe 3 of the last review: an older release ran after this daemon kept a
-/// child's stamp, and its subtree pause passed the child by. The open after
-/// it starts a new writer epoch, so the wake reads the parent's pause.
+/// F3: an older release ran after this daemon kept a child's stamp, and its
+/// subtree pause passed the child by. The open after it starts a new writer
+/// epoch, so the wake reads the parent's pause.
 #[tokio::test]
 async fn an_older_release_writing_after_an_end_here_is_read_from_current_state() {
     let (runtime, path, _dir) = on_disk().await;
@@ -484,6 +527,78 @@ async fn an_older_release_writing_after_an_end_here_is_read_from_current_state()
     assert!(epoch.is_some() && epoch != kept, "a new epoch: {epoch:?}");
     assert_eq!(stamp(&reopened, parent), (true, Some(parent)));
     assert_eq!(wake(&reopened, child), (true, Some(parent)));
+}
+
+/// F3 past a plain resume: this daemon's subtree pause stamped the ended
+/// child, a plain resume lifted the parent alone, and the parent completed.
+/// After an older release wrote, the restarted daemon trusts no mark, and
+/// the child's own stamp still holds it with its live sibling.
+#[tokio::test]
+async fn a_restart_after_an_older_release_holds_the_child_past_a_plain_resume() {
+    let (runtime, path, _dir) = on_disk().await;
+    let tree = tree(&runtime);
+    runtime
+        .pause_agent(tree.parent, true, Actor::user())
+        .unwrap();
+    runtime
+        .resume_agent(tree.parent, false, Actor::user())
+        .unwrap();
+    end(&runtime, tree.parent, completed(), 0);
+    // Nothing the restarted scheduler could run before it is stopped.
+    runtime
+        .pause_agent(tree.root, false, Actor::user())
+        .unwrap();
+    older_release_wrote(&path);
+
+    let store = Arc::new(aether_store::SqliteStore::open(&path).unwrap());
+    let reopened = start_on(&runtime, store).await;
+
+    assert_eq!(stamp(&reopened, tree.parent), (false, None));
+    let woken = wake_like_sibling(&reopened, &tree);
+    assert_eq!((woken.paused, woken.paused_via), (true, Some(tree.parent)));
+}
+
+/// A sibling that ended while an older pause held it keeps that stamp: once
+/// completed it fails safe and holds an older agent beside it, but a
+/// cancelled row never moves again and holds nothing.
+#[tokio::test]
+async fn an_ended_siblings_stamp_holds_an_older_agent_unless_cancelled() {
+    for cancelled in [false, true] {
+        let (runtime, _dir) = runtime().await;
+        let tree = tree(&runtime);
+        legacy_subtree(&runtime, tree.parent, true);
+        if cancelled {
+            let mut sibling = row(&runtime, tree.sibling);
+            sibling.status = aether_core::agent::AgentStatus::Cancelled { reason: None };
+            upsert(&runtime, sibling);
+        } else {
+            end(&runtime, tree.sibling, completed(), 0);
+        }
+        legacy_subtree(&runtime, tree.parent, false);
+        upgraded_now(&runtime);
+        assert_eq!(stamp(&runtime, tree.sibling), (true, Some(tree.parent)));
+
+        let held = (!cancelled).then_some(tree.parent);
+        assert_eq!(wake(&runtime, tree.child), (held.is_some(), held));
+    }
+}
+
+/// A live child's stamp naming an older agent's own subtree pause does not
+/// hold the agent: a plain resume lifted that pause from the agent alone.
+#[tokio::test]
+async fn a_childs_stamp_naming_an_older_agent_leaves_it_free() {
+    let (runtime, _dir) = runtime().await;
+    let top = create(&runtime, None).id;
+    let agent = create(&runtime, Some(top)).id;
+    let child = create(&runtime, Some(agent)).id;
+    legacy_subtree(&runtime, agent, true);
+    runtime.resume_agent(agent, false, Actor::user()).unwrap();
+    end(&runtime, agent, completed(), 0);
+    upgraded_now(&runtime);
+    assert_eq!(stamp(&runtime, child), (true, Some(agent)));
+
+    assert_eq!(wake(&runtime, agent), (false, None));
+    assert_eq!(stamp(&runtime, child), (true, Some(agent)), "still held");
 }
 
 /// A daemon over a database file, so a test can break a row beneath it.

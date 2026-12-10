@@ -3,7 +3,7 @@
 //! and marks each one it kept with the store's writer epoch. An older daemon
 //! moved only live agents, and any write of its starts a new epoch, so an
 //! agent without a mark of the current epoch is read against current state
-//! instead. Nothing here reads the event history.
+//! instead, failing safe. Nothing here reads the event history.
 
 use std::collections::HashSet;
 
@@ -58,7 +58,7 @@ impl Runtime {
         };
         debug_assert!(
             held != Some(agent.id) || agent.paused_via == held,
-            "an agent holds its own subtree only by its kept stamp"
+            "an agent holds its own subtree pause only by its own stamp"
         );
         Ok(held)
     }
@@ -97,43 +97,59 @@ impl Runtime {
         Ok(marks.first() == Some(&epoch))
     }
 
-    /// An older daemon's stamp is never trusted alone. The nearest ancestor
-    /// whose subtree pause covers the agent now holds it; else the ancestor
-    /// its stamp names, while that one is still paused; else nothing does.
+    /// An older daemon passed finished agents by, so any stamp in the tree may
+    /// be stale, either way. This fails safe: the nearest of the agent and its
+    /// ancestors whose subtree pause a row of the tree still records holds it.
     fn legacy_pause(&self, agent: &Agent) -> Result<Option<AgentId>> {
-        let named = agent.paused_via.filter(|via| *via != agent.id);
-        let mut named_paused = false;
-        let mut seen = HashSet::from([agent.id]);
+        let chain = self.chain_up(agent)?;
+        let top = chain.last().copied().unwrap_or(agent.id);
+        let tree = self.store.subtree_agents(top)?;
+        let read: HashSet<AgentId> = tree.iter().map(|row| row.id).collect();
+        if let Some(missing) = chain.iter().find(|id| !read.contains(id)) {
+            return Err(RuntimeError::Internal(format!(
+                "agent {}'s tree under {top} was read without {missing}",
+                agent.id
+            )));
+        }
+        let recorded = recorded_pause_roots(&tree, agent.id);
+        Ok(chain.into_iter().find(|id| recorded.contains(id)))
+    }
+
+    /// `agent` and its ancestors, nearest first.
+    fn chain_up(&self, agent: &Agent) -> Result<Vec<AgentId>> {
+        let mut chain = vec![agent.id];
         let mut cursor = agent.parent;
         while let Some(id) = cursor {
-            assert!(seen.insert(id), "agent {id} is its own ancestor");
+            assert!(!chain.contains(&id), "agent {id} is its own ancestor");
             let ancestor = self
                 .store
                 .agent(id)?
                 .ok_or_else(|| RuntimeError::NotFound(id.to_string()))?;
-            if let Some(root) = covering_pause(&ancestor) {
-                debug_assert_ne!(root, agent.id, "a pause above it is rooted above it");
-                return Ok(Some(root));
-            }
-            named_paused |= named == Some(id) && ancestor.paused;
+            chain.push(id);
             cursor = ancestor.parent;
         }
-        let held = named.filter(|_| named_paused);
-        debug_assert!(held.is_none_or(|via| seen.contains(&via)));
-        Ok(held)
+        debug_assert_eq!(chain.first(), Some(&agent.id));
+        Ok(chain)
     }
 }
 
-/// The subtree pause `ancestor` holds over everything beneath it: a live
-/// one's stamp, or the record an ended pause root keeps of its own pause.
-fn covering_pause(ancestor: &Agent) -> Option<AgentId> {
-    debug_assert!(
-        ancestor.paused || ancestor.paused_via.is_none(),
-        "a pause stamp is kept only while paused"
-    );
-    if !ancestor.status.is_terminal() {
-        return ancestor.paused_via;
+/// The subtree pause roots that `tree`'s rows record over `agent`. Only rows
+/// pauses move count: live, completed or failed ones. A pause rooted at
+/// `agent` counts only from its own row: a plain resume lifts it there alone.
+fn recorded_pause_roots(tree: &[Agent], agent: AgentId) -> HashSet<AgentId> {
+    let mut roots = HashSet::new();
+    for row in tree {
+        debug_assert!(
+            row.paused || row.paused_via.is_none(),
+            "a pause stamp is kept only while paused"
+        );
+        let moved = !row.status.is_terminal() || super::reopen::ended_quietly(row);
+        let Some(root) = row.paused_via.filter(|_| row.paused && moved) else {
+            continue;
+        };
+        if root != agent || row.id == agent {
+            roots.insert(root);
+        }
     }
-    let own = ancestor.paused && ancestor.paused_via == Some(ancestor.id);
-    own.then_some(ancestor.id)
+    roots
 }

@@ -67,19 +67,31 @@ older release advances the sequence without that record, so the next open
 starts a new epoch, and every earlier mark stops counting. Nothing is
 migrated, and no start reads the event history for pauses. A wake reads the
 pause over an agent without a mark of the current epoch from current state
-alone. It comes back paused only under the subtree pause of its nearest
-ancestor that is live and carries one, or that ended and still records its
-own subtree pause; or else under the ancestor its own stamp names, while
-that ancestor is still paused. Otherwise it runs. A subtree pause or resume
-run after the update marks the agents it covers, so it decides for them as
-for any other. Running an older release again ends every mark the same way;
-a subtree pause or resume after returning marks the agents it covers again.
-One limit follows: if an older daemon lifted a subtree pause from higher up
-after the agent and the pause's root had both ended, the root still records
-its pause, and the agent comes back held by it. The wake's
-reply, `aether wake` and the `agent.resumed` event name that agent; `aether
-resume ROOT --subtree` lifts it, or `aether resume AGENT_ID` lifts it for
-the woken agent alone.
+alone, and fails safe, since an older daemon may have left any finished
+agent's stamp stale either way. The agent comes back paused under the
+nearest of itself and its ancestors whose subtree pause a row of its tree
+still records: the stamp of a live agent, or of a completed or failed one,
+its own included. A pause rooted at the agent itself counts only from its
+own stamp, since a plain resume lifts it there alone; a cancelled or
+imported agent's stamp never counts, since no pause or resume moves it
+again. Otherwise it runs. So it never runs while a live agent of its tree is
+held by a subtree pause rooted at one of its ancestors. A subtree pause or
+resume run after the update marks the agents it covers, so it decides for
+them as for any other. Running an older release again ends every mark the
+same way; a subtree pause or resume after returning marks the agents it
+covers again.
+
+Failing safe has a cost. An older daemon's subtree resume passed finished
+agents by: one that ended while paused still records the pause the resume
+lifted, and a resume of an inner agent left the outer pause recorded on the
+rest of the tree. An agent beneath that pause's root then comes back held by
+it, even where its live siblings run. The wake's reply, `aether wake` and
+the `agent.resumed` event name the root; `aether resume ROOT --subtree`
+lifts it and marks every finished agent beneath, or `aether resume AGENT_ID`
+lifts it for the woken agent alone. One case goes the other way: if an older
+daemon's subtree pause passed the agent by and a plain resume then lifted
+the pause's root, and no other row of the tree still records that pause, the
+agent runs, as an agent created there now would.
 
 A parent's `complete_task` is refused while it has live children, naming
 them, unless it passes `cancel_children: true`; `fail_task` still ends it.
