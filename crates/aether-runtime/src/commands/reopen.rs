@@ -652,3 +652,7 @@ mod scenarios;
 #[cfg(test)]
 #[path = "reopen_pause_tests.rs"]
 mod pause_scenarios;
+
+#[cfg(test)]
+#[path = "pause_upgrade_tests.rs"]
+mod upgrade_scenarios;

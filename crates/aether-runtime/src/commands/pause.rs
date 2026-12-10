@@ -221,30 +221,10 @@ impl Runtime {
         let mut changed = Vec::new();
         let mut probing = BTreeSet::new();
         for mut agent in targets {
-            // Waiting for a provider's allowance is not a judgement a person
-            // has to make per agent, unlike a wait or an inspection: the sweep
-            // makes every suspended descendant probe now.
-            if !agent.paused && !suspended(&agent) {
+            let Some(reason) = lift(&mut agent, at, &mut probing)? else {
                 continue;
-            }
-            let via = (agent.id != root).then_some(root);
-            // A paused agent is only unpaused, as before: it keeps the status
-            // it had, suspension included, and probes once it may run again.
-            let reason = if agent.paused {
-                agent.paused = false;
-                agent.paused_via = None;
-                agent.updated_at = at;
-                "unpaused by operator"
-            } else {
-                if let AgentStatus::Blocked {
-                    reason: BlockReason::Exhausted { model, .. },
-                } = &agent.status
-                {
-                    probing.insert(model.provider.clone());
-                }
-                agent.transition(AgentStatus::Ready, at)?;
-                "resumed by operator"
             };
+            let via = (agent.id != root).then_some(root);
             commit.push_event(
                 EventDraft::new(
                     by.clone(),
@@ -341,12 +321,38 @@ fn restamp_finished(
     changed
 }
 
-/// Blocked on provider exhaustion, which a subtree resume makes probe now.
-fn suspended(agent: &Agent) -> bool {
-    matches!(
-        &agent.status,
-        AgentStatus::Blocked {
-            reason: BlockReason::Exhausted { .. }
+/// Lifts the pause, or else the suspension, on one agent a subtree resume
+/// reaches; returns the event's reason, or `None` when it holds neither.
+fn lift(
+    agent: &mut Agent,
+    at: aether_core::time::Timestamp,
+    probing: &mut BTreeSet<String>,
+) -> Result<Option<&'static str>> {
+    debug_assert!(
+        agent.paused || agent.paused_via.is_none(),
+        "a pause stamp is kept only while paused"
+    );
+    if agent.paused {
+        // A paused agent is only unpaused, as before: it keeps the status it
+        // had, suspension included, and probes once it may run again.
+        agent.paused = false;
+        agent.paused_via = None;
+        // An ended root keeps `updated_at`: it may date the end the resume
+        // window and retention read.
+        if !agent.status.is_terminal() {
+            agent.updated_at = at;
         }
-    )
+        return Ok(Some("unpaused by operator"));
+    }
+    // Waiting for a provider's allowance is not a judgement a person has to
+    // make per agent, unlike a wait or an inspection: the sweep probes now.
+    let AgentStatus::Blocked {
+        reason: BlockReason::Exhausted { model, .. },
+    } = &agent.status
+    else {
+        return Ok(None);
+    };
+    probing.insert(model.provider.clone());
+    agent.transition(AgentStatus::Ready, at)?;
+    Ok(Some("resumed by operator"))
 }

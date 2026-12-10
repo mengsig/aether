@@ -53,7 +53,9 @@ nearest live one. A subtree pause or resume also stamps or clears the
 completed and failed agents beneath its root, without moving them, so a
 reopened worker keeps the pause its row holds: the one that holds its live
 siblings, whichever ancestors ended in between. A plain pause of the worker
-itself lapses when it is reopened.
+itself lapses when it is reopened. Older daemons moved only live agents, so
+the first start after an update replays, once, the subtree pauses and
+resumes in the event history that passed finished agents by.
 
 A parent's `complete_task` is refused while it has live children, naming
 them, unless it passes `cancel_children: true`; `fail_task` still ends it.

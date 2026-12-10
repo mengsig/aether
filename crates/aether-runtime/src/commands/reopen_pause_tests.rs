@@ -10,14 +10,14 @@ use aether_core::id::AgentId;
 use aether_store::EventFilter;
 
 /// root > parent > {child, sibling}: the child completed, the sibling is live.
-struct Tree {
-    root: AgentId,
-    parent: AgentId,
-    child: AgentId,
-    sibling: AgentId,
+pub(super) struct Tree {
+    pub(super) root: AgentId,
+    pub(super) parent: AgentId,
+    pub(super) child: AgentId,
+    pub(super) sibling: AgentId,
 }
 
-fn tree(runtime: &Runtime) -> Tree {
+pub(super) fn tree(runtime: &Runtime) -> Tree {
     let root = create(runtime, None);
     let parent = create(runtime, Some(root.id));
     let child = create(runtime, Some(parent.id));
@@ -31,7 +31,7 @@ fn tree(runtime: &Runtime) -> Tree {
     }
 }
 
-fn row(runtime: &Runtime, id: AgentId) -> Agent {
+pub(super) fn row(runtime: &Runtime, id: AgentId) -> Agent {
     runtime.store.agent(id).unwrap().unwrap()
 }
 
@@ -49,7 +49,7 @@ fn resume(runtime: &Runtime, root: AgentId) -> Vec<AgentId> {
 }
 
 /// Wakes the child and checks it is held exactly as its live sibling is.
-fn wake_like_sibling(runtime: &Runtime, tree: &Tree) -> Agent {
+pub(super) fn wake_like_sibling(runtime: &Runtime, tree: &Tree) -> Agent {
     let woken = runtime
         .wake_agent(tree.child, Actor::user())
         .expect("reopened");
@@ -288,4 +288,35 @@ async fn a_reopen_under_an_ended_parent_counts_toward_its_limit() {
         .wake_agent(tree.child, Actor::user())
         .expect("a slot is free");
     assert_eq!(woken.paused_via, Some(tree.parent));
+}
+
+/// A subtree resume rooted at an ended agent clears its stamp but keeps the
+/// end its resume window reads, so a session past the window cold-starts.
+#[tokio::test]
+async fn resuming_an_ended_root_keeps_the_end_its_window_reads() {
+    let (runtime, _dir) = runtime().await;
+    let tree = tree(&runtime);
+    end(&runtime, tree.parent, failed(), 40);
+    let mut ended = row(&runtime, tree.parent);
+    ended.status_since = None;
+    upsert(&runtime, ended.clone());
+    assert!(!runtime.resumable(&ended, aether_core::time::now()));
+    pause(&runtime, tree.root);
+    assert_eq!(row(&runtime, tree.parent).paused_via, Some(tree.root));
+
+    let resumed = resume(&runtime, tree.parent);
+
+    assert!(
+        resumed.contains(&tree.parent),
+        "the addressed root is named"
+    );
+    let cleared = row(&runtime, tree.parent);
+    assert_eq!(
+        (cleared.paused, cleared.paused_via, cleared.updated_at),
+        (false, None, ended.updated_at)
+    );
+    let woken = runtime
+        .wake_agent(tree.parent, Actor::user())
+        .expect("reopened");
+    assert_eq!(woken.engine_session, None, "past the window: a cold start");
 }
