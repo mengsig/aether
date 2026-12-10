@@ -62,27 +62,38 @@ def bundled_set_of(sha256):
     raise SystemExit(f"no bundled set has the digest {sha256}; name the trials' set with --from-set")
 
 
+def usable_trial_dir(row):
+    """The row's trial directory, or None when it names none a re-grade could read."""
+    trial_dir = row.get("trial_dir")
+    return Path(trial_dir) if isinstance(trial_dir, str) and Path(trial_dir).is_absolute() else None
+
+
 def run_digests(rows):
-    """{run directory: the set digest its config.json records, or None when it has no config.json}."""
+    """{run directory: the set digest its config.json records, or None when it has no config.json}.
+
+    A config.json whose digest is empty, null or not a SHA-256 is refused, never read as a missing one."""
     digests = {}
-    for run_dir in sorted({Path(row["trial_dir"]).parent.parent for row in rows}):
+    trial_dirs = [usable_trial_dir(row) for row in rows]
+    for run_dir in sorted({trial_dir.parent.parent for trial_dir in trial_dirs if trial_dir is not None}):
         config = run_dir / "config.json"
         try:
-            digest = json.loads(config.read_text())["set"]["sha256"] if config.is_file() else None
+            present = config.is_file()
+            digest = json.loads(config.read_text())["set"]["sha256"] if present else None
         except (OSError, ValueError, KeyError, TypeError) as error:
             raise SystemExit(f"{config} names no set digest ({error}); fix or move it") from error
-        if config.is_file() and not (isinstance(digest, str) and SHA256.fullmatch(digest)):
+        if present and not (isinstance(digest, str) and SHA256.fullmatch(digest)):
             raise SystemExit(f"{config} records no usable set digest: {digest!r}; fix or move it")
+        assert digest is None or present, "only a config.json records a digest"
         digests[run_dir] = digest
-    assert digests, "rows come from at least one run"
     return digests
 
 
 def source_set(rows, from_set):
     """The set the rows ran on: --from-set, which every recorded run digest must match, or the runs' one set."""
     digests = run_digests(rows)
-    known = {digest for digest in digests.values() if digest}
-    if from_set:
+    known = {digest for digest in digests.values() if digest is not None}
+    if from_set is not None:
+        assert from_set.strip(), "parse_args refuses an empty --from-set"
         directory = resolve_set(from_set)
         sha256 = json.loads((directory / "manifest.json").read_text())["set_sha256"]
         if known - {sha256}:
@@ -90,8 +101,9 @@ def source_set(rows, from_set):
                              f"{sorted(digest[:12] for digest in known)}")
         return directory
     missing = [str(run_dir) for run_dir, digest in digests.items() if digest is None]
-    if missing:
-        raise SystemExit(f"{missing[0]}/config.json is missing; name the trials' set with --from-set")
+    if missing or not digests:
+        where = f"{missing[0]}/config.json is missing" if missing else "no row names a trial directory"
+        raise SystemExit(f"{where}; name the trials' set with --from-set")
     if len(known) != 1:
         raise SystemExit(f"the rows ran on {len(known)} different sets; re-grade them one set at a time")
     return bundled_set_of(known.pop())
@@ -136,11 +148,13 @@ def rebuild_from_diff(trial_dir, spec, workspace):
 
 
 def saved_workspace(trial_dir):
-    """The workspace path the trial's result.json names, or None when it names none or cannot be read."""
+    """The workspace path the trial's result.json names, or None when it names none a re-grade can use.
+
+    Unusable: "", a relative path (it would copy the tool's own cwd), a missing one, or one is_dir raises on."""
+    assert Path(trial_dir).is_absolute(), "callers pass usable_trial_dir()"
     result_path = Path(trial_dir, "result.json")
     try:
         saved = json.loads(result_path.read_text()).get("workspace") if result_path.is_file() else None
-        # Only an absolute path is a saved workspace: "" or a relative one would grade the tool's own cwd.
         usable = isinstance(saved, str) and Path(saved).is_absolute() and Path(saved).is_dir()
     except (OSError, ValueError, AttributeError):
         return None  # A damaged result.json leaves the saved diff, which rebuild_from_diff checks.
@@ -151,14 +165,19 @@ def final_workspace(row, spec, scratch, from_diff):
     """(a private copy of the trial's final workspace, how it was recovered); RegradeError when it is lost."""
     target = Path(scratch, "workspace")
     assert not target.exists(), "each row gets a fresh scratch directory"
-    saved = None if from_diff else saved_workspace(row["trial_dir"])
+    trial_dir = usable_trial_dir(row)
+    if trial_dir is None:
+        raise RegradeError(f"the row names no absolute trial_dir: {row.get('trial_dir')!r}")
+    saved = None if from_diff else saved_workspace(trial_dir)
     try:
-        if saved:
+        if saved is not None:
             # A copy keeps the saved evidence untouched; stale bytecode is left behind like in a rebuild.
             shutil.copytree(saved, target, symlinks=True, ignore=shutil.ignore_patterns("__pycache__", ".git"))
             return target, "workspace"
-        return rebuild_from_diff(row["trial_dir"], spec, target), "diff"
-    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+        return rebuild_from_diff(trial_dir, spec, target), "diff"
+    except RegradeError:
+        raise
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         raise RegradeError(f"recovering the workspace failed: {type(error).__name__}: {error}") from error
 
 
@@ -190,10 +209,18 @@ def regrade_row(row, source, target, versions, from_diff):
         try:
             workspace, how = final_workspace(row, source[row["task"]], scratch, from_diff)
         except RegradeError as error:
-            ungraded = {"passed": 0, "total": spec["checks"], "failed": ["*"], "error": f"regrade: {error}"}
-            return regraded(row, ungraded, *versions, "none")
-        result = grade(workspace, spec["hidden"], spec["checks"], Path(scratch, "grade"))
+            return regraded(row, ungraded(spec, error), *versions, "none")
+        try:
+            result = grade(workspace, spec["hidden"], spec["checks"], Path(scratch, "grade"))
+        except (OSError, subprocess.SubprocessError) as error:
+            # The grader itself could not start (no memory to fork, say): this row is infra, the batch goes on.
+            return regraded(row, ungraded(spec, f"grading failed: {type(error).__name__}: {error}"), *versions, how)
     return regraded(row, result, *versions, how)
+
+
+def ungraded(spec, reason):
+    """A grade for a row the target set's checks never ran on; regraded() turns it into an infra error."""
+    return {"passed": 0, "total": spec["checks"], "failed": ["*"], "error": f"regrade: {reason}"}
 
 
 def summarize(pairs, changed_tasks):
@@ -248,6 +275,8 @@ def parse_args(argv):
     parser.add_argument("--grade-memory", type=int, default=GRADE_MEMORY_BYTES,
                         help="address-space limit in bytes for the grader and its checks (default 4 GiB)")
     args = parser.parse_args(argv)
+    if args.from_set is not None and not args.from_set.strip():
+        parser.error("--from-set names no set")
     if args.jobs < 1 or args.grade_memory < 1024 ** 3:
         parser.error("--jobs must be at least 1 and --grade-memory at least 1 GiB")
     outputs = [path for path in (args.output, args.summary) if path is not None]

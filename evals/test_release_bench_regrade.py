@@ -1,14 +1,17 @@
 """Re-grading saved trials with a corrected set: workspaces, saved diffs, kept harness outcomes, no agent run."""
+import errno
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from release_bench_evidence import diff_text
-from release_bench_regrade import regraded, same_tasks, summarize
-from release_bench_tasks import materialize, write_set
+from release_bench_regrade import regrade_row, regraded, same_tasks, saved_workspace, summarize
+from release_bench_tasks import load_set, materialize, write_set
 
 TOOL = Path(__file__).resolve().parent / "release_bench_regrade.py"
 CHECKS = '''
@@ -64,16 +67,16 @@ class RegradeToolTests(unittest.TestCase):
             subprocess.run(["rm", "-rf", str(workspace)], check=True)
         return trial_dir
 
-    def invoke(self, rows, *flags, output=None, from_set="v1"):
+    def invoke(self, rows, *flags, output=None, from_set="v1", cwd=None):
         results = self.root / "results.jsonl"
         results.write_text("".join(json.dumps(item) + "\n" for item in rows))
         source = ["--from-set", str(self.root / from_set)] if from_set else []
         return subprocess.run([sys.executable, str(TOOL), str(results), "--set", str(self.root / "v1.1"), *source,
                                "--output", str(output or self.root / "out.jsonl"), *flags],
-                              capture_output=True, text=True, timeout=120, check=False)
+                              capture_output=True, text=True, timeout=120, check=False, cwd=cwd)
 
-    def run_tool(self, rows, *flags, from_set="v1"):
-        done = self.invoke(rows, *flags, from_set=from_set)
+    def run_tool(self, rows, *flags, from_set="v1", cwd=None):
+        done = self.invoke(rows, *flags, from_set=from_set, cwd=cwd)
         self.assertEqual(done.returncode, 0, done.stderr)
         output = self.root / "out.jsonl"
         return [json.loads(line) for line in output.read_text().splitlines()], done.stdout
@@ -123,12 +126,45 @@ class RegradeToolTests(unittest.TestCase):
             trial_dir = self.trial(repeat, CLEAN)
             (trial_dir / "result.json").write_text(text)
             rows.append(row(trial_dir, repeat))
+        # The tool runs inside a failing workspace: grading its cwd instead of the saved diff would fail rows.
+        decoy = self.root / "decoy"
+        materialize({**SPEC, "hidden": BUGGY}, decoy)
         for flags in ((), ("--from-diff",)):
             with self.subTest(flags=flags):
                 (self.root / "out.jsonl").unlink(missing_ok=True)
-                out, _ = self.run_tool(rows, *flags)
+                out, _ = self.run_tool(rows, *flags, cwd=decoy)
+                self.assertEqual(len(out), len(damaged))
                 self.assertEqual({(item["regrade_source"], item["passed"], item["infra_error"]) for item in out},
                                  {("diff", True, None)})
+
+    def test_a_workspace_path_is_dir_raises_on_falls_back_to_the_saved_diff(self):
+        trial_dir = self.trial(0, CLEAN)
+        overlong = "/" + "x" * 300
+        (trial_dir / "result.json").write_text(json.dumps({"workspace": overlong}))
+        real_is_dir = Path.is_dir
+
+        def is_dir(path, *args, **kwargs):
+            if str(path) == overlong:
+                raise OSError(errno.ENAMETOOLONG, "File name too long", str(path))
+            return real_is_dir(path, *args, **kwargs)
+
+        _, v1 = load_set(self.root / "v1")
+        _, v1_1 = load_set(self.root / "v1.1")
+        source, target = {spec["id"]: spec for spec in v1}, {spec["id"]: spec for spec in v1_1}
+        with mock.patch("pathlib.Path.is_dir", is_dir):
+            self.assertIsNone(saved_workspace(trial_dir))
+            new = regrade_row(row(trial_dir, 0), source, target, ("v1", "v1.1"), False)
+        self.assertEqual((new["regrade_source"], new["passed"], new["infra_error"]), ("diff", True, None))
+
+    def test_a_row_that_cannot_be_recovered_never_stops_the_batch(self):
+        good = self.trial(0, CLEAN)
+        rows = [row(good, 0), row(good, 1, trial_dir=None), row(good, 2, trial_dir=""), row("run/trials/t0", 3), row(good, 4)]
+        out, _ = self.run_tool(rows, cwd=self.root)
+        self.assertEqual([item["repeat"] for item in out], [0, 1, 2, 3, 4], "every row is written, in order")
+        self.assertEqual([item["passed"] for item in out], [True, False, False, False, True])
+        for item in out[1:4]:
+            self.assertEqual(item["regrade_source"], "none")
+            self.assertTrue(item["infra_error"].startswith("regrade: the row names no absolute trial_dir"))
 
     def test_outputs_never_overwrite_a_file(self):
         rows = [row(self.trial(0, CLEAN), 0)]
@@ -160,6 +196,28 @@ class RegradeToolTests(unittest.TestCase):
         self.config("v1")
         out, _ = self.run_tool(rows)
         self.assertEqual(out[0]["regraded_from"], "v1")
+
+    def test_an_unusable_digest_or_set_name_rejects_the_batch_before_any_output(self):
+        self.trial(0, CLEAN)
+        self.config("v1")
+        shutil.copytree(self.root / "run", self.root / "run2")
+        rows = [row(self.root / "run" / "trials" / "t0", 0), row(self.root / "run2" / "trials" / "t0", 1)]
+        for unusable in ("", None, [], 7):
+            (self.root / "run2" / "config.json").write_text(json.dumps({"set": {"sha256": unusable}}))
+            for from_set in (None, "v1"):
+                with self.subTest(digest=unusable, from_set=from_set):
+                    done = self.invoke(rows, "--from-diff", from_set=from_set)
+                    self.assertEqual(done.returncode, 1, done.stderr)
+                    self.assertIn("run2/config.json records no usable set digest", done.stderr)
+                    self.assertFalse((self.root / "out.jsonl").exists())
+        self.config("v1")
+        for from_set in ("", "  "):
+            done = subprocess.run([sys.executable, str(TOOL), str(self.root / "results.jsonl"), "--set", "v1.1",
+                                   "--from-set", from_set, "--output", str(self.root / "out.jsonl")],
+                                  capture_output=True, text=True, timeout=60, check=False)
+            self.assertEqual(done.returncode, 2, done.stderr)
+            self.assertIn("--from-set names no set", done.stderr)
+        self.assertFalse((self.root / "out.jsonl").exists())
 
     def test_trials_of_another_task_are_refused(self):
         source = {"tiny-0": {**SPEC, "hidden": BUGGY}}

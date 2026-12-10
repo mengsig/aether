@@ -818,13 +818,17 @@ corrected Haiku numbers. A results row names its set in `set`.
 `evals/release_bench_regrade.py` grades saved trials again without running an
 agent. A trial directory keeps no workspace: the tool copies the one its
 `result.json` names under the run's work root, or rebuilds it from the task's
-starter and `evidence/diff.patch` (`--from-diff` forces that). A diff
-truncated at 64 KiB, or a deleted trial directory, makes the row an infra
-error; a damaged `result.json` falls back to the diff. The tool writes only new
-files and refuses a `--from-set` that contradicts a run's `config.json`. Each row keeps its arm, task, repeat, cost and harness outcome (memory
-kills stay failures) and gains `regraded_from` and its `before` grade; the
-tool prints per-arm flips and exits 1 if a task whose checks did not change
-flips.
+starter and `evidence/diff.patch` (`--from-diff` forces that). A damaged
+`result.json`, or a `workspace` that is empty, relative, missing or unreadable,
+falls back to the diff, never to the tool's own directory. A diff truncated at
+64 KiB, a deleted trial directory or a row without an absolute `trial_dir`
+makes that row an infra error; the other rows are still graded. The tool
+writes only new files. It refuses, before writing anything, an empty
+`--from-set`, one that contradicts a run's `config.json`, and a `config.json`
+whose set digest is empty, null or not a SHA-256. Each row keeps its arm,
+task, repeat, cost and harness outcome (memory kills stay failures) and gains
+`regraded_from` and its `before` grade; the tool prints per-arm flips and
+exits 1 if a task whose checks did not change flips.
 
 ```sh
 python3 evals/release_bench_regrade.py RUN/results.jsonl --set v3.1 --output RUN/results-v3.1.jsonl
