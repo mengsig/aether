@@ -28,8 +28,9 @@ pub(super) struct StoreReads {
     pub(super) ancestry_calls: usize,
     /// Agents decoded by `agents`, `subtree_agents` and `ancestry` together.
     pub(super) agents_decoded: usize,
-    /// The event types each `events`, `events_before` or `latest_events`
-    /// call asked for, failed calls included; empty for every type.
+    /// The event types each `events`, `events_before`, `latest_events`,
+    /// `event_by_id` or `event_by_seq` call asked for, failed calls included;
+    /// empty for every type.
     pub(super) event_types: Vec<Vec<String>>,
 }
 
@@ -129,9 +130,20 @@ impl Store for CountingStore {
         Ok(page)
     }
     fn event_by_id(&self, id: EventId) -> StoreResult<Option<Event>> {
+        // One event of any type.
+        self.reads
+            .lock()
+            .expect("reads")
+            .event_types
+            .push(Vec::new());
         self.inner.event_by_id(id)
     }
     fn event_by_seq(&self, seq: u64) -> StoreResult<Option<Event>> {
+        self.reads
+            .lock()
+            .expect("reads")
+            .event_types
+            .push(Vec::new());
         self.inner.event_by_seq(seq)
     }
     fn events_before(
