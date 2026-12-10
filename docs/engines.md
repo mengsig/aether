@@ -53,14 +53,22 @@ nearest live one. A subtree pause or resume also stamps or clears the
 completed and failed agents beneath its root, without moving them, so a
 reopened worker keeps the pause its row holds: the one that holds its live
 siblings, whichever ancestors ended in between. A plain pause of the worker
-itself lapses when it is reopened. Older daemons moved only live agents, so
-the first start after an update replays the subtree pauses and resumes in
-each run's event history, in sequence order, onto the finished agents they
-passed by. A root's own resume after it ended was a subtree one, and frees
-the agents below it. A pause that moved only its root, with nothing live
-below to show whether it was a subtree one, holds the finished agents below
-it, and the daemon logs each. An agent whose row, or an ancestor's, is in
-quarantine is not woken until the row is repaired and the daemon restarts.
+itself lapses when it is reopened.
+
+Older daemons moved only live agents, so the stamp of an agent that ended
+under one may be stale. The first start of this daemon on a store records
+when it began keeping stamps; nothing is migrated, and no start reads the
+event history for pauses. A wake reads the pause over an agent that ended
+before that mark from current state alone. It comes back paused only under
+the subtree pause of its nearest ancestor that is live and carries one, or
+that ended and still records its own subtree pause; or else under the
+ancestor its own stamp names, while that ancestor is still paused. Otherwise
+it runs. One limit follows: if an older daemon lifted a subtree pause from
+higher up after the agent and the pause's root had both ended, the root
+still records its pause, and the agent comes back held by it. The wake's
+reply, `aether wake` and the `agent.resumed` event name that root; `aether
+resume ROOT --subtree` lifts it, or `aether resume AGENT_ID` lifts it for
+the agent alone.
 
 A parent's `complete_task` is refused while it has live children, naming
 them, unless it passes `cancel_children: true`; `fail_task` still ends it.
