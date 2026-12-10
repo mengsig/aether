@@ -364,6 +364,24 @@ the opt-in daemon variable `AETHER_PARITY_ABLATE` (unset, nothing changes):
 | `<model>/new-launch-off` | Claude Code only: cache and compaction tuning (`settings`) and build-cache environment variables (`engine_env`) on regular turns with network and no approval gate |
 | `<model>/new-all-off` | the `new-launch-off`, `new-no-sysprompt`, `new-no-envelope` and `new-no-mcp` switches together |
 
+The Terminal-Bench harness also uses two adapter switches.
+
+- `vendor_prompt` uses Aether's turn contract as Claude Code's
+  `--system-prompt` and Codex's `baseInstructions` (the exec fallback uses
+  `model_instructions_file`). Claude turns skip personal and project settings,
+  CLAUDE.md, and auto-memory. The CLI still supplies its Agent SDK identity and
+  runtime context. Codex skips project instruction discovery and its optional
+  developer instruction blocks. Both retain Aether's MCP bridge and native
+  sandbox policy.
+- `bash_only` selects Claude's `Bash` tool and disables its tool search.
+  Codex disables web search and optional built-ins such as planning, image
+  viewing, apps and plugins. Codex 0.175.0 derives `apply_patch` from model
+  metadata and exposes MCP resource tools when a bridge is configured.
+  `AETHER_PARITY_BASH_TIMEOUT_MS` sets Claude's default and maximum Bash
+  timeouts and Codex's maximum `write_stdin` polling window. The default is
+  600,000 ms when the switch is selected without an explicit value. The
+  benchmark sets this to the agent cap and enforces the deadline separately.
+
 The native reference is the plain CLI without `--max-budget-usd`. That flag
 adds a spend note to Claude requests that Aether does not receive; the external
 runaway spend guard and hang guard still bound every arm. Older results may name the separate

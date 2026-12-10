@@ -11,6 +11,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use aether_core::model::{ContentBlock, StreamEvent, Usage};
 use serde_json::{Value, json};
@@ -23,6 +24,69 @@ use crate::{
     Engine, EngineError, EngineEvent, EngineKind, EngineLaunchContext, EngineOutcome, EngineRun,
     EngineTurn, run_process_with_env,
 };
+
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct LaunchAblations {
+    pub(super) vendor_prompt: bool,
+    pub(super) bash_timeout: Option<Duration>,
+}
+
+impl LaunchAblations {
+    pub(super) fn from_env() -> Result<Self, EngineError> {
+        Ok(Self {
+            vendor_prompt: crate::parity_ablated("vendor_prompt"),
+            bash_timeout: crate::claude_code::parity_bash_timeout()
+                .map_err(EngineError::Unsupported)?,
+        })
+    }
+
+    pub(super) fn append_config(self, args: &mut Vec<String>, turn: &EngineTurn) {
+        if self.vendor_prompt {
+            for setting in [
+                "developer_instructions=\"\"",
+                "project_doc_max_bytes=0",
+                "features.omit_skill_descriptions=true",
+                "features.skip_host_skill_discovery=true",
+                "include_apps_instructions=false",
+                "include_collaboration_mode_instructions=false",
+                "include_permissions_instructions=false",
+            ] {
+                args.extend(["-c".into(), setting.into()]);
+            }
+            if turn.network_access && !turn.summary_only {
+                args.extend(["-c".into(), "features.hooks=false".into()]);
+            }
+        }
+        if let Some(timeout) = self.bash_timeout.filter(|_| !turn.summary_only) {
+            debug_assert!(!timeout.is_zero());
+            for setting in [
+                "features.shell_tool=true",
+                "features.multi_agent_v2=false",
+                "features.apps=false",
+                "features.plugins=false",
+                "features.view_image=false",
+                "features.image_generation=false",
+                "features.browser_use=false",
+                "features.code_mode=false",
+                "features.code_mode_only=false",
+                "features.sleep_tool=false",
+                "features.goals=false",
+                "features.tool_suggest=false",
+                "tools.experimental_request_user_input.enabled=false",
+                "tools.update_plan.enabled=false",
+            ] {
+                args.extend(["-c".into(), setting.into()]);
+            }
+            if turn.network_access {
+                args.extend(["-c".into(), "web_search=\"disabled\"".into()]);
+            }
+            args.extend([
+                "-c".into(),
+                format!("background_terminal_max_timeout={}", timeout.as_millis()),
+            ]);
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct CodexEngine {
@@ -57,6 +121,11 @@ impl CodexEngine {
     }
 
     pub fn args(&self, turn: &EngineTurn) -> Vec<String> {
+        let ablations = LaunchAblations::from_env().expect("invalid Codex launch ablation");
+        self.args_with_ablation(turn, ablations)
+    }
+
+    fn args_with_ablation(&self, turn: &EngineTurn, ablations: LaunchAblations) -> Vec<String> {
         let mut args: Vec<String> = vec!["exec".into()];
         // `--image` takes every value up to the next flag, so on a fresh run
         // it sits before one; a resumed run takes it on `resume` instead.
@@ -134,6 +203,7 @@ impl CodexEngine {
         }
         args.extend(crate::codex_compaction_args(turn));
         args.extend(crate::codex_env_args(turn));
+        ablations.append_config(&mut args, turn);
         for dir in &turn.extra_dirs {
             args.push("--add-dir".into());
             args.push(dir.to_string_lossy().into_owned());
@@ -243,50 +313,61 @@ impl Engine for CodexEngine {
 }
 
 impl CodexEngine {
+    fn prepend_instructions(
+        &self,
+        args: &mut Vec<String>,
+        turn: &EngineTurn,
+        vendor_prompt: bool,
+    ) -> Result<Option<tempfile::NamedTempFile>, EngineError> {
+        use std::io::Write as _;
+        debug_assert_eq!(args.first().map(String::as_str), Some("exec"));
+        if !vendor_prompt && turn.system_prompt.trim().is_empty() {
+            return Ok(None);
+        }
+        if !vendor_prompt && !turn.summary_only {
+            args.splice(
+                1..1,
+                [
+                    "-c".into(),
+                    format!("developer_instructions={}", json!(turn.system_prompt)),
+                ],
+            );
+            return Ok(None);
+        }
+
+        let spawn_error = |source| EngineError::Spawn {
+            program: self.program.clone(),
+            source,
+        };
+        let mut file = tempfile::NamedTempFile::new().map_err(spawn_error)?;
+        file.write_all(turn.system_prompt.as_bytes())
+            .map_err(spawn_error)?;
+        debug_assert!(file.path().is_absolute());
+        args.splice(
+            1..1,
+            [
+                "-c".into(),
+                format!(
+                    "model_instructions_file={}",
+                    json!(file.path().to_string_lossy())
+                ),
+            ],
+        );
+        Ok(Some(file))
+    }
+
     async fn launch(
         &self,
         turn: EngineTurn,
         context: Option<EngineLaunchContext>,
         cancel: CancellationToken,
     ) -> Result<EngineRun, EngineError> {
-        use std::io::Write as _;
         if !turn.summary_only {
             self.validate_network_policy(turn.network_access)?;
         }
-        let mut args = self.args(&turn);
-        let instructions = if turn.summary_only && !turn.system_prompt.trim().is_empty() {
-            let mut file = tempfile::NamedTempFile::new().map_err(|source| EngineError::Spawn {
-                program: self.program.clone(),
-                source,
-            })?;
-            file.write_all(turn.system_prompt.as_bytes())
-                .map_err(|source| EngineError::Spawn {
-                    program: self.program.clone(),
-                    source,
-                })?;
-            args.splice(
-                1..1,
-                [
-                    "-c".into(),
-                    format!(
-                        "model_instructions_file={}",
-                        json!(file.path().to_string_lossy())
-                    ),
-                ],
-            );
-            Some(file)
-        } else {
-            if !turn.system_prompt.trim().is_empty() {
-                args.splice(
-                    1..1,
-                    [
-                        "-c".into(),
-                        format!("developer_instructions={}", json!(turn.system_prompt)),
-                    ],
-                );
-            }
-            None
-        };
+        let ablations = LaunchAblations::from_env()?;
+        let mut args = self.args_with_ablation(&turn, ablations);
+        let instructions = self.prepend_instructions(&mut args, &turn, ablations.vendor_prompt)?;
         let cwd: PathBuf = turn.cwd.clone();
         let mut state = ParseState::for_turn(&turn, EngineVersion::parse(&self.version));
         let ownership_turn = turn.clone();

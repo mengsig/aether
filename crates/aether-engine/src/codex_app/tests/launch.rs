@@ -1,4 +1,5 @@
 use super::super::driver::{McpInventory, mcp_inventory};
+use super::super::{Duration, thread_params_with_prompt};
 use super::*;
 
 #[cfg(all(
@@ -902,6 +903,59 @@ fn checkpoint_turn_is_isolated_and_read_only() {
         turn_params(&t, "thread", false)["sandboxPolicy"]["type"],
         "readOnly"
     );
+}
+
+#[test]
+fn vendor_prompt_replaces_base_instructions_on_start_and_resume() {
+    let engine = CodexAppEngine::new("codex", "0.175.0");
+    let ablations = crate::codex::LaunchAblations {
+        vendor_prompt: true,
+        ..Default::default()
+    };
+    for session in [None, Some("existing")] {
+        let mut t = turn(session, true);
+        let args = engine.args_with_ablation(&t, ablations);
+        assert!(args.contains(&"project_doc_max_bytes=0".into()));
+        assert!(args.contains(&"include_permissions_instructions=false".into()));
+        assert!(!args.contains(&"web_search=\"disabled\"".into()));
+        for prompt in ["# Aether", ""] {
+            t.system_prompt = prompt.into();
+            let (_, params) = thread_params_with_prompt(&t, true);
+            assert_eq!(params["baseInstructions"], prompt);
+            assert!(params.get("developerInstructions").is_none());
+        }
+    }
+}
+
+#[test]
+fn bash_only_disables_optional_tools_but_keeps_the_shell_and_mcp() {
+    let engine = CodexAppEngine::new("codex", "0.175.0");
+    let ablations = crate::codex::LaunchAblations {
+        bash_timeout: Some(Duration::from_secs(1800)),
+        ..Default::default()
+    };
+    let t = turn(None, true);
+    let args = engine.args_with_ablation(&t, ablations);
+    assert!(args.contains(&"mcp_servers.aether.command=\"/bin/aether\"".into()));
+    for config in [
+        "features.shell_tool=true",
+        "features.apps=false",
+        "features.view_image=false",
+        "features.multi_agent_v2=false",
+        "tools.update_plan.enabled=false",
+        "web_search=\"disabled\"",
+        "background_terminal_max_timeout=1800000",
+    ] {
+        assert!(
+            args.windows(2).any(|pair| pair == ["-c", config]),
+            "{config}"
+        );
+    }
+    let shipped = engine.args_with_ablation(&t, crate::codex::LaunchAblations::default());
+    assert_eq!(&args[..shipped.len()], shipped);
+    let (_, params) = thread_params_with_prompt(&t, false);
+    assert_eq!(params["developerInstructions"], "# Aether");
+    assert!(params.get("baseInstructions").is_none());
 }
 
 #[test]

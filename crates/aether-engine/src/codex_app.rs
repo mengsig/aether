@@ -117,6 +117,16 @@ impl CodexAppEngine {
 
     /// Process arguments: the server plus Aether's MCP bridge as an override.
     pub fn args(&self, turn: &EngineTurn) -> Vec<String> {
+        let ablations =
+            crate::codex::LaunchAblations::from_env().expect("invalid Codex launch ablation");
+        self.args_with_ablation(turn, ablations)
+    }
+
+    fn args_with_ablation(
+        &self,
+        turn: &EngineTurn,
+        ablations: crate::codex::LaunchAblations,
+    ) -> Vec<String> {
         let mut args: Vec<String> = vec![
             "app-server".into(),
             // Model metadata can enable V2 delegation independently of the
@@ -175,6 +185,7 @@ impl CodexAppEngine {
         }
         args.extend(crate::codex_compaction_args(turn));
         args.extend(crate::codex_env_args(turn));
+        ablations.append_config(&mut args, turn);
         args
     }
 }
@@ -197,6 +208,13 @@ impl CodexAppEngine {
 /// escalation there runs the command outside the sandbox, with network, so
 /// an ungated agent would silently escape its offline scope.
 pub fn thread_params(turn: &EngineTurn) -> (&'static str, Value) {
+    thread_params_with_prompt(turn, crate::parity_ablated("vendor_prompt"))
+}
+
+fn thread_params_with_prompt(
+    turn: &EngineTurn,
+    replace_vendor_prompt: bool,
+) -> (&'static str, Value) {
     let (approval, sandbox) = if turn.bypass_permissions && turn.network_access {
         (bypass_approval(), "danger-full-access")
     } else if turn.bypass_permissions {
@@ -209,8 +227,8 @@ pub fn thread_params(turn: &EngineTurn) -> (&'static str, Value) {
         "approvalPolicy": approval,
         "sandbox": sandbox,
     });
-    if !turn.system_prompt.trim().is_empty() {
-        let key = if turn.summary_only {
+    if replace_vendor_prompt || !turn.system_prompt.trim().is_empty() {
+        let key = if turn.summary_only || replace_vendor_prompt {
             "baseInstructions"
         } else {
             "developerInstructions"
@@ -463,6 +481,7 @@ impl CodexAppEngine {
         context: Option<EngineLaunchContext>,
         cancel: CancellationToken,
     ) -> Result<EngineRun, EngineError> {
+        let ablations = crate::codex::LaunchAblations::from_env()?;
         crate::ensure_workspace(&turn.cwd)?;
         if !turn.summary_only
             && sandbox_scope::uses_linux_writable_roots(
@@ -493,7 +512,7 @@ impl CodexAppEngine {
             None
         };
         let environment = sandbox.as_ref().map(|s| s.environment.clone());
-        let args = self.args(&turn);
+        let args = self.args_with_ablation(&turn, ablations);
         let cwd: PathBuf = turn.cwd.clone();
         let owner = context.as_ref().map(crate::EngineLaunchContext::owner);
         let mut command = crate::scope::command(&self.program, owner);
