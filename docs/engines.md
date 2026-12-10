@@ -46,12 +46,14 @@ session rebuilt from the agent's checkpoint and history, and tells the agent
 so. The worker takes its next turn in a new process generation. Processes it
 handed to an ancestor stay with the ancestor, and the wake is refused while
 any of them still run, since the worker's next end would stop them. The
-reopened worker keeps its parent's pause and counts toward the parent's
-`max_parallel`. A worker whose parent already ended can still be woken by a
-person, or reopened by a message, within the scope of each ended ancestor
-and of its nearest live one. It takes a subtree pause rooted at an ended
-ancestor while that pause still holds a live agent, or else its nearest
-live ancestor's.
+reopened worker counts toward its parent's `max_parallel`, ended or not. A
+worker whose parent already ended can still be woken by a person, or
+reopened by a message, within the scope of each ended ancestor and of its
+nearest live one. A subtree pause or resume also stamps or clears the
+completed and failed agents beneath its root, without moving them, so a
+reopened worker keeps the pause its row holds: the one that holds its live
+siblings, whichever ancestors ended in between. A plain pause of the worker
+itself lapses when it is reopened.
 
 A parent's `complete_task` is refused while it has live children, naming
 them, unless it passes `cancel_children: true`; `fail_task` still ends it.

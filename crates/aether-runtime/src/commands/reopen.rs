@@ -158,10 +158,9 @@ impl Runtime {
             note.push(' ');
             note.push_str(&cold);
         }
-        // A subtree pause over its parent holds it again, as it holds a new child.
-        let held_via = self.inherited_pause(&agent)?;
-        agent.paused = held_via.is_some();
-        agent.paused_via = held_via;
+        // Subtree pauses and resumes restamp finished agents too, so its own
+        // stamp is the pause over it now; a plain pause lapses with the end.
+        agent.paused = agent.paused_via.is_some();
         agent.resume_wait = None;
         agent.transition(AgentStatus::Ready, at)?;
         commit.push_event(base(EventKind::AgentResumed {
@@ -312,39 +311,6 @@ impl Runtime {
 
     fn live_overseer(&self, id: AgentId) -> Result<Option<Agent>> {
         Ok(self.store.agent(id)?.filter(|a| !a.status.is_terminal()))
-    }
-
-    /// The subtree pause a reopened agent falls under: one rooted at an
-    /// ended ancestor that still holds a live agent below it, else its
-    /// nearest live ancestor's, since a subtree pause stamps only live agents.
-    fn inherited_pause(&self, agent: &Agent) -> Result<Option<AgentId>> {
-        let mut seen = std::collections::HashSet::from([agent.id]);
-        let mut cursor = agent.parent;
-        while let Some(id) = cursor {
-            assert!(seen.insert(id), "agent {id} is its own ancestor");
-            let Some(ancestor) = self.store.agent(id)? else {
-                return Ok(None);
-            };
-            if !ancestor.status.is_terminal() {
-                debug_assert!(ancestor.paused_via != Some(agent.id));
-                return Ok(ancestor.paused_via);
-            }
-            if ancestor.paused_via == Some(id) && self.pause_still_holds(id)? {
-                return Ok(Some(id));
-            }
-            cursor = ancestor.parent;
-        }
-        Ok(None)
-    }
-
-    /// Whether the subtree pause rooted at ended `root` still holds a live
-    /// agent. A resume from above clears those but leaves the root's own stamp.
-    fn pause_still_holds(&self, root: AgentId) -> Result<bool> {
-        let subtree = self.store.subtree_agents(root)?;
-        debug_assert!(subtree.iter().any(|agent| agent.id == root));
-        Ok(subtree.iter().any(|agent| {
-            agent.id != root && !agent.status.is_terminal() && agent.paused_via == Some(root)
-        }))
     }
 
     /// Whether a wake would still resume `agent` in its own session: it ended
@@ -582,7 +548,7 @@ pub(crate) struct HandedScan {
 }
 
 /// Completed or Failed: an end a wake or a message may undo.
-fn ended_quietly(agent: &Agent) -> bool {
+pub(crate) fn ended_quietly(agent: &Agent) -> bool {
     matches!(
         agent.status,
         AgentStatus::Completed { .. } | AgentStatus::Failed { .. }
@@ -682,3 +648,7 @@ mod tests {
 #[cfg(test)]
 #[path = "reopen_tests.rs"]
 mod scenarios;
+
+#[cfg(test)]
+#[path = "reopen_pause_tests.rs"]
+mod pause_scenarios;

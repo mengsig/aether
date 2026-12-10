@@ -41,6 +41,13 @@ replaces #513 and #515. The workspace and Python and TypeScript clients are
   nothing. A parent whose task has settled but which has not yet ended
   admits no new, restarted or reopened child; once it has completed or
   failed, its finished children can be reopened again.
+- **A subtree pause or resume covers finished agents.** It stamps or
+  clears the completed and failed agents beneath its root without moving
+  them, and its reply still names only live agents. A reopened agent keeps
+  that stamp, so it is held exactly like its live siblings; `aether agents`
+  shows `paused` on such finished agents. One that finished under an older
+  daemon keeps the stamp it finished with until a subtree pause or resume
+  covers it.
 - **A text-only end with live children** is told once that its text reached
   none of them; the next text-only end, or one on the last allowed turn,
   completes the task.

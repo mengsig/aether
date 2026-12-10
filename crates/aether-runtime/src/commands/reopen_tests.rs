@@ -11,14 +11,14 @@ use aether_core::time::now;
 use aether_store::{Commit, Mutation};
 use std::sync::Arc;
 
-async fn runtime() -> (Arc<Runtime>, tempfile::TempDir) {
+pub(super) async fn runtime() -> (Arc<Runtime>, tempfile::TempDir) {
     let (runtime, dir) = crate::test_runtime(|_| {}).await;
     // No turns run: each test reads exactly what a wake committed.
     runtime.shutdown().await;
     (runtime, dir)
 }
 
-fn create(runtime: &Runtime, parent: Option<AgentId>) -> Agent {
+pub(super) fn create(runtime: &Runtime, parent: Option<AgentId>) -> Agent {
     let by = parent.map_or_else(Actor::user, Actor::agent);
     let (agent, task) = runtime
         .create_agent(
@@ -40,7 +40,7 @@ fn create(runtime: &Runtime, parent: Option<AgentId>) -> Agent {
 }
 
 /// Ends `id` and its task as `status`, `days_ago`, with a native session.
-fn end(runtime: &Runtime, id: AgentId, status: AgentStatus, days_ago: i64) {
+pub(super) fn end(runtime: &Runtime, id: AgentId, status: AgentStatus, days_ago: i64) {
     let mut agent = runtime.store.agent(id).unwrap().unwrap();
     let mut task = runtime
         .store
@@ -72,13 +72,13 @@ fn end(runtime: &Runtime, id: AgentId, status: AgentStatus, days_ago: i64) {
         .unwrap();
 }
 
-fn completed() -> AgentStatus {
+pub(super) fn completed() -> AgentStatus {
     AgentStatus::Completed {
         summary: Some("report v1".into()),
     }
 }
 
-fn failed() -> AgentStatus {
+pub(super) fn failed() -> AgentStatus {
     AgentStatus::Failed {
         error: "the disk filled".into(),
     }
@@ -284,7 +284,7 @@ async fn a_wake_racing_a_cancellation_or_expiry_is_refused_loudly() {
     );
 }
 
-fn upsert(runtime: &Runtime, agent: Agent) {
+pub(super) fn upsert(runtime: &Runtime, agent: Agent) {
     runtime
         .apply(Commit::new().mutate(Mutation::UpsertAgent(agent)))
         .unwrap();
@@ -458,28 +458,6 @@ async fn a_person_reopens_under_an_ended_parent_but_not_a_finishing_one() {
         )
         .expect("an agent in reach reopens under an ended parent");
     assert!(sent.reopened);
-}
-
-/// A subtree pause stamps live agents only: a child reopened under an ended
-/// parent falls under the pause of its nearest live ancestor.
-#[tokio::test]
-async fn a_reopened_child_inherits_a_pause_through_an_ended_parent() {
-    let (runtime, _dir) = runtime().await;
-    let root = create(&runtime, None);
-    let parent = create(&runtime, Some(root.id));
-    let child = create(&runtime, Some(parent.id));
-    end(&runtime, child.id, completed(), 1);
-    end(&runtime, parent.id, completed(), 1);
-    runtime
-        .pause_agent(root.id, true, Actor::user())
-        .expect("pause");
-    let ended = runtime.store.agent(parent.id).unwrap().unwrap();
-    assert_eq!(ended.paused_via, None, "the ended parent is not stamped");
-    let woken = runtime
-        .wake_agent(child.id, Actor::user())
-        .expect("reopened");
-    assert!(woken.paused, "the root's subtree pause holds it");
-    assert_eq!(woken.paused_via, Some(root.id));
 }
 
 /// The cold-start note quotes at most `NOTE_QUOTE_CHARS` of the last summary.
@@ -709,86 +687,4 @@ async fn a_hand_up_after_the_process_scan_refuses_the_reopen() {
     runtime
         .refuse_handed_processes(&row, &scanned)
         .expect("scanned, and nothing of it runs");
-}
-
-/// A subtree pause rooted at a parent that then ended still holds that
-/// parent's live children, so a worker reopened under it falls under it too
-/// and a subtree resume of the ended root lifts it with its sibling.
-#[tokio::test]
-async fn a_reopened_child_falls_under_a_pause_rooted_at_its_ended_parent() {
-    let (runtime, _dir) = runtime().await;
-    let root = create(&runtime, None);
-    let parent = create(&runtime, Some(root.id));
-    let child = create(&runtime, Some(parent.id));
-    let sibling = create(&runtime, Some(parent.id));
-    end(&runtime, child.id, completed(), 1);
-    runtime
-        .pause_agent(parent.id, true, Actor::user())
-        .expect("pause the parent's subtree");
-    // The parent's in-flight turn ends it while its subtree is paused.
-    end(&runtime, parent.id, failed(), 0);
-    let held = runtime.store.agent(sibling.id).unwrap().unwrap();
-    assert_eq!(
-        held.paused_via,
-        Some(parent.id),
-        "the pause holds the sibling"
-    );
-
-    let woken = runtime
-        .wake_agent(child.id, Actor::user())
-        .expect("reopened under the ended parent");
-    assert!(woken.paused, "held like its sibling");
-    assert_eq!(woken.paused_via, Some(parent.id));
-    let lifted = runtime
-        .resume_agent(parent.id, true, Actor::user())
-        .expect("a subtree resume of the ended root");
-    let lifted: Vec<AgentId> = lifted.iter().map(|agent| agent.id).collect();
-    assert!(
-        lifted.contains(&child.id) && lifted.contains(&sibling.id),
-        "{lifted:?}"
-    );
-    let row = runtime.store.agent(child.id).unwrap().unwrap();
-    assert!(!row.paused && row.paused_via.is_none());
-}
-
-/// root > parent > {completed child, live sibling}; the parent's subtree is
-/// paused, then the parent fails. Returns (root, child, sibling).
-fn ended_pause_root(runtime: &Runtime) -> (AgentId, AgentId, AgentId) {
-    let root = create(runtime, None);
-    let parent = create(runtime, Some(root.id));
-    let child = create(runtime, Some(parent.id));
-    let sibling = create(runtime, Some(parent.id));
-    end(runtime, child.id, completed(), 1);
-    runtime
-        .pause_agent(parent.id, true, Actor::user())
-        .expect("pause the parent's subtree");
-    end(runtime, parent.id, failed(), 0);
-    let held = runtime.store.agent(sibling.id).unwrap().unwrap();
-    assert_eq!(held.paused_via, Some(parent.id));
-    (root.id, child.id, sibling.id)
-}
-
-/// A resume or a newer pause from above the ended root supersedes its stamp:
-/// the reopened child follows what now holds its live sibling.
-#[tokio::test]
-async fn a_resume_or_pause_from_above_overrides_an_ended_parents_pause() {
-    let (runtime, _dir) = runtime().await;
-    let (root, child, sibling) = ended_pause_root(&runtime);
-    runtime
-        .resume_agent(root, true, Actor::user())
-        .expect("resume the whole tree");
-    assert!(!runtime.store.agent(sibling).unwrap().unwrap().paused);
-    let woken = runtime.wake_agent(child, Actor::user()).expect("reopened");
-    assert!(!woken.paused && woken.paused_via.is_none(), "{woken:?}");
-
-    let (runtime, _dir) = self::runtime().await;
-    let (root, child, sibling) = ended_pause_root(&runtime);
-    runtime
-        .pause_agent(root, true, Actor::user())
-        .expect("pause the whole tree");
-    let held = runtime.store.agent(sibling).unwrap().unwrap();
-    assert_eq!(held.paused_via, Some(root));
-    let woken = runtime.wake_agent(child, Actor::user()).expect("reopened");
-    assert!(woken.paused);
-    assert_eq!(woken.paused_via, Some(root), "held like its sibling");
 }

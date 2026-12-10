@@ -152,7 +152,23 @@ async fn pausing_and_resuming_a_subtree_reads_only_that_subtree() {
         .map(|a| a.id)
         .collect();
     paused.sort();
-    assert_eq!(paused, expected, "exactly the live subtree is paused");
+    // Completed and failed agents are stamped too, so a reopen resumes under
+    // the pause; a cancelled one is not.
+    let mut finished: Vec<AgentId> = all
+        .iter()
+        .filter(|a| fleet.subtree.contains(&a.id))
+        .filter(|a| {
+            matches!(
+                a.status,
+                AgentStatus::Completed { .. } | AgentStatus::Failed { .. }
+            )
+        })
+        .map(|a| a.id)
+        .collect();
+    assert_eq!(finished.len(), 2, "done, failed");
+    expected.append(&mut finished);
+    expected.sort();
+    assert_eq!(paused, expected, "exactly the subtree a wake could run");
 
     store.take();
     h.runtime
