@@ -54,8 +54,13 @@ completed and failed agents beneath its root, without moving them, so a
 reopened worker keeps the pause its row holds: the one that holds its live
 siblings, whichever ancestors ended in between. A plain pause of the worker
 itself lapses when it is reopened. Older daemons moved only live agents, so
-the first start after an update replays, once, the subtree pauses and
-resumes in the event history that passed finished agents by.
+the first start after an update replays the subtree pauses and resumes in
+each run's event history, in sequence order, onto the finished agents they
+passed by. A root's own resume after it ended was a subtree one, and frees
+the agents below it. A pause that moved only its root, with nothing live
+below to show whether it was a subtree one, holds the finished agents below
+it, and the daemon logs each. An agent whose row, or an ancestor's, is in
+quarantine is not woken until the row is repaired and the daemon restarts.
 
 A parent's `complete_task` is refused while it has live children, naming
 them, unless it passes `cancel_children: true`; `fail_task` still ends it.

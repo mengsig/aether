@@ -558,8 +558,8 @@ pub(crate) enum Cmd {
     /// Pause an agent: it takes no turns until resumed, and its inbox fills.
     Pause {
         agent: cli::AgentRef,
-        /// Pause every live agent beneath it as well; a finished one is held
-        /// when woken.
+        /// Pause every live agent beneath it as well; a completed or failed
+        /// one is held when woken.
         #[arg(long)]
         subtree: bool,
         /// Print the result as JSON.
@@ -569,8 +569,8 @@ pub(crate) enum Cmd {
     /// Lift a pause, or clear a wait or an inspection the operator owns.
     Resume {
         agent: cli::AgentRef,
-        /// Lift the pause on every agent beneath it as well, finished ones
-        /// included.
+        /// Lift the pause on every live, completed or failed agent beneath
+        /// it as well.
         #[arg(long)]
         subtree: bool,
         /// Print the result as JSON.

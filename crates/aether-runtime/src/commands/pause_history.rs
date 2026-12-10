@@ -106,6 +106,10 @@ impl<'a> PauseLog<'a> {
     /// The last subtree pause or resume over `agent` since it last changed
     /// its own stamp, or `None` when its row already holds the pause over it.
     pub(super) fn command_over(&self, agent: &Agent) -> Option<Command> {
+        debug_assert!(
+            agent.status.is_terminal(),
+            "only a finished agent was passed by"
+        );
         let own = self.stamps.get(&agent.id).and_then(|s| s.last());
         let created = self.created.get(&agent.id).copied();
         let floor = own.map_or(0, |e| e.seq).max(created.unwrap_or(0));
@@ -191,7 +195,13 @@ impl PauseLog<'_> {
     /// the root's pause may have been one, and holds below it.
     fn held_nothing(&self, root: AgentId, event: &Event) -> bool {
         let mut pending = self.children.get(&root).cloned().unwrap_or_default();
+        let mut visited = 0;
         while let Some(id) = pending.pop() {
+            visited += 1;
+            assert!(
+                visited <= self.agents.len(),
+                "agent {root} has a cycle below it"
+            );
             if self.live_at(id, event) && !self.paused_via_at(id, root, event.seq) {
                 return false;
             }
