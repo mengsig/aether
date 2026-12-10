@@ -332,7 +332,11 @@ impl Runtime {
     /// Marks the stamp of a completed or failed subtree resume root kept, as
     /// the resume clears it or finds it clear. Returns 1 when the mark is new.
     fn keep_ended_root(&self, commit: &mut Commit, targets: &[Agent]) -> Result<usize> {
-        let root = targets.first().expect("a subtree read starts at its root");
+        let Some(root) = targets.first() else {
+            return Err(RuntimeError::Internal(
+                "a subtree read came back without its root".into(),
+            ));
+        };
         if !super::reopen::ended_quietly(root) {
             return Ok(0);
         }
