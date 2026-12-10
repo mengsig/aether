@@ -15,9 +15,9 @@ protocol is version 26 (oldest accepted client 17) and the store schema
 version 33, as in 1.5.0 to 1.5.3; the new wire fields are additive.
 
 **Measured.** On the hard set v3.1, which re-grades the same v3 runs with two
-grader bugs fixed, the 76 paired Haiku blocks every arm ran passed: a build of
-`next` at 53168306 carrying this runtime (it reports 1.5.1) 72 (94.7%), Aether
-1.5.3 68 (89.5%), Aether 1.5.0 65 and native Claude Code 65
+grader bugs fixed, the 76 paired Haiku blocks every arm ran passed: an
+unpublished pre-merge build of `next` carrying this runtime (it reports 1.5.1)
+72 (94.7%), Aether 1.5.3 68 (89.5%), Aether 1.5.0 65 and native Claude Code 65
 ([benchmarks](docs/benchmarks.md#hard-set-v31-v3-graded-correctly)).
 
 **Release bench.** The 1.5.4 release bench on the hard set v3.1 with Claude
@@ -41,9 +41,10 @@ of $0.0402 per block against 1.5.3's $0.0372 (+8%) and 159 s against 145 s
   come back; read those sections.
 - **A 1.5.0 to 1.5.3 store opens as is.** All use store schema 33, so 1.5.4
   runs no migration and takes no backup.
-- **Rolling back to 1.5.3 needs a config edit.** Remove
-  `[retention] resume_window_days` and `[model] claude_oauth_token_file`
-  first; see [Updating](docs/install.md#updating).
+- **Rolling back to 1.5.3 needs a config edit.** Stop the 1.5.4 daemon,
+  install 1.5.3, remove `[retention] resume_window_days` and
+  `[model] claude_oauth_token_file`, then start the daemon; see
+  [Updating](docs/install.md#updating).
 
 ### Added
 

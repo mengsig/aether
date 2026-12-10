@@ -1172,6 +1172,10 @@ fn usage_errors_and_help_follow_the_documented_exit_codes() {
     let help = stdout(&help);
     assert!(help.contains("10 = a newer release exists"), "{help}");
     assert!(help.contains("AETHER_INSTALL_BASE_URL"), "{help}");
+    assert!(
+        help.contains("`aether update --version <previous tag>`"),
+        "{help}"
+    );
     assert_eq!(fixture.server.requested(), Vec::<String>::new());
 }
 

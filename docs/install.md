@@ -143,10 +143,21 @@ these settings from `config.toml`:
 1.5.3 also limits the agents' memory to `MemoryHigh=8G` when
 `[resources] agents_memory_high` is unset; set it to `"off"` to keep no limit.
 
+The downgrade does not restart a daemon newer than the release it installs,
+so roll back in this order:
+
+1. `aether stop` stops the running 1.5.4 daemon.
+2. `aether update --version v1.5.3` installs 1.5.3.
+3. Remove the two settings above from `config.toml`.
+4. `aether daemon` starts the daemon again in the background (or start it
+   with its usual launcher).
+5. `aether --version` shows the installed binary, and `aether status` the
+   running daemon; it names both versions when they differ.
+
 | Exit code | Meaning |
 | --- | --- |
 | 0 | Updated, or nothing to do. With `--check`: up to date. An update whose staging directory could not be removed afterwards also exits 0, with a warning on stderr that names the directory. |
-| 1 | An error, or a one-way migration that was not confirmed. A failure before the install, such as a download, checksum or notes error, leaves the installed binary unchanged. A failed daemon restart happens after the install: the new binary is in place. `aether --version` shows the installed release; restart the daemon as [Restarting the daemon](#restarting-the-daemon) describes, or run `aether update --version` with the previous tag to go back. |
+| 1 | An error, or a one-way migration that was not confirmed. A failure before the install, such as a download, checksum or notes error, leaves the installed binary unchanged. A failed daemon restart comes last and leaves whatever binary is then installed in place: the new release only when this run installed one, which it says with `Installed aether <version> at <path>.` (with `--json`, `action` is `upgraded` or `downgraded` and `binary` is set). When the binary was already current or newer than the latest release, nothing was replaced. `aether --version` shows the installed release; restart the daemon as [Restarting the daemon](#restarting-the-daemon) describes, or, if this run replaced the binary, run `aether update --version <previous tag>` to go back. |
 | 2 | Invalid command-line arguments, such as a `--version` that is not a release tag. |
 | 10 | Only with `--check`: a newer release exists. |
 

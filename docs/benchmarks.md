@@ -230,7 +230,7 @@ blocks that all five main arms ran, raw v3 against v3.1:
 Outcomes flip both ways and only on the 13 changed tasks: a pass→fail is a
 trial whose merge breaks the documented per-key rule (such as the
 starter's pairwise fold), which v3's checks accepted. Aether next is the `new` arm of run
-`haiku-hyp43bgz-v3-adaptive`, a build of `next` (53168306) that reports 1.5.1.
+`haiku-hyp43bgz-v3-adaptive`, an unpublished pre-merge build of `next` that reports 1.5.1.
 v3.1's manifest carries v3's calibration (45 % on Haiku), measured with the
 bugs; graded correctly, Haiku passes 85–97 % of v3.1, far above the 30–70 %
 target, so v3.1 compares harnesses on v3's runs but is no longer a hard set.
