@@ -186,23 +186,19 @@ away the way to ask.
 
 A delegated agent asks its parent with `send_message` to the parent, then
 `wait_for(message_from=<parent>)`. A message from a descendant that is waiting
-on a reply from the recipient reaches a parked recipient at once, and so does
-any message from the agent owning a task the recipient waits on; the
-interrupted wait is restored after its turn. Any other message from a child
-waits until the parked wait's condition is met. A `wait_for` an engine holds
-inside its turn for live background jobs ends on any new inbox item and is not
-restored: its reply names any awaited message that has not arrived, and the
-agent calls `wait_for` again to keep waiting.
+on a reply from the recipient reaches the recipient at once, and so does any
+message from the agent owning a task the recipient waits on; the interrupted
+wait is restored after its turn. Any other message from a child waits until the
+parent's condition is met. This holds for a parked wait and for one an engine
+holds inside its turn for live background jobs; a held wait that ends before
+the answer says so.
 
 `wait_for` refuses at once a wait on the caller's own task or on an ancestor's
-task, which cannot finish while the caller waits, and a `message_from` naming
-the caller itself. It also refuses a `message_from` naming an agent that was
-never started, has finished or is unknown, unless a message from that agent is
-already in the inbox.
-A child may wait for a message from a parent that waits on its task: the
-scheduler's next pass finds the cycle, parked or held by an engine, and ends
-the waits on a task in it with a notice naming who waits on whom, so the
-parent can answer or cancel; the child keeps waiting. A cycle of message waits alone ends every wait in it. A
+task, which cannot finish while the caller waits. A child may wait for a
+message from a parent that waits on its task: the scheduler's next pass finds
+the cycle, parked or held by an engine, and ends the waits on a task in it with
+a notice naming who waits on whom, so the parent can answer or cancel; the
+child keeps waiting. A cycle of message waits alone ends every wait in it. A
 wait that would close a cycle with an agent below the caller, such as the
 parent waiting on that task again before answering, is refused. A wait a cycle
 ends is not restored after the turn, which would rebuild the cycle. No

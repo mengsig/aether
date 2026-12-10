@@ -189,29 +189,20 @@ changes nothing and prints the command to use instead, and `aether update
 
 Replacing the binary does not replace a daemon that is already running: it stays
 the old build until it is stopped. After an update, `aether update` says whether
-one is running and prints the restart commands. `aether stop` returns once
-the daemon has accepted the request, before it has exited, and a new start in
-that window can still reach the old daemon or find its lock held. The daemon
-holds `aether.db.lock` beside its database until its process exits, so wait on
-that lock before starting the new build. On Linux, with the data directory of
-the table under [Uninstalling](#uninstalling):
+one is running and prints the restart commands. On a desktop, start the TUI:
 
 ```sh
-lock="${AETHER_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/aether}/aether.db.lock"
-aether stop && flock "$lock" true && aether
+aether stop
+aether
 ```
 
-On a server or headless host, end the last line with `aether daemon` instead
-of `aether`, to start only the daemon (no TUI). `flock` returns once the old
-daemon has exited, and `&&` starts nothing if the stop or the wait fails. If
-`aether.db` is a symlink, the lock sits beside the file it points to, named
-after that file with `.lock` added.
+On a server or headless host, start only the daemon (no TUI):
 
-macOS has no `flock` by default. Run `aether stop`, wait until
-`lsof "$HOME/Library/Application Support/aether/aether.db.lock"` (or the lock
-in `AETHER_DATA_DIR`) lists no process, then start `aether`. The restart
-commands `aether update` prints leave out this wait. Agents resume when the
-daemon starts again.
+```sh
+aether stop && aether daemon
+```
+
+Agents resume when the daemon starts again.
 
 Until then `aether status` and `aether doctor` show both versions, such as
 `running 1.0.9, installed 1.0.10`, where installed is the version of the
