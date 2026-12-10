@@ -64,15 +64,23 @@ class RegradeToolTests(unittest.TestCase):
             subprocess.run(["rm", "-rf", str(workspace)], check=True)
         return trial_dir
 
-    def run_tool(self, rows, *flags):
+    def invoke(self, rows, *flags, output=None, from_set="v1"):
         results = self.root / "results.jsonl"
         results.write_text("".join(json.dumps(item) + "\n" for item in rows))
-        output = self.root / "out.jsonl"
-        done = subprocess.run([sys.executable, str(TOOL), str(results), "--set", str(self.root / "v1.1"),
-                               "--from-set", str(self.root / "v1"), "--output", str(output), *flags],
+        source = ["--from-set", str(self.root / from_set)] if from_set else []
+        return subprocess.run([sys.executable, str(TOOL), str(results), "--set", str(self.root / "v1.1"), *source,
+                               "--output", str(output or self.root / "out.jsonl"), *flags],
                               capture_output=True, text=True, timeout=120, check=False)
+
+    def run_tool(self, rows, *flags, from_set="v1"):
+        done = self.invoke(rows, *flags, from_set=from_set)
         self.assertEqual(done.returncode, 0, done.stderr)
+        output = self.root / "out.jsonl"
         return [json.loads(line) for line in output.read_text().splitlines()], done.stdout
+
+    def config(self, set_name):
+        manifest = json.loads((self.root / set_name / "manifest.json").read_text())
+        (self.root / "run" / "config.json").write_text(json.dumps({"set": {"sha256": manifest["set_sha256"]}}))
 
     def test_saved_workspaces_and_saved_diffs_are_graded_by_the_new_checks(self):
         rows = [row(self.trial(0, CLEAN), 0),
@@ -106,6 +114,41 @@ class RegradeToolTests(unittest.TestCase):
         self.assertTrue(out[2]["infra_error"].startswith("regrade: no workspace"))
         self.assertEqual(out[3]["infra_error"], "provider: 529", "an earlier infra error is kept")
         self.assertIn("| haiku/new | 4 | 1 | 0 | 0 | 0 | 0 | 1 | 3 |", table)
+
+    def test_a_damaged_result_json_falls_back_to_the_saved_diff(self):
+        trial_dir = self.trial(0, CLEAN)
+        (trial_dir / "result.json").write_text("{not json")
+        for flags in ((), ("--from-diff",)):
+            with self.subTest(flags=flags):
+                (self.root / "out.jsonl").unlink(missing_ok=True)
+                out, _ = self.run_tool([row(trial_dir, 0)], *flags)
+                self.assertEqual((out[0]["regrade_source"], out[0]["passed"], out[0]["infra_error"]),
+                                 ("diff", True, None))
+
+    def test_outputs_never_overwrite_a_file(self):
+        rows = [row(self.trial(0, CLEAN), 0)]
+        results, output = self.root / "results.jsonl", self.root / "out.jsonl"
+        for target, summary in ((output, results), (output, output), (results, None)):
+            with self.subTest(output=target.name, summary=summary and summary.name):
+                flags = ("--summary", str(summary)) if summary else ()
+                done = self.invoke(rows, *flags, output=target)
+                self.assertEqual(done.returncode, 2, done.stderr)
+                self.assertFalse(output.exists(), "nothing was written")
+                self.assertEqual(json.loads(results.read_text())["task"], "tiny-0", "the input is intact")
+        output.write_text("kept\n")
+        self.assertEqual(self.invoke(rows).returncode, 2)
+        self.assertEqual(output.read_text(), "kept\n")
+
+    def test_the_source_set_must_match_what_the_run_recorded(self):
+        rows = [row(self.trial(0, CLEAN), 0)]
+        self.config("v1.1")
+        done = self.invoke(rows)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("config.json records", done.stderr)
+        self.assertFalse((self.root / "out.jsonl").exists())
+        self.config("v1")
+        out, _ = self.run_tool(rows)
+        self.assertEqual(out[0]["regraded_from"], "v1")
 
     def test_trials_of_another_task_are_refused(self):
         source = {"tiny-0": {**SPEC, "hidden": BUGGY}}

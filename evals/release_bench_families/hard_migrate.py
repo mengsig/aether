@@ -363,6 +363,15 @@ EXTRAS_RULE = {
           "winning record of that key's holders (the same newest-then-later-line order) is used.",
     False: "Only the winner's `extra` is kept; the discarded duplicates' unknown fields are dropped.",
 }
+# A newer holder that loses to a record without the key still sets it: v3's checks never had that case,
+# so a pairwise fold (which keeps the older holder's value) passed them. Merge configs only.
+LATER_HOLDER = {
+    True: """
+        (record,) = migrated(rec("f", title="a", updated=v1_stamp(100), y=1), rec("f", title="c", updated=v1_stamp(300)),
+                             rec("f", title="b", updated=v1_stamp(200), y=2))
+        self.assertEqual((record["name"], record["extra"]), ("c", {"y": 2}))""",
+    False: "",
+}
 ROUNDING_NAMES = {"half_up": "ROUND_HALF_UP", "half_even": "ROUND_HALF_EVEN", "down": "ROUND_DOWN"}
 
 VISIBLE_TESTS = '''
@@ -512,7 +521,7 @@ class HiddenMigrationChecks(unittest.TestCase):
         self.assertEqual(record["name"], "c")
         self.assertEqual(record["extra"], {"x": 1, "y": 5, "z": 3} if MERGE else {"y": 5})
         (plain,) = migrated(rec("e", title="a", updated=v1_stamp(1), y=0), rec("e", title="b", updated=v1_stamp(2)))
-        self.assertEqual(plain.get("extra"), {"y": 0} if MERGE else None)
+        self.assertEqual(plain.get("extra"), {"y": 0} if MERGE else None)@@LATER_HOLDER@@
 
     def test_text_is_canonical_and_migration_is_idempotent(self):
         row = rec("c1", title="Caf\\u00e9", owner=@@OWNER_C@@, price="1.5", updated=@@UPDATED_C@@, tag="\\u00fc")
@@ -712,7 +721,8 @@ def _hidden(pkg, cfg, seed, reference):
     return fill(HIDDEN, PKG=pkg, REFERENCE=repr(reference), PRICES=repr(PRICE_TABLES[cfg["rounding"]]),
                 OWNERS=repr(owners), STAMPS=repr(stamps), BAD_STAMPS=repr(bad), MERGE=cfg["merge"],
                 V1_STAMP=V1_STAMP[cfg["stamp"]], OWNER_C=repr(owner_c), UPDATED_C=repr(updated_c),
-                EXPECTED_LINE=repr(_canonical_line(cfg, owner_c, iso_c)), SEED=seed)
+                EXPECTED_LINE=repr(_canonical_line(cfg, owner_c, iso_c)), SEED=seed,
+                LATER_HOLDER=LATER_HOLDER[cfg["merge"]])
 
 
 def _docs(cfg):

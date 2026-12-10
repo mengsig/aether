@@ -16,6 +16,7 @@ V3_SHA256 = "c7b73a1c7530a7a366d511d904b1d655ca09e515336eaa420f8f7af3d2be435e"
 SOLVER_FIELDS = ("prompt", "files", "history", "tags", "meta", "checks")
 REORDER_RANDOM = "HiddenOrderChecks.test_random_streams_match_the_reference"
 MIGRATE_RANDOM = "HiddenMigrationChecks.test_random_files_match_the_reference"
+DUPLICATES = "HiddenMigrationChecks.test_duplicate_ids_are_resolved"
 
 
 def make(module, template, seed):
@@ -99,14 +100,17 @@ class MigrateExtrasTests(GradeCase):
             self.assertEqual(self.failed(spec, spec["solution"]), [], spec["id"])
             self.assertEqual(self.failed(spec, edited(spec, "migrate.py", self.INDEPENDENT)), [], spec["id"])
 
-    def test_the_pairwise_fold_now_fails_the_random_check(self):
-        for seed in seeds(hard_migrate, "migrate", "merge", True):
+    def test_the_pairwise_fold_fails_every_merge_task(self):
+        """Every merge seed of set v3.1 (migrate-4's random files never tell the rules apart) and a few more."""
+        v31_merge_seeds = {0, 2, 4, 11, 15, 19}
+        for seed in sorted(v31_merge_seeds | set(seeds(hard_migrate, "migrate", "merge", True))):
             spec = make(hard_migrate, "migrate", seed)
+            self.assertTrue(spec["meta"]["merge"], spec["id"])
             pkg = next(iter(spec["solution"])).split("/")[0]
             folded = hard_migrate._migrate({"merge": True}, {"pairwise"})
             self.assertIn('{**loser.get("extra", {}), **winner.get("extra", {})}', folded)
             solution = {**spec["solution"], f"{pkg}/migrate.py": folded}
-            self.assertIn(MIGRATE_RANDOM, self.failed(spec, solution), spec["id"])
+            self.assertIn(DUPLICATES, self.failed(spec, solution), spec["id"])
 
     def test_extras_ties_that_go_to_the_earlier_line_still_fail(self):
         for seed in seeds(hard_migrate, "migrate", "merge", True):
@@ -114,7 +118,7 @@ class MigrateExtrasTests(GradeCase):
             solution = edited(spec, "migrate.py", ("key=lambda holder: holder[:2]",
                                                    "key=lambda holder: (holder[0], -holder[1])"))
             failed = self.failed(spec, solution)
-            self.assertTrue({MIGRATE_RANDOM, "HiddenMigrationChecks.test_duplicate_ids_are_resolved"} & set(failed),
+            self.assertTrue({MIGRATE_RANDOM, DUPLICATES} & set(failed),
                             (spec["id"], failed))
 
     def test_without_merge_only_the_winner_keeps_its_extras(self):

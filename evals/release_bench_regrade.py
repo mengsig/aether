@@ -61,17 +61,36 @@ def bundled_set_of(sha256):
     raise SystemExit(f"no bundled set has the digest {sha256}; name the trials' set with --from-set")
 
 
-def run_set_of(rows):
-    """The one set every row's run was configured with, read from each run's config.json."""
-    digests = set()
-    for run_dir in {Path(row["trial_dir"]).parent.parent for row in rows}:
+def run_digests(rows):
+    """{run directory: the set digest its config.json records, or None when it has no config.json}."""
+    digests = {}
+    for run_dir in sorted({Path(row["trial_dir"]).parent.parent for row in rows}):
         config = run_dir / "config.json"
-        if not config.is_file():
-            raise SystemExit(f"{config} is missing; name the trials' set with --from-set")
-        digests.add(json.loads(config.read_text())["set"]["sha256"])
-    if len(digests) != 1:
-        raise SystemExit(f"the rows ran on {len(digests)} different sets; re-grade them one set at a time")
-    return bundled_set_of(digests.pop())
+        try:
+            digests[run_dir] = json.loads(config.read_text())["set"]["sha256"] if config.is_file() else None
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise SystemExit(f"{config} names no set digest ({error}); fix or move it") from error
+    assert digests, "rows come from at least one run"
+    return digests
+
+
+def source_set(rows, from_set):
+    """The set the rows ran on: --from-set, which every recorded run digest must match, or the runs' one set."""
+    digests = run_digests(rows)
+    known = {digest for digest in digests.values() if digest}
+    if from_set:
+        directory = resolve_set(from_set)
+        sha256 = json.loads((directory / "manifest.json").read_text())["set_sha256"]
+        if known - {sha256}:
+            raise SystemExit(f"--from-set {from_set} is {sha256[:12]}, but the runs' config.json records "
+                             f"{sorted(digest[:12] for digest in known)}")
+        return directory
+    missing = [str(run_dir) for run_dir, digest in digests.items() if digest is None]
+    if missing:
+        raise SystemExit(f"{missing[0]}/config.json is missing; name the trials' set with --from-set")
+    if len(known) != 1:
+        raise SystemExit(f"the rows ran on {len(known)} different sets; re-grade them one set at a time")
+    return bundled_set_of(known.pop())
 
 
 def same_tasks(source, target):
@@ -112,17 +131,29 @@ def rebuild_from_diff(trial_dir, spec, workspace):
     return workspace
 
 
+def saved_workspace(trial_dir):
+    """The workspace path the trial's result.json names, or None when it names none or cannot be read."""
+    result_path = Path(trial_dir, "result.json")
+    try:
+        saved = json.loads(result_path.read_text()).get("workspace") if result_path.is_file() else None
+    except (OSError, ValueError, AttributeError):
+        return None  # A damaged result.json leaves the saved diff, which rebuild_from_diff checks.
+    return Path(saved) if isinstance(saved, str) and Path(saved).is_dir() else None
+
+
 def final_workspace(row, spec, scratch, from_diff):
-    """(a private copy of the trial's final workspace, how it was recovered)."""
+    """(a private copy of the trial's final workspace, how it was recovered); RegradeError when it is lost."""
     target = Path(scratch, "workspace")
     assert not target.exists(), "each row gets a fresh scratch directory"
-    result_path = Path(row["trial_dir"], "result.json")
-    saved = json.loads(result_path.read_text()).get("workspace") if result_path.is_file() else None
-    if saved and Path(saved).is_dir() and not from_diff:
-        # A copy keeps the saved evidence untouched; stale bytecode is left behind like in a rebuild.
-        shutil.copytree(saved, target, symlinks=True, ignore=shutil.ignore_patterns("__pycache__", ".git"))
-        return target, "workspace"
-    return rebuild_from_diff(row["trial_dir"], spec, target), "diff"
+    saved = None if from_diff else saved_workspace(row["trial_dir"])
+    try:
+        if saved:
+            # A copy keeps the saved evidence untouched; stale bytecode is left behind like in a rebuild.
+            shutil.copytree(saved, target, symlinks=True, ignore=shutil.ignore_patterns("__pycache__", ".git"))
+            return target, "workspace"
+        return rebuild_from_diff(row["trial_dir"], spec, target), "diff"
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+        raise RegradeError(f"recovering the workspace failed: {type(error).__name__}: {error}") from error
 
 
 def regraded(row, grade_result, source_version, target_version, how):
@@ -213,9 +244,18 @@ def parse_args(argv):
     args = parser.parse_args(argv)
     if args.jobs < 1 or args.grade_memory < 1024 ** 3:
         parser.error("--jobs must be at least 1 and --grade-memory at least 1 GiB")
-    if args.output.exists() or args.output.resolve() == args.results.resolve():
-        parser.error(f"{args.output} exists; re-graded rows never overwrite a file")
+    outputs = [path for path in (args.output, args.summary) if path is not None]
+    if any(path.exists() for path in outputs):
+        parser.error("--output and --summary must name new files; re-grading never overwrites one")
+    if len({path.resolve() for path in [args.results, *outputs]}) != len(outputs) + 1:
+        parser.error("RESULTS, --output and --summary must be three different paths")
     return args
+
+
+def write_new(path, text):
+    """Write `text` to `path`, which must not exist yet (checked again at open, not only at parse time)."""
+    with open(path, "x", encoding="utf-8") as stream:
+        stream.write(text)
 
 
 def main(argv=None):
@@ -223,7 +263,7 @@ def main(argv=None):
     rows = [json.loads(line) for line in args.results.read_text(encoding="utf-8").splitlines() if line.strip()]
     if not rows:
         raise SystemExit(f"{args.results} holds no rows")
-    source_dir = resolve_set(args.from_set) if args.from_set else run_set_of(rows)
+    source_dir = source_set(rows, args.from_set)
     source_manifest, source_specs = load_set(source_dir)
     target_manifest, target_specs = load_set(resolve_set(args.set))
     source = {spec["id"]: spec for spec in source_specs}
@@ -237,11 +277,11 @@ def main(argv=None):
     resource.setrlimit(resource.RLIMIT_AS, (args.grade_memory, args.grade_memory))
     with ThreadPoolExecutor(args.jobs) as pool:
         new_rows = list(pool.map(lambda row: regrade_row(row, source, target, versions, args.from_diff), rows))
-    args.output.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in new_rows), encoding="utf-8")
+    write_new(args.output, "".join(json.dumps(row, sort_keys=True) + "\n" for row in new_rows))
     changed = {task_id for task_id in source if source[task_id]["hidden"] != target[task_id]["hidden"]}
     summary = summarize(list(zip(rows, new_rows)), changed)
     if args.summary:
-        args.summary.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        write_new(args.summary, json.dumps(summary, indent=2, sort_keys=True) + "\n")
     sources = Counter(row["regrade_source"] for row in new_rows)
     print(f"{len(new_rows)} rows of {args.results} re-graded {versions[0]} -> {versions[1]} "
           f"(workspaces: {dict(sources)}); written to {args.output}\n")
