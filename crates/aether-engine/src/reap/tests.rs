@@ -8,13 +8,10 @@ use std::time::Duration;
 
 use tokio::io::AsyncWriteExt as _;
 
-use aether_core::agent::ProcessOwner;
 use aether_core::id::AgentId;
 
-use super::linux::{
-    carries, cgroup_members, command_line, is_live, kept, swept_tags, tagged, tagged_owners,
-};
-use super::{live_processes, owners_with_processes, reap_agent, reap_agents};
+use super::linux::{carries, cgroup_members, command_line, is_live, kept, tagged, tagged_agents};
+use super::{agents_with_processes, live_processes, reap_agent, reap_agents};
 
 const UID: u32 = 4242;
 
@@ -34,122 +31,69 @@ fn own_uid() -> u32 {
     nix::unistd::geteuid().as_raw()
 }
 
-/// A new agent's first run.
-fn first_run() -> ProcessOwner {
-    ProcessOwner::first(AgentId::new())
-}
-
-fn agent_tag(agent: AgentId) -> String {
-    format!("AETHER_ENGINE_AGENT={agent}")
-}
-
-fn generation_tag(generation: u32) -> String {
-    format!("AETHER_ENGINE_GENERATION={generation}")
-}
-
 #[test]
 fn selects_live_processes_carrying_the_exact_tag() {
     let root = tempfile::tempdir().unwrap();
-    let owner = first_run();
-    let tag = agent_tag(owner.agent);
-    let tag = tag.as_str();
+    let tag = "AETHER_ENGINE_AGENT=agt_A";
     fake_process(root.path(), 10, "S", &["HOME=/home/user", tag]);
     fake_process(root.path(), 11, "R", &[tag]);
-    fake_process(root.path(), 12, "S", &[&format!("{tag}B")]);
+    fake_process(root.path(), 12, "S", &["AETHER_ENGINE_AGENT=agt_AB"]);
     fake_process(root.path(), 13, "Z", &[tag]);
-    fake_process(root.path(), 14, "S", &[&format!("X={tag}")]);
+    fake_process(root.path(), 14, "S", &["X=AETHER_ENGINE_AGENT=agt_A"]);
     fake_process(root.path(), 15, "S", &[tag]);
     fake_process(root.path(), 1, "S", &[tag]);
     std::fs::create_dir(root.path().join("self")).unwrap();
     std::fs::write(root.path().join("uptime"), "1 1").unwrap();
 
-    assert_eq!(tagged(root.path(), &[owner], 15, own_uid()), vec![10, 11]);
+    assert_eq!(
+        tagged(root.path(), &tags(&[tag]), 15, own_uid()),
+        vec![10, 11]
+    );
+}
+
+fn tags(entries: &[&str]) -> Vec<String> {
+    entries.iter().map(|entry| (*entry).to_owned()).collect()
 }
 
 #[test]
 fn selects_the_processes_of_every_swept_agent_and_no_other() {
     let root = tempfile::tempdir().unwrap();
-    let (a, b, c) = (first_run(), first_run(), first_run());
-    fake_process(root.path(), 10, "S", &[&agent_tag(a.agent)]);
-    fake_process(root.path(), 11, "S", &[&agent_tag(b.agent)]);
-    fake_process(root.path(), 12, "S", &[&agent_tag(c.agent)]);
+    fake_process(root.path(), 10, "S", &["AETHER_ENGINE_AGENT=agt_A"]);
+    fake_process(root.path(), 11, "S", &["AETHER_ENGINE_AGENT=agt_B"]);
+    fake_process(root.path(), 12, "S", &["AETHER_ENGINE_AGENT=agt_C"]);
     fake_process(root.path(), 13, "S", &["HOME=/home/user"]);
-    let swept = swept_tags(&[a, b], None);
+    let swept = tags(&["AETHER_ENGINE_AGENT=agt_A", "AETHER_ENGINE_AGENT=agt_B"]);
     assert_eq!(tagged(root.path(), &swept, 0, own_uid()), vec![10, 11]);
-}
-
-/// Two runs of one agent with live processes at once: a sweep of one run
-/// selects its own, and never the other run's.
-#[test]
-fn selects_one_run_of_an_agent_and_never_another_run() {
-    let root = tempfile::tempdir().unwrap();
-    let first = first_run();
-    let revived = ProcessOwner::new(first.agent, 1);
-    let tag = agent_tag(first.agent);
-    fake_process(root.path(), 10, "S", &[&tag]);
-    fake_process(root.path(), 11, "S", &[&tag, &generation_tag(1)]);
-    fake_process(root.path(), 12, "S", &[&generation_tag(1), &tag]);
-    fake_process(root.path(), 13, "S", &[&tag, &generation_tag(2)]);
-    fake_process(
-        root.path(),
-        14,
-        "S",
-        &[&tag, "AETHER_ENGINE_GENERATION=one"],
-    );
-    fake_process(root.path(), 15, "S", &[&generation_tag(1)]);
-
-    assert_eq!(tagged(root.path(), &[first], 0, own_uid()), vec![10]);
-    assert_eq!(tagged(root.path(), &[revived], 0, own_uid()), vec![11, 12]);
-    let both = swept_tags(&[revived, first], None);
-    assert_eq!(tagged(root.path(), &both, 0, own_uid()), vec![10, 11, 12]);
-    assert!(!carries(root.path(), 14, &both, own_uid()));
-    assert_eq!(
-        tagged_owners(root.path(), 0, own_uid()),
-        vec![first, revived, ProcessOwner::new(first.agent, 2)]
-    );
-}
-
-/// A daemon started from an agent's shell carries that agent's tag, and so
-/// do its children: no run of that agent is swept by tag.
-#[test]
-fn spares_every_run_of_the_agent_the_daemon_runs_under() {
-    let (own, other) = (first_run(), first_run());
-    let revived = ProcessOwner::new(own.agent, 1);
-    assert_eq!(
-        swept_tags(&[own, revived, other], Some(own.agent)),
-        vec![other]
-    );
-    assert_eq!(swept_tags(&[other, other], None), vec![other]);
 }
 
 #[test]
 fn names_the_agents_live_processes_are_tagged_with() {
     let root = tempfile::tempdir().unwrap();
-    let a = first_run();
-    let b = first_run();
-    let tag_a = agent_tag(a.agent);
-    let tag_b = agent_tag(b.agent);
+    let a = AgentId::new();
+    let b = AgentId::new();
+    let tag_a = format!("AETHER_ENGINE_AGENT={a}");
+    let tag_b = format!("AETHER_ENGINE_AGENT={b}");
     fake_process(root.path(), 10, "S", &["HOME=/home/user", &tag_a]);
     fake_process(root.path(), 11, "S", &[&tag_a]);
     fake_process(root.path(), 12, "Z", &[&tag_b]);
     fake_process(root.path(), 13, "S", &["AETHER_ENGINE_AGENT=not-an-id"]);
     fake_process(root.path(), 14, "S", &[&tag_b]);
-    assert_eq!(tagged_owners(root.path(), 14, own_uid()), vec![a]);
+    assert_eq!(tagged_agents(root.path(), 14, own_uid()), vec![a]);
     let mut both = vec![a, b];
     both.sort_unstable();
     fake_process(root.path(), 15, "S", &[&tag_b]);
-    assert_eq!(tagged_owners(root.path(), 14, own_uid()), both);
-    assert!(tagged_owners(root.path(), 0, UID).is_empty());
+    assert_eq!(tagged_agents(root.path(), 14, own_uid()), both);
+    assert!(tagged_agents(root.path(), 0, UID).is_empty());
 }
 
 #[test]
 fn never_selects_another_users_process() {
     let root = tempfile::tempdir().unwrap();
-    let owner = first_run();
-    fake_process(root.path(), 10, "S", &[&agent_tag(owner.agent)]);
-    assert!(carries(root.path(), 10, &[owner], own_uid()));
-    assert!(!carries(root.path(), 10, &[owner], UID));
-    assert!(tagged(root.path(), &[owner], 0, UID).is_empty());
+    let tag = "AETHER_ENGINE_AGENT=agt_A";
+    fake_process(root.path(), 10, "S", &[tag]);
+    assert!(carries(root.path(), 10, &tags(&[tag]), own_uid()));
+    assert!(!carries(root.path(), 10, &tags(&[tag]), UID));
+    assert!(tagged(root.path(), &tags(&[tag]), 0, UID).is_empty());
 }
 
 #[test]
@@ -192,15 +136,13 @@ fn names_a_process_by_its_command_line_or_its_name() {
 #[test]
 fn a_process_without_a_readable_stat_or_environment_is_not_selected() {
     let root = tempfile::tempdir().unwrap();
-    let owner = first_run();
-    let tag = agent_tag(owner.agent);
-    let tag = tag.as_str();
+    let tag = "AETHER_ENGINE_AGENT=agt_A";
     fake_process(root.path(), 10, "S", &[tag]);
     std::fs::remove_file(root.path().join("10/stat")).unwrap();
     fake_process(root.path(), 11, "S", &[tag]);
     std::fs::remove_file(root.path().join("11/environ")).unwrap();
     assert!(!is_live(root.path(), 10));
-    assert!(tagged(root.path(), &[owner], 0, own_uid()).is_empty());
+    assert!(tagged(root.path(), &tags(&[tag]), 0, own_uid()).is_empty());
 }
 
 #[test]
@@ -228,9 +170,9 @@ fn cgroup_members_are_the_live_listed_pids() {
     assert!(cgroup_members(root.path(), &gone, 0).is_empty());
 }
 
-/// Start `script` as an engine of `agent`'s run is - spawned, then moved into
-/// its scope before it forks - and return the pid it prints.
-async fn start_detached(agent: ProcessOwner, script: &str) -> u32 {
+/// Start `script` as an engine of `agent` is - spawned, then moved into its
+/// scope before it forks - and return the pid it prints.
+async fn start_detached(agent: AgentId, script: &str) -> u32 {
     let mut command = crate::scope::command("sh", Some(agent));
     command
         .args(["-c", &format!("read go; {script}")])
@@ -264,8 +206,9 @@ async fn wait_gone(pid: u32) -> bool {
     false
 }
 
-fn still_tagged(owner: ProcessOwner) -> Vec<u32> {
-    tagged(Path::new("/proc"), &[owner], std::process::id(), own_uid())
+fn still_tagged(agent: AgentId) -> Vec<u32> {
+    let tag = format!("AETHER_ENGINE_AGENT={agent}");
+    tagged(Path::new("/proc"), &[tag], std::process::id(), own_uid())
 }
 
 fn scopes_available() -> bool {
@@ -277,7 +220,7 @@ fn scopes_available() -> bool {
 
 #[tokio::test]
 async fn reaps_a_detached_descendant_once_its_agent_ends() {
-    let agent = first_run();
+    let agent = AgentId::new();
     let pid = start_detached(
         agent,
         "setsid sleep 37 </dev/null >/dev/null 2>&1 & echo $!",
@@ -297,7 +240,7 @@ async fn reaps_a_detached_descendant_once_its_agent_ends() {
 
 #[tokio::test]
 async fn kills_a_process_that_outlives_the_grace() {
-    let agent = first_run();
+    let agent = AgentId::new();
     // An ignored signal stays ignored across exec.
     let pid = start_detached(
         agent,
@@ -316,7 +259,7 @@ async fn kills_a_process_that_outlives_the_grace() {
 
 #[tokio::test]
 async fn a_zero_grace_still_sends_sigterm_first() {
-    let agent = first_run();
+    let agent = AgentId::new();
     let pid = start_detached(
         agent,
         "setsid sh -c 'trap \"\" TERM; exec sleep 45' </dev/null >/dev/null 2>&1 & echo $!",
@@ -333,7 +276,7 @@ async fn a_zero_grace_still_sends_sigterm_first() {
 
 #[tokio::test]
 async fn a_child_forked_on_sigterm_is_reaped_too() {
-    let agent = first_run();
+    let agent = AgentId::new();
     let pid = start_detached(
         agent,
         "setsid sh -c 'trap \"setsid sleep 44 </dev/null >/dev/null 2>&1 & exit 0\" TERM; \
@@ -354,7 +297,7 @@ async fn a_child_forked_on_sigterm_is_reaped_too() {
 
 #[tokio::test]
 async fn an_agent_without_processes_reaps_nothing() {
-    let report = reap_agent(first_run(), Duration::from_secs(5), || true).await;
+    let report = reap_agent(AgentId::new(), Duration::from_secs(5), || true).await;
     assert!(report.is_empty(), "{report:?}");
 }
 
@@ -364,13 +307,13 @@ async fn the_scope_reaps_a_descendant_that_cleared_its_environment() {
         eprintln!("skipped: no systemd user scopes here");
         return;
     }
-    let agent = first_run();
+    let agent = AgentId::new();
     let pid = start_detached(
         agent,
         "setsid env -i sleep 39 </dev/null >/dev/null 2>&1 & echo $!",
     )
     .await;
-    assert_eq!(crate::scope::owner_units(&[agent]).await.len(), 1);
+    assert_eq!(crate::scope::agent_units(&[agent]).await.len(), 1);
 
     let report = reap_agent(agent, Duration::from_secs(5), || true).await;
 
@@ -380,7 +323,7 @@ async fn the_scope_reaps_a_descendant_that_cleared_its_environment() {
 
 #[tokio::test]
 async fn a_restarted_agent_keeps_its_next_engine() {
-    let agent = first_run();
+    let agent = AgentId::new();
     let stubborn = start_detached(
         agent,
         "setsid sh -c 'trap \"\" TERM; exec sleep 40' </dev/null >/dev/null 2>&1 & echo $!",
@@ -413,9 +356,9 @@ async fn a_restarted_agent_keeps_its_next_engine() {
 
 #[tokio::test]
 async fn a_daemon_stop_reaps_every_agent_it_names_in_one_sweep() {
-    let a = first_run();
-    let b = first_run();
-    let spared = first_run();
+    let a = AgentId::new();
+    let b = AgentId::new();
+    let spared = AgentId::new();
     let pid_a = start_detached(a, "setsid sleep 46 </dev/null >/dev/null 2>&1 & echo $!").await;
     let pid_b = start_detached(
         b,
@@ -428,7 +371,7 @@ async fn a_daemon_stop_reaps_every_agent_it_names_in_one_sweep() {
     )
     .await;
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let found = owners_with_processes().await;
+    let found = agents_with_processes().await;
     assert!(
         [a, b, spared].iter().all(|agent| found.contains(agent)),
         "{found:?}"
@@ -455,8 +398,8 @@ async fn a_daemon_stop_reaps_every_agent_it_names_in_one_sweep() {
 /// in the same sweep are still stopped.
 #[tokio::test]
 async fn a_restarted_agent_is_dropped_from_a_sweep_without_sparing_the_rest() {
-    let ended = first_run();
-    let restarted = first_run();
+    let ended = AgentId::new();
+    let restarted = AgentId::new();
     let stopped = start_detached(
         ended,
         "setsid sleep 51 </dev/null >/dev/null 2>&1 & echo $!",
@@ -496,7 +439,7 @@ async fn a_restarted_agent_is_dropped_from_a_sweep_without_sparing_the_rest() {
 /// in a scope or by its tag; one beside it without the mark is stopped.
 #[tokio::test]
 async fn a_process_marked_to_be_kept_outlives_its_agent() {
-    let agent = first_run();
+    let agent = AgentId::new();
     let kept = start_detached(
         agent,
         "AETHER_KEEP_PROCESS=1 setsid sleep 49 </dev/null >/dev/null 2>&1 & echo $!",
@@ -538,62 +481,4 @@ async fn reaping_no_agents_signals_nothing() {
             .await
             .is_empty()
     );
-}
-
-/// An agent woken after it completed runs beside what its completed run left:
-/// reaping either run stops its own processes, tagged or scoped, and never
-/// the other run's.
-#[tokio::test]
-async fn two_runs_of_one_agent_are_reaped_apart() {
-    let completed = first_run();
-    let revived = ProcessOwner::new(completed.agent, 1);
-    let handed_up = start_detached(
-        completed,
-        "setsid sleep 53 </dev/null >/dev/null 2>&1 & echo $!",
-    )
-    .await;
-    let own = start_detached(
-        revived,
-        "setsid sleep 54 </dev/null >/dev/null 2>&1 & echo $!",
-    )
-    .await;
-    // Untagged, so only its run's scope can tell whose it is.
-    let scoped = match scopes_available() {
-        true => Some(
-            start_detached(
-                revived,
-                "setsid env -i sleep 55 </dev/null >/dev/null 2>&1 & echo $!",
-            )
-            .await,
-        ),
-        false => None,
-    };
-    let found = owners_with_processes().await;
-    assert!(
-        found.contains(&completed) && found.contains(&revived),
-        "{found:?}"
-    );
-    let listed = |processes: Vec<super::AgentProcess>| -> Vec<u32> {
-        processes.iter().map(|process| process.pid).collect()
-    };
-    assert_eq!(listed(live_processes(&[completed]).await), vec![handed_up]);
-
-    let report = reap_agent(revived, Duration::from_secs(5), || true).await;
-
-    assert!(report.terminated.contains(&own), "{report:?}");
-    assert!(!report.terminated.contains(&handed_up), "{report:?}");
-    assert!(wait_gone(own).await, "the revived run's process is gone");
-    if let Some(scoped) = scoped {
-        assert!(report.terminated.contains(&scoped), "{report:?}");
-        assert!(wait_gone(scoped).await, "its untagged process is gone");
-    }
-    assert!(
-        is_live(Path::new("/proc"), handed_up),
-        "the revived run's end stopped what the completed run handed up"
-    );
-    assert!(still_tagged(revived).is_empty());
-
-    let cleanup = reap_agent(completed, Duration::from_secs(5), || true).await;
-    assert_eq!(cleanup.terminated, vec![handed_up], "{cleanup:?}");
-    assert!(wait_gone(handed_up).await);
 }

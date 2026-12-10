@@ -56,8 +56,8 @@ pub(super) struct StreamState {
     pub(super) interruption: Option<String>,
     /// Bridge replies can precede native announcements or outlive missing echoes.
     bridge_replies: Vec<BridgeReply>,
-    /// Each streamed tool block's name and call id, by block index: names
-    /// its input deltas and keeps the call open until its message commits it.
+    /// Content-block index → tool name for input deltas.
+    /// Each streaming tool block's name and call id, by block index.
     pub(super) tool_names: BTreeMap<usize, (String, String)>,
     /// The engine reported per-message usage at least once this turn.
     pub(super) usage_seen: bool,
@@ -141,62 +141,6 @@ impl StreamState {
             .iter()
             .find(|reply| reply.matches(call))
             .map(|reply| &reply.result)
-    }
-
-    /// The tools of this turn's calls a parking `request` would end the turn
-    /// under: announced by a streamed start or a committed message, and not
-    /// settled by a result carrying their own id. One open call of the
-    /// request's own tool is taken to be the request; any further one counts.
-    pub(super) fn open_beside(&self, request: &str) -> Vec<&str> {
-        let committed = self.calls.values().map(|call| {
-            let parks = super::native_wait::parks_turn(request, &call.input);
-            (call.tool.as_str(), parks)
-        });
-        let streamed = self
-            .tool_names
-            .values()
-            .filter(|(_, id)| !self.calls.contains_key(id))
-            .map(|(tool, _)| (tool.as_str(), true));
-        let announced = self.calls.len() + self.tool_names.len();
-        let mut own_seen = false;
-        let mut open = Vec::new();
-        for (tool, may_park) in committed.chain(streamed) {
-            let own = !own_seen && may_park && super::bridge::bridge_tool_name(tool) == request;
-            if own {
-                own_seen = true;
-            } else {
-                open.push(tool);
-            }
-        }
-        debug_assert!(open.len() <= announced);
-        debug_assert!(open.len() + usize::from(own_seen) >= self.calls.len());
-        open
-    }
-
-    /// A content block starts at `index`. Indexes only grow within a message,
-    /// so streamed starts at or past it belong to a message the engine gave
-    /// up before committing them: those calls never ran.
-    fn block_started(&mut self, index: usize) {
-        self.tool_names.retain(|known, _| *known < index);
-        debug_assert!(self.tool_names.keys().all(|known| *known < index));
-    }
-
-    /// The call `id` is settled by its own result: no longer a streamed start.
-    fn forget_streamed(&mut self, id: &str) {
-        self.tool_names.retain(|_, (_, streamed)| streamed != id);
-    }
-
-    /// Its message committed the call `id`. Blocks commit in order, so a
-    /// streamed start below its block is of a message the engine gave up.
-    fn commit_streamed(&mut self, id: &str) {
-        let committed = self
-            .tool_names
-            .iter()
-            .find_map(|(index, (_, streamed))| (streamed == id).then_some(*index));
-        if let Some(committed) = committed {
-            self.tool_names.retain(|index, _| *index > committed);
-        }
-        debug_assert!(self.tool_names.values().all(|(_, streamed)| streamed != id));
     }
 
     pub(super) fn is_bridge_reply(&self, id: &str, name: &str, input: &serde_json::Value) -> bool {
@@ -420,9 +364,6 @@ pub(super) fn handle_event(
             }
         }
         EngineEvent::Delta(se) => {
-            if let StreamEvent::BlockStart { index, .. } = &se {
-                state.block_started(*index);
-            }
             let delta = match se {
                 StreamEvent::TextDelta { text, .. } => {
                     if !text.trim().is_empty() {
@@ -510,6 +451,7 @@ pub(super) fn handle_event(
             if has_text {
                 crate::turn::reply_obligation::answer(ctx);
             }
+            state.tool_names.clear();
             state.invoked = true;
             // A message carrying no usage is not a free message: leave its
             // cost unset rather than claim $0, so the turn total can stand in.
@@ -578,7 +520,6 @@ pub(super) fn handle_event(
             }
             for block in &content {
                 if let ContentBlock::ToolUse { id, name, input } = block {
-                    state.commit_streamed(id);
                     let class = engine_call_class(runtime, ctx.agent.id, name, input)?;
                     // The engine ran this itself, so Aether has no outcome to
                     // replay; the key still says which calls are one effect.
@@ -644,18 +585,8 @@ pub(super) fn handle_event(
                 state.accounting.drain_into(ctx, &mut commit);
             }
             let answered = snapshot.model.clone();
-            let refused = crate::turn::close_exhaustion_episode(
-                runtime,
-                ctx,
-                &hold,
-                &mut commit,
-                &answered,
-                at,
-            )?;
+            crate::turn::close_exhaustion_episode(runtime, ctx, &hold, &mut commit, &answered)?;
             runtime.apply_held_through_lock(hold, commit, ctx.agent.id, "the engine's message")?;
-            if let Some((provider, at)) = refused {
-                crate::scheduler::settle_auth_answer(runtime, &provider, at);
-            }
             publish_accounting(runtime, ctx, state);
         }
         EngineEvent::UsageDelta { mut usage } => {
@@ -682,16 +613,14 @@ pub(super) fn handle_event(
             tool_use_id,
             content,
             is_error,
-            exit_code,
         } => {
-            state.forget_streamed(&tool_use_id);
             let Some(call) = state.calls.remove(&tool_use_id) else {
                 tracing::debug!(agent = %ctx.agent.id, %tool_use_id, "tool result for an unknown call");
                 return Ok(());
             };
             // The bridge's actual reply wins over a killed engine's synthetic
             // rejection, and consumes one receipt even for identical calls.
-            let (content, is_error, exit_code) = match state
+            let (content, is_error) = match state
                 .bridge_replies
                 .iter()
                 .position(|reply| reply.matches(&call))
@@ -702,12 +631,12 @@ pub(super) fn handle_event(
                         && (content.contains("The user doesn't want to proceed with this tool use")
                             || content.trim() == "cancelled")
                     {
-                        (reply.0, reply.1, None)
+                        reply
                     } else {
-                        (content, is_error, exit_code)
+                        (content, is_error)
                     }
                 }
-                None => (content, is_error, exit_code),
+                None => (content, is_error),
             };
             // Engine tools print whatever the shell holds, and bridge replies
             // skip the tool runtime's masking: mask the final content here.
@@ -750,7 +679,6 @@ pub(super) fn handle_event(
             let outcome = ToolOutcome {
                 content: content.clone(),
                 is_error,
-                structured: exit_code.map(|code| json!({"exit_code": code})),
                 duration_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
                 side_effect_occurred: Some(true),
                 ..Default::default()
@@ -1086,6 +1014,3 @@ mod live_accounting_tests {
         runtime.shutdown().await;
     }
 }
-
-#[cfg(test)]
-mod open_calls_tests;

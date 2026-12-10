@@ -125,52 +125,6 @@ impl WaitCondition {
         }
     }
 
-    /// What is still unmet at one clock reading, or `None` once met.
-    /// A restored wait still counts items its cursor has passed.
-    pub fn remaining(&self, oracle: &dyn WaitOracle) -> Option<Self> {
-        self.remaining_at(oracle, oracle.now())
-    }
-
-    fn remaining_at(&self, oracle: &dyn WaitOracle, at: Timestamp) -> Option<Self> {
-        let reduce = |part: &Self| part.remaining_at(oracle, at);
-        match self {
-            Self::Any { of } => Some(Self::Any {
-                of: of.iter().map(reduce).collect::<Option<Vec<_>>>()?,
-            }),
-            Self::All { of } => {
-                let of: Vec<_> = of.iter().filter_map(reduce).collect();
-                (!of.is_empty()).then_some(Self::All { of })
-            }
-            Self::AtLeast { n, of } => {
-                let mut needed = *n;
-                if needed == 0 {
-                    return None;
-                }
-                let mut rest = Vec::new();
-                for part in of {
-                    if let Some(part) = reduce(part) {
-                        rest.push(part);
-                        continue;
-                    }
-                    needed -= 1;
-                    if needed == 0 {
-                        return None;
-                    }
-                }
-                debug_assert!(needed > 0, "an unmet AtLeast needs more parts");
-                debug_assert_eq!(*n - needed, of.len() - rest.len());
-                Some(Self::AtLeast {
-                    n: needed,
-                    of: rest,
-                })
-            }
-            Self::Deadline { at: deadline } => {
-                (at < *deadline).then_some(Self::Deadline { at: *deadline })
-            }
-            leaf => (!leaf.is_satisfied(oracle)).then(|| leaf.clone()),
-        }
-    }
-
     /// Whether the wait could still end without the leaves `blocked` names
     /// and without a deadline: every other leaf is assumed to happen.
     pub fn could_end_without(&self, blocked: &dyn Fn(&WaitCondition) -> bool) -> bool {

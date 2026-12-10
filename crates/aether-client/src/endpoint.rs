@@ -180,22 +180,9 @@ impl Endpoint {
 
 impl Client {
     pub async fn connect_endpoint(endpoint: &Endpoint) -> Result<Client> {
-        Client::connect_with(endpoint, Some(crate::DEFAULT_REQUEST_TIMEOUT)).await
-    }
-
-    /// [`Self::connect_endpoint`] with no handshake or request timeout of the
-    /// client's own, for a caller that holds one deadline over everything.
-    pub async fn connect_endpoint_unbounded(endpoint: &Endpoint) -> Result<Client> {
-        Client::connect_with(endpoint, None).await
-    }
-
-    async fn connect_with(
-        endpoint: &Endpoint,
-        request_timeout: Option<std::time::Duration>,
-    ) -> Result<Client> {
         match endpoint {
-            Endpoint::Socket(path) => Client::connect_unix(path, request_timeout).await,
-            Endpoint::Ssh(remote) => crate::ssh::connect(remote, request_timeout).await,
+            Endpoint::Socket(path) => Client::connect(path).await,
+            Endpoint::Ssh(remote) => crate::ssh::connect(remote).await,
         }
     }
 }

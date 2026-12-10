@@ -595,11 +595,6 @@ pub struct ErrorReply {
     /// code apart, e.g. [`CONFLICT`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// Set only on a hello refused over the local socket: the launcher
-    /// (`AETHER_MANAGED_BY`) supervising the daemon, so the client can name
-    /// the right restart even though no `Welcome` was sent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub managed_by: Option<String>,
 }
 
 impl ErrorReply {
@@ -610,7 +605,6 @@ impl ErrorReply {
             first_seq: None,
             last_seq: None,
             reason: None,
-            managed_by: None,
         }
     }
 

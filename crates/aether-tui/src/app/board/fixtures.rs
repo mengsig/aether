@@ -12,7 +12,7 @@ use aether_core::tool::{ApprovalRequest, ApprovalStatus, SideEffectClass};
 use aether_protocol::{AgentTree, TreeNode};
 use chrono::Duration;
 
-use crate::app::transcript::CellModel;
+use crate::app::transcript::{Cell, CellId, CellModel, CellRevision};
 use crate::app::{App, TuiOptions};
 
 /// The fixed clock every board test reads.
@@ -59,7 +59,6 @@ impl TreeBuilder {
             resume_wait: None,
             restarted_from: None,
             restarted_as: None,
-            generation: 0,
             engine_alive: false,
             last_event_at: None,
             config: AgentConfig::default(),
@@ -273,7 +272,13 @@ pub(crate) fn push_cell(app: &mut App, agent: AgentId, model: CellModel) {
 
 pub(crate) fn push_cell_at(app: &mut App, agent: AgentId, at: Timestamp, model: CellModel) {
     let transcript = app.transcripts.entry(agent).or_default();
-    transcript.push_for_test(at, model);
+    let id: CellId = transcript.next_cell_id();
+    transcript.cells.push(Cell {
+        id,
+        revision: CellRevision::default(),
+        at,
+        model,
+    });
     app.rebuild_board();
 }
 

@@ -419,8 +419,7 @@ fn filtering_never_suppresses_decisions_or_failures() {
         text: "done".into()
     }));
     assert!(p.shows(&CellModel::Post {
-        text: "**Item shipped**".into(),
-        level: aether_core::note::NoteLevel::Info,
+        text: "**Item shipped**".into()
     }));
     assert!(p.shows_category(Category::AssistantText));
     assert!(!p.shows_category(Category::Reasoning));

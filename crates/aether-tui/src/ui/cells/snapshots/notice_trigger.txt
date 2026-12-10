@@ -1,30 +1,22 @@
 ── unicode 80 compact
-╌╌ Trigger · github ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
-│ {"kind":"issue","number":42,"text":"the build is red again the build is red a…
+• Trigger from github · {"kind":"issue","number":42,"text":"the build is red ag…
 ── unicode 80 detail
-╌╌ Trigger · github ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
-│ {"kind":"issue","number":42,"text":"the build is red again the build is red
-│ again the build is red again the build is red again the build is red again the
-│ build is red again"}
+• Trigger from github · {"kind":"issue","number":42,"text":"the build is red
+  again the build is red again the build is red again the build is red again the
+  build is red again the build is red again"}
 ── unicode 120 compact
-╌╌ Trigger · github ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
-│ {"kind":"issue","number":42,"text":"the build is red again the build is red again the build is red again the build is…
+• Trigger from github · {"kind":"issue","number":42,"text":"the build is red again the build is red again the build is …
 ── unicode 120 detail
-╌╌ Trigger · github ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
-│ {"kind":"issue","number":42,"text":"the build is red again the build is red again the build is red again the build is
-│ red again the build is red again the build is red again"}
+• Trigger from github · {"kind":"issue","number":42,"text":"the build is red again the build is red again the build is
+  red again the build is red again the build is red again the build is red again"}
 ── ascii 80 compact
-.. Trigger | github ............................................................
-| {"kind":"issue","number":42,"text":"the build is red again the build is red a~
+* Trigger from github | {"kind":"issue","number":42,"text":"the build is red ag~
 ── ascii 80 detail
-.. Trigger | github ............................................................
-| {"kind":"issue","number":42,"text":"the build is red again the build is red
-| again the build is red again the build is red again the build is red again the
-| build is red again"}
+* Trigger from github | {"kind":"issue","number":42,"text":"the build is red
+  again the build is red again the build is red again the build is red again the
+  build is red again the build is red again"}
 ── ascii 120 compact
-.. Trigger | github ....................................................................................................
-| {"kind":"issue","number":42,"text":"the build is red again the build is red again the build is red again the build is~
+* Trigger from github | {"kind":"issue","number":42,"text":"the build is red again the build is red again the build is ~
 ── ascii 120 detail
-.. Trigger | github ....................................................................................................
-| {"kind":"issue","number":42,"text":"the build is red again the build is red again the build is red again the build is
-| red again the build is red again the build is red again"}
+* Trigger from github | {"kind":"issue","number":42,"text":"the build is red again the build is red again the build is
+  red again the build is red again the build is red again the build is red again"}

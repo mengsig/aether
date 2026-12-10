@@ -100,10 +100,7 @@ pub(super) async fn doctor_report(socket: PathBuf, explicit_socket: bool) -> cra
             config.as_ref().and_then(|c| c.agents.temp_root.as_deref()),
             status.as_ref().map(|s| s.instance_id.as_str()),
         ),
-        doctor::check_agent_slice(
-            agent_slice.as_ref(),
-            doctor::probe_agent_slice(agent_slice.as_ref()).await,
-        ),
+        doctor::check_agent_slice(agent_slice.as_ref(), doctor::probe_agent_slice().await),
         doctor::check_logs(&crate::logging::log_file("aetherd.log")),
         providers,
         doctor::check_engines(

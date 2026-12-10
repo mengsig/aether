@@ -479,19 +479,14 @@ pub(crate) async fn compact(
     };
     // Aliases are Aether's; the compactor's requests carry canonical ids.
     let primary = runtime.models.canonical(&model);
-    let mut compactor = aether_context::Compactor::new(client.clone(), primary)
-        .with_tool_evidence_source(
-            runtime.store.clone(),
-            runtime.tool_runtime.redactor().clone(),
-        )
-        .with_effort(
-            runtime
-                .models
-                .config()
-                .model
-                .compactor_effort
-                .unwrap_or(aether_core::model::Effort::Medium),
-        );
+    let mut compactor = aether_context::Compactor::new(client.clone(), primary).with_effort(
+        runtime
+            .models
+            .config()
+            .model
+            .compactor_effort
+            .unwrap_or(aether_core::model::Effort::Medium),
+    );
     if let Some(strong) = fallback_model
         && let Some(strong_client) = match &runtime.client_override {
             Some(c) => Some(c.clone()),
@@ -628,7 +623,7 @@ pub(crate) async fn compact(
     }
 }
 
-/// Estimate the checkpoint and raw transcript retained by a fold.
+/// The history a turn would be sent: the checkpoint, then the transcript after it.
 fn history_tokens(
     checkpoint: Option<&aether_core::checkpoint::Checkpoint>,
     entries: &[TranscriptEntry],

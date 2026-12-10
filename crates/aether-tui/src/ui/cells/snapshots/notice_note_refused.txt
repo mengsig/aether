@@ -1,24 +1,16 @@
 ── unicode 80 compact
-╌╌ Refused ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
-│ /answer 9 yes: no open question 9
+refused /answer 9 yes: no open question 9
 ── unicode 80 detail
-╌╌ Refused ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
-│ /answer 9 yes: no open question 9
+refused /answer 9 yes: no open question 9
 ── unicode 120 compact
-╌╌ Refused ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
-│ /answer 9 yes: no open question 9
+refused /answer 9 yes: no open question 9
 ── unicode 120 detail
-╌╌ Refused ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
-│ /answer 9 yes: no open question 9
+refused /answer 9 yes: no open question 9
 ── ascii 80 compact
-.. Refused .....................................................................
-| /answer 9 yes: no open question 9
+refused /answer 9 yes: no open question 9
 ── ascii 80 detail
-.. Refused .....................................................................
-| /answer 9 yes: no open question 9
+refused /answer 9 yes: no open question 9
 ── ascii 120 compact
-.. Refused .............................................................................................................
-| /answer 9 yes: no open question 9
+refused /answer 9 yes: no open question 9
 ── ascii 120 detail
-.. Refused .............................................................................................................
-| /answer 9 yes: no open question 9
+refused /answer 9 yes: no open question 9

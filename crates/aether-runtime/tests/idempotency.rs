@@ -491,22 +491,6 @@ impl Store for CommitLog {
     fn invocations_for_agent(&self, agent: AgentId) -> StoreResult<Vec<Invocation>> {
         self.inner.invocations_for_agent(agent)
     }
-    fn invocation_reasoning(
-        &self,
-        agent: AgentId,
-        link: &aether_core::model::ModelRef,
-        resolved_model: &str,
-        adapter: &str,
-        invocations: &[aether_core::id::InvocationId],
-    ) -> StoreResult<
-        Vec<(
-            aether_core::id::InvocationId,
-            aether_store::InvocationReasoning,
-        )>,
-    > {
-        self.inner
-            .invocation_reasoning(agent, link, resolved_model, adapter, invocations)
-    }
     fn checkpoint(&self, id: CheckpointId) -> StoreResult<Option<Checkpoint>> {
         self.inner.checkpoint(id)
     }
@@ -672,9 +656,6 @@ impl Store for CommitLog {
     }
     fn meta(&self, key: &str) -> StoreResult<Option<String>> {
         self.inner.meta(key)
-    }
-    fn metas_with_prefix(&self, prefix: &str) -> StoreResult<Vec<(String, String)>> {
-        self.inner.metas_with_prefix(prefix)
     }
     fn instance_id(&self) -> StoreResult<String> {
         self.inner.instance_id()

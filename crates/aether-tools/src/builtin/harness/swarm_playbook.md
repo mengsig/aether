@@ -25,9 +25,9 @@ less, do the work yourself or delegate one child.
    takes no images.
 4. Delegate one worker per task: `delegate` with `leaf: true`,
    `workspace_mode: "isolated"`, `allowed_paths` set to the task's owned
-   paths, and `wait: false`. Choose a model from `list_models` and an explicit
-   effort for the task. Use a strong or frontier model when the work needs
-   it. Your delegation policy (`inspect_state`) bounds the models, efforts
+   paths, `wait: false`, a fast- or balanced-tier model from `list_models`
+   and an explicit effort, never your own model by default. Your delegation
+   policy, when you have one (`inspect_state`), bounds the models, efforts
    and how many workers run at once; `delegate` refuses a worker outside it.
    Start a task only after the tasks it depends on, or tell it which peer to
    wait for.

@@ -22,28 +22,6 @@ fn last_request_mentions(h: &Harness, needle: &str) -> bool {
         .is_some_and(|r| r.messages.iter().any(|m| m.text().contains(needle)))
 }
 
-#[tokio::test]
-async fn an_api_prose_answer_completes_on_the_last_allowed_turn() {
-    let h = harness(vec![ScriptedClient::text("Here is the result.")]).await;
-    let mut worker = spec("investigate the flake");
-    worker.config.as_mut().expect("worker config").max_turns = Some(1);
-    let (agent, task) = h
-        .runtime
-        .create_agent(worker, Actor::user())
-        .expect("create");
-    let status = h.wait_until(agent.id, |s| s.is_terminal()).await;
-    assert_eq!(
-        status,
-        AgentStatus::Completed {
-            summary: Some("Here is the result.".into())
-        }
-    );
-    let task = h.store.task(task.expect("task").id).unwrap().unwrap();
-    assert!(task.result().expect("completed").implicit);
-    assert_eq!(h.client.requests().len(), 1);
-    assert!(h.store.inbox(agent.id, 0).unwrap().is_empty());
-}
-
 /// Nudged once, a worker's next turn said nothing. An empty reply is no answer:
 /// the worker is woken again and closes the task with its own summary.
 #[tokio::test]

@@ -4,6 +4,45 @@ What each release of Aether brings, newest first. Aether follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The section of a
 release is also the text of its GitHub release.
 
+## 1.5.3
+
+Released YYYY-MM-DD. The 1.5.0 runtime plus three wait fixes, nothing else.
+On the hard set v3, 220 paired Haiku trials passed 105 for 1.5.0 and 98 for
+the 1.5.1 candidate (see 1.5.1), so later runtime changes are left out. The
+workspace and Python and TypeScript clients are 1.5.3. The wire protocol is
+version 26 and the store schema version 33, as in 1.5.0.
+
+### Before updating
+
+- **Remove `[model] claude_oauth_token_file`.** 1.5.3 does not support the
+  long-lived Claude token file of 1.5.1 (#477). `[model]` rejects unknown
+  keys, so a config that still sets it fails to load and the daemon does not
+  start.
+- **Agent memory throttling is on by default again.** With
+  `[resources] agents_memory_high` unset, the agents' slice gets the 1.5.0
+  default `MemoryHigh=8G`, not the `infinity` of 1.5.1 (#500). Set
+  `agents_memory_high = "off"` to keep it unlimited.
+
+### Fixed
+
+- **`wait_for` refuses a wait on yourself (#474).** A `tasks` list holding the
+  caller's own task id, or a `message_from` of its own agent id, is refused at
+  once instead of sleeping until the deadline.
+- **`wait_for` refuses a sender that can never reply (#475).** A
+  `message_from` naming an agent that was never started, has finished or is
+  unknown is refused unless a message from it is already in the inbox.
+- **Parent and child wait deadlocks end (#507).** A message from the agent
+  owning an awaited task wakes the waiter, and a wait cycle ends with a notice
+  naming who waits on whom: a parent waiting on a child's task is woken, while
+  the child keeps waiting for its answer. `wait_for` refuses a wait on an
+  ancestor's task and the ancestor's side of a cycle. Cycles across groups of
+  alternative waits (#523) are not detected in 1.5.3.
+
+### Not included
+
+The runtime changes of 1.5.1 and 1.5.2 are not in 1.5.3, among them #476,
+#477, #480/#487, #482, #483, #499 to #506, #513, #515 and #520 to #534.
+
 ## 1.5.2
 
 Released YYYY-MM-DD. A sandboxed Codex turn can commit again, completed

@@ -105,18 +105,4 @@ impl SqliteStore {
         assert_eq!(values.len(), keys.len(), "one value per key");
         Ok(values)
     }
-
-    /// Each meta key starting with `prefix`, with its value, in key order.
-    pub(super) fn read_metas_with_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>> {
-        assert!(!prefix.is_empty(), "an empty prefix would list every key");
-        let conn = self.read_conn()?;
-        // Compared as text of the prefix's length: no pattern characters to escape.
-        let mut statement = conn.prepare_cached(
-            "SELECT key, value FROM meta WHERE substr(key, 1, length(?1)) = ?1 ORDER BY key",
-        )?;
-        let rows = statement.query_map([prefix], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        let found = rows.collect::<rusqlite::Result<Vec<(String, String)>>>()?;
-        debug_assert!(found.iter().all(|(key, _)| key.starts_with(prefix)));
-        Ok(found)
-    }
 }

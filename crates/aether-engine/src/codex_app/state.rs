@@ -371,7 +371,7 @@ impl TurnState {
                 })]
             }
             _ => {
-                let Some((content, is_error, exit_code)) = tool_result_of(item) else {
+                let Some((content, is_error)) = tool_result_of(item) else {
                     return Vec::new();
                 };
                 let mut out = Vec::new();
@@ -389,7 +389,6 @@ impl TurnState {
                     tool_use_id: id.clone(),
                     content,
                     is_error,
-                    exit_code,
                 });
                 if exited {
                     out.push(EngineEvent::BackgroundTask { id, running: false });

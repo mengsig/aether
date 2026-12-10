@@ -30,34 +30,25 @@ mod agents;
 mod daemon_log;
 mod delivery;
 mod host_pressure;
-mod local_peer;
 mod outbox;
 mod resolution;
 pub use delivery::key_command;
-pub use local_peer::LocalPeer;
 pub use outbox::{Unreadable, Unresolved};
 pub use resolution::{Settlement, Undecided};
-mod manager;
 mod memory_feedback;
 mod memory_v2;
 mod negotiation;
-pub use manager::manager_restart_hint;
 mod notifications;
 mod operations;
 mod records;
 mod ssh;
-mod start_log;
 mod subscription;
 mod workspace_review;
 pub use subscription::{Subscription, SubscriptionFrame};
 
 pub use endpoint::{Endpoint, SshRemote};
 pub use sink::{CommandSink, DaemonSink, DaemonUnavailable, ReconnectingSink};
-pub use start::{
-    DAEMON_LOCK_BUSY_EXIT, StartingDaemon, ensure_daemon, ensure_daemon_with_progress,
-    watch_startup, watch_startup_with_progress,
-};
-pub use start_log::StartupProgress;
+pub use start::{DAEMON_LOCK_BUSY_EXIT, StartingDaemon, ensure_daemon, watch_startup};
 pub use transport::{MemoryPeer, Transport};
 
 #[derive(Debug, thiserror::Error)]
@@ -160,8 +151,7 @@ impl ClientError {
 
 pub type Result<T> = std::result::Result<T, ClientError>;
 
-type Response = std::result::Result<PendingResponse, ErrorReply>;
-type PendingReply = oneshot::Sender<Response>;
+type PendingReply = oneshot::Sender<std::result::Result<PendingResponse, ErrorReply>>;
 
 struct PendingResponse {
     reply: Reply,
@@ -221,8 +211,6 @@ pub struct Client {
     /// host's load are worth naming when it does not answer.
     same_host: bool,
     outbox: Option<Arc<outbox::Outbox>>,
-    socket: Option<std::path::PathBuf>,
-    local_pid: Option<u32>,
     recovered: Vec<(Command, std::result::Result<Reply, ErrorReply>)>,
 }
 
@@ -244,16 +232,12 @@ impl std::fmt::Debug for Client {
 impl Client {
     /// Connect to the daemon socket at the newest protocol both sides speak.
     pub async fn connect(path: impl AsRef<Path>) -> Result<Client> {
-        Self::connect_unix(path.as_ref(), Some(DEFAULT_REQUEST_TIMEOUT)).await
-    }
-
-    async fn connect_unix(path: &Path, request_timeout: Option<Duration>) -> Result<Client> {
-        let connected = negotiation::newest_common(|version| async move {
+        let path = path.as_ref();
+        negotiation::newest_common(|version| async move {
             let stream = UnixStream::connect(path).await?;
-            Self::open_at(Transport::Unix(stream), None, version, request_timeout).await
+            Self::open_at(Transport::Unix(stream), None, version).await
         })
-        .await;
-        manager::name_socket(path, connected).map(|client| client.with_socket(path))
+        .await
     }
 
     /// Connect to a daemon's TCP listener, which authorizes on the token
@@ -266,9 +250,7 @@ impl Client {
             async move {
                 let stream = tokio::net::TcpStream::connect(addr).await?;
                 let _ = stream.set_nodelay(true);
-                let transport = Transport::Tcp(stream);
-                let request_timeout = Some(DEFAULT_REQUEST_TIMEOUT);
-                Self::open_at(transport, Some(token), version, request_timeout).await
+                Self::open_at(Transport::Tcp(stream), Some(token), version).await
             }
         })
         .await
@@ -277,24 +259,11 @@ impl Client {
     /// Wrap a transport and perform the handshake at this build's protocol.
     /// A transport is one connection, so there is no older version to retry.
     pub async fn open(transport: Transport) -> Result<Client> {
-        let version = aether_protocol::PROTOCOL_VERSION;
-        Self::open_at(transport, None, version, Some(DEFAULT_REQUEST_TIMEOUT)).await
+        Self::open_at(transport, None, aether_protocol::PROTOCOL_VERSION).await
     }
 
-    /// [`Self::open`] with no request timeout, on the handshake or after it,
-    /// for a caller that holds one deadline over everything it does.
-    pub async fn open_unbounded(transport: Transport) -> Result<Client> {
-        Self::open_at(transport, None, aether_protocol::PROTOCOL_VERSION, None).await
-    }
-
-    async fn open_at(
-        transport: Transport,
-        token: Option<String>,
-        version: u32,
-        request_timeout: Option<Duration>,
-    ) -> Result<Client> {
+    async fn open_at(transport: Transport, token: Option<String>, version: u32) -> Result<Client> {
         let mut client = Self::from_transport(transport);
-        client.request_timeout = request_timeout;
         let welcome = client.handshake_version(token, version).await?;
         client.keep_alive(welcome.idle_timeout_secs);
         client.welcome = Some(welcome);
@@ -348,10 +317,6 @@ impl Client {
     /// themselves before any other command.
     pub fn from_transport(transport: Transport) -> Client {
         let same_host = matches!(transport, Transport::Unix(_));
-        let local_pid = match &transport {
-            Transport::Unix(stream) => LocalPeer::same_user_pid(stream).ok(),
-            _ => None,
-        };
         let (stream, sink) = transport.split();
         let shared = Arc::new(Shared {
             next_id: AtomicU64::new(1),
@@ -371,8 +336,6 @@ impl Client {
             carrier: None,
             same_host,
             outbox: None,
-            socket: None,
-            local_pid,
             recovered: Vec::new(),
         }
     }
@@ -380,16 +343,6 @@ impl Client {
     /// The daemon's handshake reply, when this client performed one.
     pub fn welcome(&self) -> Option<&Welcome> {
         self.welcome.as_ref()
-    }
-
-    /// The path used to connect and the same-user Unix PID verified at handshake.
-    pub fn verified_local_peer(&self) -> Option<(u32, &Path)> {
-        let pid = self.local_pid?;
-        let socket = self.socket.as_deref()?;
-        let welcome = self.welcome()?;
-        debug_assert!(pid > 0);
-        debug_assert!(!socket.as_os_str().is_empty());
-        (pid == welcome.pid).then_some((pid, socket))
     }
 
     pub fn recovered_commands(&self) -> &[(Command, std::result::Result<Reply, ErrorReply>)] {
@@ -455,9 +408,9 @@ impl Client {
                 w.protocol_version
             ))),
             Ok(other) => Err(unexpected("welcome", &other)),
-            Err(ClientError::Protocol(e)) if e.code == ErrorCode::Incompatible => Err(
-                ClientError::Incompatible(version_skew(&e.message, e.managed_by.as_deref())),
-            ),
+            Err(ClientError::Protocol(e)) if e.code == ErrorCode::Incompatible => {
+                Err(ClientError::Incompatible(version_skew(&e.message)))
+            }
             Err(ClientError::Protocol(e)) if e.code == ErrorCode::Unauthorized => {
                 Err(ClientError::Unauthorized(e.message))
             }
@@ -480,7 +433,6 @@ impl Client {
             ));
         }
         self.check_introduced(&command)?;
-        self.check_config_features(&command)?;
         self.check_images_supported(&command)?;
         let keyed = self.prepare_remote_command(&mut command)?;
         let mutating = self.carrier.is_some() && delivery::is_mutating(&command);
@@ -522,51 +474,24 @@ impl Client {
     }
 
     async fn request_inner(&self, command: Command) -> Result<PendingResponse> {
-        self.request_with_enqueue_notice(command, || {}).await
-    }
-
-    async fn request_with_enqueue_notice(
-        &self,
-        command: Command,
-        queued: impl FnOnce(),
-    ) -> Result<PendingResponse> {
-        let name = command.name();
-        let (id, rx) = self.queue_request(command).await?;
-        queued();
-        self.await_response(id, name, rx).await
-    }
-
-    async fn queue_request(&self, command: Command) -> Result<(u64, oneshot::Receiver<Response>)> {
         if !self.is_connected() {
             return Err(ClientError::Disconnected);
         }
         let id = self.shared.next_id.fetch_add(1, Ordering::SeqCst);
-        let (tx, rx) = oneshot::channel();
-        assert_ne!(id, 0, "request ID 0 is reserved for daemon notices");
+        let name = command.name();
+        let (tx, mut rx) = oneshot::channel();
         {
             let mut pending = self.shared.pending.lock().await;
             if self.shared.closed.load(Ordering::SeqCst) {
                 return Err(ClientError::Disconnected);
             }
-            let previous = pending.insert(id, tx);
-            assert!(previous.is_none(), "a request ID has only one waiter");
+            pending.insert(id, tx);
         }
         tracing::debug!(id, "sending request");
         if self.sink.send(ClientFrame { id, command }).await.is_err() {
             self.shared.pending.lock().await.remove(&id);
             return Err(ClientError::Disconnected);
         }
-        Ok((id, rx))
-    }
-
-    async fn await_response(
-        &self,
-        id: u64,
-        name: String,
-        mut rx: oneshot::Receiver<Response>,
-    ) -> Result<PendingResponse> {
-        debug_assert_ne!(id, 0);
-        debug_assert!(!name.is_empty());
         let outcome = match self.request_timeout {
             Some(timeout) => match tokio::time::timeout(timeout, &mut rx).await {
                 Ok(inner) => inner,
@@ -653,17 +578,13 @@ fn unexpected(expected: &'static str, got: &Reply) -> ClientError {
 /// of the message can never be improved from here; this half is added by the
 /// client that was refused. What to do about it belongs to whoever is driving
 /// this client - `aether`, an orchestration application - not to the library.
-fn version_skew(daemon_said: &str, managed_by: Option<&str>) -> String {
-    let skew = format!(
+fn version_skew(daemon_said: &str) -> String {
+    format!(
         "{daemon_said}. This build speaks protocol {} to {}, so the daemon answering that \
          socket is from a different build",
         aether_protocol::compat::MIN_PROTOCOL_VERSION,
         aether_protocol::PROTOCOL_VERSION
-    );
-    match managed_by {
-        Some(manager) => format!("{skew}. {}", manager::managed_sentence(manager)),
-        None => skew,
-    }
+    )
 }
 
 /// Routes incoming frames to waiting requests and subscriptions until the

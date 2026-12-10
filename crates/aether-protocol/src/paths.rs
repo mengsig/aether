@@ -66,7 +66,10 @@ pub fn pid_path_for(socket: &Path) -> PathBuf {
     socket.with_extension("pid")
 }
 
-/// The line-oriented startup progress and diagnostics log beside the socket.
+/// Where a daemon started in the background leaves the failure that stopped
+/// it. A detached daemon has no terminal, so a failure that kills it before
+/// it listens would otherwise be lost; the client that started it clears
+/// this file before spawning, then reads it back and reports it.
 pub fn startup_log_path_for(socket: &Path) -> PathBuf {
     socket.with_extension("startup.log")
 }

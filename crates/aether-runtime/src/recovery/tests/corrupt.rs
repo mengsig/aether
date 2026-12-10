@@ -241,7 +241,6 @@ fn missing_checkpoint_artifact(agent: AgentId) -> aether_core::checkpoint::Check
             }],
             ..Default::default()
         },
-        tool_evidence: Default::default(),
         provenance: CheckpointProvenance {
             from_seq: 0,
             to_seq: 1,

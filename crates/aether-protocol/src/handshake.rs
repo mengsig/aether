@@ -89,9 +89,4 @@ pub struct Welcome {
     /// [`Command::ResolveSubmission`]. Absent before protocol 18.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submission_horizon: Option<String>,
-    /// The launcher that supervises this daemon (`AETHER_MANAGED_BY`), so a
-    /// client can name the restart that process owns. Absent when unmanaged
-    /// or from a daemon built before the field.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub managed_by: Option<String>,
 }

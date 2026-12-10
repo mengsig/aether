@@ -167,10 +167,7 @@ impl ToolEffects {
     }
 
     pub(crate) fn terminal(&self) -> bool {
-        matches!(
-            self.next,
-            Some(Next::Completed(_) | Next::ImplicitlyCompleted { .. } | Next::Failed(_))
-        )
+        matches!(self.next, Some(Next::Completed(_) | Next::Failed(_)))
     }
 
     /// A harness action has decided how the turn ends. The API path returns
@@ -179,12 +176,7 @@ impl ToolEffects {
     pub(crate) fn parked(&self) -> bool {
         matches!(
             self.next,
-            Some(
-                Next::Waiting(_)
-                    | Next::Completed(_)
-                    | Next::ImplicitlyCompleted { .. }
-                    | Next::Failed(_)
-            )
+            Some(Next::Waiting(_) | Next::Completed(_) | Next::Failed(_))
         )
     }
 

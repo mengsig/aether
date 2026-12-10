@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 
 use aether_core::model::{CapabilityProfile, Effort, ModelCost, ModelCostTier, ThinkingSupport};
 
-use crate::adapters::{OPENAI_EXPLICIT_CACHE, OPENAI_TURN_SCOPED_INSTRUCTIONS};
 use crate::auth::{AuthMethods, CredentialImport, OAuthKind};
 use crate::profile::ModelFamily;
 use crate::registry::{ModelDef, Protocol, ProviderDef, ProviderFlags};
@@ -210,31 +209,18 @@ const GPT_6_1_EFFORT: Effort = Effort::High;
 /// Each family's short name is an alias of its newest explicit version.
 fn openai_current_models() -> Vec<ModelDef> {
     // GPT-6 has explicit cache-write billing at 1.25x input.
-    let gpt6_profile = |pricing| {
-        let mut profile = openai_priced(1_050_000, 128_000, true, Some(pricing));
-        profile
-            .extensions
-            .insert(OPENAI_EXPLICIT_CACHE.into(), true.into());
-        profile
-    };
-    let gpt6 = |input, output| gpt6_profile(cost(input, output));
+    let gpt6 = |input, output| openai_priced(1_050_000, 128_000, true, Some(cost(input, output)));
     // GPT-6.1's cache reads are 5% of input, not GPT-6's 10%.
     let gpt61 = |input: f64, output| {
         let cost = ModelCost {
             cache_read_per_mtok: input * 0.05,
             ..cost(input, output)
         };
-        gpt6_profile(cost)
-    };
-    let gpt62 = |mut profile: CapabilityProfile| {
-        profile
-            .extensions
-            .insert(OPENAI_TURN_SCOPED_INSTRUCTIONS.into(), true.into());
-        profile
+        openai_priced(1_050_000, 128_000, true, Some(cost))
     };
     vec![
         // GPT-6.2 prices are not published yet: copied from GPT-6 Astra and GPT-6.1 Sol.
-        ModelDef::new("gpt-6.2-astra", "GPT-6.2 Astra", gpt62(gpt6(10.0, 50.0)))
+        ModelDef::new("gpt-6.2-astra", "GPT-6.2 Astra", gpt6(10.0, 50.0))
             .with_aliases(["astra"])
             .with_tier(ModelTier::Strong),
         // Listed before Sol so it is the balanced choice and the default.
@@ -242,7 +228,7 @@ fn openai_current_models() -> Vec<ModelDef> {
             .with_aliases(["terra", "gpt-5.6-terra"])
             .with_default_effort(GPT_6_1_EFFORT)
             .with_tier(ModelTier::Balanced),
-        ModelDef::new("gpt-6.2-sol", "GPT-6.2 Sol", gpt62(gpt61(2.0, 10.0)))
+        ModelDef::new("gpt-6.2-sol", "GPT-6.2 Sol", gpt61(2.0, 10.0))
             .with_aliases(["sol"])
             .with_default_effort(GPT_6_1_EFFORT)
             .with_tier(ModelTier::Balanced),

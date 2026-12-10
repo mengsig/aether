@@ -37,7 +37,6 @@ fn checkpoint(f: &Fixture, owner: AgentId) -> Checkpoint {
             state: "Complete".into(),
             ..Default::default()
         },
-        tool_evidence: Default::default(),
         provenance: CheckpointProvenance {
             from_seq: 1,
             to_seq: 1,

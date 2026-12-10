@@ -33,7 +33,6 @@ export interface Agent {
   "engine_session"?: string | null;
   "engine_usage"?: EngineSessionUsage | null;
   "fallbacks"?: Array<ModelRef>;
-  "generation"?: number;
   "id": AgentId;
   "inbox_cursor"?: number;
   "last_event_at"?: string | null;

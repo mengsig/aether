@@ -327,80 +327,17 @@ pub struct AgentConfig {
     /// always stores it, so `None` is a row stored before it existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interactive: Option<bool>,
-    /// Explicit limits on this agent's delegation. Never inherited by a child.
+    /// Which children this agent may delegate to; absent bounds a child only
+    /// by this agent's tier. Never inherited by a child.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation_policy: Option<crate::delegation::DelegationPolicy>,
     /// Context size at which this agent compacts, in place of its model's
     /// threshold and never above the window. Never inherited by a child.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction_tokens: Option<u32>,
-    /// Text prepended, delimited, to the instructions of every child this
-    /// agent delegates. Children inherit it, so it reaches every descendant.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub child_preamble: Option<String>,
-    /// The `child_preamble` of the agent that delegated this one. Kept apart
-    /// from `instructions`, so updating those keeps it; prompts show it first.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inherited_preamble: Option<String>,
 }
 
-/// Longest `child_preamble` an agent may carry: it lands in every
-/// descendant's context.
-pub const MAX_CHILD_PREAMBLE_BYTES: usize = 16 * 1024;
-
-/// Delimits an inherited preamble before the instructions a prompt shows.
-const CHILD_PREAMBLE_OPEN: &str = "--- Preamble set for every delegated agent in this tree ---";
-const CHILD_PREAMBLE_CLOSE: &str = "--- End of preamble ---";
-
 impl AgentConfig {
-    /// Boundary validation for the preambles a client sent.
-    pub fn validate_preambles(&self) -> Result<(), String> {
-        for (field, preamble) in [
-            ("child_preamble", &self.child_preamble),
-            ("inherited_preamble", &self.inherited_preamble),
-        ] {
-            let Some(preamble) = preamble else {
-                continue;
-            };
-            if preamble.trim().is_empty() {
-                return Err(format!("{field} is empty; omit it instead"));
-            }
-            if preamble.len() > MAX_CHILD_PREAMBLE_BYTES {
-                return Err(format!(
-                    "{field} is {} bytes; at most {MAX_CHILD_PREAMBLE_BYTES}",
-                    preamble.len()
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    /// What the agent is told its parent instructed: the inherited preamble,
-    /// delimited, then `instructions`. `None` when both are absent or blank.
-    pub fn instructions_with_preamble(&self) -> Option<String> {
-        let instructions = self
-            .instructions
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let Some(preamble) = &self.inherited_preamble else {
-            return instructions.map(str::to_owned);
-        };
-        debug_assert!(
-            self.validate_preambles().is_ok(),
-            "a stored preamble was validated"
-        );
-        let block = format!("{CHILD_PREAMBLE_OPEN}\n{preamble}\n{CHILD_PREAMBLE_CLOSE}");
-        let Some(instructions) = instructions else {
-            return Some(block);
-        };
-        let combined = format!("{block}\n\n{instructions}");
-        debug_assert!(
-            combined.starts_with(CHILD_PREAMBLE_OPEN) && combined.ends_with(instructions)
-        );
-        Some(combined)
-    }
-
     /// Whether restart recovery may park this agent for a person to inspect:
     /// an interactive tree's, or one stored too early to say it is headless.
     pub fn awaits_inspection(&self) -> bool {
@@ -429,8 +366,6 @@ impl Default for AgentConfig {
             interactive: None,
             delegation_policy: None,
             compaction_tokens: None,
-            child_preamble: None,
-            inherited_preamble: None,
         }
     }
 }

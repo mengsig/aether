@@ -218,16 +218,6 @@ pub(crate) struct SchedulerState {
     pub errors: HashMap<String, ErrorWindow>,
     /// Where a turn last went after giving up on each provider.
     pub fallbacks: HashMap<String, FallbackRecord>,
-    /// Providers whose sign-in was refused, since when, until a turn on one
-    /// is answered. While set, a refused turn suspends without relaunching.
-    pub auth_failed: HashMap<String, Timestamp>,
-    /// When each provider last refused a sign-in: an answer older than that
-    /// does not clear the mark.
-    pub auth_refused_last: HashMap<String, Timestamp>,
-    /// When a turn on each provider last answered while it was known
-    /// refused, read once from the store (`None`: never). A suspended row
-    /// older than that no longer says the provider refuses its sign-in.
-    pub auth_answered: HashMap<String, Option<Timestamp>>,
     /// When the orphan sweep last ran; `None` before the first.
     pub last_orphan_sweep: Option<Timestamp>,
     /// Scheduler steps that panicked and were contained since startup.
@@ -267,10 +257,6 @@ impl SchedulerState {
 /// Nothing can commit between the reads the build makes and the commit it
 /// produces. Shared with [`MemoryService`], which curates the same way.
 pub(crate) type CommitHold<'a> = aether_store::Hold<'a>;
-
-/// How long a daemon stop waits for cancelled turns to unwind: past an
-/// engine's interrupt drain and group stop, then the process sweep takes over.
-const SHUTDOWN_TURN_WAIT: Duration = Duration::from_secs(5);
 
 /// Coordination tools a leaf agent never sees: it cannot delegate, so
 /// the fleet, task, schedule and swarm-lead surfaces would only cost it prefix tokens.
@@ -334,7 +320,6 @@ pub struct Runtime {
     /// External engines found on this machine, once detection finishes.
     /// Engines supplied via `start_with_engines` carry no unavailable reasons.
     pub(crate) engines: engine_access::EngineCatalog,
-    parity_ablation: turn_engine::parity_ablation::Ablation,
     /// Engine turns in flight, keyed by agent, for routing bridge calls.
     pub(crate) engine_turns: parking_lot::Mutex<HashMap<AgentId, turn_engine::EngineTurnHandle>>,
     /// Closed by [`Runtime::shutdown`] before it sweeps agent processes, so
@@ -342,17 +327,13 @@ pub struct Runtime {
     pub(crate) engine_spawns: aether_engine::SpawnGate,
     /// Ended agents whose reap has not run yet, which still hold what is
     /// handed to them. Changed only under the commit hold.
-    pub(crate) awaiting_reap:
-        parking_lot::Mutex<std::collections::HashSet<aether_core::agent::ProcessOwner>>,
+    pub(crate) awaiting_reap: parking_lot::Mutex<std::collections::HashSet<AgentId>>,
     /// The waits engines hold inside a live turn (for background jobs), which
     /// stored statuses do not show, and the wait-cycle notices ending them.
     pub(crate) native_waits: parking_lot::Mutex<wait::NativeWaits>,
-    /// Durable process dispositions, changed only under the commit hold.
-    pub(crate) process_dispositions: parking_lot::Mutex<
-        std::collections::HashMap<aether_core::agent::ProcessOwner, commands::Disposition>,
-    >,
-    /// Unresolved process hand-offs, indexed for lifecycle changes under the commit hold.
-    pub(crate) deferred_handoffs: parking_lot::Mutex<HashSet<aether_core::agent::ProcessOwner>>,
+    /// Each completed agent whose processes were handed up, to the agent it
+    /// handed them to, until a stop takes them. Changed only under the commit hold.
+    pub(crate) handed_to: parking_lot::Mutex<std::collections::HashMap<AgentId, AgentId>>,
     pub(crate) tools: Arc<ToolRegistry>,
     /// Resource keys held by mutating tool calls in flight, across agents.
     pub(crate) resources: Arc<resources::ResourceLeases>,
@@ -368,9 +349,6 @@ pub struct Runtime {
     /// scheduler loop waits on: sharing it would let a queued turn swallow a
     /// dispatch wake-up.
     pub(crate) engine_slot: Notify,
-    /// Woken when a provider is marked as refusing its sign-in, so turns
-    /// waiting to relaunch on it suspend instead.
-    pub(crate) auth_refused: Notify,
     pub(crate) shutdown: CancellationToken,
     pub(crate) started_at: Timestamp,
     commit_lock: aether_store::WriteGate,
@@ -423,23 +401,17 @@ impl Runtime {
         tools: Arc<ToolRegistry>,
         client_override: Option<Arc<dyn ModelClient>>,
     ) -> Result<Arc<Self>> {
-        let model_section = &models.config().model;
-        let claude = engine_access::ClaudeSettings {
-            prompt_cache_ttl: model_section.prompt_cache_ttl,
-            oauth_token_file: model_section
-                .claude_oauth_token_path()
-                .map_err(RuntimeError::Invalid)?,
-        };
+        let prompt_cache_ttl = models.config().model.prompt_cache_ttl;
         let runtime = Self::start_with_engines_inner(
             config,
             store,
             models,
             tools,
             client_override,
-            engine_access::EngineCatalog::probing(claude.clone()),
+            engine_access::EngineCatalog::probing(prompt_cache_ttl),
         )
         .await?;
-        engine_access::spawn_startup_probes(&runtime, claude);
+        engine_access::spawn_startup_probes(&runtime, prompt_cache_ttl);
         Ok(runtime)
     }
 
@@ -477,7 +449,6 @@ impl Runtime {
         client_override: Option<Arc<dyn ModelClient>>,
         engines: engine_access::EngineCatalog,
     ) -> Result<Arc<Self>> {
-        let parity_ablation = turn_engine::parity_ablation::Ablation::from_env()?;
         attachments::check_attachment_dir(config.attachment_dir.as_deref())?;
         // One gate for the whole daemon: memory curation is a read-modify-write
         // against the same store a turn commits to, so both take this.
@@ -491,13 +462,6 @@ impl Runtime {
                 .with_retrieval(config.memory_retrieval.clone())
                 .with_publisher(Arc::new(move |event| bus.publish_event(event.clone())))
         };
-        let process_dispositions = Self::stored_dispositions(store.as_ref())?;
-        let deferred_handoffs = process_dispositions
-            .iter()
-            .filter_map(|(run, disposition)| {
-                (*disposition == commands::Disposition::Deferred).then_some(*run)
-            })
-            .collect();
         let runtime = Arc::new_cyclic(|me| Self {
             me: me.clone(),
             memory: match config.memory_index.clone() {
@@ -509,7 +473,6 @@ impl Runtime {
             sign_in_read_wanted: std::sync::atomic::AtomicBool::new(false),
             client_override,
             engines,
-            parity_ablation,
             engine_turns: parking_lot::Mutex::new(HashMap::new()),
             store,
             models,
@@ -522,7 +485,6 @@ impl Runtime {
             sched: parking_lot::Mutex::new(SchedulerState::default()),
             notify: Notify::new(),
             engine_slot: Notify::new(),
-            auth_refused: Notify::new(),
             shutdown: CancellationToken::new(),
             started_at: now(),
             commit_lock,
@@ -534,8 +496,7 @@ impl Runtime {
             engine_spawns: Default::default(),
             awaiting_reap: Default::default(),
             native_waits: Default::default(),
-            process_dispositions: parking_lot::Mutex::new(process_dispositions),
-            deferred_handoffs: parking_lot::Mutex::new(deferred_handoffs),
+            handed_to: Default::default(),
             storage_gc_lock: parking_lot::Mutex::new(()),
             storage_last_run: parking_lot::Mutex::new(None),
             seeded_repositories: parking_lot::Mutex::new(std::collections::HashSet::new()),
@@ -590,7 +551,6 @@ impl Runtime {
                 "stopped processes a previous daemon's agents left running"
             );
         }
-        runtime.spawn_process_cleanup();
         disk::spawn(runtime.clone());
         scheduler::spawn(runtime.clone());
         retention::spawn(runtime.clone());
@@ -695,26 +655,6 @@ impl Runtime {
         self.apply_held_by(hold, commit, |store, commit| Ok(store.commit(commit)?))
     }
 
-    /// Commit a record that carries no event under a hold the caller keeps,
-    /// for a decision that must be stored before the hold is released.
-    pub(crate) fn apply_keeping(&self, _hold: &CommitHold<'_>, commit: Commit) -> Result<()> {
-        assert!(
-            commit.events.is_empty(),
-            "events are published by `apply_held`, which releases the hold"
-        );
-        if commit.is_empty() {
-            return Ok(());
-        }
-        let changes = commit
-            .mutations
-            .iter()
-            .filter_map(commands::disposition_change)
-            .collect();
-        self.off_the_async_worker(|| self.store.commit(commit))?;
-        self.update_dispositions(changes);
-        Ok(())
-    }
-
     /// `apply_held` for a turn's record that exists only in memory until it
     /// lands: a locked database is waited out with the hold kept, so the same
     /// commit lands in order (`turn::commit_through_lock`).
@@ -750,20 +690,7 @@ impl Runtime {
                 .iter()
                 .find(|e| e.agent_id.is_some() && e.run.is_none())
         );
-        let changes = commit
-            .mutations
-            .iter()
-            .filter_map(commands::disposition_change)
-            .collect();
-        let ending = pending_process_reaps(&commit);
         let events = self.off_the_async_worker(|| write(self.store.as_ref(), commit))?;
-        self.update_dispositions(changes);
-        for run in &ending {
-            self.resources.release_quarantine(run.agent);
-        }
-        if !ending.is_empty() {
-            self.awaiting_reap.lock().extend(ending);
-        }
         // Published before the next commit can land, so subscribers see the
         // log in seq order; the send never blocks, so the hold stays short.
         for event in &events {
@@ -884,18 +811,17 @@ impl Runtime {
     /// Stop scheduling, cancel running turns, and record the stop.
     pub async fn shutdown(&self) -> ShutdownOutcome {
         self.shutdown.cancel();
-        let (tokens, interrupted_ids): (Vec<CancellationToken>, Vec<AgentId>) = {
+        let (tokens, interrupted): (Vec<CancellationToken>, HashSet<AgentId>) = {
             let sched = self.sched.lock();
             let tokens = sched.running.values().map(|r| r.cancel.clone()).collect();
             (tokens, sched.running.keys().copied().collect())
         };
-        let interrupted = self.process_runs(&interrupted_ids).into_iter().collect();
         // Taken first: a stopped engine's record goes with it.
         let mut engines = Self::recorded_engines();
         for token in tokens {
             token.cancel();
         }
-        let deadline = Instant::now() + SHUTDOWN_TURN_WAIT;
+        let deadline = Instant::now() + Duration::from_secs(10);
         while !self.sched.lock().running.is_empty() && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -934,33 +860,6 @@ impl Runtime {
     }
 }
 
-fn pending_process_reaps(commit: &Commit) -> Vec<aether_core::agent::ProcessOwner> {
-    let ended: HashSet<_> = commit
-        .events
-        .iter()
-        .filter_map(|event| match event.kind {
-            EventKind::AgentCompleted { .. }
-            | EventKind::AgentFailed { .. }
-            | EventKind::AgentCancelled { .. } => event.agent_id,
-            _ => None,
-        })
-        .collect();
-    if ended.is_empty() {
-        return Vec::new();
-    }
-    commit
-        .mutations
-        .iter()
-        .filter_map(|mutation| match mutation {
-            aether_store::Mutation::UpsertAgent(agent) if ended.contains(&agent.id) => {
-                assert!(agent.status.is_terminal());
-                Some(agent.process_owner())
-            }
-            _ => None,
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod model_profile_tests;
 #[cfg(test)]
@@ -987,18 +886,6 @@ pub(crate) async fn test_runtime_in(
     config_dir: tempfile::TempDir,
     configure: impl FnOnce(&mut RuntimeConfig),
 ) -> (Arc<Runtime>, tempfile::TempDir) {
-    let store = Arc::new(aether_store::SqliteStore::open_in_memory().expect("store"));
-    test_runtime_on(store, config_dir, configure).await
-}
-
-/// [`test_runtime_in`] over a store the caller keeps, so a test can start a
-/// second runtime on it as a daemon restart would.
-#[cfg(test)]
-pub(crate) async fn test_runtime_on(
-    store: Arc<aether_store::SqliteStore>,
-    config_dir: tempfile::TempDir,
-    configure: impl FnOnce(&mut RuntimeConfig),
-) -> (Arc<Runtime>, tempfile::TempDir) {
     let mut config = RuntimeConfig {
         holder: "unit-test".into(),
         max_concurrent_turns: 4,
@@ -1008,7 +895,7 @@ pub(crate) async fn test_runtime_on(
     configure(&mut config);
     let runtime = Runtime::start_with_engines(
         config,
-        store,
+        Arc::new(aether_store::SqliteStore::open_in_memory().expect("store")),
         Arc::new(
             aether_model::Models::load(Some(config_dir.path().to_path_buf())).expect("models"),
         ),

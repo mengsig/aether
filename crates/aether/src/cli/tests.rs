@@ -114,14 +114,9 @@ async fn a_refusing_daemon_is_signalled_by_the_pid_holding_the_socket() {
     let socket = dir.path().join("aetherd.sock");
     let greeted = stub_daemon(&socket, Answer::Refuse);
 
-    let error = stop_unaskable_daemon(
-        &socket,
-        true,
-        &mut StopBudget::start(std::time::Duration::from_secs(10)),
-        "refused",
-    )
-    .await
-    .expect_err("the peer here is this very process");
+    let error = stop_unaskable_daemon(&socket, true)
+        .await
+        .expect_err("the peer here is this very process");
     assert!(
         format!("{error:#}").contains("itself listening"),
         "the pid signalled is the socket's peer, and this process is not signalled: {error:#}"
@@ -141,14 +136,9 @@ async fn a_daemon_that_can_be_asked_to_stop_is_not_signalled() {
     let socket = dir.path().join("aetherd.sock");
     let greeted = stub_daemon(&socket, Answer::Welcome);
 
-    stop_unaskable_daemon(
-        &socket,
-        true,
-        &mut StopBudget::start(std::time::Duration::from_secs(10)),
-        "refused",
-    )
-    .await
-    .expect("a daemon that answers is asked to stop");
+    stop_unaskable_daemon(&socket, true)
+        .await
+        .expect("a daemon that answers is asked to stop");
     assert!(
         matches!(greeted.recv(), Ok(aether_protocol::Command::Hello(_))),
         "it was greeted"
@@ -222,7 +212,6 @@ fn welcome() -> aether_protocol::Welcome {
         idle_timeout_secs: None,
         device: None,
         submission_horizon: None,
-        managed_by: None,
     }
 }
 
@@ -340,7 +329,7 @@ fn record_startup_failure_writes_a_user_only_log() {
 
 #[cfg(unix)]
 #[test]
-fn startup_diagnostics_harden_an_existing_log_and_append_a_separate_record() {
+fn startup_diagnostics_harden_existing_public_file_before_replacing_contents() {
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o1777)).unwrap();
@@ -353,18 +342,10 @@ fn startup_diagnostics_harden_an_existing_log_and_append_a_separate_record() {
         std::fs::metadata(&log).unwrap().permissions().mode() & 0o777,
         0o600
     );
-    let contents = std::fs::read_to_string(log).unwrap();
-    let mut lines = contents.lines();
-    assert_eq!(lines.next(), Some("old diagnostics"));
-    let json = lines
-        .next()
-        .unwrap()
-        .strip_prefix("AETHER_STARTUP_ERROR_V1 ")
-        .unwrap();
-    let record: serde_json::Value = serde_json::from_str(json).unwrap();
-    assert_eq!(record["pid"], std::process::id());
-    assert_eq!(record["error"], "Error: replacement");
-    assert!(lines.next().is_none());
+    assert_eq!(
+        std::fs::read_to_string(log).unwrap(),
+        "Error: replacement\n"
+    );
     assert_eq!(
         std::fs::metadata(root.path()).unwrap().permissions().mode() & 0o7777,
         0o1777

@@ -161,7 +161,7 @@ fn a_sandboxed_claude_may_write_its_worktrees_git_directory() {
     let engine = ClaudeCodeEngine::new("claude", "2.1.265");
     let git_dir = Path::new("/srv/repo/.git");
     let settings = |t: &EngineTurn| -> Value {
-        let args = engine.args_with_git_dir(t, Some(git_dir), false);
+        let args = engine.args_with_git_dir(t, Some(git_dir));
         serde_json::from_str(&args[args.iter().position(|a| a == "--settings").unwrap() + 1])
             .unwrap()
     };
@@ -732,15 +732,17 @@ fn the_native_subagent_tool_is_always_disallowed() {
 fn offline_prerequisites_are_checked_without_restricting_online_turns() {
     let old = ClaudeCodeEngine::new("claude", "2.1.218");
     assert!(old.validate_network_policy(true).is_ok());
-    assert!(old.validate_offline_support(None).is_err());
+    assert!(old.validate_offline_support(|_| true).is_err());
     let current = ClaudeCodeEngine::new("claude", "2.1.265");
-    let dir = fake_claude("exit 0");
-    install_fake_sandbox_dependencies(dir.path());
-    assert!(
-        current
-            .validate_offline_support(Some(dir.path().as_os_str()))
-            .is_ok()
-    );
+    assert!(current.validate_offline_support(|_| true).is_ok());
+    if cfg!(target_os = "linux") {
+        let error = current
+            .validate_offline_support(|name| name == "bwrap")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("socat"), "{error}");
+        assert!(error.contains("offline"), "{error}");
+    }
 }
 
 /// Writes an executable shell script named `claude` under a fresh temp
@@ -781,12 +783,12 @@ async fn detected_engine_reports_missing_offline_dependencies() {
     copy_fake(dir.path(), "bwrap");
     let limitation = engine.limitation_on(path).unwrap();
     assert!(limitation.contains("missing: socat."));
-    assert!(limitation.contains(&format!("Searched daemon PATH: {:?}.", dir.path())));
+    assert!(!limitation.contains("bwrap"));
     assert!(limitation.contains("host authority"));
     assert!(limitation.contains("without network=false when offline execution is not required"));
     assert!(limitation.contains("fail_task"));
     assert!(limitation.contains("rather than waiting"));
-    let error = engine.validate_offline_support(path);
+    let error = engine.validate_offline_support(|name| executable_on_path(name, path));
     assert!(matches!(error, Err(EngineError::Unsupported(reason)) if reason == limitation));
     assert!(engine.validate_network_policy(true).is_ok());
     install_fake_sandbox_dependencies(dir.path());
@@ -879,9 +881,6 @@ async fn detect_reports_an_absent_program() {
 #[path = "telemetry.rs"]
 mod telemetry;
 
-#[path = "token_file.rs"]
-mod token_file;
-
 #[tokio::test]
 async fn run_reports_a_missing_workspace_not_a_missing_program() {
     let dir = tempfile::tempdir().unwrap();
@@ -914,87 +913,4 @@ async fn run_reports_a_missing_program_when_the_workspace_exists() {
         "{error:?}"
     );
     assert!(error.to_string().contains("not installed or not on PATH"));
-}
-
-#[test]
-fn parity_settings_keep_sandbox_and_permission_flags() {
-    let engine = ClaudeCodeEngine::new("claude", "2.1.265");
-    let mut t = turn();
-    t.auto_compact_tokens = Some(200_000);
-    t.build_env = vec![("CARGO_TARGET_DIR".into(), "/build-cache".into())];
-    for (network, bypass, summary, compact) in [
-        (false, false, false, false),
-        (false, true, false, false),
-        (true, false, false, false),
-        (true, true, true, false),
-        (true, true, false, true),
-    ] {
-        t.network_access = network;
-        t.bypass_permissions = bypass;
-        t.summary_only = summary;
-        t.compact_session = compact;
-        assert_eq!(
-            engine.args_with_git_dir(&t, None, true),
-            engine.args_with_git_dir(&t, None, false)
-        );
-        assert!(!can_ablate_launch_tuning(&t));
-    }
-
-    t.compact_session = false;
-    let mut shipped = engine.args_with_git_dir(&t, None, false);
-    let ablated = engine.args_with_git_dir(&t, None, true);
-    let at = shipped.iter().position(|arg| arg == "--settings").unwrap() + 1;
-    let mut settings: Value = serde_json::from_str(&shipped[at]).unwrap();
-    assert_eq!(
-        settings["sandbox"]["filesystem"]["allowWrite"],
-        serde_json::json!(["/build-cache"])
-    );
-    assert!(settings["env"]["BASH_MAX_TIMEOUT_MS"].is_string());
-    assert!(settings["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"].is_string());
-    settings["env"]
-        .as_object_mut()
-        .unwrap()
-        .remove("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
-        .unwrap();
-    shipped[at] = settings.to_string();
-    assert_eq!(ablated, shipped);
-}
-
-#[tokio::test]
-async fn parity_engine_env_keeps_the_private_temp_directory() {
-    let dir = fake_claude(
-        r#"IFS= read -r request
-printf '%s|%s' "$TMPDIR" "${CARGO_TARGET_DIR-}" > ./seen"#,
-    );
-    let engine = ClaudeCodeEngine::new(dir.path().join("claude").to_string_lossy(), "2.1.265");
-    let mut t = turn();
-    t.bypass_permissions = true;
-    t.cwd = dir.path().into();
-    let temp = dir.path().join("private-temp");
-    let cache = dir.path().join("build-cache");
-    std::fs::create_dir(&temp).unwrap();
-    std::fs::create_dir(&cache).unwrap();
-    t.temp_dir = Some(temp.clone());
-    t.hidden_env = vec!["CARGO_TARGET_DIR".into()];
-    t.build_env = vec![("CARGO_TARGET_DIR".into(), cache.clone())];
-    let cancel = CancellationToken::new();
-    let mut run = engine.run(t, cancel.clone()).await.unwrap();
-    let finished = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while run.events.recv().await.is_some() {}
-    })
-    .await;
-    cancel.cancel();
-    finished.unwrap();
-
-    let seen = std::fs::read_to_string(dir.path().join("seen")).unwrap();
-    let (temp_seen, cache_seen) = seen.split_once('|').unwrap();
-    assert_eq!(temp_seen, temp.to_str().unwrap());
-    let ablated = std::env::var("AETHER_PARITY_ABLATE")
-        .unwrap_or_default()
-        .split(',')
-        .any(|name| name.trim() == "engine_env");
-    assert_eq!(
-        cache_seen,
-        if ablated { "" } else { cache.to_str().unwrap() }
-    );
 }

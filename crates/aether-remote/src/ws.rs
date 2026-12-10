@@ -269,7 +269,7 @@ fn farewell(
     Farewell::Close(Closing {
         code,
         reason: why,
-        notice: Some(Box::new(ErrorReply::new(ErrorCode::Unavailable, why))),
+        notice: Some(ErrorReply::new(ErrorCode::Unavailable, why)),
     })
 }
 

@@ -526,22 +526,6 @@ impl Store for CommitsMidPass {
     fn invocations_for_agent(&self, agent: AgentId) -> Result<Vec<Invocation>> {
         self.inner.invocations_for_agent(agent)
     }
-    fn invocation_reasoning(
-        &self,
-        agent: AgentId,
-        link: &aether_core::model::ModelRef,
-        resolved_model: &str,
-        adapter: &str,
-        invocations: &[aether_core::id::InvocationId],
-    ) -> Result<
-        Vec<(
-            aether_core::id::InvocationId,
-            aether_store::InvocationReasoning,
-        )>,
-    > {
-        self.inner
-            .invocation_reasoning(agent, link, resolved_model, adapter, invocations)
-    }
     fn checkpoint(&self, id: CheckpointId) -> Result<Option<Checkpoint>> {
         self.inner.checkpoint(id)
     }
@@ -756,9 +740,6 @@ impl Store for CommitsMidPass {
     }
     fn meta(&self, key: &str) -> Result<Option<String>> {
         self.inner.meta(key)
-    }
-    fn metas_with_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>> {
-        self.inner.metas_with_prefix(prefix)
     }
     fn instance_id(&self) -> Result<String> {
         self.inner.instance_id()

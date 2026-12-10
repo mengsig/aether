@@ -4,12 +4,13 @@
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
+use super::daemon::Daemon;
 use super::install::{INSTALL_COMMAND, Installation, RECEIPT_FILE};
 use super::release::{
     ReleaseSource, VERSION_ASSET, Version, archive_name, checksum_name, published_digest,
     target_for,
 };
-use super::{Plan, check_line, confirm, not_confirmed, plan};
+use super::{Plan, check_line, confirm, not_confirmed, plan, restart_notice, stop_first};
 
 fn version(text: &str) -> Version {
     Version::parse(text).expect(text)
@@ -293,6 +294,94 @@ fn replacing_renames_over_the_binary_and_leaves_the_running_file_alone() {
         .collect();
     left.sort();
     assert_eq!(left, [RECEIPT_FILE, "aether"]);
+}
+
+#[test]
+fn the_restart_notice_names_the_commands_for_the_selected_daemon() {
+    let (old, new) = (version("1.0.0"), version("1.1.0"));
+    let aether = "aether --socket '/tmp/d.sock'";
+    let pid_file = Path::new("/tmp/d.pid");
+    let stoppable = Daemon::Signallable;
+    let running = restart_notice(&stoppable, &stoppable, aether, pid_file, old, new);
+    assert!(
+        running.contains("`aether --socket '/tmp/d.sock' stop`"),
+        "{running}"
+    );
+    assert!(running.contains("still aether 1.0.0"), "{running}");
+    assert!(running.contains("start 1.1.0"), "{running}");
+    assert!(!running.contains("/tmp/d.pid"), "{running}");
+    for before in [Daemon::Absent, Daemon::Signallable] {
+        let idle = restart_notice(&before, &Daemon::Absent, "aether", pid_file, old, new);
+        assert_eq!(
+            idle,
+            "No daemon is running: the next `aether` starts 1.1.0; on a headless host (no TUI), run `aether daemon`."
+        );
+    }
+    let started = restart_notice(&Daemon::Absent, &stoppable, aether, pid_file, old, new);
+    assert_eq!(
+        started, running,
+        "a daemon that can be signalled is told the same either way"
+    );
+    assert!(running.contains(&format!("{aether} stop && {aether} daemon")));
+    assert!(!running.contains('\n'));
+}
+
+#[test]
+fn a_daemon_that_cannot_be_signalled_is_never_told_that_stop_is_enough() {
+    let (old, new) = (version("1.0.0"), version("1.1.0"));
+    let ask_only = Daemon::AskOnly("no pidfd".to_owned());
+    let pid_file = Path::new("/run/aether/aetherd.pid");
+    let late = restart_notice(&Daemon::Absent, &ask_only, "aether", pid_file, old, new);
+    assert!(late.contains("started during the update"), "{late}");
+    let unchecked = restart_notice(
+        &Daemon::Signallable,
+        &ask_only,
+        "aether",
+        pid_file,
+        old,
+        new,
+    );
+    assert!(
+        unchecked.contains("could not be checked again after the update (no pidfd)"),
+        "{unchecked}"
+    );
+    assert!(
+        !unchecked.contains("started during the update"),
+        "a daemon found before the update did not start during it: {unchecked}"
+    );
+    for notice in [&late, &unchecked] {
+        assert!(notice.contains("is not aether 1.1.0"), "{notice}");
+        assert!(
+            notice.contains("run `aether stop`, then `aether`."),
+            "{notice}"
+        );
+        assert!(notice.contains("aether stop && aether daemon"), "{notice}");
+        assert!(notice.contains("If `stop` cannot signal it"), "{notice}");
+        assert!(notice.contains("/run/aether/aetherd.pid"), "{notice}");
+        assert!(!notice.contains('\n'), "{notice}");
+    }
+}
+
+#[test]
+fn stopping_first_names_the_socket_the_reason_and_the_same_update_again() {
+    let socket = Path::new("/tmp/d.sock");
+    let aether = "aether --socket '/tmp/d.sock'";
+    let reason = "this platform cannot pin the socket peer";
+    let latest = stop_first(socket, aether, None, reason);
+    assert!(latest.starts_with("aether was not updated: the daemon on /tmp/d.sock"));
+    assert!(latest.contains(reason), "{latest}");
+    assert!(
+        latest.contains(
+            "Run `aether --socket '/tmp/d.sock' stop`, then `aether --socket '/tmp/d.sock' update` again"
+        ),
+        "{latest}"
+    );
+    let pinned = stop_first(socket, "aether", Some(version("1.2.3")), reason);
+    assert!(
+        pinned.contains("Run `aether stop`, then `aether update --version v1.2.3` again"),
+        "{pinned}"
+    );
+    assert!(!latest.contains('\n') && !pinned.contains('\n'));
 }
 
 #[test]

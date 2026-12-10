@@ -16,7 +16,6 @@ use crate::app::name_of_id;
 use crate::app::transcript::CellModel;
 use crate::app::transcript::{AgentTranscript, Cell, CellId};
 use crate::ui::cells::ChatCell;
-use crate::ui::cells::notice::{FieldHit, NoticeFields};
 use crate::ui::cells::text::{Layout, RowSource};
 use crate::ui::theme::tokens::Theme;
 
@@ -55,13 +54,6 @@ impl<'a> ItemLines<'a> {
         }
     }
 
-    pub fn notice_hit(&self) -> &[(usize, usize, usize)] {
-        match self {
-            Self::Cell(layout) => &layout.notice_hit,
-            Self::Stream(_) => &[],
-        }
-    }
-
     /// Where row `row` sits in its source line; the stream does not track it.
     pub fn source(&self, row: usize) -> RowSource {
         match self {
@@ -88,7 +80,6 @@ pub struct Rows<'a> {
     pub stream: Option<StreamView<'a>>,
     pub width: u16,
     pub detail: bool,
-    pub notice_hit: Option<(CellId, &'a NoticeFields, FieldHit)>,
     pub theme: &'a Theme,
     pub keys: &'a crate::keys::KeyBindings,
     pub theme_epoch: u32,
@@ -96,8 +87,6 @@ pub struct Rows<'a> {
     pub tree: &'a AgentTree,
     pub schedules: &'a [Schedule],
     pub names: u64,
-    /// The `N new` divider goes above this cell.
-    pub unseen: Option<crate::app::arrivals::Unseen>,
 }
 
 impl<'a> Rows<'a> {
@@ -169,27 +158,8 @@ impl<'a> Rows<'a> {
             theme_epoch: self.theme_epoch,
             names: self.names,
             presentation: self.presentation,
-            compact: self.compact(cell),
-            unseen: self.divider_count(cell.id),
-            notice_hit: self
-                .notice_hit
-                .filter(|(id, _, _)| *id == cell.id)
-                .map(|(_, _, hit)| hit),
+            compact: self.policy.compact(&cell.model),
         }
-    }
-
-    pub fn compact(&self, cell: &Cell) -> bool {
-        self.policy.compact(&cell.model) && !self.notice_hit.is_some_and(|(id, _, _)| id == cell.id)
-    }
-
-    pub fn divider_rows(&self, id: CellId) -> usize {
-        usize::from(self.divider_count(id) > 0)
-    }
-
-    fn divider_count(&self, id: CellId) -> usize {
-        self.unseen
-            .filter(|unseen| unseen.first == Some(id))
-            .map_or(0, |unseen| unseen.count)
     }
 
     /// A failed tool line under another: a run of failures reads as its first line.
@@ -215,18 +185,10 @@ impl<'a> Rows<'a> {
         if let Some(lines) = cache.get(&key) {
             return ItemLines::Cell(lines);
         }
-        if let Some((_, fields, hit)) = self.notice_hit.filter(|(id, _, _)| *id == cell.id) {
-            let layout = fields.layout(usize::from(self.width), key.detail, self.theme, Some(hit));
-            let layout = Arc::new(self.under_divider(&key, layout));
-            cache.insert(key, Arc::clone(&layout));
-            return ItemLines::Cell(layout);
-        }
-        if key.compact
+        if self.policy.compact(&cell.model)
             && let Some(line) = crate::ui::cells::compact::line(&cell.model, self.width, self.theme)
         {
-            let layout = Arc::new(
-                self.under_divider(&key, crate::ui::cells::text::Layout::unmapped(vec![line])),
-            );
+            let layout = Arc::new(crate::ui::cells::text::Layout::unmapped(vec![line]));
             cache.insert(key, Arc::clone(&layout));
             return ItemLines::Cell(layout);
         }
@@ -275,20 +237,9 @@ impl<'a> Rows<'a> {
                 }
             }
         }
-        let layout = Arc::new(self.under_divider(&key, layout));
+        let layout = Arc::new(layout);
         cache.insert(key, Arc::clone(&layout));
         ItemLines::Cell(layout)
-    }
-
-    /// `layout` below the `N new` divider when `key`'s cell is the first unseen one.
-    fn under_divider(&self, key: &LayoutKey, layout: Layout) -> Layout {
-        if key.unseen == 0 {
-            return layout;
-        }
-        let divider = crate::ui::cells::separator::new_divider(key.unseen, self.width, self.theme);
-        let mut with = Layout::unmapped(vec![divider]);
-        with.append(layout);
-        with
     }
 
     pub fn height(&self, item: usize, cache: &mut LayoutCache) -> usize {

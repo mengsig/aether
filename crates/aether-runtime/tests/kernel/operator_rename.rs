@@ -80,10 +80,7 @@ async fn operator_rename_validates_and_preserves_agent_invariants() {
             Actor::user(),
         )
         .unwrap_err();
-    assert!(
-        err.to_string().contains("only live, failed, or completed"),
-        "{err}"
-    );
+    assert!(err.to_string().contains("only live or failed"), "{err}");
     assert_eq!(
         h.store.events(0, 10000, &EventFilter::default()).unwrap(),
         before

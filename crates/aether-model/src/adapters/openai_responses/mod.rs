@@ -98,16 +98,6 @@ fn value(v: &str) -> Result<HeaderValue, ModelError> {
     })
 }
 
-fn redact_replay_error(mut error: ModelError) -> ModelError {
-    error.message = match error.status {
-        Some(status) => format!("HTTP {status}: provider error while carrying Responses reasoning"),
-        None => "provider stream error while carrying Responses reasoning".into(),
-    };
-    error.request_id = None;
-    error.provider_code = None;
-    error
-}
-
 #[async_trait::async_trait]
 impl ModelClient for OpenAiResponsesClient {
     fn adapter(&self) -> &str {
@@ -133,9 +123,6 @@ impl ModelClient for OpenAiResponsesClient {
     ) -> Result<ModelStream, ModelError> {
         let profile = self.config.profile_for(&request.model.model);
         let body = request::build(&request, &profile, self.dialect);
-        let replaying = body["input"]
-            .as_array()
-            .is_some_and(|input| input.iter().any(|item| item["type"] == "reasoning"));
         let headers = self.headers()?;
         let url = self.endpoint();
         let bytes = serde_json::to_vec(&body)
@@ -161,20 +148,14 @@ impl ModelClient for OpenAiResponsesClient {
                 let code = status.as_u16();
                 let headers = resp.headers().clone();
                 let text = read_error_body(resp, &cancel).await?;
-                let error = map_http_error(code, &headers, &text);
-                // Provider diagnostics can echo even a truncated request item.
-                Err(if replaying {
-                    redact_replay_error(error)
-                } else {
-                    error
-                })
+                Err(map_http_error(code, &headers, &text))
             }
         })
         .await?;
 
         Ok(sse_stream(
             response,
-            stream::OpenAiResponsesMapper::replaying(replaying),
+            stream::OpenAiResponsesMapper::new(),
             cancel,
         ))
     }

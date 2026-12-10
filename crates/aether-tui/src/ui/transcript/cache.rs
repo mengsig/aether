@@ -9,7 +9,6 @@ use ratatui::text::Span;
 use aether_core::id::AgentId;
 
 use crate::app::transcript::{CellId, CellRevision, TranscriptEpoch};
-use crate::ui::cells::notice::FieldHit;
 use crate::ui::cells::text::Layout;
 
 pub const MAX_ENTRIES: usize = 64;
@@ -31,12 +30,9 @@ pub struct LayoutKey {
     pub names: u64,
     pub presentation: u32,
     pub compact: bool,
-    /// How many unseen entries the `N new` divider above this cell counts; 0 for none.
-    pub unseen: usize,
-    pub(crate) notice_hit: Option<FieldHit>,
 }
 
-/// One height per cell and layout. Changing the divider count keeps its height.
+/// A key without its revision: one height per cell and layout, the latest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct HeightKey {
     agent: AgentId,
@@ -48,8 +44,6 @@ struct HeightKey {
     names: u64,
     presentation: u32,
     compact: bool,
-    divider: bool,
-    notice_hit: Option<FieldHit>,
 }
 
 impl From<&LayoutKey> for HeightKey {
@@ -64,8 +58,6 @@ impl From<&LayoutKey> for HeightKey {
             names: key.names,
             presentation: key.presentation,
             compact: key.compact,
-            divider: key.unseen > 0,
-            notice_hit: key.notice_hit,
         }
     }
 }
@@ -178,8 +170,6 @@ mod tests {
             names: 0,
             presentation: 0,
             compact: false,
-            unseen: 0,
-            notice_hit: None,
         }
     }
 

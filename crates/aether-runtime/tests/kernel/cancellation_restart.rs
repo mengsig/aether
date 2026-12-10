@@ -189,7 +189,6 @@ async fn restart_classifies_interrupted_turns() {
                 resume_wait: None,
                 restarted_from: None,
                 restarted_as: None,
-                generation: 0,
                 engine_alive: false,
                 last_event_at: None,
                 config: interactive_config(),

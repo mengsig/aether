@@ -284,7 +284,6 @@ impl Engine for InFlightEngine {
                         tool_use_id: "running-call".into(),
                         content: content.into(),
                         is_error,
-                        exit_code: None,
                     })
                     .await
                     .unwrap();
@@ -720,7 +719,6 @@ impl Engine for DenyThenInterruptEngine {
                     tool_use_id: "denied-call".into(),
                     content: SYNTHETIC_DENIAL.into(),
                     is_error: true,
-                    exit_code: None,
                 })
                 .await
                 .unwrap();

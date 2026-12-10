@@ -1,4 +1,3 @@
-use super::stream_cancel::emit;
 use super::*;
 
 type BackgroundWait = (
@@ -310,7 +309,7 @@ pub(super) async fn hold(h: &Harness, turn: &TurnStarted, name: &str, input: Val
 }
 
 /// The child's id once `parent`'s delegate created it.
-pub(super) fn only_child(h: &Harness, parent: AgentId) -> AgentId {
+fn only_child(h: &Harness, parent: AgentId) -> AgentId {
     let mut children = h
         .store
         .agents(&AgentFilter {
@@ -496,7 +495,6 @@ async fn a_held_wait_parks_once_its_last_native_job_finishes() {
         tool_use_id: "held".into(),
         content: reply,
         is_error: false,
-        exit_code: None,
     };
     events.send(result).await.unwrap();
     wait_until_asked_to_stop(&turn.observed, Duration::from_secs(2)).await;
@@ -509,7 +507,7 @@ async fn a_held_wait_parks_once_its_last_native_job_finishes() {
     h.runtime.shutdown().await;
 }
 
-pub(super) fn one_turn_slot(config: &mut RuntimeConfig) {
+fn one_turn_slot(config: &mut RuntimeConfig) {
     config.max_concurrent_turns = 1;
     config.max_concurrent_engine_turns = Some(1);
 }
@@ -752,73 +750,29 @@ fn capped_root(h: &Harness) -> AgentId {
     start_agent(h, spec)
 }
 
-fn child_of_root(h: &Harness, root: AgentId) -> AgentId {
+fn child_of_first_root(h: &Harness) -> AgentId {
+    let roots = h.store.agents(&AgentFilter::default()).expect("agents");
+    let root = roots
+        .iter()
+        .find(|agent| agent.config.concurrency == Some(1))
+        .expect("the capped root");
     let mut spec = coordinator_spec();
-    spec.parent = Some(root);
+    spec.parent = Some(root.id);
     spec.config.as_mut().expect("config").effort = Some(aether_core::model::Effort::Low);
     start_agent(h, spec)
 }
 
 /// Global and engine limits have room; a supervisor's subtree cap does not.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_native_wait_retakes_only_under_its_supervisor_cap() {
-    let mut h = job_harness().await;
-    let root = capped_root(&h);
-    let first = child_of_root(&h, root);
-    let turn = turn_of(&mut h, first).await;
-    // This message follows the job start on the same engine stream.
-    emit(
-        &turn,
-        EngineEvent::Assistant {
-            content: vec![ContentBlock::text("The build is running.")],
-            usage: None,
-            model: None,
-        },
-    )
-    .await;
-    wait_for_event(h.store.as_ref(), |event| {
-        event.agent_id == Some(first) && matches!(event.kind, EventKind::InvocationCompleted { .. })
-    })
-    .await;
-
-    let (runtime, token) = (h.runtime.clone(), turn.token.clone());
-    let mut pending = tokio::spawn(async move {
-        runtime
-            .engine_tool(first, &token, "wait_for".into(), json!({}))
-            .await
-    });
-    wait_for_event(h.store.as_ref(), |event| {
-        event.agent_id == Some(first)
-            && matches!(&event.kind, EventKind::Custom { name, .. } if name == "engine.native_wait_started")
-    })
-    .await;
-
-    let sibling = child_of_root(&h, root);
-    let holder = turn_of(&mut h, sibling).await;
-    emit(
-        &turn,
-        EngineEvent::BackgroundTask {
-            id: "build".into(),
-            running: false,
-        },
-    )
-    .await;
-    // The paused clock advances once runnable work has been polled.
-    tokio::time::timeout(Duration::from_secs(1), &mut pending)
-        .await
-        .expect_err("the wait replied while its supervisor slot was occupied");
-    assert!(!holder.observed.stopped() && !holder.observed.cancelled());
-
-    h.runtime
-        .cancel_agent(sibling, Some("stop".into()), Actor::user())
-        .unwrap();
-    let reply = reply_of(pending).await;
-    assert!(
-        reply.contains("native background task build finished"),
-        "{reply}"
-    );
-    assert!(!turn.observed.stopped() && !turn.observed.cancelled());
-    h.runtime.shutdown().await;
+    let script = Script {
+        background: Some("build".into()),
+        ..Default::default()
+    };
+    let h = harness_configured(Duration::from_millis(100), script, |_| {}).await;
+    capped_root(&h);
+    let first = child_of_first_root(&h);
+    wait_reply_queues_behind(h, first, child_of_first_root).await;
 }
 
 /// An engine child keeping a background job alive holds its wait inside the

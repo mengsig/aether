@@ -290,7 +290,6 @@ pub fn parse_line(line: &str, state: &mut ParseState) -> Vec<EngineEvent> {
                             .get("is_error")
                             .and_then(Value::as_bool)
                             .unwrap_or(false),
-                        exit_code: None,
                     });
                 }
             }

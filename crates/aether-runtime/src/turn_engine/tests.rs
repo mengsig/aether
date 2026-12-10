@@ -32,7 +32,6 @@ impl ArtifactSink for NoSink {
 fn ctx_without_workspace_root(cwd: &std::path::Path) -> ToolContext {
     ToolContext {
         agent_id: AgentId::new(),
-        generation: 0,
         task_id: None,
         instance_id: "test-instance".into(),
         scope: Scope::default(),
@@ -480,7 +479,6 @@ pub(super) async fn started_agent_ctx(runtime: &Arc<Runtime>) -> TurnCtx {
         reply_given_unrecorded: false,
         start_handoff: None,
         unanswered_tool_error: None,
-        resume_since: 0,
     }
 }
 

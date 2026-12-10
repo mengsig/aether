@@ -305,12 +305,7 @@ where
                 let Some((auth, operator)) = standing.as_ref() else {
                     let result = match &frame.command {
                         Command::Hello(hello) => match compat::negotiate(hello) {
-                            Err(mut refusal) => {
-                                if policy.is_local() {
-                                    refusal.managed_by = crate::listen::managed_by_from_env();
-                                }
-                                Err(refusal)
-                            }
+                            Err(refusal) => Err(refusal),
                             // The version is stored before the token is checked, so a
                             // refusal is written in the shape the client asked for.
                             // Deliberate, and it means an unauthorized peer can learn
@@ -429,8 +424,6 @@ where
                                                     features::REMOTE_MOUNTS.into(),
                                                     features::CONVERSATION.into(),
                                                     features::COMPACTION_TOKENS.into(),
-                                                    features::CHILD_PREAMBLE.into(),
-                                                    features::STOP_RECORD.into(),
                                                 ],
                                                 daemon_protocol_version: Some(
                                                     aether_protocol::PROTOCOL_VERSION,
@@ -445,7 +438,6 @@ where
                                                 submission_horizon: resolution::greeting_horizon(
                                                     &daemon, speaking,
                                                 ),
-                                                managed_by: crate::listen::managed_by_from_env(),
                                             }))
                                         }
                                     }
