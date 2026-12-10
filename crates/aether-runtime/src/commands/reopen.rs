@@ -565,8 +565,8 @@ fn woken_reason(agent: &Agent, by: &Actor, ended: &AgentStatus) -> String {
     };
     let id = agent.id;
     format!(
-        "{woken}; held by the subtree pause rooted at {via}: `aether resume {via} --subtree` \
-         lifts it, or `aether resume {id}` this agent alone"
+        "{woken}; held by the pause on agent {via}: `aether resume {via} --subtree` lifts it, \
+         or `aether resume {id}` this agent alone"
     )
 }
 

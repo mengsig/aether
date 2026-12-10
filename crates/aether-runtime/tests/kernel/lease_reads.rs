@@ -29,7 +29,7 @@ pub(super) struct StoreReads {
     /// Agents decoded by `agents`, `subtree_agents` and `ancestry` together.
     pub(super) agents_decoded: usize,
     /// The event types each `events`, `events_before` or `latest_events`
-    /// call asked for; empty for every type.
+    /// call asked for, failed calls included; empty for every type.
     pub(super) event_types: Vec<Vec<String>>,
 }
 
@@ -118,9 +118,10 @@ impl Store for CountingStore {
         self.inner.commits()
     }
     fn events(&self, after: u64, limit: usize, filter: &EventFilter) -> StoreResult<Vec<Event>> {
+        let types = filter.types.clone();
+        self.reads.lock().expect("reads").event_types.push(types);
         let page = self.inner.events(after, limit, filter)?;
         let mut reads = self.reads.lock().expect("reads");
-        reads.event_types.push(filter.types.clone());
         reads.rows += page.len();
         if filter.types == lease_event_types() {
             reads.lease_walks += 1;

@@ -310,25 +310,28 @@ async fn a_restart_reads_no_pause_history() {
     h.runtime
         .pause_agent(root, true, Actor::user())
         .expect("pause");
-    // As an older daemon left it: the child ended before this daemon started.
-    let mark = Mutation::SetMeta {
-        key: "runtime.pause_stamps_kept_since".into(),
-        value: now().to_rfc3339(),
+    // As the open after an older release's write leaves it: a new epoch, in
+    // which nothing kept the child's stamp.
+    let epoch = Mutation::SetMeta {
+        key: aether_store::WRITER_EPOCH_META.into(),
+        value: "after-an-older-release".into(),
     };
-    store.commit(Commit::new().mutate(mark)).expect("mark");
+    store.commit(Commit::new().mutate(epoch)).expect("epoch");
     store.take();
 
     let restarted = quiet_harness(&store).await;
 
     let reads = store.take();
     let pause_history = ["agent.paused", "agent.resumed"];
+    let reads_pauses = |types: &Vec<String>| {
+        types.is_empty()
+            || types
+                .iter()
+                .any(|kind| pause_history.contains(&kind.as_str()))
+    };
     assert!(
-        !reads
-            .event_types
-            .iter()
-            .flatten()
-            .any(|kind| pause_history.contains(&kind.as_str())),
-        "a start read pause history: {:?}",
+        !reads.event_types.iter().any(reads_pauses),
+        "a start read every event type or pause history: {:?}",
         reads.event_types
     );
     let woken = restarted

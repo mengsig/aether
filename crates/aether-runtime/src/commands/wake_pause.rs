@@ -1,34 +1,43 @@
-//! The subtree pause a reopened agent comes back under. This daemon keeps the
-//! stamps of completed and failed agents under subtree pauses and resumes; an
-//! older one moved only live agents, so an agent it ended is read against
-//! current state instead. Nothing here reads the event history.
+//! The subtree pause a reopened agent comes back under. This daemon keeps
+//! the stamps of completed and failed agents under subtree pauses and resumes,
+//! and marks each one it kept with the store's writer epoch. An older daemon
+//! moved only live agents, and any write of its starts a new epoch, so an
+//! agent without a mark of the current epoch is read against current state
+//! instead. Nothing here reads the event history.
 
 use std::collections::HashSet;
 
 use aether_core::agent::Agent;
 use aether_core::id::AgentId;
-use aether_core::time::Timestamp;
-use aether_store::Mutation;
+use aether_store::{Commit, Mutation, PAUSE_STAMP_KEPT_META_PREFIX, WRITER_EPOCH_META};
 
 use crate::{Result, Runtime, RuntimeError};
 
-/// When a daemon that keeps finished agents' stamps first started on this
-/// store: an agent that ended before then ended under an older daemon.
-pub(crate) const STAMPS_KEPT_SINCE_META: &str = "runtime.pause_stamps_kept_since";
+/// The meta key that marks `id`'s stamp as kept by this daemon.
+pub(crate) fn kept_key(id: AgentId) -> String {
+    format!("{PAUSE_STAMP_KEPT_META_PREFIX}{id}")
+}
 
 impl Runtime {
-    /// What the first start on a store records, before any agent can end
-    /// under it; `None` once a start has recorded it.
-    pub(crate) fn stamps_kept_mark(&self, at: Timestamp) -> Result<Option<Mutation>> {
-        if self.stamps_kept_since()?.is_some() {
-            return Ok(None);
+    /// Marks the stamp of `id`, a completed or failed agent, as kept in this
+    /// writer epoch: it is ending now, or a subtree command has just set or
+    /// confirmed its stamp. Returns whether the mark is new.
+    pub(crate) fn keep_stamp(&self, commit: &mut Commit, id: AgentId) -> Result<bool> {
+        let [marked, epoch] = self.mark_and_epoch(id)?;
+        let Some(epoch) = epoch else {
+            // Every store open sets it; without one, the wake reads current state.
+            tracing::warn!(agent = %id, "the store has no {WRITER_EPOCH_META}; not marking the stamp kept");
+            return Ok(false);
+        };
+        if marked.as_ref() == Some(&epoch) {
+            return Ok(false);
         }
-        let value = at.to_rfc3339();
-        debug_assert!(chrono::DateTime::parse_from_rfc3339(&value).is_ok());
-        Ok(Some(Mutation::SetMeta {
-            key: STAMPS_KEPT_SINCE_META.into(),
-            value,
-        }))
+        debug_assert!(!epoch.is_empty(), "a store open sets a non-empty epoch");
+        commit.push_mutation(Mutation::SetMeta {
+            key: kept_key(id),
+            value: epoch,
+        });
+        Ok(true)
     }
 
     /// The subtree pause `agent`, ended and about to be reopened, comes back
@@ -38,7 +47,7 @@ impl Runtime {
             super::reopen::ended_quietly(agent),
             "only a completed or failed agent is reopened"
         );
-        let held = if self.stamp_kept(agent)? {
+        let held = if self.stamp_kept(agent.id)? {
             agent.paused_via
         } else {
             self.legacy_pause(agent)?
@@ -50,27 +59,21 @@ impl Runtime {
         Ok(held)
     }
 
-    fn stamps_kept_since(&self) -> Result<Option<Timestamp>> {
-        let Some(raw) = self
-            .store
-            .meta(STAMPS_KEPT_SINCE_META)?
-            .filter(|value| !value.is_empty())
-        else {
-            return Ok(None);
-        };
-        let since = chrono::DateTime::parse_from_rfc3339(&raw).map_err(|error| {
-            RuntimeError::Internal(format!("{STAMPS_KEPT_SINCE_META} holds {raw:?}: {error}"))
-        })?;
-        Ok(Some(since.with_timezone(&chrono::Utc)))
+    /// `id`'s mark and the current writer epoch, read from one snapshot.
+    fn mark_and_epoch(&self, id: AgentId) -> Result<[Option<String>; 2]> {
+        let keys = [kept_key(id), WRITER_EPOCH_META.to_owned()];
+        let values = self.store.metas(&keys)?;
+        <[Option<String>; 2]>::try_from(values).map_err(|values| {
+            RuntimeError::Internal(format!("read {} meta values for 2 keys", values.len()))
+        })
     }
 
-    /// Whether this daemon kept `agent`'s stamp since it ended. An end of
-    /// unknown date, or with no mark yet, counts as an older daemon's.
-    fn stamp_kept(&self, agent: &Agent) -> Result<bool> {
-        let Some(since) = self.stamps_kept_since()? else {
-            return Ok(false);
-        };
-        Ok(agent.status_since.is_some_and(|ended| ended >= since))
+    /// Whether this daemon kept `id`'s stamp, with no write since that kept
+    /// no record: an older daemon's write starts a new epoch.
+    fn stamp_kept(&self, id: AgentId) -> Result<bool> {
+        let [marked, epoch] = self.mark_and_epoch(id)?;
+        debug_assert!(epoch.is_some(), "every store open sets the writer epoch");
+        Ok(marked.is_some() && marked == epoch)
     }
 
     /// An older daemon's stamp is never trusted alone. The nearest ancestor

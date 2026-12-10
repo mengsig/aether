@@ -387,8 +387,8 @@ pub async fn wake(
     );
     if let Some(via) = woken.paused_via {
         println!(
-            "held by the subtree pause rooted at {via}: `aether resume {via} --subtree` lifts it, \
-             or `aether resume {}` this agent alone",
+            "held by the pause on agent {via}: `aether resume {via} --subtree` lifts it, or \
+             `aether resume {}` this agent alone",
             woken.id
         );
     }

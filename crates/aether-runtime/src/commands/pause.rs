@@ -44,7 +44,7 @@ impl Runtime {
         let ids: Vec<AgentId> = targets.iter().map(|a| a.id).collect();
         let at = now();
         let mut commit = Commit::new();
-        restamp_finished(&mut commit, finished, root, Some(root), &by);
+        self.restamp_finished(&mut commit, finished, root, Some(root), &by)?;
         let mut changed = Vec::new();
         for mut agent in targets {
             // A subtree pause also stamps an agent already held on its own:
@@ -217,7 +217,7 @@ impl Runtime {
         let (targets, finished) = self.subtree_targets(root)?;
         let at = now();
         let mut commit = Commit::new();
-        let restamped = restamp_finished(&mut commit, finished, root, None, &by);
+        let restamped = self.restamp_finished(&mut commit, finished, root, None, &by)?;
         let mut changed = Vec::new();
         let mut probing = BTreeSet::new();
         for mut agent in targets {
@@ -278,47 +278,53 @@ impl Runtime {
     }
 }
 
-/// Stamps the finished agents under a subtree pause rooted at `root` (`via`
-/// is `Some(root)`), or clears them under its resume (`None`). A reopened
-/// agent keeps its stamp, so it is held as it would be had it stayed live.
-/// Returns how many changed.
-fn restamp_finished(
-    commit: &mut Commit,
-    finished: Vec<Agent>,
-    root: AgentId,
-    via: Option<AgentId>,
-    by: &Actor,
-) -> usize {
-    assert!(
-        via.is_none_or(|via| via == root),
-        "a pause stamps its own root"
-    );
-    let mut changed = 0;
-    for mut agent in finished {
-        debug_assert!(agent.id != root && agent.status.is_terminal());
-        if agent.paused == via.is_some() && agent.paused_via == via {
-            continue;
-        }
-        agent.paused = via.is_some();
-        agent.paused_via = via;
-        // `updated_at` stays: on a finished agent it may date the end the
-        // resume window and retention read.
-        let kind = match via {
-            Some(_) => EventKind::AgentPaused { via: Some(root) },
-            None => EventKind::AgentResumed {
-                reason: "unpaused by operator".into(),
-                via: Some(root),
-            },
-        };
-        commit.push_event(
-            EventDraft::new(by.clone(), kind)
-                .agent(agent.id)
-                .run(agent.run),
+impl Runtime {
+    /// Stamps the finished agents under a subtree pause rooted at `root`
+    /// (`via` is `Some(root)`), or clears them under its resume (`None`), and
+    /// marks each stamp kept. A reopened agent keeps its stamp, so it is held
+    /// as it would be had it stayed live. Returns how many it changed or newly
+    /// marked: one an older daemon ended may already hold the right stamp.
+    fn restamp_finished(
+        &self,
+        commit: &mut Commit,
+        finished: Vec<Agent>,
+        root: AgentId,
+        via: Option<AgentId>,
+        by: &Actor,
+    ) -> Result<usize> {
+        assert!(
+            via.is_none_or(|via| via == root),
+            "a pause stamps its own root"
         );
-        commit.push_mutation(Mutation::UpsertAgent(agent));
-        changed += 1;
+        let mut changed = 0;
+        for mut agent in finished {
+            debug_assert!(agent.id != root && agent.status.is_terminal());
+            let newly_kept = self.keep_stamp(commit, agent.id)?;
+            if agent.paused == via.is_some() && agent.paused_via == via {
+                changed += usize::from(newly_kept);
+                continue;
+            }
+            agent.paused = via.is_some();
+            agent.paused_via = via;
+            // `updated_at` stays: on a finished agent it may date the end the
+            // resume window and retention read.
+            let kind = match via {
+                Some(_) => EventKind::AgentPaused { via: Some(root) },
+                None => EventKind::AgentResumed {
+                    reason: "unpaused by operator".into(),
+                    via: Some(root),
+                },
+            };
+            commit.push_event(
+                EventDraft::new(by.clone(), kind)
+                    .agent(agent.id)
+                    .run(agent.run),
+            );
+            commit.push_mutation(Mutation::UpsertAgent(agent));
+            changed += 1;
+        }
+        Ok(changed)
     }
-    changed
 }
 
 /// Lifts the pause, or else the suspension, on one agent a subtree resume

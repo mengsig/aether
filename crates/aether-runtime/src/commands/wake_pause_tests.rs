@@ -1,15 +1,17 @@
-//! Agents an older daemon ended: its subtree pauses and resumes passed them
-//! by, so a wake reads the pause over such an agent from current state, never
-//! from its own stamp alone and never from the event history.
+//! Agents an older daemon ended or passed by: its subtree pauses and resumes
+//! moved only live agents, so a wake reads the pause over such an agent from
+//! current state, never from its own stamp alone and never from the event
+//! history.
 
 use super::pause_scenarios::{row, tree, wake_like_sibling};
-use super::scenarios::{completed, create, end, failed, kept_since, runtime, upsert};
+use super::scenarios::{completed, create, end, failed, runtime, upsert};
 use crate::Runtime;
-use crate::commands::wake_pause::STAMPS_KEPT_SINCE_META;
+use crate::commands::wake_pause::kept_key;
 use aether_core::event::{Actor, EventDraft, EventKind};
 use aether_core::id::AgentId;
 use aether_core::time::now;
-use aether_store::{Commit, EventFilter, Mutation};
+use aether_store::{Commit, EventFilter, Mutation, Store, WRITER_EPOCH_META};
+use std::path::Path;
 use std::sync::Arc;
 
 /// What an older daemon's subtree pause or resume wrote: it moved the root and
@@ -49,10 +51,13 @@ fn legacy_subtree(runtime: &Runtime, root: AgentId, pause: bool) {
     runtime.apply(commit).unwrap();
 }
 
-/// This daemon starts now: every agent that ended before ended under an
-/// older one.
+/// An older release wrote since: the open after it starts a new writer epoch,
+/// as here, so no stamp kept before is trusted.
 fn upgraded_now(runtime: &Runtime) {
-    kept_since(runtime, now());
+    let key = WRITER_EPOCH_META.into();
+    let value = ulid::Ulid::generate().to_string();
+    let epoch = Commit::new().mutate(Mutation::SetMeta { key, value });
+    runtime.apply(epoch).expect("a new writer epoch");
 }
 
 fn stamp(runtime: &Runtime, id: AgentId) -> (bool, Option<AgentId>) {
@@ -107,7 +112,7 @@ async fn an_older_resume_from_above_leaves_the_ended_parents_hold_visible() {
     let reason = reason.expect("the wake is recorded");
     let parent = tree.parent;
     assert!(
-        reason.contains(&format!("held by the subtree pause rooted at {parent}"))
+        reason.contains(&format!("held by the pause on agent {parent}"))
             && reason.contains(&format!("`aether resume {parent} --subtree`")),
         "{reason}"
     );
@@ -227,6 +232,7 @@ async fn archiving_after_an_older_pause_keeps_the_pause() {
     child.status_since = None;
     upsert(&runtime, child);
     legacy_subtree(&runtime, tree.parent, true);
+    upgraded_now(&runtime);
     let target = aether_core::agent::ArchiveTarget::Agent(tree.child);
     runtime.archive_agents(target, true, Actor::user()).unwrap();
 
@@ -265,15 +271,23 @@ async fn a_kept_stamp_is_trusted_and_an_older_one_is_read_from_its_ancestors() {
     }
 }
 
-/// Restarts a daemon over `runtime`'s store, as a new process would.
-async fn restart(runtime: &Runtime) -> Arc<Runtime> {
-    let (config, store) = (runtime.config.clone(), runtime.store.clone());
-    let (models, tools) = (runtime.models.clone(), runtime.tools.clone());
+/// Starts a daemon like `runtime` over `store`, and stops its scheduler.
+async fn start_on(runtime: &Runtime, store: Arc<dyn Store>) -> Arc<Runtime> {
+    let (config, models, tools) = (
+        runtime.config.clone(),
+        runtime.models.clone(),
+        runtime.tools.clone(),
+    );
     let started =
         Runtime::start_with_engines(config, store, models, tools, None, Default::default());
     let restarted = started.await.expect("restart");
     restarted.shutdown().await;
     restarted
+}
+
+/// Restarts a daemon over `runtime`'s store, as a new process would.
+async fn restart(runtime: &Runtime) -> Arc<Runtime> {
+    start_on(runtime, runtime.store.clone()).await
 }
 
 fn recovery_failed(runtime: &Runtime) -> bool {
@@ -304,43 +318,111 @@ async fn a_restart_with_an_expired_run_elsewhere_recovers_and_wakes() {
         .pause_agent(tree.root, false, Actor::user())
         .unwrap();
     upgraded_now(&runtime);
-    let mark = runtime.store.meta(STAMPS_KEPT_SINCE_META).unwrap();
+    let marked = |id| runtime.store.meta(&kept_key(id)).unwrap();
+    assert!(
+        marked(gone.id).is_none(),
+        "expiry deletes the mark with the agent"
+    );
+    assert!(marked(tree.child).is_some());
 
     let restarted = restart(&runtime).await;
 
     assert!(!recovery_failed(&restarted), "startup recovery succeeded");
-    let kept = restarted.store.meta(STAMPS_KEPT_SINCE_META).unwrap();
-    assert_eq!(kept, mark, "a restart keeps the first mark");
     let woken = restarted.wake_agent(tree.child, Actor::user()).unwrap();
     assert_eq!((woken.paused, woken.paused_via), (true, Some(tree.parent)));
 }
 
-/// The first start on a store records when this daemon began keeping
-/// finished agents' stamps: an agent that ended before is an older daemon's,
-/// one that ends after is its own.
+/// Probe 1 of the last review: this daemon's subtree pause stamps an agent an
+/// older daemon ended, so after a plain resume of the pause root it stays
+/// held with its live sibling.
 #[tokio::test]
-async fn the_first_start_records_the_mark() {
-    let before = now();
-    let (runtime, _dir) = crate::test_runtime(|_| {}).await;
-    runtime.shutdown().await;
-    let raw = runtime.store.meta(STAMPS_KEPT_SINCE_META).unwrap();
-    let raw = raw.expect("recorded at the first start");
-    let since = chrono::DateTime::parse_from_rfc3339(&raw).expect("a timestamp");
-    let since = since.with_timezone(&chrono::Utc);
-    assert!(since >= before && since <= now(), "{raw}");
-    // The child ended a day before the start.
+async fn a_newer_subtree_pause_holds_an_older_agent_past_a_plain_resume() {
+    let (runtime, _dir) = runtime().await;
     let tree = tree(&runtime);
+    upgraded_now(&runtime);
     runtime
         .pause_agent(tree.parent, true, Actor::user())
         .unwrap();
     runtime
         .resume_agent(tree.parent, false, Actor::user())
         .unwrap();
-    end(&runtime, tree.sibling, completed(), 0);
     assert_eq!(stamp(&runtime, tree.child), (true, Some(tree.parent)));
 
-    assert_eq!(wake(&runtime, tree.sibling), (true, Some(tree.parent)));
-    assert_eq!(wake(&runtime, tree.child), (false, None));
+    let woken = wake_like_sibling(&runtime, &tree);
+
+    assert_eq!((woken.paused, woken.paused_via), (true, Some(tree.parent)));
+}
+
+/// Probe 2 of the last review: an inner subtree resume frees an older agent
+/// the outer pause stamped, as it frees its live sibling.
+#[tokio::test]
+async fn a_newer_inner_resume_frees_an_older_agent() {
+    let (runtime, _dir) = runtime().await;
+    let tree = tree(&runtime);
+    upgraded_now(&runtime);
+    runtime.pause_agent(tree.root, true, Actor::user()).unwrap();
+    runtime
+        .resume_agent(tree.parent, true, Actor::user())
+        .unwrap();
+    assert_eq!(stamp(&runtime, tree.root), (true, Some(tree.root)));
+
+    let woken = wake_like_sibling(&runtime, &tree);
+
+    assert_eq!((woken.paused, woken.paused_via), (false, None));
+}
+
+/// A newer subtree resume that finds an older agent's stamp already clear
+/// still records that nothing holds it, so it is not refused for that.
+#[tokio::test]
+async fn a_newer_resume_frees_an_older_agent_whose_stamp_was_already_clear() {
+    let (runtime, _dir) = runtime().await;
+    let root = create(&runtime, None).id;
+    let parent = create(&runtime, Some(root)).id;
+    let child = create(&runtime, Some(parent)).id;
+    end(&runtime, child, completed(), 0);
+    end(&runtime, parent, failed(), 0);
+    legacy_subtree(&runtime, root, true);
+    upgraded_now(&runtime);
+    assert_eq!(stamp(&runtime, child), (false, None), "passed by");
+
+    let resumed = runtime.resume_agent(parent, true, Actor::user()).unwrap();
+
+    assert!(resumed.is_empty(), "no live agent moved: {resumed:?}");
+    let again = runtime.resume_agent(parent, true, Actor::user());
+    assert!(again.is_err(), "nothing left to record");
+    assert_eq!(wake(&runtime, child), (false, None));
+}
+
+/// An older release only advances `last_seq`, as its own start does.
+fn older_release_wrote(path: &Path) {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let sql = "UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'last_seq'";
+    assert_eq!(conn.execute(sql, []).unwrap(), 1);
+}
+
+/// Probe 3 of the last review: an older release ran after this daemon kept a
+/// child's stamp, and its subtree pause passed the child by. The open after
+/// it starts a new writer epoch, so the wake reads the parent's pause.
+#[tokio::test]
+async fn an_older_release_writing_after_an_end_here_is_read_from_current_state() {
+    let (runtime, path, _dir) = on_disk().await;
+    let parent = create(&runtime, None).id;
+    let child = create(&runtime, Some(parent)).id;
+    end(&runtime, child, completed(), 0);
+    let kept = runtime.store.meta(WRITER_EPOCH_META).unwrap();
+    assert_eq!(runtime.store.meta(&kept_key(child)).unwrap(), kept);
+    // Its pause rows, then its start, which records nothing.
+    legacy_subtree(&runtime, parent, true);
+    older_release_wrote(&path);
+    assert_eq!(stamp(&runtime, child), (false, None), "passed by");
+
+    let store = Arc::new(aether_store::SqliteStore::open(&path).unwrap());
+    let reopened = start_on(&runtime, store).await;
+
+    let epoch = reopened.store.meta(WRITER_EPOCH_META).unwrap();
+    assert!(epoch.is_some() && epoch != kept, "a new epoch: {epoch:?}");
+    assert_eq!(stamp(&reopened, parent), (true, Some(parent)));
+    assert_eq!(wake(&reopened, child), (true, Some(parent)));
 }
 
 /// A daemon over a database file, so a test can break a row beneath it.
@@ -348,12 +430,7 @@ async fn on_disk() -> (Arc<Runtime>, std::path::PathBuf, tempfile::TempDir) {
     let (base, dir) = runtime().await;
     let path = dir.path().join("legacy.db");
     let store = Arc::new(aether_store::SqliteStore::open(&path).unwrap());
-    let (config, models, tools) = (base.config.clone(), base.models.clone(), base.tools.clone());
-    let started =
-        Runtime::start_with_engines(config, store, models, tools, None, Default::default());
-    let runtime = started.await.unwrap();
-    runtime.shutdown().await;
-    (runtime, path, dir)
+    (start_on(&base, store).await, path, dir)
 }
 
 /// Probe 6 of the last review: a row in quarantine at a start leaves
