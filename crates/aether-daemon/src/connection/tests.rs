@@ -560,7 +560,8 @@ async fn retention_preview_dispatch_returns_read_only_json() {
         )
         .unwrap();
     agent.status = AgentStatus::Completed { summary: None };
-    agent.updated_at = now() - chrono::Duration::days(14);
+    // Past the history kept for the 30-day resume window too.
+    agent.updated_at = now() - chrono::Duration::days(60);
     daemon
         .runtime
         .store()
