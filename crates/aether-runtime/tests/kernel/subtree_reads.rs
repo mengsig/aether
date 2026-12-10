@@ -284,3 +284,56 @@ async fn a_budgeted_turn_and_a_delegation_never_read_the_whole_fleet() {
     );
     assert!(reads.ancestry_calls >= 1, "the delegation advisory");
 }
+
+/// A restart reads no pause or resume events: a finished agent's pause is read
+/// from current state when it is woken, never replayed from the history.
+#[tokio::test]
+async fn a_restart_reads_no_pause_history() {
+    let store = counting_store();
+    let h = quiet_harness(&store).await;
+    let root = h
+        .runtime
+        .create_agent(idle_spec(), Actor::user())
+        .expect("root")
+        .0
+        .id;
+    let done = child(&h, root);
+    spend(&store, done, 0, |a| {
+        a.status = AgentStatus::Completed { summary: None }
+    });
+    h.runtime
+        .pause_agent(root, true, Actor::user())
+        .expect("pause");
+    h.runtime
+        .resume_agent(root, true, Actor::user())
+        .expect("resume");
+    h.runtime
+        .pause_agent(root, true, Actor::user())
+        .expect("pause");
+    // As an older daemon left it: the child ended before this daemon started.
+    let mark = Mutation::SetMeta {
+        key: "runtime.pause_stamps_kept_since".into(),
+        value: now().to_rfc3339(),
+    };
+    store.commit(Commit::new().mutate(mark)).expect("mark");
+    store.take();
+
+    let restarted = quiet_harness(&store).await;
+
+    let reads = store.take();
+    let pause_history = ["agent.paused", "agent.resumed"];
+    assert!(
+        !reads
+            .event_types
+            .iter()
+            .flatten()
+            .any(|kind| pause_history.contains(&kind.as_str())),
+        "a start read pause history: {:?}",
+        reads.event_types
+    );
+    let woken = restarted
+        .runtime
+        .wake_agent(done, Actor::user())
+        .expect("woken");
+    assert_eq!((woken.paused, woken.paused_via), (true, Some(root)));
+}
