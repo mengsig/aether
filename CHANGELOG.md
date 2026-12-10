@@ -46,14 +46,17 @@ replaces #513 and #515. The workspace and Python and TypeScript clients are
   them. Its reply names the live agents it moved and, as before, an ended
   root it unpaused, which now keeps the time it ended. A reopened agent
   keeps that stamp, so it is held exactly like its live siblings;
-  `aether agents` shows `paused` on such finished agents. An agent that
-  ended under an older daemon is not trusted to its own stamp: a wake holds
-  it only under the subtree pause of a live ancestor, of an ended ancestor
-  that still records its own subtree pause, or of the ancestor its stamp
-  names while that one is still paused. Nothing is migrated and no start
-  reads the event history for it; the first start only records when this
-  daemon began keeping stamps. A wake that comes back paused says which
-  ancestor holds it and how to lift it.
+  `aether agents` shows `paused` on such finished agents. This daemon marks
+  each stamp it keeps, as the agent ends and whenever a subtree pause or
+  resume covers it, with the store's writer epoch; an open that finds the
+  event log advanced by an older release, which does not record its writes,
+  starts a new epoch. An agent without a mark of the current epoch, as one an
+  older daemon ended or passed by, is not trusted to its own stamp: a wake
+  holds it only under the subtree pause of a live ancestor, of an ended
+  ancestor that still records its own subtree pause, or of the ancestor its
+  stamp names while that one is still paused. Nothing is migrated and no
+  start reads the event history for it. A wake that comes back paused names
+  the agent whose pause holds it and how to lift it.
 - **A text-only end with live children** is told once that its text reached
   none of them; the next text-only end, or one on the last allowed turn,
   completes the task.

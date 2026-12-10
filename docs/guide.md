@@ -412,8 +412,8 @@ a completed one. A worker whose parent already ended can still be woken by
 a person or reopened by a message, within its ancestors' scopes.
 What a worker handed to an ancestor stays with that ancestor, and the wake
 is refused while any of it still runs. A worker under a subtree pause comes
-back paused; `aether wake` names the pause's root and the `aether resume`
-that lifts it (see [engines](engines.md)). Raise a limit with `aether set` before waking a worker that
+back paused; `aether wake` names the agent whose pause holds it and the
+`aether resume` that lifts it (see [engines](engines.md)). Raise a limit with `aether set` before waking a worker that
 reached it. An agent that ended more than `[retention] resume_window_days`
 ago (30 by default) is woken in a new session rebuilt from its checkpoint
 and history, and is told so. A wake is refused while a cancellation of the agent or an
