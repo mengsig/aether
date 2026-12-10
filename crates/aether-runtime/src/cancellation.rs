@@ -55,37 +55,56 @@ pub(crate) fn request(
 /// transition and its subtree cancellation to become durable together.
 pub(crate) fn prepare(
     runtime: &Runtime,
-    _hold: &CommitHold<'_>,
+    hold: &CommitHold<'_>,
     id: AgentId,
     reason: Option<String>,
     by: Actor,
 ) -> Result<Commit> {
-    let agent = runtime
-        .store
-        .agent(id)?
-        .ok_or_else(|| RuntimeError::NotFound(id.to_string()))?;
+    prepare_all(runtime, hold, &[id], reason, by)
+}
+
+/// [`prepare`] for several agents in one journal write, so the requests can
+/// join another commit (a parent's completion) and become durable with it.
+pub(crate) fn prepare_all(
+    runtime: &Runtime,
+    _hold: &CommitHold<'_>,
+    ids: &[AgentId],
+    reason: Option<String>,
+    by: Actor,
+) -> Result<Commit> {
     let mut pending = load(runtime)?;
-    if pending.contains_key(&id) {
-        return Ok(Commit::new());
-    }
-    pending.insert(
-        id,
-        CancelRequest {
+    let before = pending.len();
+    let mut commit = Commit::new();
+    for &id in ids {
+        let agent = runtime
+            .store
+            .agent(id)?
+            .ok_or_else(|| RuntimeError::NotFound(id.to_string()))?;
+        if pending.contains_key(&id) {
+            continue;
+        }
+        let request = CancelRequest {
             by: by.clone(),
             reason: reason.clone(),
-        },
-    );
-    Ok(Commit::new().mutate(mutation(&pending)?).event(
-        EventDraft::new(
-            by,
-            EventKind::Custom {
-                name: "cancellation.requested".into(),
-                payload: json!({"reason": reason}),
-            },
-        )
-        .agent(id)
-        .run(agent.run),
-    ))
+        };
+        pending.insert(id, request);
+        commit.push_event(
+            EventDraft::new(
+                by.clone(),
+                EventKind::Custom {
+                    name: "cancellation.requested".into(),
+                    payload: json!({"reason": reason}),
+                },
+            )
+            .agent(id)
+            .run(agent.run),
+        );
+    }
+    debug_assert_eq!(pending.len() - before, commit.events.len());
+    if pending.len() > before {
+        commit.push_mutation(mutation(&pending)?);
+    }
+    Ok(commit)
 }
 
 /// Called under the same commit hold as child creation. No child can commit

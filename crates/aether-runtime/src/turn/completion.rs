@@ -87,12 +87,25 @@ pub(crate) fn prose_only_next(
         return complete_from_prose(runtime, ctx, task, summary);
     }
     let nudge = completion_nudge(task);
-    if !last_turn && !wake_reasons(runtime, ctx.agent.id)?.contains(&nudge) {
+    if !last_turn && !was_nudged(runtime, ctx.agent.id, task, &nudge)? {
         push_wake(runtime, ctx, nudge)?;
         return Ok(Next::Ready);
     }
     // Second prose-only answer: treat it as the result rather than looping.
     complete_from_prose(runtime, ctx, task, summary)
+}
+
+/// Told already to close this task: by the nudge, or by the children notice,
+/// which asks the same, so the answer after either one is the result.
+fn was_nudged(runtime: &Runtime, agent: AgentId, task: &Task, nudge: &str) -> Result<bool> {
+    debug_assert!(
+        nudge.contains(&task.id.to_string()),
+        "the nudge names its task"
+    );
+    let prefix = children_notice_prefix(task);
+    Ok(wake_reasons(runtime, agent)?
+        .iter()
+        .any(|reason| reason == nudge || reason.starts_with(&prefix)))
 }
 
 /// The start of [`children_notice`], the same whichever children it names.

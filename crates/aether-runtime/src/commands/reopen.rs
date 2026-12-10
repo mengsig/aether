@@ -32,10 +32,6 @@ fn may_wake(agent: &Agent, by: &Actor) -> bool {
     }
 }
 
-fn is_person(by: &Actor) -> bool {
-    matches!(by, Actor::User { .. } | Actor::Client { .. })
-}
-
 /// Whose message brings back an ended agent: a person's or its parent's
 /// wakes a Failed one, and any agent's also reopens a Completed one.
 pub(crate) fn may_reopen(agent: &Agent, by: &Actor) -> bool {
@@ -72,7 +68,10 @@ impl Runtime {
             .store
             .agent(id)?
             .ok_or_else(|| RuntimeError::NotFound(id.to_string()))?;
-        if !agent.status.is_terminal() {
+        if !matches!(
+            agent.status,
+            AgentStatus::Failed { .. } | AgentStatus::Completed { .. }
+        ) {
             return Err(RuntimeError::Invalid(format!(
                 "agent {id} is {}; only a failed or completed agent is woken",
                 agent.status.kind()
@@ -114,7 +113,7 @@ impl Runtime {
             ),
             "only a failed or completed agent is reopened"
         );
-        self.refuse_unwakeable(hold, &agent, by)?;
+        self.refuse_unwakeable(hold, &agent)?;
         let at = now();
         let ended_at = agent.status_since.unwrap_or(agent.updated_at);
         let ended_task = self.ended_task(&agent)?;
@@ -292,14 +291,23 @@ impl Runtime {
         Ok(self.store.agent(id)?.filter(|a| !a.status.is_terminal()))
     }
 
-    /// The subtree pause a reopened agent falls under: its live parent's.
+    /// The subtree pause a reopened agent falls under: that of its nearest
+    /// live ancestor, since a subtree pause stamps only live agents.
     fn inherited_pause(&self, agent: &Agent) -> Result<Option<AgentId>> {
-        let Some(parent) = agent.parent else {
-            return Ok(None);
-        };
-        let via = self.live_overseer(parent)?.and_then(|p| p.paused_via);
-        debug_assert!(via != Some(agent.id), "its own pause is never inherited");
-        Ok(via)
+        let mut seen = std::collections::HashSet::from([agent.id]);
+        let mut cursor = agent.parent;
+        while let Some(id) = cursor {
+            assert!(seen.insert(id), "agent {id} is its own ancestor");
+            let Some(ancestor) = self.store.agent(id)? else {
+                return Ok(None);
+            };
+            if !ancestor.status.is_terminal() {
+                debug_assert!(ancestor.paused_via != Some(agent.id));
+                return Ok(ancestor.paused_via);
+            }
+            cursor = ancestor.parent;
+        }
+        Ok(None)
     }
 
     /// Whether a wake would still resume `agent` in its own session: it ended
@@ -351,7 +359,7 @@ impl Runtime {
     /// Why an ended agent cannot be brought back right now, if it cannot.
     /// Each refusal names what to do instead; none of them is a wake that
     /// would only be undone by the next scheduler tick.
-    fn refuse_unwakeable(&self, hold: &CommitHold<'_>, agent: &Agent, by: &Actor) -> Result<()> {
+    fn refuse_unwakeable(&self, hold: &CommitHold<'_>, agent: &Agent) -> Result<()> {
         let id = agent.id;
         if self.sched.lock().running.contains_key(&id) {
             return Err(RuntimeError::Invalid(format!(
@@ -368,15 +376,16 @@ impl Runtime {
         crate::cancellation::check_parent(self, hold, id)?;
         self.refuse_collected_workspace(agent)?;
         self.models.resolve(&agent.model)?;
-        self.check_reopen_parent(agent, by)?;
+        self.check_reopen_parent(agent)?;
         self.refuse_handed_processes(agent)?;
         self.refuse_spent_limits(agent)
     }
 
-    /// A live parent must still admit the child: scope, approvals and its
-    /// `max_parallel`. A person may also reopen it under a parent that
-    /// completed or failed; a cancelled parent's subtree stays ended.
-    fn check_reopen_parent(&self, agent: &Agent, by: &Actor) -> Result<()> {
+    /// The parent must still admit the child: its scope, the approvals above
+    /// it and its `max_parallel`. A live one-shot parent must not be finishing.
+    /// A parent that completed or failed still bounds it; a cancelled one's
+    /// subtree stays ended.
+    fn check_reopen_parent(&self, agent: &Agent) -> Result<()> {
         let Some(parent_id) = agent.parent else {
             return Ok(());
         };
@@ -388,36 +397,15 @@ impl Runtime {
             parent.status,
             AgentStatus::Completed { .. } | AgentStatus::Failed { .. }
         );
-        if ended_quietly && is_person(by) {
-            return match self.ancestor_approval_refusal(agent)? {
-                Some(refusal) => Err(RuntimeError::Invalid(refusal)),
-                None => Ok(()),
-            };
-        }
-        self.check_recovery_parent(agent)?;
-        debug_assert!(!parent.status.is_terminal());
-        // Its task settled, a one-shot parent is about to end: a child
-        // reopened now would outlive the check its completion made.
-        if !parent.config.long_lived && self.task_settled(&parent)? {
-            return Err(RuntimeError::Invalid(format!(
-                "agent {}'s parent {parent_id} is finishing its task; try again in a moment",
-                agent.id
-            )));
+        if ended_quietly {
+            self.check_parent_bounds(agent, &parent)?;
+        } else {
+            self.check_recovery_parent(agent)?;
         }
         match self.parallel_refusal(&parent, agent.role.as_str())? {
             Some(refusal) => Err(RuntimeError::Invalid(refusal)),
             None => Ok(()),
         }
-    }
-
-    fn task_settled(&self, agent: &Agent) -> Result<bool> {
-        let Some(id) = agent.current_task else {
-            return Ok(false);
-        };
-        Ok(self
-            .store
-            .task(id)?
-            .is_some_and(|task| task.status.is_terminal()))
     }
 
     /// What it handed to an ancestor at its end carries its tag, so its next

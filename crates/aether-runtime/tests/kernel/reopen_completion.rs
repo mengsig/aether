@@ -68,11 +68,7 @@ async fn a_text_only_end_with_a_live_child_is_noticed_once_then_completes() {
         "openai",
         ScriptedClient::tool_calls(&[delegate_without_waiting()], None),
     );
-    for text in [
-        "Delegated the indexing.",
-        "Still delegated.",
-        "The index is underway.",
-    ] {
+    for text in ["Delegated the indexing.", "The index is underway."] {
         h.client.push_for("openai", ScriptedClient::text(text));
     }
     let (parent, task) = h
@@ -92,6 +88,10 @@ async fn a_text_only_end_with_a_live_child_is_noticed_once_then_completes() {
     let result = task_result(&h, task.expect("task").id);
     assert!(result.ended_without_completion);
     assert_eq!(result.summary, "The index is underway.");
+    assert!(
+        !saw(&h, "is still active. Call `complete_task`"),
+        "the children notice is the only nudge"
+    );
 }
 
 /// A long-lived parent is not exempt: its complete_task is refused while a

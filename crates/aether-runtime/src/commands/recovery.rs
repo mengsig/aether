@@ -304,8 +304,40 @@ impl Runtime {
             return Ok(());
         };
         let parent = self.live_agent(parent_id, "parent for recovery")?;
-        debug_assert_ne!(agent.id, parent.id);
-        if let Some(field) = self.scope_widened_for_existing(&agent.scope, agent, &parent)? {
+        self.refuse_finishing_parent(&parent)?;
+        self.check_parent_bounds(agent, &parent)
+    }
+
+    /// A one-shot parent whose task already settled is about to end: a child
+    /// admitted or brought back now would outlive the check its completion made.
+    pub(crate) fn refuse_finishing_parent(&self, parent: &Agent) -> Result<()> {
+        debug_assert!(!parent.status.is_terminal());
+        if parent.config.long_lived {
+            return Ok(());
+        }
+        let Some(task) = parent.current_task else {
+            return Ok(());
+        };
+        if !self
+            .store
+            .task(task)?
+            .is_some_and(|t| t.status.is_terminal())
+        {
+            return Ok(());
+        }
+        Err(RuntimeError::Invalid(format!(
+            "parent {} is finishing its task; try again in a moment",
+            parent.id
+        )))
+    }
+
+    /// `agent` stays within `parent`'s scope and the approvals above it,
+    /// whether the parent is live or ended.
+    pub(super) fn check_parent_bounds(&self, agent: &Agent, parent: &Agent) -> Result<()> {
+        let parent_id = parent.id;
+        debug_assert_eq!(agent.parent, Some(parent_id));
+        debug_assert_ne!(agent.id, parent_id);
+        if let Some(field) = self.scope_widened_for_existing(&agent.scope, agent, parent)? {
             return Err(RuntimeError::Invalid(format!(
                 "agent {}'s scope is wider than parent {parent_id}'s on `{field}`; \
                  narrow the child before recovery",

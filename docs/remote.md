@@ -1737,12 +1737,14 @@ turn's cancellation token; retrying that key never interrupts a newer turn.
 Keyed archive sweeps use one atomic transaction, which can be larger than an
 unkeyed, chunked sweep over a long history.
 
-The remaining convergent commands do not accept keys: `wake`, `compact`,
+The remaining convergent commands do not accept keys: `compact`,
 `pin_memory`, `forget_memory`, `restore_memory`, `subscribe_push` and
 `unsubscribe_push`. A resend may answer `invalid_transition`; read the target
-state before deciding whether another action is needed. A `wake` resent
-after the woken work has already ended again wakes the agent again, on a new
-task if it had completed: read its state first.
+state before deciding whether another action is needed.
+
+`wake` accepts no key and is not convergent: a wake of a completed agent opens
+a new task, so a resend after the woken work ended opens another one. Never
+resend a `wake` blindly; read the agent's state and current task first.
 
 ### Client state
 

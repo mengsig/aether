@@ -34,7 +34,8 @@ replaces #513 and #515. The workspace and Python and TypeScript clients are
 - **`complete_task` is refused while the agent has live children**, naming
   them, unless it passes `cancel_children: true`. `fail_task` still ends the
   task. Long-lived agents are not exempt, and a refused completion cancels
-  nothing.
+  nothing. A parent whose task has settled but which has not yet ended
+  takes no new or restarted child: try again once it ended.
 - **A text-only end with live children** is told once that its text reached
   none of them; the next text-only end, or one on the last allowed turn,
   completes the task.
@@ -43,7 +44,11 @@ replaces #513 and #515. The workspace and Python and TypeScript clients are
 - **Waking is narrower than reopening.** An explicit wake comes from the
   parent or a person; a bare wake of a failed agent opens no new task, as in
   1.5.3. The Python and TypeScript clients refuse a wake message to a daemon
-  that does not announce `wake_message`.
+  that does not announce `wake_message`. `wake` is not convergent: a resend
+  can open a second task, so read the agent's state before resending. A
+  child whose parent ended reopens under the bounds of its nearest live
+  ancestor, and a wake is refused while processes it handed up still run,
+  unless they are kept with `AETHER_KEEP_PROCESS=1`.
 - **A child's message to its parent wakes the parent in any `wait_for`**,
   including a wait on a sibling's task or on a message from another agent.
 - **A text-only end is marked.** The result carries

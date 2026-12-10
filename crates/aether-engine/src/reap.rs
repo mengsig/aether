@@ -118,20 +118,21 @@ pub async fn live_processes(agents: &[AgentId]) -> Vec<AgentProcess> {
 }
 
 /// Live processes tagged with `agent`, by pid, found without awaiting: what a
-/// reap of `agent` would signal outside its engine scope. Sorted.
+/// reap of `agent` would signal outside its engine scope, less the kept ones. Sorted.
 #[cfg(target_os = "linux")]
 pub fn tagged_pids(agent: AgentId) -> Vec<u32> {
     let Some(tag) = linux::tag_entry(agent) else {
         return Vec::new();
     };
     let uid = nix::unistd::geteuid().as_raw();
-    let pids = linux::tagged(
-        std::path::Path::new("/proc"),
-        &[tag],
-        std::process::id(),
-        uid,
-    );
+    let proc_root = std::path::Path::new("/proc");
+    let mut pids = linux::tagged(proc_root, &[tag], std::process::id(), uid);
+    pids.retain(|pid| !linux::kept(proc_root, *pid, uid));
     debug_assert!(pids.windows(2).all(|pair| pair[0] < pair[1]));
+    debug_assert!(
+        !pids.contains(&std::process::id()),
+        "the daemon is never tagged"
+    );
     pids
 }
 
