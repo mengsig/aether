@@ -66,6 +66,16 @@ def claude_capture(project):
                     "context": instruction_messages(messages),
                     "tools": sorted(tool["name"] for tool in shape["tools"]),
                     "deferred_tools": sorted(deferred),
+                    "bash_timeout_schema": next(
+                        (
+                            tool.get("input_schema", {})
+                            .get("properties", {})
+                            .get("timeout")
+                            for tool in shape["tools"]
+                            if tool["name"] == "Bash"
+                        ),
+                        None,
+                    ),
                 }
     raise ValueError("Claude Code session did not record a model request")
 

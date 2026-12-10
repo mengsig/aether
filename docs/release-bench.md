@@ -375,8 +375,10 @@ The Terminal-Bench harness also uses two adapter switches.
   sandbox policy.
 - `bash_only` selects Claude's `Bash` tool and disables its tool search.
   Codex disables web search and optional built-ins such as planning, image
-  viewing, apps and plugins. Codex 0.175.0 derives `apply_patch` from model
-  metadata and exposes MCP resource tools when a bridge is configured.
+  viewing, apps and plugins. It uses the installed CLI's bundled model
+  catalog with direct shell tools and no `apply_patch` or experimental tool
+  entries. Codex still exposes its MCP resource tools when a bridge is
+  configured.
   `AETHER_PARITY_BASH_TIMEOUT_MS` sets Claude's default and maximum Bash
   timeouts and Codex's maximum `write_stdin` polling window. The default is
   600,000 ms when the switch is selected without an explicit value. The

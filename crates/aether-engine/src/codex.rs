@@ -25,6 +25,8 @@ use crate::{
     EngineTurn, run_process_with_env,
 };
 
+pub(super) mod bash_catalog;
+
 #[derive(Debug, Default, Clone, Copy)]
 pub(super) struct LaunchAblations {
     pub(super) vendor_prompt: bool,
@@ -38,6 +40,18 @@ impl LaunchAblations {
             bash_timeout: crate::claude_code::parity_bash_timeout()
                 .map_err(EngineError::Unsupported)?,
         })
+    }
+
+    pub(super) async fn bash_catalog(
+        self,
+        program: &str,
+        turn: &EngineTurn,
+        cancel: &CancellationToken,
+    ) -> Result<Option<tempfile::NamedTempFile>, EngineError> {
+        if self.bash_timeout.is_none() || turn.summary_only {
+            return Ok(None);
+        }
+        bash_catalog::prepare(program, turn, cancel).await.map(Some)
     }
 
     pub(super) fn append_config(self, args: &mut Vec<String>, turn: &EngineTurn) {
@@ -72,6 +86,7 @@ impl LaunchAblations {
                 "features.sleep_tool=false",
                 "features.goals=false",
                 "features.tool_suggest=false",
+                "features.current_time_reminder=false",
                 "tools.experimental_request_user_input.enabled=false",
                 "tools.update_plan.enabled=false",
             ] {
@@ -367,6 +382,12 @@ impl CodexEngine {
         }
         let ablations = LaunchAblations::from_env()?;
         let mut args = self.args_with_ablation(&turn, ablations);
+        let catalog = ablations
+            .bash_catalog(&self.program, &turn, &cancel)
+            .await?;
+        if let Some(catalog) = &catalog {
+            args.splice(1..1, ["-c".into(), bash_catalog::config_arg(catalog)]);
+        }
         let instructions = self.prepend_instructions(&mut args, &turn, ablations.vendor_prompt)?;
         let cwd: PathBuf = turn.cwd.clone();
         let mut state = ParseState::for_turn(&turn, EngineVersion::parse(&self.version));
@@ -390,6 +411,7 @@ impl CodexEngine {
             move |line| {
                 // Keep the replacement prompt file alive until the process driver exits.
                 let _instructions = &instructions;
+                let _catalog = &catalog;
                 let events = parse_line(line, &mut state);
                 if !ownership_recorded
                     && let Some(id) = events.iter().find_map(|event| match event {

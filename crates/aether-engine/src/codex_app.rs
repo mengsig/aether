@@ -493,6 +493,9 @@ impl CodexAppEngine {
             turn.extra_dirs = sandbox_scope::writable_directories(&turn.extra_dirs)?;
         }
         grant_git_dirs(&mut turn).await;
+        let catalog = ablations
+            .bash_catalog(&self.program, &turn, &cancel)
+            .await?;
         let sandbox = if loopback_sandboxed(&turn) {
             let helpers = self.loopback_helpers(std::env::var_os("PATH").as_deref())?;
             Some(
@@ -512,7 +515,10 @@ impl CodexAppEngine {
             None
         };
         let environment = sandbox.as_ref().map(|s| s.environment.clone());
-        let args = self.args_with_ablation(&turn, ablations);
+        let mut args = self.args_with_ablation(&turn, ablations);
+        if let Some(catalog) = &catalog {
+            args.extend(["-c".into(), crate::codex::bash_catalog::config_arg(catalog)]);
+        }
         let cwd: PathBuf = turn.cwd.clone();
         let owner = context.as_ref().map(crate::EngineLaunchContext::owner);
         let mut command = crate::scope::command(&self.program, owner);
@@ -555,6 +561,7 @@ impl CodexAppEngine {
         ));
         let version = EngineVersion::parse(&self.version);
         tokio::spawn(async move {
+            let _catalog = catalog;
             let _engine_record = engine_record;
             let _group_watch = group_watch;
             let mut sandbox = sandbox;
