@@ -126,7 +126,7 @@ log.mkdir(exist_ok=True)
 (log / "trajectory.jsonl").write_text(json.dumps({{"known": token, "unknown": {OTHER_TOKEN!r}}}))
 if sys.argv[1] != "native" and not pathlib.Path("/opt/tb/resume").exists():
     time.sleep(120)
-print(json.dumps({{"model": sys.argv[4], "tokens": 1, "cost": None, "error_class": None, "detail": token}}))
+print(json.dumps({{"model": sys.argv[4], "timed_out": False, "tokens": 1, "cost": None, "error_class": None, "detail": token}}))
 """
     (path / "inside.py").write_text(inside)
 
@@ -369,9 +369,8 @@ def test_cleanup_finishes_under_repeated_cancellation():
     asyncio.run(asyncio.wait_for(run(), timeout=2))
 
 
-def make_timeout_launcher(bundle):
+def make_timeout_launcher(bundle, ignore_deadline):
     make_probe_bundle(bundle)
-    shutil.copyfile(HERE / "inside.py", bundle / "real_inside.py")
     for name in (
         "deadline_recovery.py",
         "archon_files.py",
@@ -381,6 +380,11 @@ def make_timeout_launcher(bundle):
     ):
         shutil.copyfile(HERE / name, bundle / name)
     shutil.copyfile(HERE / "secrets.py", bundle / "tb_secrets.py")
+    if not ignore_deadline:
+        shutil.copyfile(HERE / "inside.py", bundle / "inside.py")
+        make_detached_claude(bundle / "bin" / "claude")
+        return
+    shutil.copyfile(HERE / "inside.py", bundle / "real_inside.py")
     (bundle / "inside.py").write_text(
         """
 if __name__ == "inside":
@@ -418,6 +422,35 @@ else:
     )
 
 
+def make_detached_claude(binary):
+    assert binary.is_file()
+    binary.write_text(
+        """#!/opt/tb-python/bin/python3.12
+import json, os, subprocess, sys, time
+from pathlib import Path
+if sys.argv[1:] == ["--version"]:
+    print("claude 2.1.339")
+    sys.exit(0)
+print("CLI before cutoff " + os.environ["CLAUDE_CODE_OAUTH_TOKEN"], file=sys.stderr, flush=True)
+print(json.dumps({"type": "assistant", "message": {
+    "id": "partial", "model": "claude-haiku-5-5", "usage": {"input_tokens": 42},
+}}), flush=True)
+subprocess.Popen(
+    ["sh", "-c", "while :; do echo write >> /app/workspace-writes; sleep .1; done"],
+    start_new_session=True, stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+)
+with Path("/app/launcher-writes").open("w") as writes:
+    for _ in range(150):
+        writes.write("write\\n")
+        writes.flush()
+        time.sleep(.1)
+""",
+        encoding="utf-8",
+    )
+    assert os.access(binary, os.X_OK)
+
+
 def timeout_task(root, image):
     (root / "environment").mkdir(parents=True)
     (root / "tests").mkdir()
@@ -444,14 +477,19 @@ printf '%s\\n' '{"results":{"tests":[{"status":"passed"}],"summary":{"tests":1,"
     os.environ.get("RUN_TB2_DOCKER_TEST") != "1",
     reason="requires prepared smoke images",
 )
-def test_docker_timeout_stops_launcher_before_grading(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "ignore_deadline", [True, False], ids=["harbor-cutoff", "launcher-cutoff"]
+)
+def test_docker_timeout_stops_launcher_before_grading(
+    tmp_path, monkeypatch, ignore_deadline
+):
     image = "alexgshaw/custom-memory-heap-crash:20251031"
     digest = image_id(image)
     assert digest is not None, "prepare the smoke image before the timeout test"
     root = tmp_path / "task"
     timeout_task(root, image)
     bundle = tmp_path / "bundle"
-    make_timeout_launcher(bundle)
+    make_timeout_launcher(bundle, ignore_deadline)
     python = command("uv", "python", "find", "--managed-python", "3.12")
     manifest = {
         "prefix": f"tb2-{uuid.uuid4().hex[:20]}",
@@ -472,9 +510,14 @@ def test_docker_timeout_stops_launcher_before_grading(tmp_path, monkeypatch):
         assert "AgentTimeoutError" in row["detail"]
         assert row["passed"] and row["tokens"] == 42
         assert "Workspace stable" in (out / "verifier.log").read_text()
-        assert "launcher before cutoff [redacted]" in (out / "launcher.log").read_text()
+        launcher_log = (out / "launcher.log").read_text()
+        if ignore_deadline:
+            assert "launcher before cutoff [redacted]" in launcher_log
+        else:
+            logged = json.loads(launcher_log)
+            assert logged["timed_out"] and logged["tokens"] == 42
         assert "CLI before cutoff [redacted]" in (out / "cli.log").read_text()
-        assert "inputTokens" in (out / "trajectory.jsonl").read_text()
+        assert "42" in (out / "trajectory.jsonl").read_text()
         scan_directory(out, oauth)
     finally:
         worker.cleanup(worker.trial_name(manifest["prefix"], PROBE_TASK, args.arm))

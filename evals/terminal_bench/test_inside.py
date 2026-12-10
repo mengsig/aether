@@ -104,6 +104,7 @@ print(json.dumps({{"type": "result", "subtype": "success", "result": secret, "to
                 self.launcher(),
                 {
                     "model": inside.HAIKU.model,
+                    "timed_out": False,
                     "tokens": 6,
                     "cost": 0.15,
                     "error_class": None,
@@ -149,6 +150,7 @@ time.sleep(30)
         self.assertEqual(result["error_class"], "agent")
         self.assertEqual(result["detail"], "Claude timed out")
         self.assertEqual(result["tokens"], 4)
+        self.assertTrue(result["timed_out"])
         with self.assertRaises(ProcessLookupError):
             os.kill(int((self.workspace / "pid").read_text()), 0)
 

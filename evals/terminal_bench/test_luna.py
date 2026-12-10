@@ -18,7 +18,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from evals.terminal_bench import driver, engine_gate, inside, worker
+from evals.terminal_bench import (
+    adapter,
+    deadline_recovery,
+    driver,
+    engine_gate,
+    inside,
+    worker,
+)
 from evals.terminal_bench.adapter import AdmittedDocker, ContainerUnavailable
 from evals.terminal_bench.common import PilotError, command
 from evals.terminal_bench.secrets import scan_directory
@@ -132,6 +139,23 @@ def test_codex_mount_must_match_validated_login(auth_fixture, monkeypatch):
         inside.read_trial_auth(LUNA, io.BytesIO(digest))
 
 
+def test_deadline_recovery_revalidates_login_before_using_finished_receipt(
+    auth_fixture, tmp_path, monkeypatch
+):
+    path, auth = auth_fixture
+    monkeypatch.setattr(inside, "CODEX_AUTH_MOUNT", path)
+    monkeypatch.setattr(inside, "LOG_DIR", tmp_path / "logs")
+    inside.control_dir().mkdir()
+    finished = inside.control_dir() / "complete.json"
+    receipt = inside.outcome(category="agent", treatment=LUNA, timed_out=True)
+    inside.write_control(finished, receipt)
+    fingerprint = hashlib.sha256(path.read_bytes()).hexdigest().encode() + b"\n"
+    assert deadline_recovery.recover("native", LUNA, io.BytesIO(fingerprint)) == receipt
+    rotate_login(path, auth)
+    with pytest.raises(inside.TrialError, match="changed before mount validation"):
+        deadline_recovery.recover("native", LUNA, io.BytesIO(fingerprint))
+
+
 def test_codex_auth_is_only_a_read_only_runtime_mount(
     auth_fixture, tmp_path, monkeypatch
 ):
@@ -185,11 +209,13 @@ def test_codex_auth_is_only_a_read_only_runtime_mount(
         asyncio.run(environment._run_docker_compose_command(["build"]))
 
 
-def install_fake_codex(directory, models, reported_model, python=sys.executable):
+def install_fake_codex(
+    directory, models, reported_model, python=sys.executable, *, stall=False
+):
     binary = directory / "codex"
     binary.write_text(
         f"""#!{python}
-import json, os, sys, tomllib
+import json, os, sys, time, tomllib
 from pathlib import Path
 if sys.argv[1:] == ['--version']:
     print('codex-cli 0.175.0')
@@ -223,6 +249,8 @@ print(auth['tokens']['refresh_token'], file=sys.stderr)
 print(json.dumps({{'type': 'thread.started', 'model': {reported_model!r}, 'account': auth['tokens']['account_id']}}))
 print(json.dumps({{'type': 'turn.completed', 'usage': {{'input_tokens': 8, 'cached_input_tokens': 3, 'output_tokens': 2}}}}))
 Path('fake-agent-ran').touch()
+if {stall!r}:
+    time.sleep(30)
 """,
         encoding="utf-8",
     )
@@ -382,9 +410,9 @@ def test_gate_requires_explicit_cli_pin(treatment):
         engine_gate.check_cli_model([*args, "--model=another-model"], treatment)
 
 
-@pytest.mark.parametrize("method", ["thread/start", "thread/resume", "turn/start"])
-def test_gate_rejects_out_of_treatment_rpc_before_forwarding(tmp_path, method):
+def replay_on_synthetic_peer(tmp_path, requests):
     binary = tmp_path / "codex"
+    assert binary.is_absolute() and requests
     binary.write_text(
         f"#!{sys.executable}\n"
         "import sys\n"
@@ -399,41 +427,111 @@ def test_gate_rejects_out_of_treatment_rpc_before_forwarding(tmp_path, method):
         f"engine_gate.ENGINES = Path({str(tmp_path)!r})\n"
         "raise SystemExit(engine_gate.main(['codex', 'app-server']))\n"
     )
-    valid = {"id": 1, "method": method, "params": {"model": LUNA.model}}
-    invalid = {"id": 2, "method": method, "params": {"model": "another-model"}}
-    good = subprocess.run(
+    return subprocess.run(
         [sys.executable, "-c", invoke],
-        input=json.dumps(valid) + "\n",
-        text=True,
-        capture_output=True,
-        timeout=3,
-        check=True,
-    )
-    assert json.loads(good.stdout) == valid
-    bad = subprocess.run(
-        [sys.executable, "-c", invoke],
-        input=json.dumps(invalid) + "\n",
+        input="".join(json.dumps(request) + "\n" for request in requests),
         text=True,
         capture_output=True,
         timeout=3,
         check=False,
     )
-    assert bad.returncode and not bad.stdout
-    assert LUNA.ref in bad.stderr
+
+
+def test_gate_rejects_out_of_treatment_rpc_before_forwarding(tmp_path):
+    invalid = {"id": 2, "method": "turn/start", "params": {"model": "another-model"}}
+    result = replay_on_synthetic_peer(tmp_path, [invalid])
+    assert result.returncode and not result.stdout
+    assert LUNA.ref in result.stderr
+
+
+@pytest.mark.parametrize("method", ["thread/start", "thread/resume"])
+def test_gate_allows_pinned_aether_rpc_startup_sequence(tmp_path, method):
+    filters = {"OPENAI_API_KEY": "exclude", "ANTHROPIC_API_KEY": "exclude"}
+    config = {"shell_environment_policy": {"filters": filters}}
+    requests = [
+        {"id": 1, "method": "initialize"},
+        {"method": "initialized"},
+        {"id": 2, "method": "config/read"},
+        {"id": 3, "method": method, "params": {"model": LUNA.model, "config": config}},
+        {
+            "id": 4,
+            "method": "mcpServerStatus/list",
+            "params": {"threadId": "synthetic-thread"},
+        },
+        {
+            "id": 5,
+            "method": "mcpServerStatus/list",
+            "params": {"threadId": "synthetic-thread", "cursor": "next"},
+        },
+        {
+            "id": 6,
+            "method": "mcpServerStatus/list",
+            "params": {"threadId": "synthetic-thread"},
+        },
+        {
+            "id": 7,
+            "method": "turn/start",
+            "params": {"model": LUNA.model, "threadId": "synthetic-thread"},
+        },
+    ]
+    result = replay_on_synthetic_peer(tmp_path, requests)
+    assert result.returncode == 0, result.stderr
+    assert [json.loads(line) for line in result.stdout.splitlines()] == requests
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"model": "another-model"},
+        {"shell_environment_policy": {"filters": {"OPENAI_API_KEY": "include"}}},
+        {
+            "shell_environment_policy": {
+                "filters": {},
+                "set": {"OPENAI_API_KEY": FAKE_KEY},
+            }
+        },
+    ],
+)
+def test_gate_only_permits_exclusion_filters_in_thread_config(config):
+    with pytest.raises(
+        engine_gate.ModelRefused, match="unexpected Codex thread configuration"
+    ) as refused:
+        engine_gate.check_request(
+            json.dumps(
+                {
+                    "method": "thread/start",
+                    "params": {"model": LUNA.model, "config": config},
+                }
+            )
+        )
+    assert FAKE_KEY not in str(refused.value)
 
 
 @pytest.mark.skipif(
     os.environ.get("RUN_TB2_DOCKER_TEST") != "1",
     reason="requires prepared smoke images",
 )
-def test_docker_luna_uses_read_only_host_login(auth_fixture, tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "rotate", [False, True], ids=["read-only", "rotated-after-timeout"]
+)
+def test_docker_luna_uses_read_only_host_login(
+    auth_fixture, tmp_path, monkeypatch, rotate
+):
     path, auth = auth_fixture
     image = image_id(IMAGE)
     assert image is not None
-    bundle, python = luna_probe_tools(tmp_path, monkeypatch)
+    bundle, python = luna_probe_tools(tmp_path, monkeypatch, stall=rotate)
     task = tmp_path / "task"
     make_luna_probe_task(task)
     monkeypatch.setattr(worker, "unpack_task", lambda key, root: task)
+    if rotate:
+        restart = adapter.restart_for_grade
+
+        def replace_before_restart(cid, project, image):
+            rotate_login(path, auth)
+            return restart(cid, project, image)
+
+        monkeypatch.setattr(adapter, "restart_for_grade", replace_before_restart)
     args = SimpleNamespace(arm="native", task="synthetic-luna-probe")
     manifest = {
         "prefix": f"tb2-{uuid.uuid4().hex[:20]}",
@@ -447,20 +545,47 @@ def test_docker_luna_uses_read_only_host_login(auth_fixture, tmp_path, monkeypat
         with worker.worker_oauth(LUNA, str(path)) as oauth:
             trial = worker.run_harbor(args, oauth, manifest, tmp_path, interrupted=None)
             row = asyncio.run(asyncio.wait_for(trial, timeout=40))
-            assert row["error_class"] is None, row
-            assert row["model"] == LUNA.model and row["tokens"] == 10
-            assert row["passed"] is True
-            scan_directory(tmp_path / "retained", oauth)
+            assert row["model"] == LUNA.model
+            retained = tmp_path / "retained"
+            if rotate:
+                assert row["error_class"] == "harness" and row["passed"] is None, row
+                assert "changed before mount validation" in row["detail"]
+                assert not (retained / "verifier.log").exists()
+                current = driver.read_run_auth(
+                    SimpleNamespace(model="luna", credentials=path)
+                )
+                scan_directory(retained, current)
+            else:
+                assert row["error_class"] is None, row
+                assert row["tokens"] == 10 and row["passed"] is True
+                assert json.loads(path.read_text()) == auth
+            scan_directory(retained, oauth)
     finally:
         worker.cleanup(worker.trial_name(manifest["prefix"], args.task, args.arm))
-    assert json.loads(path.read_text()) == auth
 
 
-def luna_probe_tools(tmp_path, monkeypatch):
+def rotate_login(path, auth):
+    assert path.is_file() and auth["tokens"]["account_id"] == ACCOUNT_ID
+    tokens = dict(
+        auth["tokens"],
+        refresh_token="opaque_rotated_test_login_only",
+        account_id="aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+    )
+    candidate = path.with_suffix(".next")
+    candidate.write_text(json.dumps(dict(auth, tokens=tokens)))
+    candidate.replace(path)
+    assert json.loads(path.read_text())["tokens"] == tokens
+
+
+def luna_probe_tools(tmp_path, monkeypatch, *, stall):
     monkeypatch.setattr(driver, "CACHE", tmp_path / "cache")
     python = Path(command("uv", "python", "find", "--managed-python", "3.12")).resolve()
     install_fake_codex(
-        tmp_path, [{"slug": LUNA.model}], LUNA.model, "/opt/tb-python/bin/python3.12"
+        tmp_path,
+        [{"slug": LUNA.model}],
+        LUNA.model,
+        "/opt/tb-python/bin/python3.12",
+        stall=stall,
     )
     for tool, version in (("aether", "1.5.3"), ("archon", "1.7.1")):
         fake = tmp_path / tool

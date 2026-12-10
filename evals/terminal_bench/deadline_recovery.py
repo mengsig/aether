@@ -80,9 +80,12 @@ def recover_engine(trial, arm):
         recover_archon(trial)
 
 
-def recover(arm, treatment=inside.HAIKU):
+def recover(arm, treatment=inside.HAIKU, stdin=None):
     assert arm in ("native", "aether", "archon")
     assert treatment in inside.MODELS.values()
+    auth = (
+        inside.read_trial_auth(treatment, stdin) if treatment == inside.LUNA else None
+    )
     control = inside.control_dir()
     finished = control / "complete.json"
     if finished.exists():
@@ -102,7 +105,10 @@ def recover(arm, treatment=inside.HAIKU):
             )
         # The launcher publishes active state before it can use credentials.
         return inside.outcome(
-            category="agent", detail="Agent deadline before launch", treatment=treatment
+            category="agent",
+            detail="Agent deadline before launch",
+            treatment=treatment,
+            timed_out=True,
         )
     active = json.loads(marker.read_text())
     workspace = Path.cwd()
@@ -122,8 +128,9 @@ def recover(arm, treatment=inside.HAIKU):
         state,
         inside.LOG_DIR,
         inside.child_environment(state, os.environ, create=False),
-        inside.read_trial_auth(treatment, None) if treatment == inside.LUNA else None,
+        auth,
         treatment,
+        timed_out=True,
     )
     recover_engine(trial, arm)
     return inside.outcome(trial, category="agent", detail="Agent deadline expired")
@@ -134,7 +141,7 @@ def main(arm, model):
     assert model in inside.MODELS
     treatment = inside.MODELS[model]
     try:
-        result = recover(arm, treatment)
+        result = recover(arm, treatment, sys.stdin.buffer)
     except (
         inside.TrialError,
         archon_files.WorkspaceError,
@@ -147,6 +154,7 @@ def main(arm, model):
             category="harness",
             detail=f"Could not recover at deadline: {error}",
             treatment=treatment,
+            timed_out=True,
         )
     print(json.dumps(result, allow_nan=False))
 

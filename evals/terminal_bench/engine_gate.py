@@ -21,6 +21,7 @@ CONTROL_REQUESTS = {
     "account/rateLimits/read",
     "config/read",
     "environment/add",
+    "mcpServerStatus/list",
     "thread/read",
     "turn/steer",
     "turn/interrupt",
@@ -90,6 +91,20 @@ def rpc_message(line):
     return message
 
 
+def exclusion_filters_only(config):
+    if config is None or config == {}:
+        return True
+    if not isinstance(config, dict) or config.keys() != {"shell_environment_policy"}:
+        return False
+    policy = config["shell_environment_policy"]
+    if not isinstance(policy, dict) or policy.keys() != {"filters"}:
+        return False
+    filters = policy["filters"]
+    return isinstance(filters, dict) and all(
+        rule == "exclude" for rule in filters.values()
+    )
+
+
 def check_request(line):
     msg = rpc_message(line)
     method = msg.get("method")
@@ -97,7 +112,9 @@ def check_request(line):
         params = msg.get("params")
         if not isinstance(params, dict) or params.get("model") != LUNA.model:
             raise ModelRefused(f"{REFUSED}; expected {LUNA.ref}")
-        if params.get("modelProvider") is not None or params.get("config"):
+        if params.get("modelProvider") is not None or not exclusion_filters_only(
+            params.get("config")
+        ):
             raise ModelRefused(f"{REFUSED}; unexpected Codex thread configuration")
     elif method not in CONTROL_REQUESTS and (method is not None or "id" not in msg):
         raise ModelRefused(f"{REFUSED}; unexpected Codex RPC method")

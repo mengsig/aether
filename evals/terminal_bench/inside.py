@@ -99,14 +99,18 @@ class Trial:
     treatment: Treatment = HAIKU
     tokens: int | None = None
     cost: float | None = None
+    timed_out: bool = False
 
     def remaining(self):
         assert math.isfinite(self.deadline) and self.deadline > 0
         return max(0.0, self.deadline - time.monotonic())
 
     def check_deadline(self):
-        if not self.remaining():
+        remaining = self.remaining()
+        if not remaining:
+            self.timed_out = True
             raise TrialError("agent", "Agent deadline expired")
+        return remaining
 
     def redact(self, text):
         return self.auth.redact(text) if self.auth else redact(text)
@@ -166,7 +170,7 @@ def read_trial_auth(treatment, stdin):
                 oauth = codex_oauth(stream, CODEX_AUTH_MOUNT)
         except PilotError as error:
             raise TrialError("infra", str(error)) from error
-        if stdin is not None and stdin.readline(66).rstrip(
+        if stdin is None or stdin.readline(66).rstrip(
             b"\n"
         ) != oauth.codex_sha256.encode("ascii"):
             raise TrialError(
@@ -516,7 +520,6 @@ def run_native_cli(trial, args):
     assert args[0] == str(BIN / trial.treatment.cli)
     assert trial.instruction.is_file()
     trial.check_deadline()
-    timed_out = False
     with (
         trial.instruction.open("rb") as prompt,
         streamed_process(
@@ -526,9 +529,9 @@ def run_native_cli(trial, args):
         try:
             process.wait(timeout=trial.remaining())
         except subprocess.TimeoutExpired:
-            timed_out = True
+            trial.timed_out = True
     assert process.returncode is not None
-    return process.returncode, timed_out
+    return process.returncode
 
 
 def native(trial):
@@ -551,12 +554,12 @@ def native(trial):
         "--effort",
         EFFORT,
     ]
-    code, timed_out = run_native_cli(trial, args)
+    code = run_native_cli(trial, args)
     receipt = native_receipt(trial)
     if receipt:
         trial.tokens = native_tokens(receipt)
     trial.cost = usage_cost(receipt.get("total_cost_usd"))
-    if timed_out:
+    if trial.timed_out:
         raise engine_failure(trial, "Claude timed out")
     if not receipt:
         raise engine_failure(trial, "Claude returned no result; see cli.log", "harness")
@@ -701,9 +704,9 @@ def native_codex(trial):
         f'model_reasoning_effort="{EFFORT}"',
         "-",
     ]
-    code, timed_out = run_native_cli(trial, args)
+    code = run_native_cli(trial, args)
     complete, failed = codex_receipt(trial)
-    if timed_out:
+    if trial.timed_out:
         raise engine_failure(trial, "Codex timed out")
     if code or failed:
         raise engine_failure(
@@ -767,9 +770,7 @@ def run_single_agent(trial, address):
                     config=single_agent_config(),
                 )
             )["data"]
-            remaining = trial.remaining()
-            if not remaining:
-                raise TrialError("agent", "Agent deadline expired")
+            remaining = trial.check_deadline()
             status, detail, _ = wait_for_run_terminal(client, agent["id"], remaining)
     except AetherError as error:
         trial.log(f"Aether request failed: {error}\n")
@@ -777,6 +778,7 @@ def run_single_agent(trial, address):
             trial, "Aether could not start or track the agent", "harness"
         ) from error
     if status != "completed":
+        trial.timed_out = status == "timeout"
         trial.log(f"Aether agent {status}: {detail}\n")
         raise engine_failure(trial, f"Aether agent {status}; see cli.log")
 
@@ -1012,6 +1014,7 @@ def wait_archon(trial, item):
             raise
         status = 4
     if status == 4:
+        trial.timed_out = True
         try:
             trial.command([binary, "queue", "cancel", item, "--json"], timeout=10)
         except TrialError as error:
@@ -1097,10 +1100,11 @@ def write_control(path, value):
     staging.replace(path)
 
 
-def outcome(trial=None, *, category=None, detail=None, treatment=None):
+def outcome(trial=None, *, category=None, detail=None, treatment=None, timed_out=False):
     selected = trial.treatment if trial else treatment
     return {
         "model": selected.model if selected else None,
+        "timed_out": trial.timed_out if trial else timed_out,
         "tokens": trial.tokens if trial else None,
         "cost": trial.cost if trial else None,
         "error_class": category,
@@ -1108,9 +1112,11 @@ def outcome(trial=None, *, category=None, detail=None, treatment=None):
     }
 
 
-def evaluate(arm, trial):
+def evaluate(arm, trial, codex_home):
     try:
         trial.check_deadline()
+        if codex_home is not None:
+            configure_codex(trial, codex_home)
         arm(trial)
         return outcome(trial)
     except TrialError as error:
@@ -1178,14 +1184,14 @@ def launch_trial(name, arm, instruction, deadline, treatment, stdin):
                 "workspace": str(trial.workspace),
             },
         )
+        codex_home = None
         if treatment == LUNA:
-            home = Path(
+            codex_home = Path(
                 cleanup.enter_context(
                     tempfile.TemporaryDirectory(prefix="tb-codex-", dir=CODEX_STATE_DIR)
                 )
             )
-            configure_codex(trial, home)
-        result = evaluate(arm, trial)
+        result = evaluate(arm, trial, codex_home)
         if result["detail"] is not None:
             result["detail"] = trial.redact(result["detail"])
         write_control(control_dir() / "complete.json", result)

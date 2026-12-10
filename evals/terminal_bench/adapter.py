@@ -422,6 +422,8 @@ fi
         if code:
             raise SetupFailed(f"Container launcher exited {code}")
         context.metadata = launcher_result(output, self.treatment.model)
+        if context.metadata["timed_out"]:
+            raise TimeoutError("Launcher reached the agent deadline")
         await self.collect_logs(user)
         if context.metadata["error_class"] == "harness":
             raise SetupFailed(
@@ -432,6 +434,10 @@ fi
         await asyncio.to_thread(
             restart_for_grade, self.cid, environment.session_id, self.image
         )
+        if self.treatment == LUNA:
+            await asyncio.to_thread(
+                verify_auth_mount, self.cid, self.oauth.codex_source
+            )
 
     async def stop_and_recover(self, environment, context, cwd, user, captured):
         await self.quiesce(environment)
@@ -442,23 +448,29 @@ fi
 
     async def recover_deadline(self, context, cwd, user):
         assert self.arm in ("native", "aether", "archon")
+        assert (self.oauth.codex_sha256 is not None) == (self.treatment == LUNA)
         args = [PYTHON, f"{MOUNT}/deadline_recovery.py", self.arm, self.treatment.model]
+        fingerprint = self.oauth.codex_sha256
+        stdin = (fingerprint + "\n").encode("ascii") if fingerprint else None
         try:
             async with asyncio.timeout(60):
-                code, output = await pipe_exec(self.cid, args, cwd=cwd, user=user)
+                code, output = await pipe_exec(
+                    self.cid, args, stdin=stdin, cwd=cwd, user=user
+                )
                 self.save("deadline.log", output)
                 if code:
                     raise DeadlineRecoveryError(f"Deadline recovery exited {code}")
                 context.metadata = launcher_result(output, self.treatment.model)
+                if context.metadata["error_class"] == "harness":
+                    raise DeadlineRecoveryError(
+                        context.metadata["detail"]
+                        or "Deadline recovery rejected the trial"
+                    )
                 await self.collect_logs(user)
         except (ValueError, OSError, SetupFailed, TimeoutError) as error:
             raise DeadlineRecoveryError(
                 "Could not collect the stopped trial for verification"
             ) from error
-        if context.metadata["error_class"] == "harness":
-            raise DeadlineRecoveryError(
-                context.metadata["detail"] or "Deadline recovery rejected the trial"
-            )
 
     async def collect_logs(self, user):
         for name in ("cli.log", "trajectory.jsonl"):
@@ -474,9 +486,16 @@ fi
 def verify_auth_mount(cid, source):
     assert source is not None and source.is_absolute()
     assert len(cid) >= 12 and cid.isalnum()
-    mounts = json.loads(
-        command("docker", "inspect", "--format", "{{json .Mounts}}", cid)
-    )
+    try:
+        mounts = json.loads(
+            command("docker", "inspect", "--format", "{{json .Mounts}}", cid)
+        )
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise SetupFailed("Could not verify the Codex auth.json mount") from error
+    if not isinstance(mounts, list) or any(
+        not isinstance(mount, dict) for mount in mounts
+    ):
+        raise SetupFailed("Docker returned invalid credential mount metadata")
     matches = [
         mount for mount in mounts if mount.get("Destination") == str(CODEX_AUTH_MOUNT)
     ]
@@ -495,6 +514,8 @@ def launcher_result(text, model):
         raise SetupFailed("Launcher result must be a JSON object")
     if data.get("model") != model:
         raise SetupFailed(f"Launcher did not confirm the pinned model {model}")
+    if type(data.get("timed_out")) is not bool:
+        raise SetupFailed("Launcher did not confirm its deadline status")
     tokens, cost = data.get("tokens"), data.get("cost")
     error, detail = data.get("error_class"), data.get("detail")
     if (
@@ -509,4 +530,10 @@ def launcher_result(text, model):
         type(cost) not in (float, int) or not math.isfinite(cost) or cost < 0
     ):
         raise SetupFailed("Invalid launcher cost counter")
-    return {"tokens": tokens, "cost": cost, "error_class": error, "detail": detail}
+    return {
+        "tokens": tokens,
+        "cost": cost,
+        "error_class": error,
+        "detail": detail,
+        "timed_out": data["timed_out"],
+    }

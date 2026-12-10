@@ -48,11 +48,11 @@ Use a new run ID to change the model or replay a completed row. Worker processes
 retain its run lock through container cleanup, including after driver
 SIGKILL. Each trial uses its own Docker bridge network. Cleanup is scoped to
 that run's exact Compose projects. Launcher deadlines include setup and
-leave time for shutdown. If the launcher reaches the outer cutoff, the
-driver stops every process in the trial container, retains available logs
-and token counts, and recovers the selected Archon worktree before
-verification. Trials with an unrecoverable workspace or invalid model
-evidence are ungraded.
+leave time for shutdown. When either deadline expires, the driver stops
+every process in the trial container, retains available logs and token
+counts, and recovers the selected Archon worktree before verification.
+Trials with an unrecoverable workspace or invalid model evidence are
+ungraded.
 `host.json` records sampled peak host RAM use, including other workloads.
 
 Both treatments require a host subscription login. For Haiku, the driver
@@ -67,6 +67,8 @@ the file named by `--credentials`. It validates ChatGPT OAuth and bind
 mounts only that file read-only at trial runtime. Codex uses a private
 tmpfs home. Keep the login current on the host, since a trial cannot
 refresh the read-only login. Each new trial opens the current file.
+Deadline recovery checks the mounted login again after restarting the
+container. A trial stays ungraded if the login changed.
 
 Keep credentials out of builds, image layers, configuration, retained
 logs, results and version control. The harness uses prepared images and
