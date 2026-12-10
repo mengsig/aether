@@ -409,7 +409,7 @@ task's result goes to the old task's creator. The failure the operator reads
 ends with what to run (`aether doctor`, `aether diagnose`); the agent is told
 only the cause and to retry its work, and its woken turn takes the next turn
 number. Agents have no wake tool. A parent or task creator can also resume an implicitly completed
-worker by sending it a message; that keeps it on the same task. A worker
+worker by sending it a message; that opens no new task. A worker
 whose parent already ended can still be woken by a person, within its
 ancestors' scopes. What a worker handed to an ancestor stays with that
 ancestor. A worker under a subtree pause comes back paused; `aether wake`

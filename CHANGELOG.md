@@ -41,8 +41,8 @@ Release bench (>=110 blocks): pending.
   back in the same conversation; no successor is created. With a message, the message becomes
   a new task's objective and the agent's next input. A completed agent woken
   without one gets a new task with its old objective; a failed agent woken
-  without one opens no task, as before; 1.5.2's `aether wake` kept a
-  completed agent on its old task. The ended task keeps its outcome. The
+  without one opens no task, as before; 1.5.2's `aether wake` opened no task
+  for a completed agent either. The ended task keeps its outcome. The
   new task reports to the old task's creator, and the live creator and parent
   are told of it. Feature `wake_message`: the Rust, Python and TypeScript
   clients refuse a wake message to a daemon that does not announce it.
@@ -81,8 +81,8 @@ Release bench (>=110 blocks): pending.
   clears it. Nothing is migrated and no start reads the event history for it.
   A wake that comes back paused names the agent whose pause holds it and how
   to lift it.
-- **`aether update` accepts completed agents**, as in 1.5.2, so a worker that
-  reached a limit can be raised before it is woken.
+- **`aether set` (`update_agent`) accepts completed agents**, as in 1.5.2,
+  so a worker that reached a limit can be raised before it is woken.
 
 ### Not included
 
@@ -93,13 +93,14 @@ parts of it change how normal runs behave and are left out of 1.5.4:
   and it takes no `cancel_children` argument.
 - **(b)** A text-only end with live children is not told that its text
   reached none of them; 1.5.2's text-only end (#513) is kept as it was.
-- **(c)** A child's message does not wake its parent in every `wait_for`; it
-  does so only as 1.5.2 does, when the parent waits on that child's task.
+- **(c)** A child's message does not wake its parent in every `wait_for`;
+  which waits it ends is unchanged from 1.5.2.
 - **(d)** Creating, restarting or waking a child is not refused while its
   parent's task has settled but the parent is still running.
 - **(e)** A `send_message` to a completed agent does not reopen it on a new
-  task. It revives the agent on the same task, as in 1.5.2 (#521), because a
-  parent may be waiting on that task. Only an explicit wake (`wake`,
+  task. It revives the agent as in 1.5.2 (#521): the completed task keeps its
+  result and no task is opened, because a parent in a normal run may be
+  waiting on that task's id. Only an explicit wake (`wake`,
   `aether wake`) reopens a completed or failed agent on a new task.
 
 ## 1.5.3

@@ -29,7 +29,8 @@ with `"ended_without_completion": true` (1.5.1 and 1.5.2 wrote it as
 `"implicit": true`, which is still read) and labels the completion as
 implicit in the creator's inbox prompt. The worker then reaches its terminal
 `Completed` state. Its parent or task creator can send a follow-up to resume
-the same conversation on the same task. The completed task keeps its result.
+the same conversation; no new task is opened. The completed task keeps its
+result.
 The worker takes its next turn in a new process generation and reports
 follow-up results with `send_message`. Processes it already handed to an
 ancestor stay with the ancestor.
