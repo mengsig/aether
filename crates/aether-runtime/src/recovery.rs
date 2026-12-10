@@ -76,8 +76,6 @@ fn host_restarted(previous: Option<&str>, current: Option<&str>) -> bool {
 }
 
 fn recover_with_boot_id(runtime: &Arc<Runtime>, current_boot: Option<&str>) -> Result<()> {
-    // Before any wake can read a finished agent's stamp.
-    runtime.upgrade_finished_stamps()?;
     let previous_boot = runtime.store.meta(BOOT_ID_META)?;
     let restart = if host_restarted(previous_boot.as_deref(), current_boot) {
         Restart::Reboot

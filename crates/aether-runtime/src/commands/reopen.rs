@@ -158,13 +158,12 @@ impl Runtime {
             note.push(' ');
             note.push_str(&cold);
         }
-        // Subtree pauses and resumes restamp finished agents too, so its own
-        // stamp is the pause over it now; a plain pause lapses with the end.
-        agent.paused = agent.paused_via.is_some();
+        let held_via = self.pause_on_wake(&agent)?;
+        (agent.paused, agent.paused_via) = (held_via.is_some(), held_via);
         agent.resume_wait = None;
         agent.transition(AgentStatus::Ready, at)?;
         commit.push_event(base(EventKind::AgentResumed {
-            reason: format!("woken by {} after it {}", by.label(), ended.kind()),
+            reason: woken_reason(&agent, by, &ended),
             via: None,
         }));
         // Ready alone runs nothing when the last word was the agent's own
@@ -382,7 +381,6 @@ impl Runtime {
         // Its own pending cancellation, or an ancestor's, would cancel it
         // again as soon as the subtree walk repeats.
         crate::cancellation::check_parent(self, hold, id)?;
-        self.refuse_stale_stamp(agent)?;
         self.refuse_collected_workspace(agent)?;
         self.models.resolve(&agent.model)?;
         self.check_reopen_parent(agent)?;
@@ -556,6 +554,22 @@ pub(crate) fn ended_quietly(agent: &Agent) -> bool {
     )
 }
 
+/// The woken event's reason: who woke it, and the pause that still holds
+/// it, if any, with the commands that lift it.
+fn woken_reason(agent: &Agent, by: &Actor, ended: &AgentStatus) -> String {
+    debug_assert!(!agent.status.is_terminal(), "read after the wake");
+    let woken = format!("woken by {} after it {}", by.label(), ended.kind());
+    let Some(via) = agent.paused_via else {
+        debug_assert!(!agent.paused, "a plain pause lapses with the end");
+        return woken;
+    };
+    let id = agent.id;
+    format!(
+        "{woken}; held by the subtree pause rooted at {via}: `aether resume {via} --subtree` \
+         lifts it, or `aether resume {id}` this agent alone"
+    )
+}
+
 /// Who brought the agent back, as the agent is told.
 fn who(agent: &Agent, by: &Actor) -> String {
     match by {
@@ -655,5 +669,5 @@ mod scenarios;
 mod pause_scenarios;
 
 #[cfg(test)]
-#[path = "pause_upgrade_tests.rs"]
-mod upgrade_scenarios;
+#[path = "wake_pause_tests.rs"]
+mod legacy_scenarios;

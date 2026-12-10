@@ -385,6 +385,13 @@ pub async fn wake(
         sane(&woken.name),
         woken.status.kind()
     );
+    if let Some(via) = woken.paused_via {
+        println!(
+            "held by the subtree pause rooted at {via}: `aether resume {via} --subtree` lifts it, \
+             or `aether resume {}` this agent alone",
+            woken.id
+        );
+    }
     Ok(())
 }
 

@@ -16,8 +16,6 @@ mod archive;
 mod creation;
 mod messaging;
 mod pause;
-mod pause_history;
-mod pause_upgrade;
 mod questions;
 mod recovery;
 mod reopen;
@@ -27,6 +25,7 @@ mod tasks;
 mod termination;
 mod update;
 mod validation;
+mod wake_pause;
 
 pub(crate) use recovery::COMPACTION_WAKE;
 pub(crate) use repository::{checkout_repository_id, repository_id};

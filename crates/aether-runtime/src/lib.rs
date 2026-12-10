@@ -504,13 +504,18 @@ impl Runtime {
             disk: parking_lot::Mutex::new(disk::DiskState::default()),
             status_in_flight: Default::default(),
         });
-        runtime.apply(Commit::new().event(EventDraft::new(
+        let mut started = Commit::new().event(EventDraft::new(
             Actor::System,
             EventKind::DaemonStarted {
                 version: env!("CARGO_PKG_VERSION").to_owned(),
                 pid: std::process::id(),
             },
-        )))?;
+        ));
+        // Before any agent can end under this daemon: see `commands::wake_pause`.
+        if let Some(mark) = runtime.stamps_kept_mark(now())? {
+            started.push_mutation(mark);
+        }
+        runtime.apply(started)?;
         let recovered =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recovery::recover(&runtime)))
                 .unwrap_or_else(|panic| {

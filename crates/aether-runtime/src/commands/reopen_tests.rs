@@ -15,7 +15,18 @@ pub(super) async fn runtime() -> (Arc<Runtime>, tempfile::TempDir) {
     let (runtime, dir) = crate::test_runtime(|_| {}).await;
     // No turns run: each test reads exactly what a wake committed.
     runtime.shutdown().await;
+    // As on a store this daemon has kept for a year: the ends these tests
+    // date back are its own.
+    kept_since(&runtime, now() - chrono::Duration::days(365));
     (runtime, dir)
+}
+
+/// Records when a daemon that keeps finished agents' stamps first started.
+pub(super) fn kept_since(runtime: &Runtime, at: aether_core::time::Timestamp) {
+    let key = crate::commands::wake_pause::STAMPS_KEPT_SINCE_META.into();
+    let value = at.to_rfc3339();
+    let mark = Commit::new().mutate(Mutation::SetMeta { key, value });
+    runtime.apply(mark).expect("record the mark");
 }
 
 pub(super) fn create(runtime: &Runtime, parent: Option<AgentId>) -> Agent {
