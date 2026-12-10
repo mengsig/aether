@@ -223,7 +223,7 @@ def container_id(project, image):
     return cid
 
 
-async def pipe_exec(cid, args, *, stdin=None, cwd=None, user=None):
+async def pipe_exec(cid, args, *, stdin=None, cwd=None, user=None, captured=None):
     docker_args = ["docker", "exec", "-i"]
     if cwd is not None:
         docker_args.extend(["-w", cwd])
@@ -238,17 +238,19 @@ async def pipe_exec(cid, args, *, stdin=None, cwd=None, user=None):
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
     )
+    output = captured if captured is not None else bytearray()
+    assert not output and process.stdin is not None and process.stdout is not None
     try:
         if stdin is not None:
             process.stdin.write(stdin)
             await process.stdin.drain()
         process.stdin.close()
-        output = await process.stdout.readexactly(LOG_LIMIT + 1)
-        assert len(output) > LOG_LIMIT
+        while len(output) <= LOG_LIMIT:
+            chunk = await process.stdout.read(min(65536, LOG_LIMIT + 1 - len(output)))
+            if not chunk:
+                return await process.wait(), output.decode("utf-8", errors="replace")
+            output.extend(chunk)
         raise SetupFailed("Container output exceeded the text limit")
-    except asyncio.IncompleteReadError as eof:
-        result = await process.wait()
-        return result, eof.partial.decode("utf-8", errors="replace")
     finally:
         if process.returncode is None:
             with suppress(ProcessLookupError):
@@ -282,17 +284,18 @@ def restart_for_grade(cid, project, image):
         ) from error
 
 
-async def run_launcher(cid, project, image, args, *, stdin, cwd=None, user=None):
-    assert stdin.endswith(b"\n")
-    assert len(cid) >= 12 and cid.isalnum()
-    try:
-        code, output = await pipe_exec(cid, args, stdin=stdin, cwd=cwd, user=user)
-    except (asyncio.CancelledError, OSError, SetupFailed):
-        restart_for_grade(cid, project, image)
-        raise
-    if code:
-        restart_for_grade(cid, project, image)
-    return code, output
+async def finish_cleanup(cleanup):
+    # Harbor must not reach the verifier while Docker stop or recovery is pending.
+    task = asyncio.create_task(cleanup)
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+    task.result()
+    if cancelled:
+        raise asyncio.CancelledError
 
 
 class InstalledArm(BaseAgent):
@@ -349,10 +352,32 @@ fi
     async def run(self, instruction, environment, context):
         assert isinstance(environment, AdmittedDocker)
         assert isinstance(instruction, str)
-        target = "/tmp/tb-instruction.md"
-        await environment.upload_file(self.instruction_path, target)
+        started = time.monotonic()
+        # Reserve time first for daemon shutdown and materialization, then for Docker stop.
+        stop_at = started + self.timeout - min(15, self.timeout * 0.1)
+        solve_until = stop_at - min(30, self.timeout * 0.2)
         cwd = environment.task_env_config.workdir
         user = environment.default_user
+        captured = bytearray()
+        try:
+            async with asyncio.timeout(stop_at - time.monotonic()):
+                await self.launch(
+                    environment, context, cwd, user, solve_until, captured
+                )
+        except (asyncio.CancelledError, TimeoutError):
+            await finish_cleanup(
+                self.stop_and_recover(environment, context, cwd, user, captured)
+            )
+            raise
+        except (OSError, SetupFailed):
+            await finish_cleanup(self.quiesce(environment))
+            raise
+
+    async def launch(self, environment, context, cwd, user, solve_until, captured):
+        assert math.isfinite(solve_until) and solve_until > 0
+        assert not captured
+        target = "/tmp/tb-instruction.md"
+        await environment.upload_file(self.instruction_path, target)
         args = [
             "env",
             f"PYTHONPATH={MOUNT}/evals",
@@ -360,27 +385,33 @@ fi
             f"{MOUNT}/inside.py",
             self.arm,
             target,
-            str(self.timeout),
+            str(solve_until),
         ]
-        try:
-            code, output = await run_launcher(
-                self.cid,
-                environment.session_id,
-                self.image,
-                args,
-                stdin=(self.oauth.access + "\n").encode("ascii"),
-                cwd=cwd,
-                user=user,
-            )
-        except asyncio.CancelledError:
-            if self.interrupted is None or not self.interrupted.is_set():
-                await self.recover_deadline(context, cwd, user)
-            raise
+        code, output = await pipe_exec(
+            self.cid,
+            args,
+            stdin=(self.oauth.access + "\n").encode("ascii"),
+            cwd=cwd,
+            user=user,
+            captured=captured,
+        )
         self.save("launcher.log", output)
         if code:
             raise SetupFailed(f"Container launcher exited {code}")
         context.metadata = launcher_result(output)
         await self.collect_logs(user)
+
+    async def quiesce(self, environment):
+        await asyncio.to_thread(
+            restart_for_grade, self.cid, environment.session_id, self.image
+        )
+
+    async def stop_and_recover(self, environment, context, cwd, user, captured):
+        await self.quiesce(environment)
+        if self.interrupted is not None and self.interrupted.is_set():
+            return
+        self.save("launcher.log", captured.decode("utf-8", errors="replace"))
+        await self.recover_deadline(context, cwd, user)
 
     async def recover_deadline(self, context, cwd, user):
         assert self.arm in ("native", "aether", "archon")
@@ -393,7 +424,7 @@ fi
                     raise DeadlineRecoveryError(f"Deadline recovery exited {code}")
                 context.metadata = launcher_result(output)
                 await self.collect_logs(user)
-        except (ValueError, OSError, SetupFailed) as error:
+        except (ValueError, OSError, SetupFailed, TimeoutError) as error:
             raise DeadlineRecoveryError(
                 "Could not collect the stopped trial for verification"
             ) from error

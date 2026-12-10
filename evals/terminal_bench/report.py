@@ -5,11 +5,13 @@ import itertools
 import json
 import math
 import statistics
+from collections import defaultdict
 from pathlib import Path
 
 ARMS = ("native", "aether", "archon")
 DATASET = "terminal-bench@2.0"
 DATASET_SIZE = 89
+SCORED = {"pass", "fail"}
 
 
 def load_manifest(run_dir):
@@ -109,7 +111,7 @@ def outcome(row):
         return "missing"
     if row["error_class"] in ("harness", "infra"):
         return row["error_class"]
-    if row["passed"] is None:
+    if row["passed"] is None or row["reward"] is None:
         return "incomplete"
     return "pass" if row["passed"] else "fail"
 
@@ -127,51 +129,57 @@ def sign_test(left_wins, right_wins):
     return p
 
 
-def pair_summary(tasks, rows, excluded, left, right):
+def pair_summary(paired, states, left, right):
+    assert left != right
+    assert set(paired) <= states.keys()
     left_wins = right_wins = ties = 0
-    for task in tasks:
-        if task in excluded:
-            continue
-        a = outcome(rows[left].get(task))
-        b = outcome(rows[right].get(task))
-        if a not in ("pass", "fail") or b not in ("pass", "fail"):
-            continue
+    for task in paired:
+        a, b = states[task][left], states[task][right]
+        assert a in SCORED and b in SCORED
         if a == b:
             ties += 1
         elif a == "pass":
             left_wins += 1
         else:
             right_wins += 1
-    assert left_wins + right_wins + ties <= len(tasks)
-    assert left != right
+    assert left_wins + right_wins + ties == len(paired)
     return left_wins, right_wins, ties, sign_test(left_wins, right_wins)
+
+
+def paired_tasks(states, excluded):
+    paired = []
+    reasons = defaultdict(list)
+    for task, reason in sorted(excluded.items()):
+        reasons[f"dataset: {reason}"].append(task)
+    for task, arms in states.items():
+        if task in excluded:
+            continue
+        unscored = set(arms.values()) - SCORED
+        if unscored:
+            for reason in unscored:
+                reasons[reason].append(task)
+        else:
+            paired.append(task)
+    assert set(paired).isdisjoint(excluded)
+    assert all(all(state in SCORED for state in states[t].values()) for t in paired)
+    return paired, reasons
 
 
 def render_report(manifest, rows):
     tasks = manifest["tasks"]
-    infra = {
-        task
-        for arm in ARMS
-        for task, row in rows[arm].items()
-        if row["error_class"] == "infra"
-    }
-    excluded = set(manifest["excluded"]) | infra
+    excluded = manifest["excluded"]
+    assert rows.keys() == set(ARMS)
+    states = {t: {arm: outcome(rows[arm].get(t)) for arm in ARMS} for t in tasks}
+    paired, reasons = paired_tasks(states, excluded)
     lines = [
         f"Dataset: {manifest['dataset']} (revision {manifest['dataset_revision']})",
-        f"{len(tasks)} of {DATASET_SIZE} tasks, {len(manifest['excluded'])} excluded: "
-        + (", ".join(sorted(manifest["excluded"])) or "none"),
-        "Scores cover completed grades. Missing rows are pending.",
-        "Infra in any arm excludes that task globally. Medians use scored, non-excluded rows.",
+        f"{len(tasks)} of {DATASET_SIZE} tasks selected, {len(paired)} scored in every arm.",
         "",
         "Arm | Passes / scored | Median seconds",
         "--- | --- | ---",
     ]
     for arm in ARMS:
-        scored = [
-            rows[arm][t]
-            for t in tasks
-            if t not in excluded and outcome(rows[arm].get(t)) in ("pass", "fail")
-        ]
+        scored = [rows[arm][t] for t in paired]
         median = (
             f"{statistics.median(row['seconds'] for row in scored):g}"
             if scored
@@ -185,19 +193,20 @@ def render_report(manifest, rows):
         "Task | native | aether | archon | exclusion",
         "--- | --- | --- | --- | ---",
     ]
-    for task in tasks:
-        states = [outcome(rows[arm].get(task)) for arm in ARMS]
-        reason = manifest["excluded"].get(task, "")
-        if task in infra:
-            reason = f"{reason}, infra" if reason else "infra"
-        lines.append(" | ".join((task, *states, reason or "-")))
+    for task, arms in states.items():
+        reason = excluded.get(task) or ", ".join(sorted(set(arms.values()) - SCORED))
+        lines.append(" | ".join((task, *arms.values(), reason or "-")))
     lines += ["", "Exact two-sided sign tests (ties omitted from p-value):"]
     for left, right in itertools.combinations(ARMS, 2):
-        a, b, ties, p = pair_summary(tasks, rows, excluded, left, right)
+        a, b, ties, p = pair_summary(paired, states, left, right)
         lines.append(f"{left} vs {right}: {a}–{b} wins, {ties} ties, p={p:.6g}")
-    lines += ["", "Infra tasks: " + (", ".join(sorted(infra)) or "none")]
-    assert infra <= excluded
-    assert len(rows) == len(ARMS)
+    lines += ["", "Excluded from the paired set by reason"]
+    lines.extend(
+        f"- {reason}: {', '.join(ids)}" for reason, ids in sorted(reasons.items())
+    )
+    if not reasons:
+        lines.append("- none")
+    assert len(paired) <= len(tasks)
     return "\n".join(lines)
 
 

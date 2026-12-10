@@ -6,20 +6,18 @@ import subprocess
 import sys
 import time
 import uuid
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from harbor.models.agent.context import AgentContext
 
-from . import driver
-from .adapter import (
-    DeadlineRecoveryError,
-    InstalledArm,
-    clear_project,
+from evals.terminal_bench import driver, worker
+from evals.terminal_bench.adapter import (
     compose_lifecycle,
     docker_objects,
-    run_launcher,
+    finish_cleanup,
 )
-from .common import (
+from evals.terminal_bench.common import (
     ARMS,
     CACHE,
     HERE,
@@ -30,9 +28,9 @@ from .common import (
     file_lock,
     host_env,
 )
-from .secrets import TOKEN_ENV, OAuth, read_oauth, scan_directory
-from .source import image_id, task_image
-from .worker import pass_flag, valid_ctrf
+from evals.terminal_bench.secrets import TOKEN_ENV, OAuth, read_oauth, scan_directory
+from evals.terminal_bench.source import image_id
+from evals.terminal_bench.worker import pass_flag, valid_ctrf
 
 ENV_TOKEN = "sk-ant-oat01-synthetic-environment-credential"
 FILE_TOKEN = "sk-ant-oat01-synthetic-file-credential"
@@ -298,6 +296,7 @@ def test_smoke_rejects_grade_after_infra_error(tmp_path):
     with pytest.raises(PilotError, match="Ungraded smoke"):
         driver.check_grades(tmp_path, [task], require_grade=True)
     assert pass_flag(1, "infra") is None
+    assert pass_flag(None, "agent") is None
     assert pass_flag(0, "agent") is False
 
 
@@ -347,59 +346,89 @@ def test_compose_deadline_reaps_process_group(tmp_path):
     assert time.monotonic() - started < 1
 
 
-async def docker_file_present(cid, path):
-    run = await asyncio.create_subprocess_exec(
-        "docker",
-        "exec",
-        cid,
-        "test",
-        "-f",
-        path,
-        env=host_env(),
-    )
-    return await run.wait() == 0
+def test_cleanup_finishes_under_repeated_cancellation():
+    async def run():
+        started, finished = asyncio.Event(), asyncio.Event()
+
+        async def cleanup():
+            started.set()
+            await asyncio.sleep(0.05)
+            finished.set()
+
+        task = asyncio.create_task(finish_cleanup(cleanup()))
+        await started.wait()
+        for _ in range(2):
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert finished.is_set()
+
+    asyncio.run(asyncio.wait_for(run(), timeout=2))
 
 
-def start_timeout_container(tmp_path, project, image):
-    bundle = tmp_path / "bundle"
-    bundle.mkdir()
-    for name in ("inside.py", "archon_files.py", "deadline_recovery.py"):
-        shutil.copyfile(HERE / name, bundle / name)
-    _, python = driver.toolchain()
-    return command(
-        "docker",
-        "run",
-        "--detach",
-        "--network",
-        "none",
-        "--log-driver",
-        "none",
-        "--label",
-        f"com.docker.compose.project={project}",
-        "--label",
-        "com.docker.compose.service=main",
-        "-v",
-        f"{bundle}:/opt/tb:ro",
-        "-v",
-        f"{python['path']}:/opt/tb-python:ro",
-        image,
-        "sleep",
-        "infinity",
+def make_timeout_launcher(bundle):
+    make_probe_bundle(bundle)
+    shutil.copyfile(HERE / "inside.py", bundle / "real_inside.py")
+    shutil.copyfile(HERE / "deadline_recovery.py", bundle / "deadline_recovery.py")
+    shutil.copyfile(HERE / "archon_files.py", bundle / "archon_files.py")
+    (bundle / "inside.py").write_text(
+        """
+if __name__ == "inside":
+    from real_inside import *
+else:
+    import json, subprocess, sys, time
+    from pathlib import Path
+
+    token = sys.stdin.readline().strip()
+    state = Path("/var/tmp/tb-probe")
+    logs = Path("/tmp/tb-logs")
+    control = Path("/tmp/tb-logs-control")
+    for directory in (state, logs, control):
+        directory.mkdir()
+    (control / "active.json").write_text(json.dumps({
+        "state": str(state), "workspace": str(Path.cwd()), "arm": "native",
+    }))
+    (logs / "trajectory.jsonl").write_text(json.dumps({
+        "type": "result", "modelUsage": {"claude-haiku-5-5": {"inputTokens": 42}},
+    }) + "\\n")
+    (logs / "cli.log").write_text("CLI before cutoff " + token)
+    Path("/app/workspace-writes").write_text("before cutoff\\n")
+    subprocess.Popen(
+        ["sh", "-c", "while :; do echo write >> /app/workspace-writes; sleep .1; done"],
+        start_new_session=True,
+    )
+    print("launcher before cutoff " + token, flush=True)
+    with Path("/app/launcher-writes").open("w") as writes:
+        for _ in range(150):
+            writes.write("write\\n")
+            writes.flush()
+            time.sleep(.1)
+""",
+        encoding="utf-8",
     )
 
 
-def init_timeout_script():
-    active = json.dumps(
-        {"state": "/var/tmp/tb-probe", "workspace": "/app", "arm": "native"}
+def timeout_task(root, image):
+    (root / "environment").mkdir(parents=True)
+    (root / "tests").mkdir()
+    (root / "instruction.md").write_text("Synthetic timeout check\n")
+    (root / "task.toml").write_text(
+        "[agent]\ntimeout_sec = 3\n[verifier]\ntimeout_sec = 5\n"
+        f'[environment]\ndocker_image = "{image}"\n'
     )
-    event = json.dumps(
-        {"type": "system", "subtype": "init", "model": "synthetic-wrong-model"}
-    )
-    return (
-        "mkdir -p /tmp/tb-logs /tmp/tb-logs-control /var/tmp/tb-probe; "
-        f"printf '%s\\n' '{active}' > /tmp/tb-logs-control/active.json; "
-        f"printf '%s\\n' '{event}' > /tmp/tb-logs/trajectory.jsonl; "
-        "touch /tmp/started; sleep 4; touch /tmp/late"
+    (root / "tests" / "test.sh").write_text(
+        """#!/bin/sh
+set -eu
+before=$(wc -l /app/workspace-writes /app/launcher-writes)
+sleep 0.7
+test "$(wc -l < /app/workspace-writes)" -gt 1
+test "$before" = "$(wc -l /app/workspace-writes /app/launcher-writes)"
+printf 'Workspace stable throughout verification\\n'
+echo 1 > /logs/verifier/reward.txt
+printf '%s\\n' '{"results":{"tests":[{"status":"passed"}],"summary":{"tests":1,"passed":1,"failed":0,"skipped":0,"pending":0,"other":0,"start":1,"stop":2}}}' > /logs/verifier/ctrf.json
+"""
     )
 
 
@@ -407,52 +436,35 @@ def init_timeout_script():
     os.environ.get("RUN_TB2_DOCKER_TEST") != "1",
     reason="requires prepared smoke images",
 )
-def test_docker_timeout_stops_launcher_before_grading(tmp_path):
-    project = f"tb2-{uuid.uuid4().hex[:20]}-cancel-probe__env"
-    image = task_image(PROBE_TASK)
+def test_docker_timeout_stops_launcher_before_grading(tmp_path, monkeypatch):
+    image = "alexgshaw/custom-memory-heap-crash:20251031"
     digest = image_id(image)
-    assert digest is not None
-    cid = start_timeout_container(tmp_path, project, image)
-    out = tmp_path / "logs"
-    out.mkdir()
-    adapter = InstalledArm(logs_dir=out)
-    adapter.configure(
-        "native", OAuth(ENV_TOKEN, (ENV_TOKEN,)), digest, 1, out, out / "instruction.md"
-    )
-    adapter.cid = cid
-
-    async def abort_running_launcher():
-        launched = asyncio.create_task(
-            run_launcher(
-                cid,
-                project,
-                digest,
-                ["sh", "-c", init_timeout_script()],
-                stdin=b"test\n",
-            )
-        )
-        try:
-            async with asyncio.timeout(2):
-                while not await docker_file_present(cid, "/tmp/started"):
-                    await asyncio.sleep(0.05)
-            launched.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await launched
-            await asyncio.sleep(4)
-            assert await docker_file_present(cid, "/tmp/started")
-            assert not await docker_file_present(cid, "/tmp/late")
-            context = AgentContext()
-            with pytest.raises(
-                DeadlineRecoveryError, match="outside the pilot treatment"
-            ):
-                await adapter.recover_deadline(context, "/app", 0)
-            assert context.metadata["error_class"] == "harness"
-        finally:
-            if not launched.done():
-                launched.cancel()
-                await asyncio.gather(launched, return_exceptions=True)
-
+    assert digest is not None, "prepare the smoke image before the timeout test"
+    root = tmp_path / "task"
+    timeout_task(root, image)
+    bundle = tmp_path / "bundle"
+    make_timeout_launcher(bundle)
+    python = command("uv", "python", "find", "--managed-python", "3.12")
+    manifest = {
+        "prefix": f"tb2-{uuid.uuid4().hex[:20]}",
+        "bundle": str(bundle),
+        "python": {"path": str(Path(python).resolve().parents[1])},
+        "images": {PROBE_TASK: {"id": digest}},
+    }
+    monkeypatch.setattr(worker, "unpack_task", lambda task, directory: root)
+    args = SimpleNamespace(arm="native", task=PROBE_TASK)
+    oauth = OAuth(ENV_TOKEN, (ENV_TOKEN,))
     try:
-        asyncio.run(abort_running_launcher())
+        run = worker.run_harbor(args, oauth, manifest, tmp_path, interrupted=None)
+        row = asyncio.run(asyncio.wait_for(run, timeout=25))
+        out = tmp_path / "retained"
+        assert row["error_class"] == "agent", row
+        assert "AgentTimeoutError" in row["detail"]
+        assert row["passed"] and row["tokens"] == 42
+        assert "Workspace stable" in (out / "verifier.log").read_text()
+        assert "launcher before cutoff [redacted]" in (out / "launcher.log").read_text()
+        assert "CLI before cutoff [redacted]" in (out / "cli.log").read_text()
+        assert "inputTokens" in (out / "trajectory.jsonl").read_text()
+        scan_directory(out, oauth)
     finally:
-        clear_project(project)
+        worker.cleanup(worker.trial_name(manifest["prefix"], PROBE_TASK, args.arm))

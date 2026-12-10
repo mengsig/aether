@@ -4,6 +4,7 @@ import os
 import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -35,7 +36,7 @@ class InsideTest(unittest.TestCase):
         out = io.StringIO()
         with redirect_stdout(out):
             inside.main(
-                [arm, str(self.instruction), timeout],
+                [arm, str(self.instruction), str(time.monotonic() + float(timeout))],
                 io.BytesIO((token + "\n").encode()),
             )
         self.assertEqual(len(out.getvalue().splitlines()), 1)
@@ -53,7 +54,13 @@ class InsideTest(unittest.TestCase):
         state.mkdir()
         env = inside.child_environment(state, os.environ)
         return inside.Trial(
-            self.workspace, self.instruction, 3, state, self.logs, env, TOKEN
+            self.workspace,
+            self.instruction,
+            time.monotonic() + 3,
+            state,
+            self.logs,
+            env,
+            TOKEN,
         )
 
     def test_native_gets_exact_prompt_isolated_env_and_reports_usage(self):

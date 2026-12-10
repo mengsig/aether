@@ -54,13 +54,21 @@ class TreatmentMismatch(TrialError):
 class Trial:
     workspace: Path
     instruction: Path
-    timeout: float
+    deadline: float
     state: Path
     logs: Path
     env: dict
     token: str | None
     tokens: int | None = None
     cost: float | None = None
+
+    def remaining(self):
+        assert math.isfinite(self.deadline) and self.deadline > 0
+        return max(0.0, self.deadline - time.monotonic())
+
+    def check_deadline(self):
+        if not self.remaining():
+            raise TrialError("agent", "Agent deadline expired")
 
     def redact(self, text):
         redacted = text.replace(self.token, "[REDACTED]") if self.token else text
@@ -416,7 +424,7 @@ def native(trial):
         ) as process,
     ):
         try:
-            process.wait(timeout=trial.timeout)
+            process.wait(timeout=trial.remaining())
         except subprocess.TimeoutExpired:
             timed_out = True
     receipt = native_receipt(trial)
@@ -542,6 +550,7 @@ def run_single_agent(trial, address):
     try:
         with closing(AetherClient(str(address))) as client:
             client.subscribe()
+            trial.check_deadline()
             agent = client.request(
                 protocol.create_agent(
                     role="assistant",
@@ -551,9 +560,10 @@ def run_single_agent(trial, address):
                     config=single_agent_config(),
                 )
             )["data"]
-            status, detail, _ = wait_for_run_terminal(
-                client, agent["id"], trial.timeout
-            )
+            remaining = trial.remaining()
+            if not remaining:
+                raise TrialError("agent", "Agent deadline expired")
+            status, detail, _ = wait_for_run_terminal(client, agent["id"], remaining)
     except AetherError as error:
         trial.log(f"Aether request failed: {error}\n")
         raise engine_failure(
@@ -714,6 +724,7 @@ def archon_daemons(trial, data, address):
 
 
 def queue_archon(trial, branch, plan):
+    trial.check_deadline()
     binary = str(BIN / "archon")
     trial.command(
         [
@@ -766,8 +777,9 @@ def queue_archon(trial, branch, plan):
 
 def wait_archon(trial, item):
     assert item.startswith("qi_")
-    assert trial.timeout > 0
     binary = str(BIN / "archon")
+    remaining = trial.remaining()
+    assert remaining >= 0
     try:
         done = trial.command(
             [
@@ -776,10 +788,10 @@ def wait_archon(trial, item):
                 "wait",
                 item,
                 "--timeout",
-                f"{math.ceil(trial.timeout)}s",
+                f"{max(1, math.ceil(remaining))}s",
                 "--json",
             ],
-            timeout=trial.timeout + 2,
+            timeout=remaining + 2,
             allowed=(0, 3, 4),
         )
         status = done.returncode
@@ -844,21 +856,21 @@ ARMS = {
 def parse_input(args):
     if len(args) != 3 or args[0] not in ARMS:
         raise TrialError(
-            "harness", "Expected ARM INSTRUCTION_PATH AGENT_TIMEOUT_SECONDS"
+            "harness", "Expected ARM INSTRUCTION_PATH MONOTONIC_AGENT_DEADLINE"
         )
     arm, instruction, seconds = args
     try:
-        timeout = float(seconds)
+        deadline = float(seconds)
     except ValueError as error:
         raise TrialError(
-            "harness", "Expected a positive agent timeout in seconds"
+            "harness", "Expected a positive monotonic agent deadline"
         ) from error
-    if not math.isfinite(timeout) or timeout <= 0:
-        raise TrialError("harness", "Expected a positive agent timeout in seconds")
+    if not math.isfinite(deadline) or deadline <= 0:
+        raise TrialError("harness", "Expected a positive monotonic agent deadline")
     path = Path(instruction).absolute()
     if not path.is_file():
         raise TrialError("harness", "Instruction path is not a regular file")
-    return ARMS[arm], path, timeout
+    return ARMS[arm], path, deadline
 
 
 def control_dir():
@@ -883,6 +895,7 @@ def outcome(trial=None, *, category=None, detail=None):
 
 def evaluate(arm, trial):
     try:
+        trial.check_deadline()
         arm(trial)
         return outcome(trial)
     except TrialError as error:
@@ -903,7 +916,7 @@ def evaluate(arm, trial):
 
 def main(args, stdin):
     try:
-        arm, instruction, timeout = parse_input(args)
+        arm, instruction, deadline = parse_input(args)
         token = read_token(stdin)
         with tempfile.TemporaryDirectory(prefix="tb-", dir=STATE_DIR) as directory:
             state = Path(directory)
@@ -912,7 +925,7 @@ def main(args, stdin):
             trial = Trial(
                 Path.cwd(),
                 instruction,
-                timeout,
+                deadline,
                 state,
                 LOG_DIR,
                 child_environment(state, os.environ),

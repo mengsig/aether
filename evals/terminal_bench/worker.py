@@ -140,13 +140,9 @@ def summarize(task, result, started, oauth, verified):
 
 
 def pass_flag(reward, error_class):
-    if error_class in ("infra", "harness"):
+    if reward is None or error_class in ("infra", "harness"):
         return None
-    return (
-        reward == 1
-        if reward is not None
-        else (False if error_class == "agent" else None)
-    )
+    return reward == 1
 
 
 def valid_ctrf(text):
@@ -195,7 +191,9 @@ async def run_harbor(args, oauth, manifest, scratch, interrupted):
     trial = await Trial.create(config)
     assert isinstance(trial.agent, InstalledArm)
     assert not trial.task.has_steps
-    timeout = trial.task.config.agent.timeout_sec
+    timeout = trial.agent_timeout_sec
+    if timeout is None or not math.isfinite(timeout) or timeout <= 0:
+        raise PilotError("Terminal-Bench trials require a finite agent deadline")
     image = manifest["images"][args.task]["id"]
     trial.agent.configure(
         args.arm,
