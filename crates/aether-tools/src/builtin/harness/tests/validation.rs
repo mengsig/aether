@@ -18,8 +18,7 @@ async fn complete_send_remember_ask() {
         HarnessAction::CompleteTask {
             summary: "done".into(),
             artifacts: vec![art],
-            structured: None,
-            cancel_children: false,
+            structured: None
         }
     );
     assert!(matches!(
@@ -351,8 +350,7 @@ async fn result_tools_treat_null_structured_as_absent() {
         HarnessAction::CompleteTask {
             summary: "d".into(),
             artifacts: vec![],
-            structured: None,
-            cancel_children: false,
+            structured: None
         }
     );
     let fail = act(&FailTask, &ctx, json!({"error": "e", "structured": null}))

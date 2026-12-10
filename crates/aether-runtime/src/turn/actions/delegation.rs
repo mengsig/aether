@@ -745,21 +745,9 @@ pub(super) fn send_message(
             Err(e) => Ok(ToolOutcome::error(format!("could not deliver: {e}"))),
         };
     }
-    match runtime.send_message_reopening(to, blocks, ctx.base_actor.clone()) {
-        Ok(sent) => Ok(ToolOutcome::ok(delivered_reply(to, sent))),
+    match runtime.send_message(to, blocks, ctx.base_actor.clone()) {
+        Ok(id) => Ok(ToolOutcome::ok(format!("Delivered message {id} to {to}."))),
         Err(e) => Ok(ToolOutcome::error(format!("could not deliver: {e}"))),
-    }
-}
-
-/// The reply to a delivered message, naming the task a reopened agent works.
-fn delivered_reply(to: AgentId, sent: crate::Delivered) -> String {
-    let message = sent.message;
-    match (sent.reopened, sent.task) {
-        (false, _) => format!("Delivered message {message} to {to}."),
-        (true, None) => format!("Delivered message {message}; it reopened {to}."),
-        (true, Some(task)) => {
-            format!("Delivered message {message}; it reopened {to} on task {task}.")
-        }
     }
 }
 

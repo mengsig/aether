@@ -50,3 +50,7 @@ tempfile = { workspace = true }
 
 [dev-dependencies]
 pty-process = { version = "0.5.3", features = ["async"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nix = { workspace = true, features = ["event"] }
+sysinfo = { version = "0.37.2", default-features = false, features = ["system"] }

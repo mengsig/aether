@@ -16,7 +16,7 @@ use ratatui::style::Style;
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::approval_flow::MIN_VISIBLE_MS;
-use crate::app::transcript::{Cell, CellId, CellModel, CellRevision};
+use crate::app::transcript::CellModel;
 use crate::app::{App, TuiOptions};
 use crate::ui::tests_support::screen_text;
 
@@ -118,6 +118,7 @@ pub(crate) fn agent(
         resume_wait: None,
         restarted_from: None,
         restarted_as: None,
+        generation: 0,
         engine_alive: false,
         last_event_at: None,
         config: AgentConfig {
@@ -187,13 +188,7 @@ pub(crate) fn shell_approval(
 /// Push a committed cell at `at` onto `agent`'s transcript.
 pub(crate) fn push_cell(app: &mut App, agent: AgentId, at: Timestamp, model: CellModel) {
     let transcript = app.transcripts.entry(agent).or_default();
-    let id: CellId = transcript.next_cell_id();
-    transcript.cells.push(Cell {
-        id,
-        revision: CellRevision::default(),
-        at,
-        model,
-    });
+    transcript.push_for_test(at, model);
 }
 
 /// The operator reads the card: it is drawn, then on screen for [`MIN_VISIBLE_MS`].

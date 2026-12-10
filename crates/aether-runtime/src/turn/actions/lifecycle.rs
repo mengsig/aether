@@ -76,57 +76,6 @@ fn foreign_artifacts_refusal(
     ))))
 }
 
-/// The caller's direct children that have not ended and are not being
-/// cancelled: a requested cancellation settles a child as far as its parent goes.
-pub(crate) fn live_children(runtime: &Runtime, parent: AgentId) -> Result<Vec<AgentId>> {
-    let children = runtime.store.agents(&aether_store::AgentFilter {
-        parent: Some(parent),
-        ..Default::default()
-    })?;
-    debug_assert!(children.iter().all(|child| child.parent == Some(parent)));
-    let cancelling = crate::cancellation::requested(runtime)?;
-    Ok(children
-        .into_iter()
-        .filter(|child| !child.status.is_terminal() && !cancelling.contains(&child.id))
-        .map(|child| child.id)
-        .collect())
-}
-
-/// Refuses completion while `live` children run, naming them.
-fn live_children_refusal(live: &[AgentId], parent: AgentId) -> Option<ToolOutcome> {
-    if live.is_empty() {
-        return None;
-    }
-    debug_assert!(!live.contains(&parent), "an agent is not its own child");
-    let names = live.iter().map(ToString::to_string).collect::<Vec<_>>();
-    Some(ToolOutcome::error(format!(
-        "complete_task refused: live children {}. Wait for them, cancel them, or pass \
-         cancel_children: true.",
-        names.join(", ")
-    )))
-}
-
-const COMPLETE_VERB: SettleVerb = SettleVerb {
-    imperative: "complete",
-    past: "completed",
-    no_task: NO_ACTIVE_TASK_TO_COMPLETE,
-};
-
-/// Why `complete_task` cannot settle the caller's task, apart from its
-/// children; checked before the hold so a slow artifact read holds nothing.
-fn completion_refusal(
-    runtime: &Arc<Runtime>,
-    ctx: &TurnCtx,
-    effects: &ToolEffects,
-    artifacts: &[ArtifactId],
-) -> Result<Option<ToolOutcome>> {
-    if let Some(refusal) = foreign_artifacts_refusal(runtime, ctx, artifacts)? {
-        return Ok(Some(refusal));
-    }
-    let hold = runtime.hold();
-    Ok(open_task(runtime, ctx, effects, &hold, COMPLETE_VERB)?.err())
-}
-
 fn complete_task(
     runtime: &Arc<Runtime>,
     ctx: &mut TurnCtx,
@@ -134,22 +83,25 @@ fn complete_task(
     summary: String,
     artifacts: Vec<ArtifactId>,
     structured: Option<serde_json::Value>,
-    cancel_children: bool,
 ) -> Result<ToolOutcome> {
-    if let Some(refusal) = completion_refusal(runtime, ctx, effects, &artifacts)? {
+    if let Some(refusal) = foreign_artifacts_refusal(runtime, ctx, &artifacts)? {
         return Ok(refusal);
     }
-    // One hold sees the children, settles the task and journals their
-    // cancellation: a child admitted later sees a settled task and is refused.
     let hold = runtime.hold();
-    let mut task = match open_task(runtime, ctx, effects, &hold, COMPLETE_VERB)? {
+    let mut task = match open_task(
+        runtime,
+        ctx,
+        effects,
+        &hold,
+        SettleVerb {
+            imperative: "complete",
+            past: "completed",
+            no_task: NO_ACTIVE_TASK_TO_COMPLETE,
+        },
+    )? {
         Ok(task) => task,
         Err(refusal) => return Ok(refusal),
     };
-    let live = live_children(runtime, ctx.agent.id)?;
-    if !cancel_children && let Some(refusal) = live_children_refusal(&live, ctx.agent.id) {
-        return Ok(refusal);
-    }
     let result = TaskResult {
         summary,
         artifacts,
@@ -157,17 +109,11 @@ fn complete_task(
         ended_without_completion: false,
     };
     mark_completed(&mut task, result.clone(), now())?;
-    let mut commit = crate::cancellation::prepare_all(
-        runtime,
-        &hold,
-        &live,
-        Some("its parent completed its task".into()),
-        ctx.base_actor.clone(),
-    )?;
-    commit.push_event(ctx.draft(EventKind::TaskCompleted {
-        result: result.clone(),
-    }));
-    commit.push_mutation(Mutation::UpsertTask(task.clone()));
+    let mut commit = Commit::new()
+        .event(ctx.draft(EventKind::TaskCompleted {
+            result: result.clone(),
+        }))
+        .mutate(Mutation::UpsertTask(task.clone()));
     runtime.notify_task_creator(
         &hold,
         &mut commit,
@@ -180,9 +126,6 @@ fn complete_task(
         ctx.base_actor.clone(),
     )?;
     runtime.apply_held(hold, commit)?;
-    for child in live {
-        crate::cancellation::process(runtime, child)?;
-    }
     ctx.task = Some(task.clone());
     end_or_park(ctx, effects, Next::Completed(Some(result.summary.clone())));
     Ok(ToolOutcome::ok(format!(
@@ -353,16 +296,7 @@ pub(super) fn apply(
             summary,
             artifacts,
             structured,
-            cancel_children,
-        } => complete_task(
-            runtime,
-            ctx,
-            effects,
-            summary,
-            artifacts,
-            structured,
-            cancel_children,
-        ),
+        } => complete_task(runtime, ctx, effects, summary, artifacts, structured),
         HarnessAction::FailTask { error, structured } => {
             fail_task(runtime, ctx, effects, error, structured)
         }

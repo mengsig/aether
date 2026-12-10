@@ -12,6 +12,7 @@ class AgentConfig(TypedDict, total=False):
     """
     approval: _protocol.ApprovalPolicy  # optional
     build_cache: str | None  # optional
+    child_preamble: str | None  # optional
     compaction_tokens: int | None  # optional
     concurrency: int | None  # optional
     cost_budget: float | None  # optional
@@ -19,6 +20,7 @@ class AgentConfig(TypedDict, total=False):
     delegation_policy: _protocol.DelegationPolicy | None  # optional
     effort: _protocol.Effort | None  # optional
     host_context: _protocol.HostContext  # optional
+    inherited_preamble: str | None  # optional
     instructions: str | None  # optional
     interactive: bool | None  # optional
     leaf: bool  # optional

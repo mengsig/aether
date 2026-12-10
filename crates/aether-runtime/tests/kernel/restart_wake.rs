@@ -5,7 +5,9 @@ use super::*;
 /// transcript tail, as a new agent linked to the old one in both directions.
 #[tokio::test]
 async fn a_failed_agent_restarts_from_its_checkpoint() {
-    use aether_core::checkpoint::{Checkpoint, CheckpointDraft, CheckpointProvenance};
+    use aether_core::checkpoint::{
+        Checkpoint, CheckpointDraft, CheckpointProvenance, ToolEvidence,
+    };
     use aether_core::id::CheckpointId;
 
     let h = harness(vec![
@@ -30,6 +32,10 @@ async fn a_failed_agent_restarts_from_its_checkpoint() {
             objective: "index the repository".into(),
             state: "half the files are indexed".into(),
             open_loops: vec!["the corrupt shard needs rebuilding".into()],
+            ..Default::default()
+        },
+        tool_evidence: ToolEvidence {
+            omitted_results: 2,
             ..Default::default()
         },
         provenance: CheckpointProvenance {
@@ -82,6 +88,7 @@ async fn a_failed_agent_restarts_from_its_checkpoint() {
     assert_ne!(inherited.id, source.id);
     assert_eq!(inherited.provenance.previous, Some(source.id));
     assert_eq!(inherited.draft, source.draft);
+    assert_eq!(inherited.tool_evidence, source.tool_evidence);
 
     // The transcript tail came across, in order.
     let tail = h.store.transcript(fresh.id, 0).expect("transcript");
@@ -147,8 +154,8 @@ async fn a_failed_agent_restarts_from_its_checkpoint() {
 }
 
 /// A failed agent is woken in place: the same id, its transcript intact, its
-/// failure still on the record, on a new task. Only its parent or a person
-/// wakes it: a message from anyone else is refused.
+/// failure still on the record, on a new task. A message is refused, as it
+/// always was; the wake is what a person does about it.
 #[tokio::test]
 async fn a_failed_agent_is_woken_in_place_on_a_new_task() {
     let h = harness(vec![
@@ -163,15 +170,11 @@ async fn a_failed_agent_is_woken_in_place_on_a_new_task() {
     let task = task.expect("task");
     h.wait_until(agent.id, |s| s.kind() == AgentStatusKind::Failed)
         .await;
-    let stranger = Actor::agent(aether_core::id::AgentId::new());
     let err = h
         .runtime
-        .send_message(agent.id, vec![ContentBlock::text("hello?")], stranger)
-        .expect_err("a stranger does not wake a failed agent");
-    assert!(
-        err.to_string().contains("only its parent or a person"),
-        "{err}"
-    );
+        .send_message(agent.id, vec![ContentBlock::text("hello?")], Actor::user())
+        .expect_err("a message does not wake a failed agent");
+    assert!(err.to_string().contains("failed"), "{err}");
     let before = h.store.transcript(agent.id, 0).expect("transcript");
     assert!(!before.is_empty(), "the failure left a history to keep");
 

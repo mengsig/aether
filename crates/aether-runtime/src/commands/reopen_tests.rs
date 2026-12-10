@@ -1,4 +1,4 @@
-use super::may_reopen;
+use super::may_wake;
 use crate::commands::CreateAgentSpec;
 use crate::{Runtime, RuntimeError};
 use aether_core::agent::{Agent, AgentStatus, AgentStatusKind};
@@ -109,48 +109,39 @@ fn fold_requests(runtime: &Runtime, id: AgentId) -> Vec<aether_core::event::Comp
         .collect()
 }
 
+/// Only a person or the parent wakes an ended agent explicitly.
 #[tokio::test]
-async fn who_may_reopen_depends_on_how_the_agent_ended() {
+async fn only_a_person_or_the_parent_may_wake() {
     let (runtime, _dir) = runtime().await;
     let parent = create(&runtime, None);
     let mut child = create(&runtime, Some(parent.id));
     let stranger = Actor::agent(AgentId::new());
     let mother = Actor::agent(parent.id);
-    child.status = failed();
-    assert!(may_reopen(&child, &Actor::user()));
-    assert!(may_reopen(&child, &mother));
-    assert!(
-        !may_reopen(&child, &stranger),
-        "a peer does not wake a failure"
-    );
-    assert!(!may_reopen(&child, &Actor::System));
-    child.status = completed();
-    assert!(may_reopen(&child, &stranger), "anyone in reach reopens");
-    assert!(may_reopen(&child, &mother));
-    assert!(!may_reopen(&child, &Actor::Scheduler));
-    child.status = AgentStatus::Cancelled { reason: None };
-    assert!(!may_reopen(&child, &Actor::user()), "a cancel is final");
+    for status in [failed(), completed()] {
+        child.status = status;
+        assert!(may_wake(&child, &Actor::user()));
+        assert!(may_wake(&child, &mother));
+        assert!(!may_wake(&child, &stranger), "a peer does not wake it");
+        assert!(!may_wake(&child, &Actor::System));
+        assert!(!may_wake(&child, &Actor::Scheduler));
+    }
 }
 
-/// R2: a message reopens a completed agent on a new task that reports to
-/// the old task's creator; the old result is untouched.
+/// R2: a wake with a message reopens a completed agent on a new task that
+/// reports to the old task's creator; the old result is untouched.
 #[tokio::test]
-async fn a_message_reopens_a_completed_child_on_a_task_its_parent_hears() {
+async fn a_wake_reopens_a_completed_child_on_a_task_its_parent_hears() {
     let (runtime, _dir) = runtime().await;
     let parent = create(&runtime, None);
     let child = create(&runtime, Some(parent.id));
     let old = child.current_task.unwrap();
     end(&runtime, child.id, completed(), 1);
 
-    let sent = runtime
-        .send_message_reopening(
-            child.id,
-            vec![ContentBlock::text("add a chart")],
-            Actor::user(),
-        )
+    let woken = runtime
+        .wake_agent_with(child.id, Actor::user(), Some("add a chart".into()))
         .expect("reopened");
-    assert!(sent.reopened);
-    let new = sent.task.expect("a new task");
+    let new = woken.task.expect("a new task");
+    assert_eq!(woken.agent.generation, child.generation + 1, "its next run");
     assert_ne!(new, old);
     let stored = runtime.store.agent(child.id).unwrap().unwrap();
     assert_eq!(stored.status.kind(), AgentStatusKind::Ready);
@@ -183,9 +174,9 @@ async fn a_message_reopens_a_completed_child_on_a_task_its_parent_hears() {
     );
 }
 
-/// R1: the parent's message wakes a failed child, which keeps its failure.
+/// R1: the parent wakes a failed child, which keeps its failure; a peer may not.
 #[tokio::test]
-async fn a_parents_message_wakes_its_failed_child_and_a_peers_does_not() {
+async fn a_parent_wakes_its_failed_child_and_a_peer_does_not() {
     let (runtime, _dir) = runtime().await;
     let parent = create(&runtime, None);
     let child = create(&runtime, Some(parent.id));
@@ -194,24 +185,20 @@ async fn a_parents_message_wakes_its_failed_child_and_a_peers_does_not() {
     end(&runtime, child.id, failed(), 1);
 
     let refused = runtime
-        .send_message_reopening(
-            child.id,
-            vec![ContentBlock::text("retry")],
-            Actor::agent(peer.id),
-        )
+        .wake_agent_with(child.id, Actor::agent(peer.id), Some("retry".into()))
         .expect_err("a peer does not wake a failure");
     assert!(
         refused.to_string().contains("only its parent or a person"),
         "{refused}"
     );
-    let sent = runtime
-        .send_message_reopening(
+    let woken = runtime
+        .wake_agent_with(
             child.id,
-            vec![ContentBlock::text("retry on the other disk")],
             Actor::agent(parent.id),
+            Some("retry on the other disk".into()),
         )
         .expect("woken");
-    let new = sent.task.expect("a new task");
+    let new = woken.task.expect("a new task");
     assert_eq!(
         runtime.store.task(old).unwrap().unwrap().status.kind(),
         TaskStatusKind::Failed
@@ -317,10 +304,9 @@ pub(super) fn upsert(runtime: &Runtime, agent: Agent) {
         .unwrap();
 }
 
-/// An explicit wake comes from the parent or a person; a peer's message
-/// still reopens a completed agent, but a peer's bare wake does not.
+/// An explicit wake comes from the parent or a person, never a peer.
 #[tokio::test]
-async fn a_peer_reopens_a_completed_agent_by_message_but_does_not_wake_it() {
+async fn a_peers_wake_of_a_completed_agent_is_refused() {
     let (runtime, _dir) = runtime().await;
     let parent = create(&runtime, None);
     let child = create(&runtime, Some(parent.id));
@@ -335,14 +321,6 @@ async fn a_peer_reopens_a_completed_agent_by_message_but_does_not_wake_it() {
         "{err}"
     );
     assert_eq!(runtime.store.agent(child.id).unwrap().unwrap(), before);
-    let sent = runtime
-        .send_message_reopening(
-            child.id,
-            vec![ContentBlock::text("one more chart")],
-            Actor::agent(peer.id),
-        )
-        .expect("a peer's message reopens");
-    assert!(sent.reopened);
 }
 
 /// A bare wake of a failed agent opens no task, as in 1.5.3; with a message
@@ -425,66 +403,25 @@ async fn a_reopened_child_keeps_its_parents_pause_and_parallel_limit() {
     );
 }
 
-/// A person or an agent in reach may reopen a child whose parent ended;
-/// nobody reopens or creates one while its parent's task settled but the parent runs.
+/// A person or the parent may reopen a child whose parent ended.
 #[tokio::test]
-async fn a_person_reopens_under_an_ended_parent_but_not_a_finishing_one() {
+async fn a_child_is_reopened_under_an_ended_parent() {
     let (runtime, _dir) = runtime().await;
     let parent = create(&runtime, None);
     let child = create(&runtime, Some(parent.id));
     let sibling = create(&runtime, Some(parent.id));
     end(&runtime, child.id, completed(), 1);
     end(&runtime, sibling.id, completed(), 1);
+    end(&runtime, parent.id, completed(), 1);
 
-    let mut finishing = runtime.store.agent(parent.id).unwrap().unwrap();
-    let mut task = runtime
-        .store
-        .task(finishing.current_task.unwrap())
-        .unwrap()
-        .unwrap();
-    task.transition(TaskStatus::Active, now()).unwrap();
-    task.transition(
-        TaskStatus::Completed {
-            result: TaskResult::summary("done"),
-        },
-        now(),
-    )
-    .unwrap();
-    runtime
-        .apply(Commit::new().mutate(Mutation::UpsertTask(task)))
-        .unwrap();
-    let err = runtime
-        .wake_agent(child.id, Actor::user())
-        .expect_err("the parent is finishing");
-    assert!(err.to_string().contains("is finishing its task"), "{err}");
-    let spec = CreateAgentSpec {
-        objective: Some("one more".into()),
-        parent: Some(parent.id),
-        config: Some(aether_core::agent::AgentConfig {
-            effort: Some(aether_core::model::Effort::Low),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    let err = runtime
-        .create_agent(spec, Actor::agent(parent.id))
-        .expect_err("no new child of a finishing parent");
-    assert!(err.to_string().contains("is finishing its task"), "{err}");
-
-    finishing.status = completed();
-    upsert(&runtime, finishing);
     let woken = runtime
         .wake_agent(child.id, Actor::user())
         .expect("a person reopens under an ended parent");
     assert_eq!(woken.status.kind(), AgentStatusKind::Ready);
-    let sent = runtime
-        .send_message_reopening(
-            sibling.id,
-            vec![ContentBlock::text("one more chart")],
-            Actor::agent(child.id),
-        )
-        .expect("an agent in reach reopens under an ended parent");
-    assert!(sent.reopened);
+    let woken = runtime
+        .wake_agent(sibling.id, Actor::agent(parent.id))
+        .expect("its ended parent reopens it");
+    assert_eq!(woken.status.kind(), AgentStatusKind::Ready);
 }
 
 /// The cold-start note quotes at most `NOTE_QUOTE_CHARS` of the last summary.
@@ -525,45 +462,6 @@ async fn a_completed_agent_accepts_an_update() {
         .expect("a completed agent is updated");
     assert_eq!(updated.config.max_turns, Some(80));
     assert_eq!(updated.status.kind(), AgentStatusKind::Completed);
-}
-
-/// What it handed to an ancestor would stop at its next end: refused while
-/// any of it runs, allowed once it stopped.
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn a_wake_is_refused_while_processes_it_handed_up_still_run() {
-    let (runtime, _dir) = runtime().await;
-    let parent = create(&runtime, None);
-    let child = create(&runtime, Some(parent.id));
-    end(&runtime, child.id, completed(), 1);
-    runtime.handed_to.lock().insert(child.id, parent.id);
-    let mut kept = std::process::Command::new("sleep")
-        .arg("30")
-        .env(aether_core::agent::PROCESS_AGENT_ENV, child.id.to_string())
-        .env(aether_core::agent::PROCESS_KEEP_ENV, "1")
-        .spawn()
-        .expect("kept sleep");
-    let mut process = std::process::Command::new("sleep")
-        .arg("30")
-        .env(aether_core::agent::PROCESS_AGENT_ENV, child.id.to_string())
-        .spawn()
-        .expect("sleep");
-    let err = runtime
-        .wake_agent(child.id, Actor::user())
-        .expect_err("its handed process still runs");
-    process.kill().expect("kill");
-    process.wait().expect("reaped");
-    let text = err.to_string();
-    assert!(text.contains(&process.id().to_string()), "{text}");
-    assert!(text.contains(&parent.id.to_string()), "{text}");
-    assert!(
-        !text.contains(&kept.id().to_string()),
-        "a kept process never stops: {text}"
-    );
-    let woken = runtime.wake_agent(child.id, Actor::user());
-    kept.kill().expect("kill kept");
-    kept.wait().expect("reaped kept");
-    woken.expect("only a kept process runs now");
 }
 
 fn wake_key(key: &str, agent: AgentId, message: &str) -> aether_core::idempotency::Submission {
@@ -684,93 +582,5 @@ async fn a_reopen_under_an_ended_parent_stays_inside_a_narrowed_live_ancestor() 
         text.contains(&root.id.to_string()) && text.contains("network"),
         "{text}"
     );
-    let err = runtime
-        .send_message(child.id, vec![ContentBlock::text("more")], Actor::user())
-        .expect_err("a message is held to the same bounds");
-    assert!(err.to_string().contains("network"), "{err}");
     assert_eq!(runtime.store.agent(child.id).unwrap().unwrap(), before);
-}
-
-/// An agent that handed processes up after the scan before the hold is
-/// refused as winding down, never reopened unchecked.
-#[tokio::test]
-async fn a_hand_up_after_the_process_scan_refuses_the_reopen() {
-    let (runtime, _dir) = runtime().await;
-    let parent = create(&runtime, None);
-    let child = create(&runtime, Some(parent.id));
-    end(&runtime, child.id, completed(), 1);
-    let row = runtime.store.agent(child.id).unwrap().unwrap();
-    let unscanned = super::HandedScan::default();
-    let hold = runtime.hold();
-    runtime
-        .refuse_handed_processes(&hold, &row, &unscanned)
-        .expect("nothing handed up");
-    runtime.handed_to.lock().insert(child.id, parent.id);
-    let err = runtime
-        .refuse_handed_processes(&hold, &row, &unscanned)
-        .expect_err("handed up since the scan");
-    assert!(err.to_string().contains("winding down"), "{err}");
-    drop(hold);
-    let scanned = runtime.scan_handed_processes(child.id).expect("scan");
-    assert!(scanned.looked && scanned.pids.is_empty(), "{scanned:?}");
-    let hold = runtime.hold();
-    runtime
-        .refuse_handed_processes(&hold, &row, &scanned)
-        .expect("scanned, and nothing of it runs");
-}
-
-/// root > middle > leaf: the ended leaf handed its processes to the middle,
-/// and the middle handed them on to the root. The middle's next end would
-/// take them back, so its wake is refused while they run.
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn a_wake_is_refused_while_processes_handed_through_it_still_run() {
-    let (runtime, _dir) = runtime().await;
-    let root = create(&runtime, None);
-    let middle = create(&runtime, Some(root.id));
-    let leaf = create(&runtime, Some(middle.id));
-    end(&runtime, leaf.id, completed(), 1);
-    end(&runtime, middle.id, completed(), 1);
-    runtime.handed_to.lock().insert(leaf.id, middle.id);
-    runtime.handed_to.lock().insert(middle.id, root.id);
-    let mut process = std::process::Command::new("sleep")
-        .arg("30")
-        .env(aether_core::agent::PROCESS_AGENT_ENV, leaf.id.to_string())
-        .spawn()
-        .expect("sleep");
-
-    let err = runtime.wake_agent(middle.id, Actor::user());
-    process.kill().expect("kill");
-    process.wait().expect("reaped");
-
-    let text = err
-        .expect_err("the leaf's process runs for the root")
-        .to_string();
-    assert!(text.contains(&process.id().to_string()), "{text}");
-    assert!(text.contains(&root.id.to_string()), "{text}");
-    let woken = runtime.wake_agent(middle.id, Actor::user());
-    assert_eq!(woken.expect("nothing runs now").status, AgentStatus::Ready);
-}
-
-/// A hand-up through the agent after its scan changes what its next reap
-/// takes: the wake is refused as winding down, never checked on a stale set.
-#[tokio::test]
-async fn a_hand_up_through_the_agent_after_its_scan_refuses_the_reopen() {
-    let (runtime, _dir) = runtime().await;
-    let root = create(&runtime, None);
-    let middle = create(&runtime, Some(root.id));
-    let leaf = create(&runtime, Some(middle.id));
-    end(&runtime, middle.id, completed(), 1);
-    runtime.handed_to.lock().insert(middle.id, root.id);
-    let scanned = runtime.scan_handed_processes(middle.id).expect("scan");
-    assert!(scanned.looked, "{scanned:?}");
-    end(&runtime, leaf.id, completed(), 1);
-    runtime.handed_to.lock().insert(leaf.id, middle.id);
-
-    let row = runtime.store.agent(middle.id).unwrap().unwrap();
-    let hold = runtime.hold();
-    let err = runtime
-        .refuse_handed_processes(&hold, &row, &scanned)
-        .expect_err("the leaf's hand-up came after the scan");
-    assert!(err.to_string().contains("winding down"), "{err}");
 }

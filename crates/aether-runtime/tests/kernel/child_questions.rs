@@ -194,7 +194,7 @@ async fn a_childs_report_wakes_its_parent_and_the_wait_resumes() {
             _ => None,
         })
         .collect::<Vec<_>>();
-    let woke = format!("message from your child {}", child.id);
+    let woke = format!("message from {}, whose task you are waiting on", child.id);
     assert!(reasons.contains(&woke), "{reasons:?}");
 }
 
@@ -305,7 +305,7 @@ async fn a_delegated_child_is_told_how_to_ask_its_parent() {
         .runtime
         .create_agent(child_spec, Actor::user())
         .expect("child");
-    let prompt = aether_context::render::role_task(&child, None);
+    let prompt = aether_context::render::role_task(&child, None, Some(&root));
     assert!(
         prompt.contains(&format!("send_message to {}", root.id)),
         "{prompt}"

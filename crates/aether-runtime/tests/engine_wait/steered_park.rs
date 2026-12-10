@@ -42,7 +42,7 @@ async fn steered_but_unread(
 
 /// The model's visible text before it waits: it settles any reply owed to a
 /// person, as the model in #329 did before calling `wait_for`.
-async fn say_before_waiting(h: &Harness, turn: &TurnStarted, text: &str) {
+pub(super) async fn say_before_waiting(h: &Harness, turn: &TurnStarted, text: &str) {
     let events = turn.events.upgrade().expect("the turn is live");
     events
         .send(EngineEvent::Assistant {

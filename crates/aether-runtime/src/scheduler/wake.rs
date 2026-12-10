@@ -71,8 +71,8 @@ pub(super) fn wake_reason(condition: &WaitCondition, oracle: &RuntimeOracle<'_>)
 }
 
 /// Inbox items that should reach a waiting agent now: words from a person or
-/// from this agent's own supervisor or one of its children, any message from
-/// the agent owning a task `awaiting` waits on, a question from a descendant that waits on this
+/// from this agent's own supervisor, any message from the agent owning a task
+/// `awaiting` waits on, a question from a descendant that waits on this
 /// agent's answer, or a child that failed or was cancelled and will never
 /// report success. Any other agent's message - a sibling, an unrelated agent -
 /// waits until the condition is satisfied.
@@ -144,13 +144,10 @@ fn urgent_item(runtime: &Runtime, agent: &Agent, kind: &InboxKind) -> Result<Opt
             from: Actor::Agent { id },
             ..
         } => {
-            if awaits_reply(runtime, agent.id, *id)? {
-                format!("question from {id}, which is waiting for your answer")
-            } else if is_child(runtime, agent.id, *id)? {
-                format!("message from your child {id}")
-            } else {
+            if !awaits_reply(runtime, agent.id, *id)? {
                 return Ok(None);
             }
+            format!("question from {id}, which is waiting for your answer")
         }
         InboxKind::TaskFailed { .. } | InboxKind::ChildFailed { .. } => {
             "a delegated task failed".to_owned()
@@ -163,19 +160,6 @@ fn urgent_item(runtime: &Runtime, agent: &Agent, kind: &InboxKind) -> Result<Opt
         _ => return Ok(None),
     };
     Ok(Some(reason))
-}
-
-/// Whether `sender` is a direct child of `recipient`: a child speaks to its
-/// parent only for something the parent should hear before its wait ends.
-fn is_child(runtime: &Runtime, recipient: AgentId, sender: AgentId) -> Result<bool> {
-    if sender == recipient {
-        return Ok(false);
-    }
-    let Some(child) = runtime.store.agent(sender)? else {
-        return Ok(false);
-    };
-    debug_assert_eq!(child.id, sender);
-    Ok(child.parent == Some(recipient))
 }
 
 /// Whether `sender`, a descendant of `recipient`, waits for a message from

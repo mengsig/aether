@@ -68,8 +68,7 @@ impl Tool for CompleteTask {
                 "properties": {
                     "summary": {"type": "string", "description": "Durable summary of what was done and where."},
                     "artifacts": {"type": "array", "items": {"type": "string"}, "description": "Artifact ids (art_...) to attach."},
-                    "structured": {"type": "object", "description": "Optional machine-readable result."},
-                    "cancel_children": {"type": "boolean", "description": "Cancel your live children first."}
+                    "structured": {"type": "object", "description": "Optional machine-readable result."}
                 },
                 "required": ["summary"],
                 "additionalProperties": false
@@ -102,14 +101,11 @@ impl Tool for CompleteTask {
             artifacts: Vec<String>,
             #[serde(default)]
             structured: Option<Value>,
-            #[serde(default)]
-            cancel_children: Option<bool>,
         }
         let Input {
             summary,
             artifacts,
             structured,
-            cancel_children,
         } = parse_input(input)?;
         if summary.trim().is_empty() {
             return Err(ToolError::InvalidInput("summary is empty".into()));
@@ -123,7 +119,6 @@ impl Tool for CompleteTask {
             summary,
             artifacts,
             structured,
-            cancel_children: cancel_children.unwrap_or(false),
         }))
     }
 }

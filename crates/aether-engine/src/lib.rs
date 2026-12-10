@@ -14,6 +14,7 @@ pub mod codex;
 pub mod codex_app;
 pub mod contract;
 pub mod detect;
+mod git_dir;
 mod lifeline;
 mod offline;
 pub mod orphans;
@@ -40,7 +41,9 @@ pub use claude_code::ClaudeCodeEngine;
 pub use codex::CodexEngine;
 pub use codex_app::CodexAppEngine;
 pub use detect::{DetectError, EngineVersion};
-pub use scope::{agent_slice_status, set_agent_slice};
+#[cfg(target_os = "linux")]
+pub use scope::probe_agent_slice_memory_pressure;
+pub use scope::{agent_slice_status, agent_slice_status_with_pressure, set_agent_slice};
 pub use usage::{RequestUsage, UsageRequestId};
 
 /// Encode the native override used by Codex exec and app-server launches.
@@ -284,6 +287,8 @@ pub enum EngineEvent {
         tool_use_id: String,
         content: String,
         is_error: bool,
+        /// A process exit code supplied by the engine.
+        exit_code: Option<i64>,
     },
     /// Subscription or rate-limit information, kept verbatim for the UI.
     RateLimit { payload: Value },
@@ -397,9 +402,19 @@ pub struct EngineRun {
 pub struct EngineLaunchContext {
     pub run_id: aether_core::id::RunId,
     pub agent_id: aether_core::id::AgentId,
+    /// Which run of the agent the engine is for: how many completions the
+    /// agent was woken past. Tags what the engine starts.
+    pub generation: u32,
     pub task_id: Option<aether_core::id::TaskId>,
     /// Closed when the daemon stops: the engine process then never starts.
     pub spawns: SpawnGate,
+}
+
+impl EngineLaunchContext {
+    /// The run that owns the processes this launch starts.
+    pub fn owner(&self) -> aether_core::agent::ProcessOwner {
+        aether_core::agent::ProcessOwner::new(self.agent_id, self.generation)
+    }
 }
 
 #[async_trait::async_trait]
@@ -410,6 +425,16 @@ pub trait Engine: Send + Sync {
     /// Check known local prerequisites before creating a delegated agent.
     /// Engines still enforce the requested policy when a turn starts.
     fn validate_network_policy(&self, _network_access: bool) -> Result<(), EngineError> {
+        Ok(())
+    }
+    /// Check whether a delegated workspace can be represented by this engine.
+    fn validate_workspace_scope(
+        &self,
+        _cwd: &Path,
+        _allowed_paths: &[PathBuf],
+        _network_access: bool,
+        _bypass_permissions: bool,
+    ) -> Result<(), EngineError> {
         Ok(())
     }
     /// Read account limits without starting a model turn. Unsupported adapters return `None`.
@@ -445,6 +470,13 @@ pub trait Engine: Send + Sync {
     fn gates_permissions(&self) -> bool {
         true
     }
+}
+
+/// Whether the parity bench's opt-in `AETHER_PARITY_ABLATE` names `switch`.
+pub(crate) fn parity_ablated(switch: &str) -> bool {
+    assert!(!switch.is_empty(), "a switch has a name");
+    let names = std::env::var("AETHER_PARITY_ABLATE").unwrap_or_default();
+    names.split(',').any(|name| name.trim() == switch)
 }
 
 /// Take the daemon's secrets and its own reach out of a child's environment.
@@ -616,7 +648,7 @@ pub(crate) fn spawn_gated(
             || cancel.is_cancelled(),
             || {
                 let (child, watch, record) = lifeline::spawn_recorded(command, token)?;
-                let adoption = scope::Adoption::begin(Some(launch.agent_id));
+                let adoption = scope::Adoption::begin(Some(launch.owner()));
                 Ok((child, watch, adoption, record))
             },
         )
@@ -679,8 +711,7 @@ where
     use tokio::io::AsyncWriteExt as _;
 
     ensure_workspace(&cwd)?;
-    let agent = launch.map(|launch| launch.agent_id);
-    let mut command = scope::command(program, agent);
+    let mut command = scope::command(program, launch.map(EngineLaunchContext::owner));
     command
         .args(&args)
         .current_dir(&cwd)

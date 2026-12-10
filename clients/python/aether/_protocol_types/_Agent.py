@@ -21,6 +21,7 @@ class Agent(TypedDict, total=False):
     engine_session: str | None  # optional
     engine_usage: _protocol.EngineSessionUsage | None  # optional
     fallbacks: list[_protocol.ModelRef]  # optional
+    generation: int  # optional
     id: _protocol.AgentId
     inbox_cursor: int  # optional
     last_event_at: str | None  # optional

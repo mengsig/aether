@@ -3,7 +3,9 @@ use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+
+use aether_core::agent::ProcessOwner;
 
 use aether_core::id::{AgentId, ProcessId};
 use nix::sys::signal::{Signal, killpg};
@@ -19,6 +21,7 @@ pub(crate) const CALL_ENV: &str = "AETHER_FOREGROUND_CALL";
 pub(crate) struct Journal {
     directory: PathBuf,
     boot_id: String,
+    recovered: HashMap<ProcessOwner, Vec<PathBuf>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -40,6 +43,8 @@ struct Record {
     /// recovery cannot prove what is left of the call its own.
     #[serde(default)]
     agent: Option<AgentId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<ProcessOwner>,
 }
 
 /// What recovery found of a recorded group.
@@ -88,7 +93,10 @@ impl Registration {
 impl Journal {
     /// Stop what a crashed daemon's recorded groups left running. Returns the
     /// agents whose foreground call could not be proven stopped or spared.
-    pub fn recover(directory: PathBuf) -> io::Result<(Self, HashSet<AgentId>)> {
+    pub fn recover(
+        directory: PathBuf,
+        preserve: impl Fn(ProcessOwner) -> bool,
+    ) -> io::Result<(Self, HashSet<AgentId>)> {
         match std::fs::DirBuilder::new().mode(0o700).create(&directory) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -103,8 +111,9 @@ impl Journal {
                 "background journal must be a private directory owned by this user",
             ));
         }
-        let journal = Self {
+        let mut journal = Self {
             directory,
+            recovered: HashMap::new(),
             boot_id: std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?
                 .trim()
                 .to_owned(),
@@ -118,40 +127,112 @@ impl Journal {
             {
                 std::fs::remove_file(path)?;
             } else if path.extension().is_some_and(|ext| ext == "json") {
-                unstopped.extend(journal.recover_record(&path, Path::new("/proc"))?);
+                unstopped.extend(journal.recover_or_keep(path, &preserve)?);
             }
         }
         Ok((journal, unstopped))
     }
 
-    /// Recover the group recorded at `path`; the agent of a foreground call
-    /// whose leftovers recovery spared unproven, which must not resume beside them.
-    fn recover_record(&self, path: &Path, proc_root: &Path) -> io::Result<Option<AgentId>> {
+    fn recover_or_keep(
+        &mut self,
+        path: PathBuf,
+        preserve: &impl Fn(ProcessOwner) -> bool,
+    ) -> io::Result<Option<AgentId>> {
+        let Some(record) = Self::read_record(&path)? else {
+            return Ok(None);
+        };
+        if let Some(origin) = record.origin
+            && record.job.is_some()
+            && record.boot_id == self.boot_id
+            && record.uid == geteuid().as_raw()
+            && preserve(origin)
+        {
+            self.recovered.entry(origin).or_default().push(path);
+            return Ok(None);
+        }
+        self.stop_record(&path, &record, Path::new("/proc"))
+    }
+
+    pub fn recovered_runs(&self) -> impl Iterator<Item = ProcessOwner> + '_ {
+        self.recovered.keys().copied()
+    }
+
+    pub fn stop_recovered_runs(&mut self, runs: &[ProcessOwner]) -> io::Result<()> {
+        let proc_root = Path::new("/proc");
+        for run in runs {
+            let Some(paths) = self.recovered.remove(run) else {
+                continue;
+            };
+            let result = self.stop_recovered_records(&paths, proc_root);
+            if let Err(error) = result {
+                self.recovered.insert(*run, paths);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn stop_recovered_records(&self, paths: &[PathBuf], proc_root: &Path) -> io::Result<()> {
+        for path in paths {
+            let record = match Self::read_record(path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                result => result?,
+            };
+            if let Some(record) = record {
+                assert!(record.job.is_some() && record.origin.is_some());
+                self.stop_record(path, &record, proc_root)?;
+                if path.try_exists()? {
+                    return Err(io::Error::other(format!(
+                        "could not stop recovered job at {}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn read_record(path: &Path) -> io::Result<Option<Record>> {
         let bytes = std::fs::read(path)
             .map_err(|e| io::Error::new(e.kind(), format!("reading {}: {e}", path.display())))?;
-        // Only a host crash between publish and the deferred fsync leaves this,
-        // and that crash killed the group too.
         if bytes.is_empty() {
             tracing::warn!(record = %path.display(), "removing empty background record left by a host crash");
             std::fs::remove_file(path)?;
             return Ok(None);
         }
-        let record: Record = serde_json::from_slice(&bytes).map_err(|e| {
+        serde_json::from_slice(&bytes).map(Some).map_err(|e| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("invalid background record {}: {e}", path.display()),
             )
-        })?;
-        let stopped = self.matches(&record, proc_root).and_then(|(found, foreign)| {
+        })
+    }
+
+    #[cfg(test)]
+    fn recover_record(&self, path: &Path, proc_root: &Path) -> io::Result<Option<AgentId>> {
+        let Some(record) = Self::read_record(path)? else {
+            return Ok(None);
+        };
+        self.stop_record(path, &record, proc_root)
+    }
+
+    /// Stop the recorded group and return the agent of an unproven foreground call.
+    fn stop_record(
+        &self,
+        path: &Path,
+        record: &Record,
+        proc_root: &Path,
+    ) -> io::Result<Option<AgentId>> {
+        let stopped = self.matches(record, proc_root).and_then(|(found, foreign)| {
             if found == Found::Recorded {
                 tracing::warn!(pgid = record.pgid, record = %path.display(), "killing orphan host process group");
-                kill_recorded_group(&record, proc_root)?;
+                kill_recorded_group(record, proc_root)?;
             }
             Ok((found, foreign))
         });
         let (found, foreign) = match stopped {
             Ok(stopped) => stopped,
-            Err(error) => return Self::unstoppable(&record, error),
+            Err(error) => return Self::unstoppable(record, error),
         };
         if record.boot_id == self.boot_id
             && record.uid == geteuid().as_raw()
@@ -195,8 +276,13 @@ impl Journal {
         Ok(None)
     }
 
-    pub fn register(&self, id: ProcessId, pgid: u32) -> io::Result<(Registration, Durability)> {
-        let (registration, file) = self.publish(id, pgid, Some(id), None, None)?;
+    pub fn register(
+        &self,
+        id: ProcessId,
+        pgid: u32,
+        origin: Option<ProcessOwner>,
+    ) -> io::Result<(Registration, Durability)> {
+        let (registration, file) = self.publish(id, pgid, Some(id), None, None, origin)?;
         let directory = std::fs::File::open(&self.directory)?;
         Ok((registration, Durability { file, directory }))
     }
@@ -210,12 +296,14 @@ impl Journal {
         pgid: u32,
         agent: AgentId,
     ) -> io::Result<Registration> {
-        let (registration, _file) = self.publish(call, pgid, None, Some(call), Some(agent))?;
+        let (registration, _file) =
+            self.publish(call, pgid, None, Some(call), Some(agent), None)?;
         Ok(registration)
     }
 
     /// Publish the record of group `pgid` as `name`; recovery also stops what
     /// a `job` left outside the group, but only the group of a `call`.
+    #[allow(clippy::too_many_arguments)]
     fn publish(
         &self,
         name: ProcessId,
@@ -223,6 +311,7 @@ impl Journal {
         job: Option<ProcessId>,
         call: Option<ProcessId>,
         agent: Option<AgentId>,
+        origin: Option<ProcessOwner>,
     ) -> io::Result<(Registration, std::fs::File)> {
         assert!(
             job.is_none() || call.is_none(),
@@ -244,6 +333,7 @@ impl Journal {
             call,
             session: Some(identity.session),
             agent,
+            origin,
         };
         let path = self.directory.join(format!("{name}.json"));
         let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;

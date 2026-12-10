@@ -13,13 +13,17 @@ pub struct TokenEstimator;
 impl TokenEstimator {
     /// Roughly 3.6 characters per token for mixed prose and code.
     pub fn text(&self, text: &str) -> u32 {
-        (text.len() as f64 / 3.6).ceil() as u32
+        self.text_bytes(text.len())
+    }
+
+    pub(crate) fn text_bytes(&self, bytes: usize) -> u32 {
+        (bytes as f64 / 3.6).ceil() as u32
     }
 
     pub fn message(&self, message: &Message) -> u32 {
-        let mut total = 4; // role and framing overhead
+        let mut total: u32 = 4; // role and framing overhead
         for block in &message.content {
-            total += match block {
+            let tokens = match block {
                 ContentBlock::Text { text } => self.text(text),
                 // No request builder replays unsigned reasoning (e.g. Codex's).
                 ContentBlock::Thinking {
@@ -27,6 +31,14 @@ impl TokenEstimator {
                     redacted: false,
                     ..
                 } => 0,
+                // Replayed as input: the provider's count if it is larger than
+                // the size, which a missing count leaves as the only signal.
+                ContentBlock::ResponsesReasoning(item) => {
+                    let sized = self.text_bytes(item.wire_text_len());
+                    sized
+                        .max(item.reported_tokens().unwrap_or(0))
+                        .saturating_add(8)
+                }
                 ContentBlock::Thinking {
                     text, signature, ..
                 } => self.text(text) + signature.as_deref().map(|s| self.text(s)).unwrap_or(0),
@@ -46,12 +58,16 @@ impl TokenEstimator {
                 ContentBlock::ImageRef(_) => STORED_IMAGE_TOKENS,
                 ContentBlock::Compaction { content, .. } => self.text(content),
             };
+            // A provider-reported count can be huge; saturate instead of wrapping.
+            total = total.saturating_add(tokens);
         }
         total
     }
 
     pub fn messages(&self, messages: &[Message]) -> u32 {
-        messages.iter().map(|m| self.message(m)).sum()
+        messages
+            .iter()
+            .fold(0, |sum, m| sum.saturating_add(self.message(m)))
     }
 
     /// The Anthropic API drops everything before its newest compaction block,
@@ -102,6 +118,30 @@ mod tests {
             e.messages_after_compaction(&history[..1]),
             e.messages(&history[..1])
         );
+    }
+
+    #[test]
+    fn replayed_reasoning_counts_its_reported_tokens_or_its_size() {
+        let e = TokenEstimator;
+        let mut item = aether_core::model::ResponsesReasoningItem::new(serde_json::json!({
+            "type": "reasoning", "id": "rs_1", "encrypted_content": "x".repeat(3_600)
+        }))
+        .unwrap();
+        let message = |item: &aether_core::model::ResponsesReasoningItem| Message {
+            role: aether_core::model::MessageRole::Assistant,
+            content: vec![ContentBlock::ResponsesReasoning(item.clone())],
+        };
+        let sized = e.message(&message(&item));
+        assert!(sized >= 1_000, "{sized}");
+        item.set_reported_tokens(5_000);
+        assert!(e.message(&message(&item)) >= 5_000);
+        item.set_reported_tokens(10);
+        assert_eq!(e.message(&message(&item)), sized);
+        item.set_reported_tokens(u32::MAX);
+        assert_eq!(e.message(&message(&item)), u32::MAX);
+        let mut half = item.clone();
+        half.set_reported_tokens(u32::MAX / 2 + 1);
+        assert_eq!(e.messages(&[message(&half), message(&half)]), u32::MAX);
     }
 
     #[test]

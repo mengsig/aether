@@ -742,3 +742,38 @@ fn the_latest_agent_custom_event_is_the_agents_own_newest_with_that_name() {
     assert_eq!(step(mine, "workspace.head"), Some(2));
     assert_eq!(step(other, "workspace.head"), None);
 }
+
+#[test]
+fn metas_with_a_prefix_are_listed_in_key_order_and_no_others() {
+    let store = SqliteStore::open_in_memory().expect("open");
+    let set = |key: &str, value: &str| {
+        store
+            .commit(Commit::new().mutate(Mutation::SetMeta {
+                key: key.into(),
+                value: value.into(),
+            }))
+            .expect("meta");
+    };
+    // `%` and `_` are plain characters of a key, not patterns.
+    for (key, value) in [
+        ("hand/b", "2"),
+        ("hand/a", "1"),
+        ("handy", "3"),
+        ("h%nd/c", "4"),
+    ] {
+        set(key, value);
+    }
+    let listed = store.metas_with_prefix("hand/").expect("listed");
+    assert_eq!(
+        listed,
+        vec![("hand/a".into(), "1".into()), ("hand/b".into(), "2".into())]
+    );
+    assert_eq!(store.metas_with_prefix("h%").expect("literal").len(), 1);
+    store
+        .commit(Commit::new().mutate(Mutation::DeleteMeta {
+            key: "hand/a".into(),
+        }))
+        .expect("delete");
+    assert_eq!(store.metas_with_prefix("hand/").expect("listed").len(), 1);
+    assert!(store.metas_with_prefix("absent/").expect("none").is_empty());
+}

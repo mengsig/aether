@@ -6,6 +6,7 @@ fn context() -> EngineLaunchContext {
     EngineLaunchContext {
         run_id: RunId::from_ulid(ulid::Ulid::from(0x123456789abcdef_u128)),
         agent_id: AgentId::from_ulid(ulid::Ulid::from(2_u128)),
+        generation: 0,
         task_id: Some(TaskId::from_ulid(ulid::Ulid::from(3_u128))),
         spawns: crate::SpawnGate::default(),
     }

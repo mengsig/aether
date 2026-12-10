@@ -44,13 +44,14 @@ use crate::{CommitHold, Result, Runtime, RuntimeError};
 
 mod completion;
 mod prose_result;
-use completion::mark_completed;
+pub(crate) use completion::mark_completed;
 pub(crate) use completion::{AnswerJobs, CompletionSource, prose_only_next};
 
 mod state;
 use state::*;
 pub(crate) use state::{agent_row, agent_row_with_session, close_exhaustion_episode};
 mod execution;
+mod responses_reasoning;
 use execution::*;
 mod compaction;
 pub(crate) use compaction::{
@@ -74,7 +75,7 @@ mod actions;
 pub(crate) use actions::apply_action;
 pub(crate) use waiting::validate_wait;
 pub(crate) mod reply_obligation;
-mod waiting;
+pub(crate) mod waiting;
 pub(crate) use waiting::has_direct_user_message;
 use waiting::*;
 pub(crate) use waiting::{
@@ -243,6 +244,9 @@ pub(crate) struct TurnCtx {
     /// The turn's latest tool result, when it was an error and no tool call
     /// came after it. Recorded at the turn's end as unanswered.
     pub(crate) unanswered_tool_error: Option<FailedToolCall>,
+    /// The inbox seq `agent.resume_wait` hears answers after: where it began
+    /// (where the agent parked, for a scheduler-kept wait), so taken-in answers count.
+    pub(crate) resume_since: u64,
 }
 
 /// A failed tool call: which tool, and what it said.
@@ -289,6 +293,7 @@ impl TurnCtx {
         aether_engine::EngineLaunchContext {
             run_id: self.agent.run,
             agent_id: self.agent.id,
+            generation: self.agent.generation,
             task_id: self.task.as_ref().map(|task| task.id),
             spawns: spawns.clone(),
         }
@@ -408,13 +413,9 @@ fn begin_turn(
         .store
         .agent(agent_id)?
         .ok_or_else(|| RuntimeError::NotFound(agent_id.to_string()))?;
-    if agent.status.kind() != AgentStatusKind::Ready {
-        return Ok(None);
-    }
-    // §3.8: the scheduler read `paused` at the top of its tick and did store
-    // I/O before dispatching, so a pause taken in that window would otherwise
-    // let a whole turn run after the caller was told the pause was in force.
-    if agent.paused {
+    // §3.8: a pause taken after the scheduler's tick read `paused` would
+    // otherwise let a whole turn run after the caller was told it was in force.
+    if agent.status.kind() != AgentStatusKind::Ready || agent.paused {
         return Ok(None);
     }
     let turn = agent.stats.turns + 1;
@@ -447,6 +448,7 @@ fn begin_turn(
         reply_given_unrecorded: false,
         start_handoff,
         unanswered_tool_error: None,
+        resume_since: agent.inbox_cursor,
     };
     let mut commit = start_commit(&ctx, &lease, task.as_mut(), at)?;
     commit.push_mutation(Mutation::UpsertAgent(agent.clone()));
@@ -554,6 +556,10 @@ pub(crate) enum Next {
     Ready,
     Waiting(WaitCondition),
     Completed(Option<String>),
+    ImplicitlyCompleted {
+        task: aether_core::id::TaskId,
+        result: aether_core::task::TaskResult,
+    },
     Failed(String),
     Cancelled(Option<String>),
     /// The operator stopped the turn; the agent idles until spoken to.

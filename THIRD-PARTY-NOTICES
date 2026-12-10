@@ -28,6 +28,7 @@ atomic-waker 1.1.2: Apache-2.0 OR MIT (https://github.com/smol-rs/atomic-waker)
 aws-lc-rs 1.19.0: ISC AND (Apache-2.0 OR ISC) (https://github.com/aws/aws-lc-rs)
 aws-lc-sys 0.47.0: ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) (https://github.com/aws/aws-lc-rs)
 base64 0.23.1: MIT OR Apache-2.0 (https://github.com/marshallpierce/rust-base64)
+bitflags 1.3.2: MIT/Apache-2.0 (https://github.com/bitflags/bitflags)
 bitflags 2.13.1: MIT OR Apache-2.0 (https://github.com/bitflags/bitflags)
 block-buffer 0.12.1: MIT OR Apache-2.0 (https://github.com/RustCrypto/utils)
 bstr 1.13.1: MIT OR Apache-2.0 (https://github.com/BurntSushi/bstr)
@@ -146,6 +147,7 @@ image-webp 0.2.4: MIT OR Apache-2.0 (https://github.com/image-rs/image-webp)
 indexmap 2.14.2: Apache-2.0 OR MIT (https://github.com/indexmap-rs/indexmap)
 indoc 2.0.7: MIT OR Apache-2.0 (https://github.com/dtolnay/indoc)
 instability 0.3.13: MIT (https://github.com/ratatui/instability)
+ioprio 0.2.0: MIT (https://github.com/4lDO2/ioprio-rs)
 ipnet 2.12.2: MIT OR Apache-2.0 (https://github.com/krisprice/ipnet)
 is-docker 0.2.0: MIT (https://github.com/TheLarkInn/is-docker)
 is-wsl 0.4.0: MIT (https://github.com/TheLarkInn/is-wsl)
@@ -166,6 +168,7 @@ lru 0.18.4: MIT (https://github.com/jeromefroe/lru-rs.git)
 markup5ever 0.40.0: MIT OR Apache-2.0 (https://github.com/servo/html5ever)
 matchers 0.2.0: MIT (https://github.com/hawkw/matchers)
 memchr 2.8.3: Unlicense OR MIT (https://github.com/BurntSushi/memchr)
+memoffset 0.6.5: MIT (https://github.com/Gilnaa/memoffset)
 memoffset 0.9.1: MIT (https://github.com/Gilnaa/memoffset)
 mime 0.3.18: MIT OR Apache-2.0 (https://github.com/hyperium/mime)
 miniz_oxide 0.8.9: MIT OR Zlib OR Apache-2.0 (https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide)
@@ -174,11 +177,16 @@ mio 1.2.3: MIT (https://github.com/tokio-rs/mio)
 moxcms 0.8.1: BSD-3-Clause OR Apache-2.0 (https://github.com/awxkee/moxcms.git)
 multiversion_no_op 1.0.0: Apache-2.0 OR MIT (https://github.com/hsivonen/multiversion_no_op)
 new_debug_unreachable 1.0.6: MIT (https://github.com/mbrubeck/rust-debug-unreachable)
+nix 0.21.0: MIT (https://github.com/nix-rust/nix)
 nix 0.32.0: MIT (https://github.com/nix-rust/nix)
 nu-ansi-term 0.50.3: MIT (https://github.com/nushell/nu-ansi-term)
 num-conv 0.2.2: MIT OR Apache-2.0 (https://github.com/jhpratt/num-conv)
 num-traits 0.2.19: MIT OR Apache-2.0 (https://github.com/rust-num/num-traits)
 num_threads 0.1.7: MIT OR Apache-2.0 (https://github.com/jhpratt/num_threads)
+objc2-core-foundation 0.3.2: Zlib OR Apache-2.0 OR MIT (https://github.com/madsmtm/objc2)
+    its package ships no licence file; the licence named above applies
+objc2-io-kit 0.3.2: Zlib OR Apache-2.0 OR MIT (https://github.com/madsmtm/objc2)
+    its package ships no licence file; the licence named above applies
 once_cell 1.21.4: MIT OR Apache-2.0 (https://github.com/matklad/once_cell)
 open 5.4.5: MIT (https://github.com/Byron/open-rs)
 openssl-probe 0.2.1: MIT OR Apache-2.0 (https://github.com/rustls/openssl-probe)
@@ -266,6 +274,7 @@ syn 2.0.119: MIT OR Apache-2.0 (https://github.com/dtolnay/syn)
 syn 3.0.10: MIT OR Apache-2.0 (https://github.com/dtolnay/syn)
 sync_wrapper 1.0.2: Apache-2.0 (https://github.com/Actyx/sync_wrapper)
 synstructure 0.13.2: MIT (https://github.com/mystor/synstructure)
+sysinfo 0.37.2: MIT (https://github.com/GuillaumeGomez/sysinfo)
 tempfile 3.27.0: MIT OR Apache-2.0 (https://github.com/Stebalien/tempfile)
 tendril 0.5.1: MIT OR Apache-2.0 (https://github.com/servo/html5ever)
 textwrap 0.16.4: MIT (https://github.com/mgeisler/textwrap)
@@ -1172,6 +1181,7 @@ SOFTWARE.
 ------------------------------------------------------------------------------
 atomic-waker 1.1.2 (LICENSE-APACHE)
 base64 0.23.1 (LICENSE-APACHE)
+bitflags 1.3.2 (LICENSE-APACHE)
 bitflags 2.13.1 (LICENSE-APACHE)
 block-buffer 0.12.1 (LICENSE-APACHE)
 bstr 1.13.1 (LICENSE-APACHE)
@@ -2079,6 +2089,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ------------------------------------------------------------------------------
+bitflags 1.3.2 (LICENSE-MIT)
 bitflags 2.13.1 (LICENSE-MIT)
 log 0.4.34 (LICENSE-MIT)
 num-traits 0.2.19 (LICENSE-MIT)
@@ -6598,6 +6609,32 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
+ioprio 0.2.0 (LICENSE)
+------------------------------------------------------------------------------
+
+MIT License
+
+Copyright (c) 2021 4lDO2
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+------------------------------------------------------------------------------
 ipnet 2.12.2 (LICENSE-APACHE)
 ------------------------------------------------------------------------------
 
@@ -7765,6 +7802,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ------------------------------------------------------------------------------
+memoffset 0.6.5 (LICENSE)
 memoffset 0.9.1 (LICENSE)
 ------------------------------------------------------------------------------
 
@@ -8179,6 +8217,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
+nix 0.21.0 (LICENSE)
 nix 0.32.0 (LICENSE)
 ------------------------------------------------------------------------------
 
@@ -10924,6 +10963,32 @@ Permission is hereby granted, free of charge, to any person obtaining a copy of 
 The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+------------------------------------------------------------------------------
+sysinfo 0.37.2 (LICENSE)
+------------------------------------------------------------------------------
+
+The MIT License (MIT)
+
+Copyright (c) 2015 Guillaume Gomez
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 ------------------------------------------------------------------------------
 tempfile 3.27.0 (LICENSE-MIT)

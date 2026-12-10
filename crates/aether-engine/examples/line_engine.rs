@@ -234,6 +234,7 @@ fn parse(line: &str) -> Vec<EngineEvent> {
             tool_use_id: text("id").unwrap_or_default(),
             content: text("content").unwrap_or_default(),
             is_error: value.get("error").and_then(Value::as_bool).unwrap_or(false),
+            exit_code: None,
         }],
         Some("done") => vec![EngineEvent::Done(EngineOutcome {
             usage: Usage {

@@ -76,13 +76,37 @@ impl Client {
                 command.name()
             ),
         };
+        let (place, advice) = self.mismatch_advice();
         Err(ClientError::Protocol(ErrorReply::new(
             ErrorCode::Unimplemented,
             format!(
-                "{message}: the daemon is older than this client. Restart it from this build \
-                 (`aether stop`, then start it again), or update Aether on the host. \
-                 Nothing was sent"
+                "{message}: {place} is older than this client. {advice}, or update Aether on \
+                 the host. Nothing was sent"
             ),
+        )))
+    }
+}
+
+impl Client {
+    /// Refuse an agent config naming a field whose feature this daemon does
+    /// not announce: it would create the agent and drop the field silently.
+    pub(crate) fn check_config_features(&self, command: &Command) -> Result<()> {
+        let needed = command.config_features();
+        if needed.is_empty() {
+            return Ok(());
+        }
+        let announced = |feature: &str| {
+            self.welcome
+                .as_ref()
+                .is_some_and(|w| w.features.iter().any(|f| f == feature))
+        };
+        let Some((field, feature)) = needed.into_iter().find(|(_, f)| !announced(f)) else {
+            return Ok(());
+        };
+        debug_assert!(!field.is_empty() && !feature.is_empty());
+        Err(ClientError::Incompatible(format!(
+            "daemon cannot set an agent's {field} (needs feature `{feature}`); update Aether. \
+             Nothing was sent"
         )))
     }
 }

@@ -69,6 +69,7 @@ impl Fixture {
             resume_wait: None,
             restarted_from: None,
             restarted_as: None,
+            generation: 0,
             engine_alive: false,
             last_event_at: None,
             config: AgentConfig::default(),
@@ -178,7 +179,7 @@ fn reason<'a>(report: &'a Value, path: &Path) -> &'a str {
 #[tokio::test]
 async fn owned_final_logs_preview_matches_deletion_and_user_logs_survive() {
     let f = Fixture::new().await;
-    let completed = f.owner(AgentStatus::Completed { summary: None });
+    let completed = f.owner(AgentStatus::Cancelled { reason: None });
     let cancelled = f.owner(AgentStatus::Cancelled { reason: None });
     f.store(&completed);
     f.store(&cancelled);
@@ -236,12 +237,13 @@ async fn claude_logs_opening_with_queue_records_are_reclaimed() {
 }
 
 #[tokio::test]
-async fn live_imported_and_wakeable_failed_owners_are_preserved() {
+async fn live_imported_and_wakeable_owners_are_preserved() {
     let f = Fixture::new().await;
     let statuses = [
         AgentStatus::Created,
         AgentStatus::Ready,
         AgentStatus::Running,
+        AgentStatus::Completed { summary: None },
         AgentStatus::Failed {
             error: "temporarily blocked".into(),
         },
@@ -275,7 +277,7 @@ async fn failed_with_successor_is_final_but_missing_owner_is_unknown() {
     owner.restarted_as = Some(AgentId::new());
     f.store(&owner);
     let restarted = f.owned("codex", &owner);
-    let absent = f.owned("codex", &f.owner(AgentStatus::Completed { summary: None }));
+    let absent = f.owned("codex", &f.owner(AgentStatus::Cancelled { reason: None }));
     let report = f.sweep(14, false);
     assert!(!restarted.log_paths[0].exists());
     assert!(absent.log_paths[0].exists());
@@ -288,13 +290,13 @@ async fn failed_with_successor_is_final_but_missing_owner_is_unknown() {
 #[tokio::test]
 async fn disabled_recent_future_and_retention_boundary_are_respected() {
     let f = Fixture::new().await;
-    let owner = f.owner(AgentStatus::Completed { summary: None });
+    let owner = f.owner(AgentStatus::Cancelled { reason: None });
     f.store(&owner);
     let records: Vec<_> = (0..4).map(|_| f.owned("codex", &owner)).collect();
     set_modified(&records[0].log_paths[0], at(56));
     set_modified(&records[1].log_paths[0], at(56) + Duration::from_nanos(1));
     set_modified(&records[2].log_paths[0], at(71));
-    let mut recent = f.owner(AgentStatus::Completed { summary: None });
+    let mut recent = f.owner(AgentStatus::Cancelled { reason: None });
     recent.updated_at = at(69).into();
     f.store(&recent);
     let recent_record = f.owned("claude-code", &recent);
@@ -315,7 +317,7 @@ async fn disabled_recent_future_and_retention_boundary_are_respected() {
 #[tokio::test]
 async fn current_owner_state_is_used_after_preview() {
     let f = Fixture::new().await;
-    let mut owner = f.owner(AgentStatus::Completed { summary: None });
+    let mut owner = f.owner(AgentStatus::Cancelled { reason: None });
     f.store(&owner);
     let record = f.owned("codex", &owner);
     assert!(f.sweep(14, true)["bytes_eligible"].as_u64().unwrap() > 0);
@@ -345,7 +347,7 @@ async fn state_and_file_are_rechecked_after_inspection_before_unlink() {
         reason(&report, &record.log_paths[0]),
         "owner is live or resumable"
     );
-    owner.status = AgentStatus::Completed { summary: None };
+    owner.status = AgentStatus::Cancelled { reason: None };
     f.store(&owner);
     let scan = f.runtime.inspect_engine_sessions().unwrap();
     fs::write(&record.log_paths[0], "replacement user data").unwrap();
@@ -366,11 +368,11 @@ async fn state_and_file_are_rechecked_after_inspection_before_unlink() {
 #[tokio::test]
 async fn recent_status_or_ownership_and_unrecognized_paths_are_retained() {
     let f = Fixture::new().await;
-    let mut recent = f.owner(AgentStatus::Completed { summary: None });
+    let mut recent = f.owner(AgentStatus::Cancelled { reason: None });
     recent.status_since = Some(at(69).into());
     f.store(&recent);
     let recent_log = f.owned("codex", &recent);
-    let owner = f.owner(AgentStatus::Completed { summary: None });
+    let owner = f.owner(AgentStatus::Cancelled { reason: None });
     f.store(&owner);
     let mut new_record = f.owned("claude-code", &owner);
     new_record.session_id = "recent-ownership".into();
@@ -410,7 +412,7 @@ async fn recent_status_or_ownership_and_unrecognized_paths_are_retained() {
 #[tokio::test]
 async fn winding_down_turn_and_cross_agent_reference_protect_final_logs() {
     let f = Fixture::new().await;
-    let owner = f.owner(AgentStatus::Completed { summary: None });
+    let owner = f.owner(AgentStatus::Cancelled { reason: None });
     f.store(&owner);
     let record = f.owned("codex", &owner);
     let cancel = tokio_util::sync::CancellationToken::new();
@@ -459,7 +461,7 @@ async fn winding_down_turn_and_cross_agent_reference_protect_final_logs() {
 #[tokio::test]
 async fn symlinks_directories_hardlinks_and_writable_files_are_preserved() {
     let f = Fixture::new().await;
-    let owner = f.owner(AgentStatus::Completed { summary: None });
+    let owner = f.owner(AgentStatus::Cancelled { reason: None });
     f.store(&owner);
     let records: Vec<_> = (0..5).map(|_| f.owned("codex", &owner)).collect();
     let outside = f.home.path().join("user-file");
@@ -507,7 +509,7 @@ async fn symlinks_directories_hardlinks_and_writable_files_are_preserved() {
 #[tokio::test]
 async fn mismatched_malformed_unknown_and_oversized_headers_are_preserved() {
     let f = Fixture::new().await;
-    let owner = f.owner(AgentStatus::Completed { summary: None });
+    let owner = f.owner(AgentStatus::Cancelled { reason: None });
     f.store(&owner);
     for engine in ["claude-code", "codex"] {
         for contents in [
@@ -536,7 +538,7 @@ async fn mismatched_malformed_unknown_and_oversized_headers_are_preserved() {
 #[tokio::test]
 async fn ambiguous_paths_are_kept_and_missing_or_unknown_paths_are_reported() {
     let f = Fixture::new().await;
-    let owner = f.owner(AgentStatus::Completed { summary: None });
+    let owner = f.owner(AgentStatus::Cancelled { reason: None });
     f.store(&owner);
     let record = f.owned("codex", &owner);
     let mut conflicting = record.clone();
@@ -566,7 +568,7 @@ async fn ambiguous_paths_are_kept_and_missing_or_unknown_paths_are_reported() {
 #[tokio::test]
 async fn file_and_parent_replacement_after_inspection_prevent_unlink() {
     let f = Fixture::new().await;
-    let owner = f.owner(AgentStatus::Completed { summary: None });
+    let owner = f.owner(AgentStatus::Cancelled { reason: None });
     let record = f.owned("claude-code", &owner);
     let path = &record.log_paths[0];
     let file = LogFile::inspect(path, &[&record]).unwrap();
@@ -588,7 +590,7 @@ async fn file_and_parent_replacement_after_inspection_prevent_unlink() {
 #[tokio::test]
 async fn bounded_sweeps_rotate_past_immutable_missing_records() {
     let f = Fixture::new().await;
-    let owner = f.owner(AgentStatus::Completed { summary: None });
+    let owner = f.owner(AgentStatus::Cancelled { reason: None });
     f.store(&owner);
     let mut missing = f.owned("claude-code", &owner);
     let path = missing.log_paths.remove(0);
@@ -705,7 +707,7 @@ async fn current_agent_and_other_session_references_override_expired_finality() 
 #[tokio::test]
 async fn durable_lease_and_quarantined_resource_protect_native_log() {
     let f = Fixture::new().await;
-    let owner = f.owner(AgentStatus::Completed { summary: None });
+    let owner = f.owner(AgentStatus::Cancelled { reason: None });
     f.store(&owner);
     let record = f.owned("codex", &owner);
     let lease = aether_core::lease::Lease::new(
@@ -735,7 +737,7 @@ async fn durable_lease_and_quarantined_resource_protect_native_log() {
 #[tokio::test]
 async fn preview_of_eligible_native_log_does_not_wait_for_mutation_locks() {
     let f = Fixture::new().await;
-    let owner = f.owner(AgentStatus::Completed { summary: None });
+    let owner = f.owner(AgentStatus::Cancelled { reason: None });
     f.store(&owner);
     let record = f.owned("codex", &owner);
     let sweep = f.runtime.storage_gc_lock.lock();

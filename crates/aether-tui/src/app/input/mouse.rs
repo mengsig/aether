@@ -32,6 +32,17 @@ impl App {
         if self.mouse == MouseMode::Off || mouse.modifiers.contains(KeyModifiers::SHIFT) {
             return Vec::new();
         }
+        // Clicks and drags are hit-tested against the frame as painted, so only a
+        // wheel outside a drag counts as input: dropping the divider shifts rows.
+        let dragging = cache.mouse.selection.as_ref().is_some_and(|s| s.dragging);
+        if !dragging
+            && matches!(
+                mouse.kind,
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+            )
+        {
+            self.note_mouse_input();
+        }
         if self.viewer.open && cache.viewer_area.contains((mouse.column, mouse.row).into()) {
             self.viewer_mouse(mouse);
             cache.pending_file_hit = None;

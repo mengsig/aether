@@ -369,6 +369,8 @@ pub struct ParseState {
     sends: NewerCounters,
     /// The current turn's last non-blank agent message: its answer.
     final_text: Option<String>,
+    /// MCP tool calls announced when they started and not completed yet.
+    mcp_started: std::collections::BTreeSet<String>,
 }
 
 impl ParseState {
@@ -452,6 +454,9 @@ pub fn parse_line(line: &str, state: &mut ParseState) -> Vec<EngineEvent> {
                 && let Some(text) = item["text"].as_str().filter(|t| !t.trim().is_empty())
             {
                 state.final_text = Some(text.to_owned());
+            }
+            if item["type"].as_str() == Some("mcp_tool_call") && kind != "item.updated" {
+                return mcp_call_events(kind == "item.completed", item, &mut state.mcp_started);
             }
             item_events(kind, item)
         }
@@ -615,6 +620,53 @@ pub(crate) fn mcp_call_failed(item: &Value) -> bool {
         || result["is_error"].as_bool() == Some(true)
 }
 
+/// An MCP tool call: announced when it starts, so the runtime knows it is
+/// open while it runs, and settled by its result. A completion whose start
+/// was never seen carries both.
+fn mcp_call_events(
+    completed: bool,
+    item: &Value,
+    started: &mut std::collections::BTreeSet<String>,
+) -> Vec<EngineEvent> {
+    let id = item["id"].as_str().unwrap_or("").to_owned();
+    let announced = if completed {
+        started.remove(&id)
+    } else {
+        !started.insert(id.clone())
+    };
+    debug_assert_eq!(started.contains(&id), !completed);
+    let mut events = Vec::new();
+    if !announced {
+        let server = item["server"].as_str().unwrap_or("mcp");
+        let tool = item["tool"].as_str().unwrap_or("tool");
+        events.push(EngineEvent::Assistant {
+            content: vec![ContentBlock::ToolUse {
+                id: id.clone(),
+                name: format!("mcp__{server}__{tool}"),
+                input: item
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or(Value::Object(Default::default())),
+            }],
+            usage: None,
+            model: None,
+        });
+    }
+    if completed {
+        events.push(EngineEvent::ToolResult {
+            tool_use_id: id,
+            content: item
+                .get("result")
+                .map(|r| r.to_string())
+                .unwrap_or_default(),
+            is_error: mcp_call_failed(item),
+            exit_code: None,
+        });
+    }
+    debug_assert!(events.len() <= 2);
+    events
+}
+
 fn item_events(kind: &str, item: &Value) -> Vec<EngineEvent> {
     let id = item
         .get("id")
@@ -693,6 +745,7 @@ fn item_events(kind: &str, item: &Value) -> Vec<EngineEvent> {
                         exit.map(|c| c.to_string()).unwrap_or_else(|| "?".into())
                     ),
                     is_error: exit.is_some_and(|c| c != 0) || status == Some("failed"),
+                    exit_code: exit,
                 }];
                 // The turn's end closes still-running items with their status
                 // unchanged: those processes did not exit, the run is ending.
@@ -733,34 +786,7 @@ fn item_events(kind: &str, item: &Value) -> Vec<EngineEvent> {
                     tool_use_id: id,
                     content: changes.join("\n"),
                     is_error: item.get("status").and_then(Value::as_str) == Some("failed"),
-                },
-            ]
-        }
-        "mcp_tool_call" if completed => {
-            let server = item.get("server").and_then(Value::as_str).unwrap_or("mcp");
-            let tool = item.get("tool").and_then(Value::as_str).unwrap_or("tool");
-            let name = format!("mcp__{server}__{tool}");
-            let result = item
-                .get("result")
-                .map(|r| r.to_string())
-                .unwrap_or_default();
-            vec![
-                EngineEvent::Assistant {
-                    content: vec![ContentBlock::ToolUse {
-                        id: id.clone(),
-                        name,
-                        input: item
-                            .get("arguments")
-                            .cloned()
-                            .unwrap_or(Value::Object(Default::default())),
-                    }],
-                    usage: None,
-                    model: None,
-                },
-                EngineEvent::ToolResult {
-                    tool_use_id: id,
-                    content: result,
-                    is_error: mcp_call_failed(item),
+                    exit_code: None,
                 },
             ]
         }

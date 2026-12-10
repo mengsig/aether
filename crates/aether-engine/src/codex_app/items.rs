@@ -55,8 +55,8 @@ pub(super) fn tool_use_of(item: &Value) -> Option<ContentBlock> {
     Some(ContentBlock::ToolUse { id, name, input })
 }
 
-/// The result text of a completed tool item: (content, is_error).
-pub(super) fn tool_result_of(item: &Value) -> Option<(String, bool)> {
+/// The result of a completed tool item: (content, is_error, exit_code).
+pub(super) fn tool_result_of(item: &Value) -> Option<(String, bool, Option<i64>)> {
     let status = item["status"].as_str().unwrap_or("");
     match item["type"].as_str()? {
         "commandExecution" => {
@@ -68,6 +68,7 @@ pub(super) fn tool_result_of(item: &Value) -> Option<(String, bool)> {
                     exit.map(|c| c.to_string()).unwrap_or_else(|| "?".into())
                 ),
                 exit.is_some_and(|c| c != 0) || status == "failed" || status == "declined",
+                exit,
             ))
         }
         "fileChange" => {
@@ -88,7 +89,7 @@ pub(super) fn tool_result_of(item: &Value) -> Option<(String, bool)> {
             if text.chars().count() > MAX_DIFF_CHARS {
                 text = format!("{}…", text.chars().take(MAX_DIFF_CHARS).collect::<String>());
             }
-            Some((text, status == "failed" || status == "declined"))
+            Some((text, status == "failed" || status == "declined", None))
         }
         "mcpToolCall" => {
             let content = if let Some(err) = item["error"]["message"].as_str() {
@@ -101,11 +102,11 @@ pub(super) fn tool_result_of(item: &Value) -> Option<(String, bool)> {
             } else {
                 content
             };
-            Some((content, crate::codex::mcp_call_failed(item)))
+            Some((content, crate::codex::mcp_call_failed(item), None))
         }
         "webSearch" => {
             let n = item["results"].as_array().map(Vec::len).unwrap_or(0);
-            Some((format!("{n} results"), false))
+            Some((format!("{n} results"), false, None))
         }
         _ => None,
     }

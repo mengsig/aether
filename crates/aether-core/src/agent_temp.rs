@@ -19,7 +19,7 @@ use crate::id::AgentId;
 
 #[path = "agent_temp_gc.rs"]
 mod gc;
-pub use gc::collect_leaf;
+pub use gc::{CleanupClaim, CleanupIdentity, LeafCleanup, collect_leaf};
 
 /// The variables an agent's processes find their temp directory in.
 pub const ENV_VARS: [&str; 3] = ["TMPDIR", "TMP", "TEMP"];
@@ -539,12 +539,17 @@ fn publish_marker(dir: &OwnedFd, root: &Path, instance_id: &str) -> io::Result<S
 /// The claim in the marker of the root `dir`. Opening never blocks, so a
 /// FIFO planted as the marker is refused rather than waited on.
 fn read_marker(dir: &OwnedFd, root: &Path) -> io::Result<String> {
+    read_marker_with_metadata(dir, root).map(|(claim, _)| claim)
+}
+
+fn read_marker_with_metadata(dir: &OwnedFd, root: &Path) -> io::Result<(String, fs::Metadata)> {
     let marker = root.join(MARKER);
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let fd = rustix::fs::openat(dir, MARKER, flags, Mode::empty())
         .map_err(|e| context(e, "cannot read", &marker))?;
     let file = fs::File::from(fd);
-    if !file.metadata()?.is_file() {
+    let stat = file.metadata()?;
+    if !stat.is_file() {
         return Err(refused(format!(
             "{} is not a regular file",
             marker.display()
@@ -554,7 +559,7 @@ fn read_marker(dir: &OwnedFd, root: &Path) -> io::Result<String> {
     file.take(MAX_MARKER_BYTES)
         .read_to_string(&mut claimed)
         .map_err(|e| context(e, "cannot read", &marker))?;
-    Ok(claimed)
+    Ok((claimed, stat))
 }
 
 fn claimed_elsewhere(root: &Path, claimed: &str) -> io::Error {

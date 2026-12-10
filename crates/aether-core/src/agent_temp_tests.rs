@@ -551,3 +551,85 @@ fn gc_refuses_a_replaced_root_and_preflights_depth_before_deleting() {
     assert!(collect_leaf(&root, agent, "gc-test", false).is_err());
     assert!(saved.join(leaf_name(agent)).join(MARKER).is_file());
 }
+
+#[test]
+fn gc_previews_and_removes_a_leaf_over_the_old_entry_limit() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = prepare_root(&temp.path().join("t"), "gc-test").unwrap();
+    let agent = AgentId::new();
+    let leaf = leaf_path(&root, agent);
+    ensure_agent_leaf(&leaf, agent, "gc-test").unwrap();
+    for i in 0..10_001 {
+        fs::write(leaf.join(i.to_string()), b"scratch").unwrap();
+    }
+    assert_eq!(
+        collect_leaf(&root, agent, "gc-test", true).unwrap(),
+        "would_remove"
+    );
+    assert_eq!(fs::read_dir(&leaf).unwrap().count(), 10_002);
+    assert_eq!(
+        collect_leaf(&root, agent, "gc-test", false).unwrap(),
+        "removed"
+    );
+    assert!(!leaf.exists());
+}
+
+#[test]
+fn a_receipt_with_a_missing_claim_can_only_remove_an_empty_leaf() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = prepare_root(&temp.path().join("t"), "gc-test").unwrap();
+    let agent = AgentId::new();
+    let leaf = leaf_path(&root, agent);
+    ensure_agent_leaf(&leaf, agent, "gc-test").unwrap();
+    let CleanupClaim::Owned(verified) = LeafCleanup::open(&root, agent, "gc-test", None).unwrap()
+    else {
+        panic!("the new leaf must be claimed");
+    };
+    let receipt = verified.identity();
+    drop(verified);
+
+    fs::remove_file(leaf.join(MARKER)).unwrap();
+    let scratch = leaf.join("keep");
+    fs::write(&scratch, b"keep").unwrap();
+    let CleanupClaim::Owned(mut resumed) =
+        LeafCleanup::open(&root, agent, "gc-test", Some(receipt)).unwrap()
+    else {
+        panic!("receipt must permit only an empty rmdir");
+    };
+    assert!(resumed.batch(true).is_err());
+    assert!(resumed.batch(false).is_err());
+    assert_eq!(fs::read(&scratch).unwrap(), b"keep");
+
+    fs::remove_file(&scratch).unwrap();
+    assert_eq!(resumed.batch(true).unwrap(), Some("would_remove"));
+    assert!(leaf.is_dir());
+    assert_eq!(resumed.batch(false).unwrap(), Some("removed"));
+    assert!(!leaf.exists());
+}
+
+#[test]
+fn a_preview_still_errors_when_the_root_loses_its_claim() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = prepare_root(&temp.path().join("t"), "gc-test").unwrap();
+    let agent = AgentId::new();
+    let leaf = leaf_path(&root, agent);
+    ensure_agent_leaf(&leaf, agent, "gc-test").unwrap();
+    let CleanupClaim::Owned(mut preview) =
+        LeafCleanup::open(&root, agent, "gc-test", None).unwrap()
+    else {
+        panic!("the leaf must have an exact claim");
+    };
+
+    fs::remove_file(root.join(MARKER)).unwrap();
+    let error = preview.batch(true).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    assert!(
+        error
+            .to_string()
+            .contains(root.join(MARKER).to_str().unwrap())
+    );
+    assert_eq!(
+        fs::read_to_string(leaf.join(MARKER)).unwrap(),
+        agent.to_string()
+    );
+}

@@ -55,10 +55,9 @@ async fn a_woken_turn_after_an_internal_failure_is_told_only_the_cause_and_numbe
     assert_eq!(woken.turn, 2);
 }
 
-/// A message from anyone but its parent or a person is refused, naming the
-/// commands that revive it.
+/// Messaging a failed agent is refused with the commands that revive it.
 #[tokio::test]
-async fn a_strangers_message_to_a_failed_agent_names_wake_and_restart() {
+async fn a_message_to_a_failed_agent_names_wake_and_restart() {
     let (runtime, _dir) = crate::test_runtime(|_| {}).await;
     runtime.shutdown().await;
     let (agent, _) = runtime
@@ -79,9 +78,9 @@ async fn a_strangers_message_to_a_failed_agent_names_wake_and_restart() {
         .send_message(
             agent.id,
             vec![aether_core::model::ContentBlock::text("are you there?")],
-            Actor::agent(aether_core::id::AgentId::new()),
+            Actor::user(),
         )
-        .expect_err("a stranger does not wake a failed agent")
+        .expect_err("a failed agent takes no message")
         .to_string();
     assert!(refused.contains("is failed"), "{refused}");
     assert!(

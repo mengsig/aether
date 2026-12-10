@@ -69,7 +69,6 @@ pub struct CreateAgentSpec {
 }
 
 pub use aether_core::inbox::MessageDelivery;
-pub use messaging::Delivered;
 pub(crate) use messaging::{check_payload_size, check_text_size};
 pub(crate) use questions::replies_to_others;
 pub use questions::{QUESTION_ANSWERED, pending_question, pending_questions, question_is_open};
@@ -213,7 +212,9 @@ pub(crate) struct PreparedAgent {
 /// terminal transition and its commit: the agent is reported terminal only
 /// once, and its processes are stopped only after that is durable.
 #[must_use = "an ended agent must be reaped after its terminal commit"]
-pub(crate) struct PendingReap(AgentId);
+pub(crate) struct PendingReap(Option<aether_core::agent::ProcessOwner>);
+
+pub(crate) use termination::{Disposition, disposition_change};
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]

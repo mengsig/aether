@@ -153,22 +153,47 @@ impl Runtime {
         &self,
         hold: &CommitHold<'_>,
         commit: &mut Commit,
-        mut agent: Agent,
+        agent: Agent,
         status: AgentStatus,
         by: Actor,
     ) -> Result<PendingReap> {
+        self.terminate_agent_with_result(hold, commit, agent, status, by, None)
+    }
+
+    pub(crate) fn terminate_agent_with_result(
+        &self,
+        hold: &CommitHold<'_>,
+        commit: &mut Commit,
+        mut agent: Agent,
+        status: AgentStatus,
+        by: Actor,
+        implicit: Option<TaskResult>,
+    ) -> Result<PendingReap> {
+        assert!(
+            implicit
+                .as_ref()
+                .is_none_or(|result| result.ended_without_completion)
+        );
+        assert!(implicit.is_none() || matches!(status, AgentStatus::Completed { .. }));
         // Callers can carry a stale in-flight row. The hold makes this check
         // and every resulting delivery one terminal-transition dedup fence.
-        if self
-            .store
-            .agent(agent.id)?
-            .is_some_and(|row| row.status.is_terminal())
-        {
-            return Ok(PendingReap(agent.id));
+        let stored = self.store.agent(agent.id)?;
+        if stored.as_ref().is_some_and(|row| row.status.is_terminal()) {
+            return Ok(PendingReap(None));
         }
+        // A row read before a wake past a completion would end the wrong run.
+        if let Some(row) = stored.filter(|row| row.generation != agent.generation) {
+            return Err(RuntimeError::Invalid(format!(
+                "agent {} is in run {} of its processes, not run {}; read it again",
+                agent.id, row.generation, agent.generation
+            )));
+        }
+        self.settle_deferred_descendants(hold, agent.id)?;
         let mut failure_notified = false;
+        let mut structured = None;
         let status = match status {
             AgentStatus::Failed { error } => {
+                structured = crate::exhaustion::provider_auth_failure(self, &agent, &error)?;
                 let error = if let Some(diagnostic) =
                     crate::exhaustion::prepare(self, hold, commit, &agent, &error, &by)?
                 {
@@ -255,16 +280,16 @@ impl Runtime {
                 AgentStatus::Failed { error } => (
                     TaskStatus::Failed {
                         error: error.clone(),
-                        structured: None,
+                        structured: structured.clone(),
                     },
                     EventKind::TaskFailed {
                         error: error.clone(),
-                        structured: None,
+                        structured: structured.clone(),
                     },
                     InboxKind::TaskFailed {
                         task: task_id,
                         error: error.clone(),
-                        structured: None,
+                        structured,
                     },
                 ),
                 AgentStatus::Cancelled { reason } => (
@@ -280,8 +305,9 @@ impl Runtime {
                     },
                 ),
                 AgentStatus::Completed { summary } => {
-                    let result =
-                        TaskResult::summary(summary.clone().unwrap_or_else(|| "completed".into()));
+                    let result = implicit.unwrap_or_else(|| {
+                        TaskResult::summary(summary.clone().unwrap_or_else(|| "completed".into()))
+                    });
                     (
                         TaskStatus::Completed {
                             result: result.clone(),
@@ -298,7 +324,12 @@ impl Runtime {
                 }
                 _ => unreachable!("checked above"),
             };
-            task.transition(task_status, at)?;
+            match task_status {
+                TaskStatus::Completed { result } => {
+                    crate::turn::mark_completed(&mut task, result, at)?
+                }
+                other => task.transition(other, at)?,
+            }
             commit.push_event(
                 EventDraft::new(by.clone(), task_kind)
                     .agent(agent.id)
@@ -324,14 +355,17 @@ impl Runtime {
                 by,
             )?;
         }
-        let id = agent.id;
+        let run = agent.process_owner();
+        if matches!(status, AgentStatus::Completed { .. }) {
+            self.prepare_process_completion(hold, commit, &agent);
+        }
         commit.push_mutation(Mutation::UpsertAgent(agent));
-        // Under the hold, as every reap's ownership decision is.
-        self.awaiting_reap.lock().insert(id);
-        Ok(PendingReap(id))
+        Ok(PendingReap(Some(run)))
     }
 }
 
 mod processes;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use processes::{Disposition, disposition_change};

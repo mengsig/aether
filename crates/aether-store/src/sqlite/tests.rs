@@ -43,6 +43,7 @@ fn agent() -> Agent {
         resume_wait: None,
         restarted_from: None,
         restarted_as: None,
+        generation: 0,
         engine_alive: false,
         last_event_at: None,
         config: AgentConfig::default(),

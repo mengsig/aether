@@ -1,8 +1,13 @@
 use super::{
-    CancellationToken, Client, ClientError, DaemonConfig, Path, PathBuf, StartingDaemon, acted,
-    connect, daemon_command,
+    CancellationToken, Client, DaemonConfig, Path, PathBuf, StartingDaemon, connect, daemon_command,
 };
 use anyhow::Context as _;
+
+mod stop;
+pub use stop::stop_endpoint;
+#[cfg(test)]
+pub(super) use stop::{StopBudget, is_version_skew, stop_unaskable_daemon};
+pub(super) use stop::{UpdateStop, UpdateStopState, verify_stop_for_update};
 
 #[cfg(test)]
 #[allow(clippy::expect_used)]
@@ -169,7 +174,8 @@ pub async fn daemon(
         let starting = StartingDaemon::spawn(command, &socket)?;
         // Watched the same way auto-start watches its own child: a detached
         // daemon that dies before it listens must not be reported as started.
-        aether_client::watch_startup(starting, &socket).await?;
+        aether_client::watch_startup_with_progress(starting, &socket, show_startup_progress)
+            .await?;
         println!("aetherd started (socket {})", socket.display());
         return Ok(());
     }
@@ -182,6 +188,31 @@ pub async fn daemon(
         allow_remote,
     )
     .await
+}
+
+pub(super) fn show_startup_progress(progress: &aether_client::StartupProgress) {
+    let phase = progress.phase.as_str();
+    let (done, total) = (progress.done, progress.total);
+    let message = match (phase, done, total) {
+        ("migrating", Some(from), Some(to)) => format!("migrating schema {from} → {to}"),
+        ("compressing" | "verifying", Some(done), Some(total)) => {
+            format!(
+                "{phase} backup {}/{}",
+                super::units::bytes(done),
+                super::units::bytes(total)
+            )
+        }
+        ("preflight", _, _) => "checking startup prerequisites".into(),
+        ("config", _, _) => "loading configuration".into(),
+        ("opening_store", _, _) => "opening store".into(),
+        ("backing_up", _, _) => "backing up store".into(),
+        ("recovering", _, _) => "recovering previous work".into(),
+        ("containers", _, _) => "checking containers".into(),
+        ("runtime", _, _) => "starting runtime".into(),
+        ("binding", _, _) => "binding listeners".into(),
+        _ => phase.replace('_', " "),
+    };
+    eprintln!("aetherd: {message}");
 }
 
 /// A group leader cannot setsid; a session leader may still own a PTY.
@@ -259,13 +290,9 @@ pub(super) fn report_startup_result(socket: &Path, detached: bool, result: &anyh
 
 /// Leave `error` where the client that started this daemon looks for it.
 ///
-/// The startup log is not appended to: it answers "why did the daemon I just
-/// started not come up", and the client clears it before each start.
 pub(super) fn record_startup_failure(socket: &Path, error: &anyhow::Error) {
     let path = aether_protocol::paths::startup_log_path_for(socket);
-    // Only this user: a daemon that will not start quotes its configuration.
-    let written =
-        aether_daemon::write_private_file(&path, format!("Error: {error:#}\n").as_bytes());
+    let written = aether_daemon::append_startup_failure(socket, error);
     if let Err(e) = written {
         // `error` is still returned to the caller; losing this file costs the
         // client only the words, and it reports the exit status regardless.
@@ -322,136 +349,4 @@ pub(super) fn resolve_workspace(path: &Path) -> anyhow::Result<PathBuf> {
         path.display()
     );
     Ok(resolved)
-}
-
-/// Ask a compatible daemon to stop; only a confirmed refusal allows a safe signal.
-pub async fn stop(socket: PathBuf, json: bool) -> anyhow::Result<()> {
-    let connected = tokio::time::timeout(std::time::Duration::from_secs(5), connect(&socket))
-        .await
-        .context("timed out stopping the daemon during its handshake; no signal sent")?;
-    match connected {
-        Ok(client) => match client.shutdown().await {
-            Ok(()) => acted(
-                json,
-                "aetherd stopping",
-                serde_json::json!({"stopping": true}),
-            ),
-            Err(error) if error.is_connection_failure() && daemon_is_alive(&socket)? => {
-                already_stopping(json)
-            }
-            Err(error) => Err(error.into()),
-        },
-        Err(refused) if is_version_skew(&refused) => async {
-            tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                stop_unaskable_daemon(&socket, json),
-            )
-            .await
-            .context(
-                "timed out confirming or stopping the refusing daemon; no forced kill attempted",
-            )?
-        }
-        .await
-        .with_context(|| format!("could not stop the daemon that refused this build: {refused:#}")),
-        Err(e) if is_connection_failure(&e) => {
-            if daemon_is_alive(&socket)? {
-                return already_stopping(json);
-            }
-            let absent = matches!(
-                e.downcast_ref::<ClientError>(),
-                Some(ClientError::Io(error)) if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-                )
-            );
-            if !absent {
-                return Err(e);
-            }
-            acted(
-                json,
-                "aetherd not running",
-                serde_json::json!({"stopping": false, "running": false}),
-            )
-        }
-        Err(e) => Err(e),
-    }
-}
-
-/// A daemon that stopped listening but still holds its lock is on its way
-/// out, most likely asked to stop by another caller.
-fn daemon_is_alive(socket: &Path) -> anyhow::Result<bool> {
-    aether_daemon::socket_lock_is_held(socket)
-        .with_context(|| format!("checking whether a daemon still holds {}", socket.display()))
-}
-
-fn is_connection_failure(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<ClientError>()
-        .is_some_and(ClientError::is_connection_failure)
-}
-
-fn already_stopping(json: bool) -> anyhow::Result<()> {
-    acted(
-        json,
-        "aetherd already stopping",
-        serde_json::json!({"stopping": true, "already": true}),
-    )
-}
-
-pub async fn stop_endpoint(endpoint: aether_client::Endpoint, json: bool) -> anyhow::Result<()> {
-    if let Some(path) = endpoint.local_path() {
-        return stop(path.to_path_buf(), json).await;
-    }
-    connect(&endpoint).await?.shutdown().await?;
-    acted(
-        json,
-        "remote daemon stopping",
-        serde_json::json!({"stopping": true}),
-    )
-}
-
-/// True when the daemon answered and refused this build's protocol. `connect`
-/// adds context, so the client's own error is found through the chain.
-pub(super) fn is_version_skew(error: &anyhow::Error) -> bool {
-    matches!(
-        error.downcast_ref::<ClientError>(),
-        Some(ClientError::Incompatible(_))
-    )
-}
-
-/// Pin the peer before confirming its refusal on that same connection.
-/// A replacement that accepts our handshake is asked to stop, never signalled.
-pub(super) async fn stop_unaskable_daemon(socket: &Path, json: bool) -> anyhow::Result<()> {
-    let stream = tokio::net::UnixStream::connect(socket)
-        .await
-        .with_context(|| format!("connecting to {} to identify its daemon", socket.display()))?;
-    let peer = crate::daemon_stop::Peer::identify(&stream);
-    match Client::open(aether_client::Transport::Unix(stream)).await {
-        Err(ClientError::Incompatible(_)) => {
-            let peer = peer.context(
-                "cannot safely signal this daemon; use its original binary with the same --socket to stop it, or stop its service/foreground terminal",
-            )?;
-            let pid = peer.pid();
-            peer.terminate().await?;
-            acted(
-                json,
-                &format!(
-                    "aetherd (pid {pid}) stopped after SIGTERM; it speaks another protocol version"
-                ),
-                serde_json::json!({"stopped": true, "pid": pid, "signalled": "SIGTERM"}),
-            )
-        }
-        Ok(client) => {
-            client.shutdown().await?;
-            acted(
-                json,
-                "aetherd stopping",
-                serde_json::json!({"stopping": true}),
-            )
-        }
-        Err(e) => Err(anyhow::Error::new(e).context(format!(
-            "the daemon on {} was neither asked nor signalled",
-            socket.display()
-        ))),
-    }
 }

@@ -363,8 +363,13 @@ async fn settling_after_a_task_wait_merges_it_instead_of_replacing_it_for_a_long
     assert!(!is_error, "{reply}");
     let child_task = task_of(&reply);
 
-    // `fail_task`: `complete_task` is refused while the child is live.
-    let (reply, is_error) = call(&h, &turn, "fail_task", json!({"error": "guessed blue"})).await;
+    let (reply, is_error) = call(
+        &h,
+        &turn,
+        "complete_task",
+        json!({"summary": "guessed blue"}),
+    )
+    .await;
     assert!(
         !is_error,
         "a long_lived agent's settle after a task wait must be admitted: {reply}"

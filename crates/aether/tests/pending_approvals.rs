@@ -75,6 +75,7 @@ fn response(
             idle_timeout_secs: None,
             device: None,
             submission_horizon: None,
+            managed_by: None,
         })),
         Command::ListAgents { query } => {
             assert!(query.include_archived);

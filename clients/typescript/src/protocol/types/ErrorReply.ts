@@ -9,6 +9,7 @@ export interface ErrorReply {
   "code": ErrorCode;
   "first_seq"?: number | null;
   "last_seq"?: number | null;
+  "managed_by"?: string | null;
   "message": string;
   "reason"?: string | null;
 }

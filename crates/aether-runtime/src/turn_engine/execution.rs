@@ -125,9 +125,11 @@ pub(crate) async fn execute(
     model.clone_into(&mut agent_for_link.model);
     agent_for_link.config.effort = resolved.model.effort_for(ctx.agent.config.effort);
     let profile = runtime.model_profile(resolved);
+    let parent = crate::turn::waiting::load_parent(runtime, &ctx.agent)?;
     let context_inputs = ContextInputs {
         agent: &agent_for_link,
         task: ctx.task.as_ref(),
+        parent: parent.as_ref(),
         children: &children,
         child_tasks: &child_tasks,
         pending_inbox,
@@ -147,12 +149,16 @@ pub(crate) async fn execute(
         turn: ctx.turn,
         now: now(),
     };
-    let mut status = aether_context::render::engine_runtime_state(&context_inputs);
-    status.push_str(&crate::tool_interruption::resume_notes(
-        runtime,
-        ctx.agent.id,
-    )?);
-    let assembled = runtime.context.assemble(context_inputs);
+    let ablation = runtime.parity_ablation;
+    let status = aether_context::render::engine_runtime_state(&context_inputs);
+    let resume_notes = crate::tool_interruption::resume_notes(runtime, ctx.agent.id)?;
+    let assembled = runtime.context.assemble_for_engine(context_inputs);
+    let mut status = if ablation.keeps_runtime_status(assembled.synthesized_task_message) {
+        status
+    } else {
+        String::new()
+    };
+    status.push_str(&resume_notes);
     let mut snapshot = assembled.snapshot;
     snapshot.memory_retrieval = memories.trace.clone();
     // Explicit (or model-default) effort is independent of registry capability
@@ -294,6 +300,7 @@ pub(crate) async fn execute(
         build_env: Vec::new(),
         mcp: None,
     };
+    ablation.apply(&mut turn);
 
     let mut effects = ToolEffects::default();
     // The last context size the engine reported, from the turn before this
@@ -303,6 +310,10 @@ pub(crate) async fn execute(
     let mut backoff = super::transient::Backoff::new(
         runtime.config.engine_transient_retry_window,
         runtime.config.engine_transient_retry_floor,
+    );
+    let mut auth_retry = super::auth_retry::AuthRetry::new(
+        runtime.config.engine_auth_retries,
+        runtime.config.engine_auth_retry_floor,
     );
     let mut gave_up = None;
     // The final run was billed before its backoff; billing it again below
@@ -324,18 +335,20 @@ pub(crate) async fn execute(
             return Ok(EngineLink::Done(Next::Cancelled(Some("cancelled".into()))));
         }
         let token = crate::engine_access::mint_engine_token();
-        turn.mcp = Some(McpBridge {
-            command: bridge.command.clone(),
-            args: vec![
-                "--socket".into(),
-                bridge.socket.to_string_lossy().into_owned(),
-                "mcp-bridge".into(),
-                "--agent".into(),
-                ctx.agent.id.to_string(),
-                "--token".into(),
-                token.clone(),
-            ],
-        });
+        turn.mcp = ablation
+            .keeps_mcp(turn.network_access, turn.bypass_permissions)
+            .then(|| McpBridge {
+                command: bridge.command.clone(),
+                args: vec![
+                    "--socket".into(),
+                    bridge.socket.to_string_lossy().into_owned(),
+                    "mcp-bridge".into(),
+                    "--agent".into(),
+                    ctx.agent.id.to_string(),
+                    "--token".into(),
+                    token.clone(),
+                ],
+            });
         turn.temp_dir = crate::turn::agent_temp_dir(runtime, ctx.agent.id)?;
         turn.build_env = crate::build_cache::prepare(runtime, &ctx.agent)?;
         let (req_tx, mut req_rx) = mpsc::channel(16);
@@ -450,13 +463,26 @@ pub(crate) async fn execute(
             runtime.apply_held(hold, Commit::new().mutate(Mutation::UpsertAgent(row)))?;
             continue;
         }
-        let resume = match super::transient::retry_for(
-            &run,
-            class,
-            pending_request,
-            cancel.is_cancelled(),
-            ctx.agent.engine_session.is_some(),
-        ) {
+        let auth = auth_retry.applies(runtime, &ctx.agent, engine.kind(), model, class)?;
+        let session_known = ctx.agent.engine_session.is_some();
+        let retry = if auth {
+            super::transient::retry_run(
+                &run,
+                true,
+                pending_request,
+                cancel.is_cancelled(),
+                session_known,
+            )
+        } else {
+            super::transient::retry_for(
+                &run,
+                class,
+                pending_request,
+                cancel.is_cancelled(),
+                session_known,
+            )
+        };
+        let resume = match retry {
             super::transient::Retry::No => break run,
             super::transient::Retry::Unconfirmed => {
                 gave_up = Some(super::transient::UNCONFIRMED_CLEANUP.to_owned());
@@ -464,11 +490,20 @@ pub(crate) async fn execute(
             }
             super::transient::Retry::Resume(resume) => resume,
         };
-        backoff.failed();
-        if backoff.spent() {
-            gave_up = Some(backoff.gave_up(class));
-            break run;
-        }
+        let auth_delay = if auth {
+            let Some(delay) = auth_retry.next_delay() else {
+                gave_up = Some(auth_retry.gave_up());
+                break run;
+            };
+            Some(delay)
+        } else {
+            backoff.failed();
+            if backoff.spent() {
+                gave_up = Some(backoff.gave_up(class));
+                break run;
+            }
+            None
+        };
         // Billed before the wait, so a grant its closing receipt crossed ends
         // the turn here instead of authorizing another launch.
         if !run.unanswered() {
@@ -490,20 +525,42 @@ pub(crate) async fn execute(
             true,
             Uncommitted::default(),
         )?;
-        let failure = super::transient::Failure {
-            engine: engine.kind(),
-            class,
-            error: &error,
-            resume,
-        };
-        match super::transient::wait(runtime, ctx, &failure, &mut backoff, &cancel).await? {
-            super::transient::Waited::Ready => {}
-            super::transient::Waited::Cancelled => break run,
-            // Its retryable record stands; the terminal one below records
-            // the decision to stop, which ancestors are notified from.
-            super::transient::Waited::WindowSpent => {
-                gave_up = Some(backoff.gave_up(class));
-                break run;
+        if let Some(delay) = auth_delay {
+            let provider = &resolved.provider.id;
+            match super::auth_retry::wait(
+                runtime,
+                ctx,
+                &auth_retry,
+                provider,
+                &error,
+                delay,
+                &cancel,
+            )
+            .await?
+            {
+                super::auth_retry::Waited::Relaunch => {}
+                super::auth_retry::Waited::Cancelled => break run,
+                super::auth_retry::Waited::Refused => {
+                    gave_up = Some(auth_retry.refused_elsewhere());
+                    break run;
+                }
+            }
+        } else {
+            let failure = super::transient::Failure {
+                engine: engine.kind(),
+                class,
+                error: &error,
+                resume,
+            };
+            match super::transient::wait(runtime, ctx, &failure, &mut backoff, &cancel).await? {
+                super::transient::Waited::Ready => {}
+                super::transient::Waited::Cancelled => break run,
+                // Its retryable record stands; the terminal one below records
+                // the decision to stop, which ancestors are notified from.
+                super::transient::Waited::WindowSpent => {
+                    gave_up = Some(backoff.gave_up(class));
+                    break run;
+                }
             }
         }
         // Descendants may have spent while this turn waited.
@@ -644,7 +701,10 @@ pub(crate) async fn execute(
                     .is_some_and(|task| task.status.is_terminal());
             let decided = matches!(
                 next,
-                Next::Completed(_) | Next::Failed(_) | Next::Cancelled(_)
+                Next::Completed(_)
+                    | Next::ImplicitlyCompleted { .. }
+                    | Next::Failed(_)
+                    | Next::Cancelled(_)
             );
             // A late hard exhaustion overrides only an open decision (a wait).
             if !hard_exhaustion || decided || settled_this_turn || cancel.is_cancelled() {

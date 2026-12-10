@@ -58,6 +58,7 @@ fn tool_result(id: &str, content: &str, is_error: bool) -> EngineEvent {
         tool_use_id: id.into(),
         content: content.into(),
         is_error,
+        exit_code: None,
     }
 }
 

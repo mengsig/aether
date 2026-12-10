@@ -1,6 +1,7 @@
 //! Network-denied Linux Codex turns run commands in a `codex exec-server` under bwrap's
 //! private netns (only `lo`) plus seccomp barring unix/vsock sockets; the app-server stays out.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -10,6 +11,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncReadExt as _};
 use tokio::net::{TcpListener, UnixStream};
 
 use crate::EngineError;
+use crate::offline::SandboxHelpers;
 
 /// The Codex environment id for the sandboxed exec-server.
 pub(super) const ENVIRONMENT_ID: &str = "aether-loopback";
@@ -185,18 +187,20 @@ pub(super) fn seccomp_filter() -> Option<Vec<u8>> {
     None
 }
 
-/// The bwrap command line; the shell script receives the socket, program,
-/// token digest, port and seccomp file as `$1`..`$5`, never re-parsed.
+/// The shell script receives all runtime values as literal positional arguments.
 pub(super) fn bwrap_args(
+    helpers: &SandboxHelpers,
     socket: &Path,
     program: &str,
     token_sha256: &str,
     seccomp: &Path,
-) -> Vec<String> {
+) -> Vec<OsString> {
+    debug_assert!(helpers.bwrap.is_absolute());
+    debug_assert!(helpers.socat.is_absolute());
     // The script is the namespace's pid 1, so the kernel kills everything when it ends:
     // once the exec-server exits or Aether's stdin closes. The inner pid namespace hides socat.
-    let script = r#"socat "UNIX-LISTEN:$1,fork" "TCP:127.0.0.1:$4" &
-bwrap --dev-bind / / --unshare-pid --proc /proc --seccomp 9 -- "$2" exec-server --listen "ws://127.0.0.1:$4" --ws-auth capability-token --ws-token-sha256 "$3" </dev/null 9<"$5" &
+    let script = r#""$7" "UNIX-LISTEN:$1,fork" "TCP:127.0.0.1:$4" &
+"$6" --dev-bind / / --unshare-pid --proc /proc --seccomp 9 -- "$2" exec-server --listen "ws://127.0.0.1:$4" --ws-auth capability-token --ws-token-sha256 "$3" </dev/null 9<"$5" &
 server=$!
 exec 3<&0
 { cat <&3 >/dev/null; kill "$server"; } &
@@ -216,19 +220,23 @@ wait "$server""#;
         "sh",
     ]
     .into_iter()
-    .map(str::to_owned)
+    .map(OsString::from)
     .chain([
-        socket.to_string_lossy().into_owned(),
-        program.to_owned(),
-        token_sha256.to_owned(),
-        INNER_PORT.to_string(),
-        seccomp.to_string_lossy().into_owned(),
+        socket.as_os_str().to_owned(),
+        program.into(),
+        token_sha256.into(),
+        INNER_PORT.to_string().into(),
+        seccomp.as_os_str().to_owned(),
+        helpers.bwrap.as_os_str().to_owned(),
+        helpers.socat.as_os_str().to_owned(),
     ])
     .collect()
 }
 
 /// Start the sandboxed exec-server and the host bridge to it.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn start(
+    helpers: &SandboxHelpers,
     program: &str,
     cwd: &Path,
     hidden_env: &[String],
@@ -272,9 +280,12 @@ pub(super) async fn start(
     let digest = hex::encode(Sha256::digest(token.as_bytes()));
 
     // Tagged, gated and scoped as an engine, so its agent's reap finds it.
-    let mut command = crate::scope::command("bwrap", launch.map(|launch| launch.agent_id));
+    let mut command = crate::scope::command(
+        &helpers.bwrap,
+        launch.map(crate::EngineLaunchContext::owner),
+    );
     command
-        .args(bwrap_args(&socket, program, &digest, &seccomp))
+        .args(bwrap_args(helpers, &socket, program, &digest, &seccomp))
         .current_dir(cwd)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())

@@ -80,6 +80,7 @@ impl Engine for StreamingEngine {
                         tool_use_id: id,
                         content: Self::tool_output(message),
                         is_error: false,
+                        exit_code: None,
                     })
                     .await;
             }
