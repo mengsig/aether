@@ -115,7 +115,8 @@ async fn native_completion_preserves_a_prose_answer_on_the_last_allowed_turn() {
         }
     );
     assert_eq!(done.stats.turns, 1);
-    let result = h.store.task(task.expect("task").id).unwrap().unwrap();
+    let old = task.expect("task").id;
+    let result = h.store.task(old).unwrap().unwrap();
     let result = result.result().expect("completed");
     assert!(result.ended_without_completion);
     assert_eq!(result.summary, "done");
@@ -134,7 +135,9 @@ async fn native_completion_preserves_a_prose_answer_on_the_last_allowed_turn() {
         .unwrap();
     let revived = h.runtime.wake_agent(agent.id, Actor::user()).unwrap();
     assert_eq!(revived.generation, 1);
-    assert_eq!(revived.current_task, None);
+    // An explicit wake reopens a completed agent on a new task.
+    let follow_up = revived.current_task.expect("a new task");
+    assert_ne!(follow_up, old);
     h.runtime.shutdown().await;
 }
 
@@ -150,6 +153,7 @@ async fn a_woken_native_worker_uses_the_same_session_as_its_completion_reminder(
         first,
         answered("Stopped early."),
         answered("I can continue from here."),
+        answered("Continued and stopped."),
     ]);
     let h = harness_with_engine(engine.clone(), Arc::default(), Arc::default()).await;
     let (id, task) = engine_worker(&h, "Finish the task");
@@ -171,15 +175,23 @@ async fn a_woken_native_worker_uses_the_same_session_as_its_completion_reminder(
     assert_eq!(woken.id, id);
     assert_eq!(woken.generation, 1);
     assert_eq!(woken.engine_session.as_deref(), Some("original-session"));
-    assert_eq!(woken.current_task, None);
+    // The wake opens a new task, which is nudged once like the first.
+    let follow_up = woken.current_task.expect("a new task");
+    assert_ne!(follow_up, task);
     wait_for(h.store.as_ref(), id, |a| {
-        a.stats.turns == 3 && a.status.kind() == AgentStatusKind::Waiting
+        a.stats.turns == 4 && a.status.kind() == AgentStatusKind::Completed
     })
     .await;
+    let reopened = h.store.task(follow_up).unwrap().unwrap();
+    assert_eq!(
+        reopened.result().expect("completed").summary,
+        "Continued and stopped."
+    );
     assert_eq!(
         *engine.sessions.lock().unwrap(),
         [
             None,
+            Some("original-session".into()),
             Some("original-session".into()),
             Some("original-session".into())
         ],
