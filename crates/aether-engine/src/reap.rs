@@ -117,16 +117,17 @@ pub async fn live_processes(agents: &[AgentId]) -> Vec<AgentProcess> {
         .collect()
 }
 
-/// The pids a reap of `agent` alone would signal now: [`live_processes`]'
+/// The pids a reap of `agents` would signal now: [`live_processes`]'
 /// selection, kept processes aside, for a caller that cannot await. The scope
 /// lookup runs on a thread of its own, so any caller may block on it. Sorted.
 #[cfg(target_os = "linux")]
-pub fn reap_selection_blocking(agent: AgentId) -> std::io::Result<Vec<u32>> {
+pub fn reap_selection_blocking(agents: &[AgentId]) -> std::io::Result<Vec<u32>> {
+    assert!(!agents.is_empty(), "a selection needs an agent to look for");
     let lookup = || -> std::io::Result<Vec<u32>> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        Ok(runtime.block_on(async { linux::Sweep::new(&[agent]).await.members() }))
+        Ok(runtime.block_on(async { linux::Sweep::new(agents).await.members() }))
     };
     let pids = std::thread::scope(|scope| scope.spawn(lookup).join())
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
@@ -245,7 +246,7 @@ pub async fn live_processes(_agents: &[AgentId]) -> Vec<AgentProcess> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn reap_selection_blocking(_agent: AgentId) -> std::io::Result<Vec<u32>> {
+pub fn reap_selection_blocking(_agents: &[AgentId]) -> std::io::Result<Vec<u32>> {
     Ok(Vec::new())
 }
 

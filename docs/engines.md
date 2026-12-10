@@ -43,9 +43,12 @@ a person; a failed task stays failed. A bare wake of a failed agent with no
 message resumes it without a new task, as in 1.5.3. Past the resume window
 (`[retention] resume_window_days`, 30 days by default) the wake starts a new
 session rebuilt from the agent's checkpoint and history, and tells the agent
-so. The worker takes its next turn in a new process generation. Processes it
-handed to an ancestor stay with the ancestor, and the wake is refused while
-any of them still run, since the worker's next end would stop them. The
+so: as on a model change, its first turn folds the dropped native session's
+transcript into a new checkpoint. The worker takes its next turn in a new
+process generation. Processes it handed to an ancestor, its own and those its
+ended descendants handed up through it, stay with the ancestor, and the wake is
+refused while any of them still run, since the worker's next end would stop
+them. The
 reopened worker counts toward its parent's `max_parallel`, ended or not. A
 worker whose parent already ended can still be woken by a person, or
 reopened by a message, within the scope of each ended ancestor and of its

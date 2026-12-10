@@ -149,7 +149,7 @@ impl Runtime {
 
     /// `agent` and each reaped agent whose processes were handed to it, or on
     /// to it through other reaped agents. One woken since holds its own again.
-    fn owned_agents(&self, hold: &CommitHold<'_>, agent: AgentId) -> Vec<AgentId> {
+    pub(crate) fn owned_agents(&self, hold: &CommitHold<'_>, agent: AgentId) -> Vec<AgentId> {
         let mut handed_by: HashMap<AgentId, Vec<AgentId>> = HashMap::new();
         let recorded = {
             let handed_to = self.handed_to.lock();

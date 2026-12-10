@@ -96,6 +96,19 @@ fn wake_notes(runtime: &Runtime, id: AgentId) -> Vec<String> {
         .collect()
 }
 
+fn fold_requests(runtime: &Runtime, id: AgentId) -> Vec<aether_core::event::CompactionTrigger> {
+    let filter = aether_store::EventFilter::for_agent(id);
+    let events = runtime.store.events(0, 10_000, &filter).unwrap();
+    assert!(!events.is_empty(), "the agent has a history");
+    events
+        .into_iter()
+        .filter_map(|event| match event.kind {
+            aether_core::event::EventKind::CompactionRequested { trigger } => Some(trigger),
+            _ => None,
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn who_may_reopen_depends_on_how_the_agent_ended() {
     let (runtime, _dir) = runtime().await;
@@ -157,6 +170,10 @@ async fn a_message_reopens_a_completed_child_on_a_task_its_parent_hears() {
         "{note}"
     );
     assert!(!note.contains("resume window"), "{note}");
+    assert!(
+        fold_requests(&runtime, child.id).is_empty(),
+        "a session kept needs no fold"
+    );
     let told = wake_notes(&runtime, parent.id)
         .pop()
         .expect("the parent hears");
@@ -233,6 +250,15 @@ async fn a_wake_past_the_resume_window_starts_a_new_session_and_says_so() {
         "{note}"
     );
     assert!(note.contains("Your last summary: report v1"), "{note}");
+    assert_eq!(
+        fold_requests(&runtime, agent.id),
+        vec![aether_core::event::CompactionTrigger::Handoff {
+            from: agent.model.clone(),
+            to: agent.model.clone(),
+            session: Some("native-session".into()),
+        }],
+        "the dropped session's history is folded before the new one starts"
+    );
     let messages = runtime.store.inbox(agent.id, 0).unwrap();
     assert!(
         messages
@@ -675,17 +701,76 @@ async fn a_hand_up_after_the_process_scan_refuses_the_reopen() {
     end(&runtime, child.id, completed(), 1);
     let row = runtime.store.agent(child.id).unwrap().unwrap();
     let unscanned = super::HandedScan::default();
+    let hold = runtime.hold();
     runtime
-        .refuse_handed_processes(&row, &unscanned)
+        .refuse_handed_processes(&hold, &row, &unscanned)
         .expect("nothing handed up");
     runtime.handed_to.lock().insert(child.id, parent.id);
     let err = runtime
-        .refuse_handed_processes(&row, &unscanned)
+        .refuse_handed_processes(&hold, &row, &unscanned)
         .expect_err("handed up since the scan");
     assert!(err.to_string().contains("winding down"), "{err}");
+    drop(hold);
     let scanned = runtime.scan_handed_processes(child.id).expect("scan");
     assert!(scanned.looked && scanned.pids.is_empty(), "{scanned:?}");
+    let hold = runtime.hold();
     runtime
-        .refuse_handed_processes(&row, &scanned)
+        .refuse_handed_processes(&hold, &row, &scanned)
         .expect("scanned, and nothing of it runs");
+}
+
+/// root > middle > leaf: the ended leaf handed its processes to the middle,
+/// and the middle handed them on to the root. The middle's next end would
+/// take them back, so its wake is refused while they run.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_wake_is_refused_while_processes_handed_through_it_still_run() {
+    let (runtime, _dir) = runtime().await;
+    let root = create(&runtime, None);
+    let middle = create(&runtime, Some(root.id));
+    let leaf = create(&runtime, Some(middle.id));
+    end(&runtime, leaf.id, completed(), 1);
+    end(&runtime, middle.id, completed(), 1);
+    runtime.handed_to.lock().insert(leaf.id, middle.id);
+    runtime.handed_to.lock().insert(middle.id, root.id);
+    let mut process = std::process::Command::new("sleep")
+        .arg("30")
+        .env(aether_core::agent::PROCESS_AGENT_ENV, leaf.id.to_string())
+        .spawn()
+        .expect("sleep");
+
+    let err = runtime.wake_agent(middle.id, Actor::user());
+    process.kill().expect("kill");
+    process.wait().expect("reaped");
+
+    let text = err
+        .expect_err("the leaf's process runs for the root")
+        .to_string();
+    assert!(text.contains(&process.id().to_string()), "{text}");
+    assert!(text.contains(&root.id.to_string()), "{text}");
+    let woken = runtime.wake_agent(middle.id, Actor::user());
+    assert_eq!(woken.expect("nothing runs now").status, AgentStatus::Ready);
+}
+
+/// A hand-up through the agent after its scan changes what its next reap
+/// takes: the wake is refused as winding down, never checked on a stale set.
+#[tokio::test]
+async fn a_hand_up_through_the_agent_after_its_scan_refuses_the_reopen() {
+    let (runtime, _dir) = runtime().await;
+    let root = create(&runtime, None);
+    let middle = create(&runtime, Some(root.id));
+    let leaf = create(&runtime, Some(middle.id));
+    end(&runtime, middle.id, completed(), 1);
+    runtime.handed_to.lock().insert(middle.id, root.id);
+    let scanned = runtime.scan_handed_processes(middle.id).expect("scan");
+    assert!(scanned.looked, "{scanned:?}");
+    end(&runtime, leaf.id, completed(), 1);
+    runtime.handed_to.lock().insert(leaf.id, middle.id);
+
+    let row = runtime.store.agent(middle.id).unwrap().unwrap();
+    let hold = runtime.hold();
+    let err = runtime
+        .refuse_handed_processes(&hold, &row, &scanned)
+        .expect_err("the leaf's hand-up came after the scan");
+    assert!(err.to_string().contains("winding down"), "{err}");
 }

@@ -3,7 +3,7 @@
 
 use crate::{CommitHold, Result, Runtime, RuntimeError};
 use aether_core::agent::{Agent, AgentStatus};
-use aether_core::event::{Actor, EventDraft, EventKind};
+use aether_core::event::{Actor, CompactionTrigger, EventDraft, EventKind};
 use aether_core::id::{AgentId, TaskId};
 use aether_core::inbox::InboxKind;
 use aether_core::task::{Task, TaskStatus};
@@ -156,7 +156,10 @@ impl Runtime {
         let mut note = reopen_note(&agent, &ended, by, ended_task.as_ref().map(|t| t.id), task);
         if let Some(cold) = self.cold_start(&mut agent, ended_at, at, &ended) {
             note.push(' ');
-            note.push_str(&cold);
+            note.push_str(&cold.note);
+            if let Some(trigger) = cold.fold {
+                commit.push_event(base(EventKind::CompactionRequested { trigger }));
+            }
         }
         let held_via = self.pause_on_wake(&agent)?;
         (agent.paused, agent.paused_via) = (held_via.is_some(), held_via);
@@ -335,14 +338,24 @@ impl Runtime {
         ended_at: Timestamp,
         at: Timestamp,
         ended: &AgentStatus,
-    ) -> Option<String> {
+    ) -> Option<ColdStart> {
         let window = self.models.config().retention.resume_window_days;
         let days = (at - ended_at).num_days().max(0);
         if days < i64::from(window) {
             return None;
         }
-        agent.engine_session = None;
+        // A new native session holds none of the old one's history: as on a
+        // model change, the next turn first folds the transcript into a checkpoint.
+        let fold = agent
+            .engine_session
+            .take()
+            .map(|session| CompactionTrigger::Handoff {
+                from: agent.model.clone(),
+                to: agent.model.clone(),
+                session: Some(session),
+            });
         agent.engine_sent = None;
+        debug_assert!(agent.engine_session.is_none(), "the old session is dropped");
         let last = match ended {
             AgentStatus::Completed { summary: Some(s) } => {
                 format!(
@@ -352,10 +365,11 @@ impl Runtime {
             }
             _ => String::new(),
         };
-        Some(format!(
+        let note = format!(
             "You ended {days} days ago, past the {window}-day resume window, so this is a new \
              session rebuilt from your checkpoint and history.{last}"
-        ))
+        );
+        Some(ColdStart { note, fold })
     }
 
     /// Why an ended agent cannot be brought back right now, if it cannot.
@@ -384,7 +398,7 @@ impl Runtime {
         self.refuse_collected_workspace(agent)?;
         self.models.resolve(&agent.model)?;
         self.check_reopen_parent(agent)?;
-        self.refuse_handed_processes(agent, handed)?;
+        self.refuse_handed_processes(hold, agent, handed)?;
         self.refuse_spent_limits(agent)
     }
 
@@ -453,10 +467,10 @@ impl Runtime {
         Ok(())
     }
 
-    /// What an ended agent handed to an ancestor at its end carries its tag,
-    /// so its next end would stop it. Read before the hold, since finding what
-    /// a reap would stop may wait on systemd; only an agent that handed some up
-    /// is looked at.
+    /// What an ended agent handed to an ancestor at its end, its own and what
+    /// ended agents handed through it, its next end would stop. Read before the
+    /// hold, since finding what a reap would stop may wait on systemd; only an
+    /// agent that handed some up is looked at.
     pub(crate) fn scan_handed_processes(&self, id: AgentId) -> Result<HandedScan> {
         if !self.handed_to.lock().contains_key(&id) {
             return Ok(HandedScan::default());
@@ -468,21 +482,40 @@ impl Runtime {
         if !ended {
             return Ok(HandedScan::default());
         }
-        let pids = aether_engine::reap::reap_selection_blocking(id).map_err(|error| {
+        // The set its next reap takes, as `stop_owned_processes` builds it.
+        let owned = {
+            let hold = self.hold();
+            self.owned_agents(&hold, id)
+        };
+        assert_eq!(
+            owned.first(),
+            Some(&id),
+            "the selection starts at the agent"
+        );
+        let pids = aether_engine::reap::reap_selection_blocking(&owned).map_err(|error| {
             RuntimeError::Internal(format!("list the processes agent {id} handed up: {error}"))
         })?;
-        Ok(HandedScan { looked: true, pids })
+        Ok(HandedScan {
+            looked: true,
+            owned,
+            pids,
+        })
     }
 
     /// Refused while anything it handed up still runs, by the very selection
     /// its next reap would stop, so a process kept past its owner does not count.
-    fn refuse_handed_processes(&self, agent: &Agent, handed: &HandedScan) -> Result<()> {
+    fn refuse_handed_processes(
+        &self,
+        hold: &CommitHold<'_>,
+        agent: &Agent,
+        handed: &HandedScan,
+    ) -> Result<()> {
         let Some(holder) = self.handed_to.lock().get(&agent.id).copied() else {
             return Ok(());
         };
         debug_assert_ne!(holder, agent.id, "nothing is handed to itself");
-        // Handed up after the scan: it has only just ended.
-        if !handed.looked {
+        // Handed up, or handed more, after the scan: an end has only just run.
+        if !handed.looked || self.owned_agents(hold, agent.id) != handed.owned {
             return Err(RuntimeError::Invalid(format!(
                 "agent {}'s last turn is still winding down; try again in a moment",
                 agent.id
@@ -543,7 +576,16 @@ impl Runtime {
 pub(crate) struct HandedScan {
     /// False when it had handed nothing up, or had not ended, at the scan.
     looked: bool,
+    /// The agent first, then each ended agent whose processes its reap takes.
+    owned: Vec<AgentId>,
     pids: Vec<u32>,
+}
+
+/// What a wake past the resume window adds: the note, and the fold that
+/// carries a dropped native session's history into a checkpoint.
+struct ColdStart {
+    note: String,
+    fold: Option<CompactionTrigger>,
 }
 
 /// Completed or Failed: an end a wake or a message may undo.
