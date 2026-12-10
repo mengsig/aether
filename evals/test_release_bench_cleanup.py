@@ -94,7 +94,7 @@ class CleanupReportTests(unittest.TestCase):
 
 class GradeAfterTeardownTests(unittest.TestCase):
     def _run(self, root, solve):
-        context = {"run_dir": str(Path(root, "run")), "work_dir": str(Path(root, "work")),
+        context = {"run_dir": str(Path(root, "run")), "work_dir": str(Path(root, "work")), "set_version": "v9",
                    "price_manifest": {"price_table": {"models": []}}}
         grades = []
 
@@ -115,6 +115,7 @@ class GradeAfterTeardownTests(unittest.TestCase):
             item, grades = self._run(root, solve)
         self.assertEqual(len(grades), 1)
         self.assertTrue(item["passed"])
+        self.assertEqual(item["set"], "v9", "a row names the set whose checks graded it")
         self.assertIn("daemon_cleanup_error", item["harness_cleanup"])
 
     def test_a_bench_crash_in_teardown_still_grades_but_stays_infra(self):

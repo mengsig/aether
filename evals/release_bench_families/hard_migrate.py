@@ -165,12 +165,7 @@ def _pick(old, new):
     return winner
 
 
-def _resolve(records):
-    chosen = {}
-    for record in records:
-        old = chosen.get(record["id"])
-@@STORE@@
-    return list(chosen.values())
+@@RESOLVE@@
 
 
 def upgrade_text(text):
@@ -197,9 +192,38 @@ def migrate_file(src, dst=None):
 '''
 NEWER = {"good": "_stamp(new) >= _stamp(old)", "tie": "_stamp(new) > _stamp(old)", "last": "True"}
 EXTRAS = {
-    "merge": '    extra = {**loser.get("extra", {}), **winner.get("extra", {})}\n'
-             '    if extra:\n        winner["extra"] = extra',
+    # The starter's pairwise fold: a loser's key takes the winner's stamp, so a later, newer record keeps
+    # an older holder's value. Set v3 used it as the reference; docs/schema.md resolves each key apart.
+    "pairwise": '    extra = {**loser.get("extra", {}), **winner.get("extra", {})}\n'
+                '    if extra:\n        winner["extra"] = extra',
     "winner": '    extra = winner.get("extra", {})\n    if extra:\n        winner["extra"] = extra',
+}
+RESOLVE = {
+    "fold": '''def _resolve(records):
+    chosen = {}
+    for record in records:
+        old = chosen.get(record["id"])
+@@STORE@@
+    return list(chosen.values())''',
+    # Each unknown field comes from its own holders: ascending (stamp, line), the last holder of a key wins.
+    "per_key": '''def _with_extras(winner, holders):
+    """`winner` with each unknown field from that field's newest, then later-line, holder."""
+    extra = {}
+    for _, _, fields in sorted(holders, key=lambda holder: holder[:2]):
+        extra.update(fields)
+    winner = {key: value for key, value in winner.items() if key != "extra"}
+    if extra:
+        winner["extra"] = extra
+    return winner
+
+
+def _resolve(records):
+    chosen, holders = {}, {}
+    for line, record in enumerate(records):
+        old = chosen.get(record["id"])
+        holders.setdefault(record["id"], []).append((_stamp(record), line, record.get("extra", {})))
+@@STORE@@
+    return [_with_extras(record, holders[record["id"]]) for record in chosen.values()]''',
 }
 STORE = {"good": '        chosen[record["id"]] = record if old is None else _pick(old, record)',
          "order": '        chosen.pop(record["id"], None)\n'
@@ -655,10 +679,15 @@ def _models(cfg, defects):
 
 
 def _migrate(cfg, defects):
+    """migrate.py; a merge config without the "merge" defect folds pairwise ("pairwise") or per key (reference)."""
     newer = "last" if "last" in defects else "tie" if "tie" in defects else "good"
     idem = "idem" in defects
-    return fill(MIGRATE, NEWER=NEWER[newer], EXTRAS=EXTRAS["merge" if cfg["merge"] and "merge" not in defects else "winner"],
-                STORE=STORE["order" if "order" in defects else "good"],
+    per_key = cfg["merge"] and not defects & {"merge", "pairwise"}
+    pairwise = cfg["merge"] and "pairwise" in defects and "merge" not in defects
+    assert not (per_key and pairwise), "one extras rule per module"
+    resolve = fill(RESOLVE["per_key" if per_key else "fold"], dedent=False,
+                   STORE=STORE["order" if "order" in defects else "good"])
+    return fill(MIGRATE, NEWER=NEWER[newer], EXTRAS=EXTRAS["pairwise" if pairwise else "winner"], RESOLVE=resolve,
                 V2_BRANCH="" if idem else V2_BRANCH, IDEMPOTENT="" if idem else IDEMPOTENT,
                 LINE_START=0 if "lineno" in defects else 1, FILE=FILE["atomic" if "atomic" in defects else "good"])
 
@@ -709,8 +738,10 @@ def generate(seed, rng):
     defects = _pick_defects(rng, cfg["rounding"], cfg["merge"])
     solution = _package(pkg, cfg, set())
     reference = {name: solution[f"{pkg}/{name}.py"] for name in ("models", "migrate")}
+    # Every merge starter folds extras pairwise, a deviation from the doc beside the counted defects.
+    starter = defects | ({"pairwise"} if cfg["merge"] else set())
     files = {"README.md": f"# {pkg}\n\nRecord store. Schemas: `docs/schema.md`.\n", f"{pkg}/__init__.py": "",
-             **_package(pkg, cfg, defects), "tests/__init__.py": "", "tests/test_migrate.py": _visible(pkg, cfg),
+             **_package(pkg, cfg, starter), "tests/__init__.py": "", "tests/test_migrate.py": _visible(pkg, cfg),
              "docs/schema.md": _docs(cfg)}
     return make_spec(family="migration", template="migrate", seed=seed, prompt=fill(rng.choice(PROMPTS), PKG=pkg),
                      files=files, hidden=_hidden(pkg, cfg, seed, reference), solution=solution,

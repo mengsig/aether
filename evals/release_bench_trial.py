@@ -384,7 +384,8 @@ def run_release_trial(spec, arm, repeat, context):
     row["grade"] = grade_result
     _keep_evidence(trial_dir, arm, row, grade_result, workspace, known_secrets)
     save_json(str(trial_dir / "result.json"), row)
-    return record(spec, arm, repeat, row, grade_result, cost, tokens)
+    # The frozen set's version names the checks that graded it, so rows of v3 and v3.1 never mix unseen.
+    return {**record(spec, arm, repeat, row, grade_result, cost, tokens), "set": context.get("set_version")}
 
 
 def _keep_evidence(trial_dir, arm, row, grade_result, workspace, known_secrets):
