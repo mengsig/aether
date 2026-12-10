@@ -29,6 +29,8 @@ The release bench is a release-time regression check, not a calibrated gate.
   passed 45 % on Haiku and on Luna in calibration ([set v3](#set-v3)). Each
   v3 task bundles three hard tasks. The default `SET` stays v2 until v3 is
   adopted.
+- **v3 had two grader bugs; v3.1 fixes them.** Grade v3 runs with v3.1
+  ([set v3.1](#set-v31)); graded correctly, Haiku passes v3 far above target.
 - **The held-out set is opt-in.** Use `SET=held-out` for a diagnostic
   release-time comparison against the native CLIs ([held-out set](#held-out-set)).
 - **The default set is off target.** On the default set, v2, native Haiku passes about
@@ -798,6 +800,41 @@ workers at an estimated 79 minutes, within the 90-minute target. The task conten
 [bench/README.md](../bench/README.md) gives the command that froze the set,
 and its [calibration.md](../bench/release-set/v3/calibration.md) the rates.
 
+### Set v3.1
+
+Set v3.1 is v3 graded correctly: the same 20 tasks, with prompts, files and
+history byte-identical to v3, and v3 left frozen beside it. Three checks
+differ. Reorder compares `buffer.missing` only when overflow is `"skip"`, the
+one mode whose doc defines it, and the migrate reference takes each unknown
+field from that field's own newest, then later-line, holder instead of
+merging records pairwise. Because the random files of some seeds never tell
+the two rules apart, the duplicate-ids check of every merge task gains one
+fixture: a newer holder of a key that loses to a record without it. Thirteen
+tasks change. Its manifest names v3 in
+`derived_from` and keeps v3's calibration, which was measured with the bugs;
+[benchmarks.md](benchmarks.md#hard-set-v31-v3-graded-correctly) has the
+corrected Haiku numbers. A results row names its set in `set`.
+
+`evals/release_bench_regrade.py` grades saved trials again without running an
+agent. A trial directory keeps no workspace: the tool copies the one its
+`result.json` names under the run's work root, or rebuilds it from the task's
+starter and `evidence/diff.patch` (`--from-diff` forces that). A damaged
+`result.json`, or a `workspace` that is empty, relative, missing, unreadable,
+the tool's own directory (or a parent of it) or cannot be copied whole, falls
+back to the diff. A diff truncated at 64 KiB, a deleted or unreadable trial
+directory or a row without an absolute `trial_dir` makes that row an infra
+error; the other rows are still graded. The tool
+writes only new files. It refuses, before writing anything, an empty
+`--from-set`, one that contradicts a run's `config.json`, and a `config.json`
+whose set digest is empty, null or not a SHA-256. Each row keeps its arm,
+task, repeat, cost and harness outcome (memory kills stay failures) and gains
+`regraded_from` and its `before` grade; the tool prints per-arm flips and
+exits 1 if a task whose checks did not change flips.
+
+```sh
+python3 evals/release_bench_regrade.py RUN/results.jsonl --set v3.1 --output RUN/results-v3.1.jsonl
+```
+
 ### Held-out set
 
 The held-out pilot exceeded the target on the Claude tier. Use
@@ -902,6 +939,9 @@ These tests cover:
   estimate;
 - one generated task per template, and the harness templates' checks against
   partial and quirk-dropping solutions.
+- set v3.1: only the two fixed checks differ from v3, a doc-faithful
+  solution passes and doc-breaking mutants still fail, and the re-grade tool
+  on saved workspaces, saved diffs, lost evidence and memory kills.
 
 None of them calls a model. `scripts/ci.sh` runs them again on Python 3.11,
 the oldest supported version, when one is installed (`python3.11` or uv's).

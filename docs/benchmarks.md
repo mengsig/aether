@@ -134,3 +134,41 @@ through Aether; the two sittings are not pooled, and no difference between
 them is attributed to one change. Full tables, the statistics, every trial and
 the limits are in the [report of this sitting](harness-bench-2026-10-11.md)
 and the [report of the first](harness-bench-2026-10-10.md).
+
+## Hard set v3.1: v3 graded correctly
+
+[Set v3.1](release-bench.md#set-v31) holds v3's 20 tasks with two grader bugs
+fixed; prompts, files, history and the other checks are byte-identical to v3,
+which stays frozen beside it.
+
+- **Reorder.** v3's hidden checks compared `buffer.missing` in every mode, but
+  the task's doc defines that list only when overflow is `"skip"`. In raise
+  mode a solution that dropped the undocumented attribute failed. v3.1
+  compares it only in skip mode (6 tasks).
+- **Migrate.** v3's reference merged unknown fields pairwise, so a field could
+  come from a record that was not its newest holder. The doc says each field
+  comes from its own newest, then later-line, holder; v3.1's reference does
+  that, and one new fixture (a newer holder that loses to a record without
+  the key) makes every merge task tell the two rules apart (9 tasks; 13
+  tasks change in all).
+
+Saved trials need no re-run: `evals/release_bench_regrade.py` grades each
+trial's final workspace again with v3.1's checks, keeping arm, task, repeat,
+cost and every harness stop (memory kills stay failures). On the 76 Haiku
+blocks that all five main arms ran, raw v3 against v3.1:
+
+| Arm | v3 | v3.1 | fail→pass | pass→fail |
+| --- | ---: | ---: | ---: | ---: |
+| Claude Code (native) | 31 (40.8 %) | 65 (85.5 %) | 38 | 4 |
+| Aether next | 31 (40.8 %) | 72 (94.7 %) | 43 | 2 |
+| Archon 1.7.0 over Aether next | 34 (44.7 %) | 74 (97.4 %) | 40 | 0 |
+| Aether 1.5.0 | 36 (47.4 %) | 65 (85.5 %) | 33 | 4 |
+| Aether 1.5.3 | 33 (43.4 %) | 68 (89.5 %) | 39 | 4 |
+
+Outcomes flip both ways and only on the 13 changed tasks: a pass→fail is a
+trial whose merge breaks the documented per-key rule (such as the
+starter's pairwise fold), which v3's checks accepted. Aether next is the `new` arm of run
+`haiku-hyp43bgz-v3-adaptive`, a build of `next` (53168306) that reports 1.5.1.
+v3.1's manifest carries v3's calibration (45 % on Haiku), measured with the
+bugs; graded correctly, Haiku passes 85–97 % of v3.1, far above the 30–70 %
+target, so v3.1 compares harnesses on v3's runs but is no longer a hard set.

@@ -557,6 +557,7 @@ def command_run(args, run_dir):
     for shortfall in parity_shortfall(arm_keys, len(specs), args.repeats):
         log(shortfall)
     context = {"run_dir": str(run_dir), "work_dir": _work_dir(args.work_root, run_dir), "binaries": binaries,
+               "set_version": manifest.get("version") or Path(args.set).name,
                "timeout": args.timeout, "real_claude": shutil.which("claude"),
                "archon_bins": {side: str(path) for side, (path, _) in archons.items()},
                "archon_options": archon_options(args), "price_manifest": _price_manifest(new, new_sha, run_dir)}

@@ -1,0 +1,315 @@
+{
+  "acceptance": {
+    "accepted": true,
+    "haiku_pass": 0.45,
+    "luna_pass": 0.45,
+    "reasons": [],
+    "release_minutes": 78.93171416666668,
+    "tasks": 20,
+    "templates": {
+      "bundle": 20
+    }
+  },
+  "calibration": {
+    "bundle-1": {
+      "haiku": 0.0,
+      "haiku_n": 2,
+      "haiku_new_seconds": 159.747,
+      "haiku_seconds": 159.747,
+      "luna": 0.5,
+      "luna_n": 2,
+      "luna_new_seconds": 145.136,
+      "luna_seconds": 145.136
+    },
+    "bundle-10": {
+      "haiku": 1.0,
+      "haiku_n": 2,
+      "haiku_new_seconds": 113.957,
+      "haiku_seconds": 113.957,
+      "luna": 0.0,
+      "luna_n": 2,
+      "luna_new_seconds": 219.44099999999997,
+      "luna_seconds": 219.44099999999997
+    },
+    "bundle-11": {
+      "haiku": 1.0,
+      "haiku_n": 2,
+      "haiku_new_seconds": 151.539,
+      "haiku_seconds": 151.539,
+      "luna": 0.0,
+      "luna_n": 2,
+      "luna_new_seconds": 114.64150000000001,
+      "luna_seconds": 114.64150000000001
+    },
+    "bundle-13": {
+      "haiku": 0.5,
+      "haiku_n": 2,
+      "haiku_new_seconds": 194.062,
+      "haiku_seconds": 194.062,
+      "luna": 0.5,
+      "luna_n": 2,
+      "luna_new_seconds": 134.597,
+      "luna_seconds": 134.597
+    },
+    "bundle-14": {
+      "haiku": 0.5,
+      "haiku_n": 2,
+      "haiku_new_seconds": 120.32900000000001,
+      "haiku_seconds": 120.32900000000001,
+      "luna": 0.0,
+      "luna_n": 2,
+      "luna_new_seconds": 181.1405,
+      "luna_seconds": 181.1405
+    },
+    "bundle-15": {
+      "haiku": 0.0,
+      "haiku_n": 2,
+      "haiku_new_seconds": 157.127,
+      "haiku_seconds": 157.127,
+      "luna": 0.5,
+      "luna_n": 2,
+      "luna_new_seconds": 269.544,
+      "luna_seconds": 269.544
+    },
+    "bundle-17": {
+      "haiku": 1.0,
+      "haiku_n": 2,
+      "haiku_new_seconds": 165.443,
+      "haiku_seconds": 165.443,
+      "luna": 0.5,
+      "luna_n": 2,
+      "luna_new_seconds": 182.2285,
+      "luna_seconds": 182.2285
+    },
+    "bundle-18": {
+      "haiku": 0.0,
+      "haiku_n": 2,
+      "haiku_new_seconds": 178.002,
+      "haiku_seconds": 178.002,
+      "luna": 0.5,
+      "luna_n": 2,
+      "luna_new_seconds": 166.19650000000001,
+      "luna_seconds": 166.19650000000001
+    },
+    "bundle-19": {
+      "haiku": 1.0,
+      "haiku_n": 2,
+      "haiku_new_seconds": 221.368,
+      "haiku_seconds": 221.368,
+      "luna": 1.0,
+      "luna_n": 2,
+      "luna_new_seconds": 266.508,
+      "luna_seconds": 266.508
+    },
+    "bundle-20": {
+      "haiku": 0.0,
+      "haiku_n": 2,
+      "haiku_new_seconds": 142.99099999999999,
+      "haiku_seconds": 142.99099999999999,
+      "luna": 0.5,
+      "luna_n": 2,
+      "luna_new_seconds": 206.19,
+      "luna_seconds": 206.19
+    },
+    "bundle-21": {
+      "haiku": 0.0,
+      "haiku_n": 2,
+      "haiku_new_seconds": 182.526,
+      "haiku_seconds": 182.526,
+      "luna": 1.0,
+      "luna_n": 2,
+      "luna_new_seconds": 160.5285,
+      "luna_seconds": 160.5285
+    },
+    "bundle-22": {
+      "haiku": 0.0,
+      "haiku_n": 2,
+      "haiku_new_seconds": 117.033,
+      "haiku_seconds": 117.033,
+      "luna": 0.5,
+      "luna_n": 2,
+      "luna_new_seconds": 168.6505,
+      "luna_seconds": 168.6505
+    },
+    "bundle-23": {
+      "haiku": 0.5,
+      "haiku_n": 2,
+      "haiku_new_seconds": 160.675,
+      "haiku_seconds": 160.675,
+      "luna": 1.0,
+      "luna_n": 2,
+      "luna_new_seconds": 252.5145,
+      "luna_seconds": 252.5145
+    },
+    "bundle-3": {
+      "haiku": 0.0,
+      "haiku_n": 2,
+      "haiku_new_seconds": 158.9025,
+      "haiku_seconds": 158.9025,
+      "luna": 0.5,
+      "luna_n": 2,
+      "luna_new_seconds": 163.5985,
+      "luna_seconds": 163.5985
+    },
+    "bundle-4": {
+      "haiku": 0.5,
+      "haiku_n": 2,
+      "haiku_new_seconds": 108.542,
+      "haiku_seconds": 108.542,
+      "luna": 0.5,
+      "luna_n": 2,
+      "luna_new_seconds": 145.93599999999998,
+      "luna_seconds": 145.93599999999998
+    },
+    "bundle-5": {
+      "haiku": 1.0,
+      "haiku_n": 2,
+      "haiku_new_seconds": 154.0605,
+      "haiku_seconds": 154.0605,
+      "luna": 0.0,
+      "luna_n": 2,
+      "luna_new_seconds": 159.0205,
+      "luna_seconds": 159.0205
+    },
+    "bundle-6": {
+      "haiku": 0.0,
+      "haiku_n": 2,
+      "haiku_new_seconds": 137.6405,
+      "haiku_seconds": 137.6405,
+      "luna": 0.0,
+      "luna_n": 2,
+      "luna_new_seconds": 166.9395,
+      "luna_seconds": 166.9395
+    },
+    "bundle-7": {
+      "haiku": 0.0,
+      "haiku_n": 2,
+      "haiku_new_seconds": 166.5075,
+      "haiku_seconds": 166.5075,
+      "luna": 0.5,
+      "luna_n": 2,
+      "luna_new_seconds": 211.089,
+      "luna_seconds": 211.089
+    },
+    "bundle-8": {
+      "haiku": 1.0,
+      "haiku_n": 2,
+      "haiku_new_seconds": 160.1755,
+      "haiku_seconds": 160.1755,
+      "luna": 0.5,
+      "luna_n": 2,
+      "luna_new_seconds": 183.20600000000002,
+      "luna_seconds": 183.20600000000002
+    },
+    "bundle-9": {
+      "haiku": 1.0,
+      "haiku_n": 2,
+      "haiku_new_seconds": 139.481,
+      "haiku_seconds": 139.481,
+      "luna": 0.5,
+      "luna_n": 2,
+      "luna_new_seconds": 178.361,
+      "luna_seconds": 178.361
+    }
+  },
+  "calibration_config": {
+    "archon": {},
+    "archon_options": null,
+    "arms": [
+      "haiku/new",
+      "luna/new"
+    ],
+    "candidates": {
+      "count": 24,
+      "first_seed": 0,
+      "templates": "bundle"
+    },
+    "carry": null,
+    "haiku_band": [
+      0.0,
+      1.0
+    ],
+    "jobs": 8,
+    "price_binary_sha256": "3a795ff2a718e8c227ac66ad6bbefd2cfe1838bfcbf77b37eac10e56ca3cc923",
+    "repeats": 2,
+    "seed": 0,
+    "selection": {
+      "haiku_band": [
+        0.0,
+        1.0
+      ],
+      "haiku_target": 0.5,
+      "haiku_tolerance": 0.2,
+      "luna_band": [
+        0.3,
+        0.7
+      ],
+      "luna_target": 0.5,
+      "max_release_minutes": 90,
+      "max_size": 24,
+      "max_template_share": 1.0,
+      "min_repeats": 2,
+      "min_size": 20,
+      "release_arms": "shared",
+      "release_jobs": 10,
+      "select_harness": "new"
+    },
+    "timeout": 900,
+    "versions": {
+      "aether-new": "aether 1.4.3"
+    }
+  },
+  "derived_from": {
+    "change": "v3's tasks regenerated with two grader fixes: reorder compares buffer.missing only in skip mode, and the migrate reference resolves each duplicate extra key from its own newest, then later-line, holder. Only hidden checks and reference solutions differ; calibration and acceptance are v3's, measured with v3's checks.",
+    "set_sha256": "c7b73a1c7530a7a366d511d904b1d655ca09e515336eaa420f8f7af3d2be435e",
+    "version": "v3"
+  },
+  "format": 1,
+  "selection": {
+    "haiku_band": [
+      0.0,
+      1.0
+    ],
+    "haiku_target": 0.5,
+    "haiku_tolerance": 0.2,
+    "luna_band": [
+      0.3,
+      0.7
+    ],
+    "luna_target": 0.5,
+    "max_release_minutes": 90,
+    "max_size": 24,
+    "max_template_share": 1.0,
+    "min_repeats": 2,
+    "min_size": 20,
+    "release_arms": "shared",
+    "release_jobs": 10,
+    "select_harness": "new"
+  },
+  "set_sha256": "d8333b81e09cef71e1c861b6aeccc3b4ceb84881e5fba952e72ca36b2686ebdf",
+  "task_count": 20,
+  "task_hashes": {
+    "bundle-1": "93f2bf34649219dd0b22fd2c180b6109b78642988c9d0abc9225e688542d62c4",
+    "bundle-10": "c59820a9615ec7d76a32ee06807ac7e9a18d220413be91fe31a4a0acbd3e106a",
+    "bundle-11": "17f082436b999c34ced58638e8ca4be8f1766dbee59989c80e2acf5c5e97fa0a",
+    "bundle-13": "7f262e62fa7f6fed0cec891976a3dcaa90cf22429871a08390f845fd8d9cd77a",
+    "bundle-14": "35dc362ed57531466fd277c425631842c44c4d6e3fff5432a651c4e3ac633678",
+    "bundle-15": "720ebff7a756e954349221f8f06fbf31249eeea0c3725b3f3841eada43b007e8",
+    "bundle-17": "452b98bc7cdc3dfcc9f6a82b6909d285fbedb61f2bb29941ce14e2bef76d8d5e",
+    "bundle-18": "6fbbb3c8cb78748c5b62d199b62aceec718d3dce8f04221f07137b11bd096318",
+    "bundle-19": "8ab7c3feabf5ea51a7fec419c9327ea1b170aaf4f73882fa5c9111e9e02c68b1",
+    "bundle-20": "f18abc799144ff0de8b408b4433b94772b0cedf3060a0be0daddc52f3a5f7347",
+    "bundle-21": "f7f02985f52916b6f8ae55a73fa04da07d761aa2cebf899838898af4c23b4acb",
+    "bundle-22": "a0321a4a5343317ab823d821bd4968d64829944edb7d7a8b8657a9efae8238ad",
+    "bundle-23": "88f0e47db2ca02d532f58acf1fae18a0975cf16b15b948e63a4046f57fc1179d",
+    "bundle-3": "b5e377e1316a5eacee9dfaea10b4f070b1924759eceeecb26071526ee73129b3",
+    "bundle-4": "230208c78a1737c263b194d333ad21678a7748ccce739ed647983e4343140529",
+    "bundle-5": "a69b0866633daa5a4fdfdf0a71d67dbdc4992413dcdc7bf756404428fb1a0657",
+    "bundle-6": "cea925f1e8627ec820ae0e4a2dca21aeb8bd9cf74d7c031e604cdf4e083ad0bb",
+    "bundle-7": "c16d8efd8c48b0350ea8ab0c7d8056018866a6ec40111adf60590aaa45d10660",
+    "bundle-8": "fc445c04c33f87a458f471cc9dc213288eac0878f48c68687a56b2a6c203a1c2",
+    "bundle-9": "dc7caf71a6ea28bbdb4634ed5c721b451f1b95f968c8b7346a780d00d68a174e"
+  },
+  "trial_timeout_seconds": 900,
+  "version": "v3.1"
+}
