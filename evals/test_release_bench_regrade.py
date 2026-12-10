@@ -171,6 +171,22 @@ class RegradeToolTests(unittest.TestCase):
         self.assertEqual([(item["regrade_source"], item["passed"], item["infra_error"]) for item in out],
                          [("workspace", True, None), ("diff", True, None)])
 
+    @unittest.skipIf(os.geteuid() == 0, "root reads a mode-000 file")
+    def test_a_partial_copy_with_a_read_only_directory_still_falls_back_to_the_saved_diff(self):
+        good, trial_dir = self.trial(0, CLEAN), self.trial(1, CLEAN)
+        workspace = Path(json.loads((trial_dir / "result.json").read_text())["workspace"])
+        read_only, unreadable = workspace / "pkg", workspace / "README.md"
+        read_only.chmod(0o555)
+        unreadable.chmod(0)
+        self.addCleanup(read_only.chmod, 0o755)
+        self.addCleanup(unreadable.chmod, 0o644)
+        done = self.invoke([row(good, 0), row(trial_dir, 1)], cwd=self.root)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("could not be copied", done.stderr)
+        out = [json.loads(line) for line in (self.root / "out.jsonl").read_text().splitlines()]
+        self.assertEqual([(item["regrade_source"], item["passed"], item["infra_error"]) for item in out],
+                         [("workspace", True, None), ("diff", True, None)])
+
     def test_an_unreadable_absolute_trial_dir_is_an_infra_row_not_a_batch_stop(self):
         good = self.trial(0, CLEAN)
         self.config("v1")

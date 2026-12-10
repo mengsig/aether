@@ -201,9 +201,21 @@ def copy_saved(saved, target):
     except OSError as error:
         copy_error = f"{type(error).__name__}: {str(error)[:300]}"  # Such as an unreadable file.
     if target.exists():
-        shutil.rmtree(target)
+        remove_partial_copy(target)
     assert not target.exists(), "a failed copy leaves nothing for the rebuild to trip on"
     return copy_error
+
+
+def remove_partial_copy(target):
+    """Delete a partial copy, first making its directories writable: copytree keeps modes such as 0555."""
+    assert target.is_dir() and not target.is_symlink(), "a directory copytree made"
+    target.chmod(0o700)
+    for directory, subdirectories, _ in os.walk(target):
+        for name in subdirectories:
+            path = Path(directory, name)
+            if not path.is_symlink():
+                path.chmod(0o700)
+    shutil.rmtree(target)
 
 
 def regraded(row, grade_result, source_version, target_version, how):
