@@ -367,9 +367,10 @@ the opt-in daemon variable `AETHER_PARITY_ABLATE` (unset, nothing changes):
 The Terminal-Bench harness also uses two adapter switches.
 
 - `vendor_prompt` uses Aether's turn contract as Claude Code's
-  `--system-prompt` and Codex's `baseInstructions` (the exec fallback uses
-  `model_instructions_file`). Claude turns skip personal and project settings,
-  CLAUDE.md, and auto-memory. The CLI still supplies its Agent SDK identity and
+  `--system-prompt` and Codex's `baseInstructions`. When Aether has no base
+  instruction text, Claude and the Codex exec fallback use a brief pointer to
+  the user turn to satisfy their nonblank requirement. Claude skips personal
+  and project settings, CLAUDE.md, and auto-memory. The CLI still supplies its Agent SDK identity and
   runtime context. Codex skips project instruction discovery and its optional
   developer instruction blocks. Both retain Aether's MCP bridge and native
   sandbox policy.

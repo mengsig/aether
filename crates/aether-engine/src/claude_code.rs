@@ -208,10 +208,10 @@ impl ClaudeCodeEngine {
             } else {
                 "--append-system-prompt".into()
             });
-            // Claude treats an empty override as absent.
+            // Claude rejects an empty or whitespace-only system block.
             args.push(
-                if ablations.vendor_prompt && turn.system_prompt.is_empty() {
-                    " ".into()
+                if ablations.vendor_prompt && turn.system_prompt.trim().is_empty() {
+                    crate::USER_TURN_INSTRUCTIONS.into()
                 } else {
                     turn.system_prompt.clone()
                 },

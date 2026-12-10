@@ -1,6 +1,41 @@
 use super::*;
 use aether_core::model::Effort;
 
+#[test]
+fn exec_uses_a_nonempty_base_file_when_aether_only_has_user_turn_instructions() {
+    let engine = CodexEngine::new("codex", "0.175.0");
+    let t = EngineTurn {
+        system_prompt: String::new(),
+        ..turn_with_effort(None)
+    };
+    let mut baseline = vec!["exec".into(), "-".into()];
+    assert!(
+        engine
+            .prepend_instructions(&mut baseline, &t, false)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(baseline, ["exec", "-"]);
+
+    let mut ablated = baseline;
+    let file = engine
+        .prepend_instructions(&mut ablated, &t, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(file.path()).unwrap(),
+        "Follow the instructions in the user turn."
+    );
+    assert_eq!(ablated[1], "-c");
+    assert_eq!(
+        ablated[2],
+        format!(
+            "model_instructions_file={}",
+            json!(file.path().to_string_lossy())
+        )
+    );
+}
+
 #[tokio::test]
 async fn exec_ownership_only_records_ids_discovered_on_fresh_launches() {
     let dir = fake_codex(

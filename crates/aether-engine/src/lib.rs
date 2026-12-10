@@ -472,6 +472,8 @@ pub trait Engine: Send + Sync {
     }
 }
 
+pub(crate) const USER_TURN_INSTRUCTIONS: &str = "Follow the instructions in the user turn.";
+
 /// Whether the parity bench's opt-in `AETHER_PARITY_ABLATE` names `switch`.
 pub(crate) fn parity_ablated(switch: &str) -> bool {
     assert!(!switch.is_empty(), "a switch has a name");

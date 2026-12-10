@@ -680,7 +680,7 @@ fn vendor_prompt_replaces_native_prompt_and_keeps_explicit_mcp_on_resume() {
     let engine = ClaudeCodeEngine::new("claude", "2.1.339");
     let mut t = turn();
     t.session = Some("existing".into());
-    for prompt in ["contract", ""] {
+    for prompt in ["contract", "", " \n"] {
         t.system_prompt = prompt.into();
         let args = engine.args_with_git_dir(
             &t,
@@ -690,7 +690,11 @@ fn vendor_prompt_replaces_native_prompt_and_keeps_explicit_mcp_on_resume() {
                 ..Default::default()
             },
         );
-        let expected_prompt = if prompt.is_empty() { " " } else { prompt };
+        let expected_prompt = if prompt.trim().is_empty() {
+            crate::USER_TURN_INSTRUCTIONS
+        } else {
+            prompt
+        };
         assert!(
             args.windows(2)
                 .any(|p| p == ["--system-prompt", expected_prompt])

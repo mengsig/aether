@@ -354,9 +354,14 @@ impl CodexEngine {
             program: self.program.clone(),
             source,
         };
+        // Codex exec rejects blank instruction files.
+        let prompt = if turn.system_prompt.trim().is_empty() {
+            crate::USER_TURN_INSTRUCTIONS
+        } else {
+            turn.system_prompt.as_str()
+        };
         let mut file = tempfile::NamedTempFile::new().map_err(spawn_error)?;
-        file.write_all(turn.system_prompt.as_bytes())
-            .map_err(spawn_error)?;
+        file.write_all(prompt.as_bytes()).map_err(spawn_error)?;
         debug_assert!(file.path().is_absolute());
         args.splice(
             1..1,
