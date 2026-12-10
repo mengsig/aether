@@ -6,16 +6,25 @@ from aether_client import protocol
 TERMINAL_STATES = {"completed", "failed", "cancelled"}
 
 
-def wait_for_run_terminal(client, agent_id, timeout):
+def wait_for_run_terminal(client, agent_id, timeout, *, check_running=None):
     """Drive events for a single-shot (`long_lived=False`) agent until it
     completes, fails, is cancelled, or stalls idle before finishing."""
     assert timeout > 0, "a run-style wait needs a positive timeout"
+    assert check_running is None or callable(check_running)
     deadline = time.monotonic() + timeout
+    next_check = 0.0
     while time.monotonic() < deadline:
+        now = time.monotonic()
+        if check_running is not None and now >= next_check:
+            check_running()
+            next_check = now + 1.0
+        wake = min(deadline, next_check) if check_running is not None else deadline
         try:
-            frame = client.next_frame(timeout=max(0.01, deadline - time.monotonic()))
+            frame = client.next_frame(timeout=max(0.01, wake - time.monotonic()))
         except TimeoutError:
-            break
+            if check_running is None:
+                break
+            continue
         if frame.get("frame") != "event" or frame["event"].get("agent_id") != agent_id:
             continue
         kind = frame["event"]["kind"]
