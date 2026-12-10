@@ -710,3 +710,43 @@ async fn a_hand_up_after_the_process_scan_refuses_the_reopen() {
         .refuse_handed_processes(&row, &scanned)
         .expect("scanned, and nothing of it runs");
 }
+
+/// A subtree pause rooted at a parent that then ended still holds that
+/// parent's live children, so a worker reopened under it falls under it too
+/// and a subtree resume of the ended root lifts it with its sibling.
+#[tokio::test]
+async fn a_reopened_child_falls_under_a_pause_rooted_at_its_ended_parent() {
+    let (runtime, _dir) = runtime().await;
+    let root = create(&runtime, None);
+    let parent = create(&runtime, Some(root.id));
+    let child = create(&runtime, Some(parent.id));
+    let sibling = create(&runtime, Some(parent.id));
+    end(&runtime, child.id, completed(), 1);
+    runtime
+        .pause_agent(parent.id, true, Actor::user())
+        .expect("pause the parent's subtree");
+    // The parent's in-flight turn ends it while its subtree is paused.
+    end(&runtime, parent.id, failed(), 0);
+    let held = runtime.store.agent(sibling.id).unwrap().unwrap();
+    assert_eq!(
+        held.paused_via,
+        Some(parent.id),
+        "the pause holds the sibling"
+    );
+
+    let woken = runtime
+        .wake_agent(child.id, Actor::user())
+        .expect("reopened under the ended parent");
+    assert!(woken.paused, "held like its sibling");
+    assert_eq!(woken.paused_via, Some(parent.id));
+    let lifted = runtime
+        .resume_agent(parent.id, true, Actor::user())
+        .expect("a subtree resume of the ended root");
+    let lifted: Vec<AgentId> = lifted.iter().map(|agent| agent.id).collect();
+    assert!(
+        lifted.contains(&child.id) && lifted.contains(&sibling.id),
+        "{lifted:?}"
+    );
+    let row = runtime.store.agent(child.id).unwrap().unwrap();
+    assert!(!row.paused && row.paused_via.is_none());
+}

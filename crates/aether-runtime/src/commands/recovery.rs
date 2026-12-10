@@ -326,7 +326,7 @@ impl Runtime {
             return Ok(());
         }
         Err(RuntimeError::Invalid(format!(
-            "parent {} is finishing its task; try again in a moment",
+            "parent {} is finishing its task and admits no child now",
             parent.id
         )))
     }

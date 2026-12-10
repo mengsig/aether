@@ -314,8 +314,9 @@ impl Runtime {
         Ok(self.store.agent(id)?.filter(|a| !a.status.is_terminal()))
     }
 
-    /// The subtree pause a reopened agent falls under: that of its nearest
-    /// live ancestor, since a subtree pause stamps only live agents.
+    /// The subtree pause a reopened agent falls under: one rooted at an
+    /// ended ancestor that still holds its subtree, else its nearest live
+    /// ancestor's, since a subtree pause stamps only live agents.
     fn inherited_pause(&self, agent: &Agent) -> Result<Option<AgentId>> {
         let mut seen = std::collections::HashSet::from([agent.id]);
         let mut cursor = agent.parent;
@@ -327,6 +328,10 @@ impl Runtime {
             if !ancestor.status.is_terminal() {
                 debug_assert!(ancestor.paused_via != Some(agent.id));
                 return Ok(ancestor.paused_via);
+            }
+            // A subtree resume of an ended root still lifts what it stamped.
+            if ancestor.paused_via == Some(id) {
+                return Ok(Some(id));
             }
             cursor = ancestor.parent;
         }
@@ -462,7 +467,7 @@ impl Runtime {
                 return Err(RuntimeError::Invalid(format!(
                     "agent {}'s scope is wider than its ancestor {up}'s on `{field}`; \
                      narrow the child before recovery",
-                    agent.id,
+                    child.id,
                 )));
             }
             child = ancestor;

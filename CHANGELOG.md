@@ -39,7 +39,8 @@ replaces #513 and #515. The workspace and Python and TypeScript clients are
   them, unless it passes `cancel_children: true`. `fail_task` still ends the
   task. Long-lived agents are not exempt, and a refused completion cancels
   nothing. A parent whose task has settled but which has not yet ended
-  takes no new or restarted child: try again once it ended.
+  admits no new, restarted or reopened child; a reopen succeeds once it
+  has ended.
 - **A text-only end with live children** is told once that its text reached
   none of them; the next text-only end, or one on the last allowed turn,
   completes the task.
