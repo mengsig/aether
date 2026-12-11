@@ -5,6 +5,7 @@ use aether_core::task::TaskStatus;
 
 mod provenance;
 mod recheck;
+mod v34_upgrade;
 
 #[test]
 fn engine_session_ownership_survives_history_expiry_and_reopen() {
@@ -354,6 +355,34 @@ impl Fixture {
         }
     }
 
+    /// A snapshot of the fixture's task taken by an agent of another run.
+    fn snapshot_from_another_run(&self) {
+        use aether_core::{
+            id::SnapshotId,
+            snapshot::{InvocationParams, InvocationSnapshot},
+        };
+        let observer = agent();
+        assert_ne!(observer.run, self.agent.run);
+        self.mutate(Mutation::UpsertAgent(observer.clone()));
+        self.mutate(Mutation::PutSnapshot(InvocationSnapshot {
+            id: SnapshotId::new(),
+            agent_id: observer.id,
+            task_id: Some(self.task.id),
+            turn: 1,
+            model: observer.model,
+            adapter: None,
+            capabilities: None,
+            memory_ids: vec![],
+            layers: vec![],
+            messages: vec![],
+            tools: vec![],
+            params: InvocationParams::default(),
+            token_estimate: 0,
+            created_at: self.agent.created_at,
+            memory_retrieval: None,
+        }));
+    }
+
     fn assert_preserved(&self) {
         assert!(self.store.agent(self.agent.id).expect("agent").is_some());
         assert!(self.store.task(self.task.id).expect("task").is_some());
@@ -369,31 +398,8 @@ impl Fixture {
 
 #[test]
 fn external_snapshot_preserves_its_task_reference() {
-    use aether_core::{
-        id::SnapshotId,
-        snapshot::{InvocationParams, InvocationSnapshot},
-    };
     let f = Fixture::new();
-    let observer = agent();
-    f.mutate(Mutation::UpsertAgent(observer.clone()));
-    let snapshot = InvocationSnapshot {
-        id: SnapshotId::new(),
-        agent_id: observer.id,
-        task_id: Some(f.task.id),
-        turn: 1,
-        model: observer.model,
-        adapter: None,
-        capabilities: None,
-        memory_ids: vec![],
-        layers: vec![],
-        messages: vec![],
-        tools: vec![],
-        params: InvocationParams::default(),
-        token_estimate: 0,
-        created_at: f.agent.created_at,
-        memory_retrieval: None,
-    };
-    f.mutate(Mutation::PutSnapshot(snapshot));
+    f.snapshot_from_another_run();
     assert_eq!(
         f.expire().unwrap(),
         RunExpiry::Protected("external snapshot task reference")

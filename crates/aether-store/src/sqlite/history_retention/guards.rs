@@ -2,7 +2,7 @@
 //! `{rows}` limits each guard's own table (`src`) to some rows: every row for
 //! a full check, or only the rows written since a screen (`?2`).
 
-pub(super) struct Guard {
+pub(in crate::sqlite) struct Guard {
     pub reason: &'static str,
     pub table: &'static str,
     pub sql: &'static str,
@@ -14,8 +14,9 @@ pub(super) struct Guard {
 // Protect references before removing their target rows. An inbox item carries
 // its own message, result or error, so it keeps a run only while a live
 // recipient has not read it yet (#549); the item itself stays either way.
-// `+id` lets the snapshot guard seek the `snapshots_task` expression index.
-pub(super) const GUARDS: &[Guard] = &[
+// `+id` lets the snapshot guard seek the `snapshots_task` expression index,
+// whose exact expression it repeats.
+pub(in crate::sqlite) const GUARDS: &[Guard] = &[
     Guard {
         reads_owner: false,
         reason: "memory scope or provenance",
@@ -62,7 +63,7 @@ pub(super) const GUARDS: &[Guard] = &[
         reads_owner: false,
         reason: "external snapshot task reference",
         table: "snapshots",
-        sql: "SELECT EXISTS(SELECT 1 FROM snapshots AS src WHERE {rows} AND agent_id NOT IN (SELECT id FROM agents WHERE run=?1) AND json_extract(body,'$.task_id') IN (SELECT +id FROM tasks WHERE run=?1))",
+        sql: "SELECT EXISTS(SELECT 1 FROM snapshots AS src WHERE {rows} AND agent_id NOT IN (SELECT id FROM agents WHERE run=?1) AND CASE WHEN json_valid(body) THEN json_extract(body,'$.task_id') END IN (SELECT +id FROM tasks WHERE run=?1))",
     },
     Guard {
         reads_owner: false,
@@ -127,7 +128,7 @@ pub(super) const GUARDS: &[Guard] = &[
 ];
 
 /// The guard over its whole table.
-pub(super) fn whole(guard: &Guard) -> String {
+pub(in crate::sqlite) fn whole(guard: &Guard) -> String {
     guard.sql.replace("{rows}", "1")
 }
 
