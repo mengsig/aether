@@ -139,7 +139,11 @@ fn reclaim_free_pages(runtime: &Runtime) -> aether_store::Result<u64> {
         if pages == 0 {
             break;
         }
-        tracing::info!(pages, reclaimed, "returned a burst of free store pages to the filesystem");
+        tracing::info!(
+            pages,
+            reclaimed,
+            "returned a burst of free store pages to the filesystem"
+        );
         pause_unless_shutting_down(runtime);
     }
     Ok(reclaimed)

@@ -633,8 +633,8 @@ async fn preview_judges_each_run_as_it_stands_without_source_writes() {
             );
         }
         for (index, agent) in agents.iter().enumerate() {
-            let deleted = eligible.iter().any(|run| run.run == agent.run)
-                || (unlocked && index == target);
+            let deleted =
+                eligible.iter().any(|run| run.run == agent.run) || (unlocked && index == target);
             assert_eq!(runtime.store.agent(agent.id).unwrap().is_none(), deleted);
         }
         runtime.resources.release_quarantine(agents[0].id);

@@ -114,7 +114,10 @@ fn read_events(
 /// Left to itself the planner may pick the type index for a single type, and
 /// then walk every event of that type in the store (#549).
 pub(super) fn own_events(filter: &EventFilter) -> &'static str {
-    debug_assert!(filter.agent.is_some(), "only an agent's page names its index");
+    debug_assert!(
+        filter.agent.is_some(),
+        "only an agent's page names its index"
+    );
     if filter.types.is_empty() {
         "events INDEXED BY events_agent"
     } else {
@@ -124,7 +127,10 @@ pub(super) fn own_events(filter: &EventFilter) -> &'static str {
 
 /// The agent's children's events, read like [`own_events`].
 fn child_events(filter: &EventFilter) -> &'static str {
-    debug_assert!(filter.agent.is_some(), "only an agent's page names its index");
+    debug_assert!(
+        filter.agent.is_some(),
+        "only an agent's page names its index"
+    );
     if filter.types.is_empty() && filter.child_types.is_empty() {
         "events INDEXED BY events_parent"
     } else {

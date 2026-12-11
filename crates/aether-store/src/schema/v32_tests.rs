@@ -83,9 +83,13 @@ fn the_backup_taken_before_v32_is_a_v31_store_the_previous_binary_opens_with_its
             .filter(|line| !line.contains("archived_id ON agents"))
             .filter(|line| !line.starts_with("index agents_status"))
             .filter(|line| {
-                !["events_parent_type", "invocations_snapshot", "snapshots_task"]
-                    .iter()
-                    .any(|index| line.starts_with(&format!("index {index} ")))
+                ![
+                    "events_parent_type",
+                    "invocations_snapshot",
+                    "snapshots_task",
+                ]
+                .iter()
+                .any(|index| line.starts_with(&format!("index {index} ")))
             })
             .map(|line| line.replace(", archived INTEGER NOT NULL DEFAULT 0)", ")"))
             .collect()

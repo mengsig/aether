@@ -117,6 +117,7 @@ fn artifact_named(name: &str) -> Artifact {
 mod agent_pages;
 mod transactions;
 
+mod event_scale;
 mod plans;
 mod quarantine;
 mod queries;

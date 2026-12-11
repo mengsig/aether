@@ -347,8 +347,9 @@ fn run_receipt_page_work(store: &SqliteStore, run: RunId) -> (usize, i32) {
     };
     let mut args = Vec::new();
     let predicate = crate::sqlite::event_queries::filter_predicate(&filter, &mut args);
-    let sql =
-        crate::sqlite::event_queries::page_sql("events", "seq", &predicate, 0, None, 256, false, &mut args);
+    let sql = crate::sqlite::event_queries::page_sql(
+        "events", "seq", &predicate, 0, None, 256, false, &mut args,
+    );
     let refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|arg| arg.as_ref()).collect();
     let conn = store.conn.lock();
     let mut statement = conn.prepare(&sql).expect("prepare");

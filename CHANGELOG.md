@@ -4,6 +4,42 @@ What each release of Aether brings, newest first. Aether follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The section of a
 release is also the text of its GitHub release.
 
+## Unreleased
+
+### Before updating
+
+- **The store migrates to schema 34.** The daemon backs the store up, then
+  builds three indexes: about four minutes, and a 1.7 GB backup, for an
+  8.7 GB store. A 1.5.4 daemon refuses a schema 34 store; restore the
+  [backup](docs/migration-backups.md) to go back.
+- **Old history is reclaimed after the update.** The first hourly sweep
+  expires the runs past their window that inbox references used to keep, then
+  returns the freed pages to the filesystem while the daemon runs
+  ([reclaiming an existing store](docs/log-retention.md#reclaiming-an-existing-store)).
+
+### Fixed
+
+- **Finished runs expire although an inbox item names them (#549).** An inbox
+  item carries its own message, result or error, so it keeps the run it names
+  only while its live recipient has not read it. The item itself stays.
+  Before, every delivered item kept its run for good, and a store whose runs
+  messaged each other expired nothing.
+- **Reading an agent's events of one type no longer walks every event of that
+  type (#549).** The children's half of the read went down the store-wide type
+  index: 15 to 97 s per call on an 8 GiB store. It now seeks the agent, and
+  takes milliseconds.
+- **Retention checks no longer scan the snapshot and invocation tables per
+  run.** A sweep spent about 10 s judging each run on an 8 GiB store, four
+  hours per sweep; with indexes on those references it takes about 0.4 s.
+- **`aether retention preview` works on a store of any size.** It judged runs
+  on an in-memory copy of the store and failed past 256 MiB; it now judges
+  each run as the store stands. A run freed only by another run's expiry shows
+  as protected until a later sweep expires it. The command waits up to 30
+  minutes for the reply instead of 60 s.
+- **Freed pages return to the filesystem in bounded bursts.** A sweep reclaims
+  in 8 MiB passes, each its own write, until none are left, pausing 5 s after
+  every 512 MiB; before, it stopped after 512 MiB per sweep.
+
 ## 1.5.4
 
 Released YYYY-MM-DD. The runtime from the 1.5.1/1.5.2 line, which scores best
