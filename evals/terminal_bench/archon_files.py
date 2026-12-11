@@ -14,6 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 MARKER = "terminal-bench-files-hydrated"
+# Tool caches regenerate from their sources, so either copy of one is valid output.
+DERIVED_DIRS = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"})
 
 
 class WorkspaceError(Exception):
@@ -61,6 +63,10 @@ def entry_at(path):
     if stat.S_ISLNK(mode):
         return Entry("link", 0, os.readlink(path))
     if stat.S_ISREG(mode):
+        if path.name == "index" and path.parent.name == ".git":
+            digest = index_digest(path)
+            if digest is not None:
+                return Entry("file", stat.S_IMODE(mode), digest)
         with path.open("rb") as stream:
             return Entry(
                 "file",
@@ -68,6 +74,43 @@ def entry_at(path):
                 hashlib.file_digest(stream, "sha256").digest(),
             )
     raise WorkspaceError(f"Unsupported filesystem entry in benchmark workspace: {path}")
+
+
+def index_digest(path):
+    """Digest a nested repository's staged entries without the stat cache.
+
+    Any `git status` rewrites that cache, so byte equality would flag every copy as edited.
+    """
+    assert path.is_absolute() and path.name == "index"
+    assert path.parent.name == ".git" and path.parent.is_dir()
+    env = {
+        key: value for key, value in os.environ.items() if not key.startswith("GIT_")
+    }
+    try:
+        listed = subprocess.run(
+            (
+                "git",
+                "--git-dir",
+                str(path.parent),
+                "-c",
+                "core.fsmonitor=false",
+                "ls-files",
+                "--stage",
+                "-v",
+                "-z",
+            ),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise WorkspaceError(f"Git ls-files timed out on {path}") from error
+    if listed.returncode:
+        # An unreadable index keeps the conservative byte comparison.
+        return None
+    return hashlib.sha256(b"git-index\0" + listed.stdout).digest()
 
 
 def scan(root):
@@ -412,15 +455,26 @@ def check_ref_only_conflicts(base, original, committed, tracked):
             raise conflict(path)
 
 
+def derived_leaf(path, *entries):
+    assert not path.is_absolute()
+    return bool(DERIVED_DIRS.intersection(path.parts[:-1])) and all(
+        entry is None or entry.kind != "dir" for entry in entries
+    )
+
+
 def merge_plan(base, original, run, committed, dirty, tracked):
     desired = {}
     git_merges = set()
+    derived = set()
     for path in base.keys() | original.keys() | run.keys():
         before, absolute, relative = base.get(path), original.get(path), run.get(path)
         if relative == absolute or absolute == before:
             update = relative
         elif relative == before and path not in committed:
             update = absolute
+        elif derived_leaf(path, absolute, relative):
+            derived.add(path)
+            update = relative
         elif (
             path in committed
             and path not in dirty
@@ -441,9 +495,22 @@ def merge_plan(base, original, run, committed, dirty, tracked):
             parent = desired.get(path.parent)
             if parent is None or parent.kind != "dir":
                 raise conflict(path)
-    assert git_merges <= desired.keys()
+    assert git_merges <= desired.keys() and git_merges.isdisjoint(derived)
     assert all(desired[path].kind == "file" for path in git_merges)
-    return desired, git_merges
+    return desired, git_merges, derived
+
+
+def reset_derived(workspace, env, baseline, tracked, paths):
+    """Return caches resolved to the run's copy to the baseline, so Git merges cleanly."""
+    assert workspace.is_absolute() and baseline
+    assert all(not path.is_absolute() and ".." not in path.parts for path in paths)
+    for path in sorted(paths):
+        target = workspace / path
+        if path in tracked:
+            git(workspace, env, "checkout", baseline, "--", f":(literal){path}")
+        elif os.path.lexists(target):
+            assert target.is_symlink() or not target.is_dir()
+            target.unlink()
 
 
 def apply_files(workspace, worktree, desired, git_merges, original, run, committed):
@@ -549,9 +616,10 @@ class WorkspaceFiles:
             )
         dirty = git_paths(worktree, self.env, ref) if ref else set()
         original, run = scan(self.workspace), scan(worktree)
-        desired, git_merges = merge_plan(
+        desired, git_merges, derived = merge_plan(
             self.entries, original, run, committed, dirty, self.tracked
         )
+        reset_derived(self.workspace, self.env, self.baseline, self.tracked, derived)
         apply_commits()
         apply_files(
             self.workspace, worktree, desired, git_merges, original, run, committed

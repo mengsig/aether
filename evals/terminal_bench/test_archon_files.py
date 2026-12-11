@@ -271,6 +271,87 @@ class ArchonFilesTests(unittest.TestCase):
                 )
         self.assertEqual(source.read_text(), "absolute")
 
+    def nested_repo(self):
+        nested = self.original / "repo"
+        nested.mkdir()
+        self.git("init", "-b", "main", root=nested)
+        (nested / "notes").write_text("keep\n")
+        self.commit("nested baseline", root=nested)
+        # A stale stat cache, as in an extracted image layer, makes `git status` rewrite it.
+        os.utime(nested / "notes", (0, 0))
+        self.commit("add gitlink")
+        return nested
+
+    def refresh_index(self, nested):
+        index = nested / ".git" / "index"
+        before = index.read_bytes()
+        self.git("status", "--porcelain", root=nested.parent)
+        self.assertNotEqual(index.read_bytes(), before, "status kept the stat cache")
+
+    def test_nested_repo_round_trips_with_refreshed_indexes(self):
+        for edited in ("run", "original"):
+            with self.subTest(edited=edited):
+                self.setUp()
+                nested = self.nested_repo()
+                with self.session() as files:
+                    self.start()
+                    copy = self.worktree / "repo"
+                    self.refresh_index(nested)
+                    self.refresh_index(copy)
+                    cache = Path("tools") / "__pycache__" / "run.cpython-313.pyc"
+                    for root in (self.original, self.worktree):
+                        (root / cache.parent).mkdir(parents=True)
+                        (root / cache).write_bytes(root.name.encode())
+                    target = copy if edited == "run" else nested
+                    (target / "notes").write_text("rewritten\n")
+                    self.git("commit", "-am", "Rewrite notes", root=target)
+                    expected = self.git("rev-parse", "HEAD", root=target)
+                    self.assertTrue(files.apply("archon/run", lambda: None))
+                self.assertEqual(self.git("rev-parse", "HEAD", root=nested), expected)
+                self.assertEqual((nested / "notes").read_text(), "rewritten\n")
+                self.assertEqual(self.git("status", "--porcelain", root=nested), "")
+                self.assertEqual(
+                    (self.original / cache).read_bytes(), self.worktree.name.encode()
+                )
+                self.git("fsck", "--strict", root=nested)
+                self.assertEqual(
+                    self.git("log", "--format=%s", root=nested),
+                    "Rewrite notes\nnested baseline",
+                )
+
+    def test_nested_repo_staged_on_both_sides_still_conflicts(self):
+        nested = self.nested_repo()
+        with self.session() as files:
+            self.start()
+            self.git("update-index", "--chmod=+x", "notes", root=nested)
+            self.git("rm", "--cached", "--quiet", "notes", root=self.worktree / "repo")
+            with self.assertRaisesRegex(WorkspaceConflict, "repo/.git/index"):
+                files.apply("archon/run", lambda: self.fail("Git called"))
+        self.assertIn("100755", self.git("ls-files", "--stage", root=nested))
+
+    def test_cache_written_on_both_sides_takes_run_copy(self):
+        cache = Path("pkg") / "__pycache__" / "mod.cpython-313.pyc"
+        for tracked in (False, True):
+            with self.subTest(tracked=tracked):
+                self.setUp()
+                (self.original / cache.parent).mkdir(parents=True)
+                if tracked:
+                    (self.original / cache).write_bytes(b"baseline")
+                    self.commit("track cache")
+                with self.session() as files:
+                    self.start()
+                    (self.original / cache).write_bytes(b"absolute")
+                    (self.worktree / cache).write_bytes(b"run")
+                    self.commit("run commit", self.worktree)
+                    self.assertTrue(
+                        files.apply(
+                            "archon/run",
+                            lambda: self.git("merge", "--ff-only", "archon/run"),
+                        )
+                    )
+                self.assertEqual((self.original / cache).read_bytes(), b"run")
+                self.assertEqual(self.git("status", "--porcelain"), "")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -52,7 +52,10 @@ leave time for shutdown. When either deadline expires, the driver stops
 every process in the trial container, retains available logs and token
 counts, and recovers the selected Archon worktree before verification.
 Trials with an unrecoverable workspace or invalid model evidence are
-ungraded.
+ungraded. So are Archon runs the harness cannot apply back to the task
+directory: they are reported as harness errors, not agent failures. The
+apply-back compares nested Git indexes by staged entries, ignoring their
+stat cache, and takes the run's copy of tool caches such as `__pycache__`.
 `host.json` records sampled peak host RAM use, including other workloads.
 
 Both treatments require a host subscription login. For Haiku, the driver

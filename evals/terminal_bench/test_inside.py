@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from evals.terminal_bench import inside
+from evals.terminal_bench.archon_files import WorkspaceConflict
 from evals.terminal_bench.secrets import OAuth
 
 TOKEN = "sk-ant-oat01-SYNTHETIC1234567890000000"
@@ -287,9 +288,26 @@ else:
             inside.materialize_run(
                 trial, {"runs": [{"branch": "archon/run"}]}, baseline
             )
-        self.assertEqual(caught.exception.category, "agent")
+        self.assertEqual(caught.exception.category, "harness")
+        self.assertIn(inside.APPLY_BACK, str(caught.exception))
         self.assertEqual(shared.read_text(), "absolute path edit\n")
         self.assertFalse(inside.dirty_repo(trial))
+
+    def test_archon_file_conflict_is_a_harness_error(self):
+        trial, _, baseline, _ = self.archon_branch(conflicting=False)
+
+        class Files:
+            def apply(self, branch, apply_commits):
+                raise WorkspaceConflict(f"conflict on {branch}")
+
+        with self.assertRaises(inside.TrialError) as caught:
+            inside.materialize_run(
+                trial, {"runs": [{"branch": "archon/run"}]}, baseline, Files()
+            )
+        self.assertEqual(caught.exception.category, "harness")
+        self.assertEqual(
+            str(caught.exception), f"{inside.APPLY_BACK}: conflict on archon/run"
+        )
 
     def test_programming_error_escapes_without_json_result(self):
         def unexpected(_trial):
