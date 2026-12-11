@@ -17,6 +17,10 @@ protocol is version 26 and the store schema is version 34.
   compressed backup in `migration-backups/` beside the database before
   building three indexes. On a copy of an 8.7 GB store, this took about four
   minutes and the backup used 1.7 GB.
+- `archon update` and `aether update --yes` confirm this migration automatically.
+  A plain `aether update` asks first. In Archon 1.7.1 and earlier, the chat
+  command `/upgrade aether` stops at that question. Run `archon update` in a
+  terminal instead.
 - **The hourly sweep expires eligible finished runs and gradually returns their
   disk space.** To reclaim already freed pages sooner, stop the daemon and run
   SQLite's incremental vacuum as described in
