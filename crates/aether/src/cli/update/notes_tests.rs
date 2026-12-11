@@ -169,3 +169,29 @@ fn the_real_changelog_reads_as_the_notes_of_the_releases_it_crosses() {
     let patch = notes::parse(&changelog, version("1.0.4"), version("1.0.6")).expect("notes");
     assert!(patch.before_updating.is_empty(), "{patch:?}");
 }
+
+/// 1.5.4's notes must be read by the 1.5.3 updater, which matches the heading
+/// exactly, and must override 1.5.3's advice for anyone crossing it.
+#[test]
+fn the_real_changelog_gives_1_5_4_before_updating_notes() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../CHANGELOG.md");
+    let changelog = std::fs::read_to_string(path).expect("CHANGELOG.md");
+    let from_1_5_3 = notes::parse(&changelog, version("1.5.3"), version("1.5.4")).expect("notes");
+    assert_eq!(from_1_5_3.before_updating.len(), 1, "{from_1_5_3:?}");
+    let text = &from_1_5_3.before_updating[0].text;
+    assert_eq!(from_1_5_3.before_updating[0].version, version("1.5.4"));
+    assert!(
+        text.contains("MemoryHigh=infinity") && text.contains("8G"),
+        "{text}"
+    );
+    assert!(text.contains("claude_oauth_token_file"), "{text}");
+    assert!(!from_1_5_3.one_way_migration(), "schema 33 is unchanged");
+
+    let from_1_5_2 = notes::parse(&changelog, version("1.5.2"), version("1.5.4")).expect("notes");
+    let crossed: Vec<String> = from_1_5_2
+        .before_updating
+        .iter()
+        .map(|note| note.version.to_string())
+        .collect();
+    assert_eq!(crossed, ["1.5.3", "1.5.4"], "1.5.4 is shown last");
+}
