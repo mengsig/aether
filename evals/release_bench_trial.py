@@ -141,6 +141,7 @@ def _guarded_solve(arm, task_text, workspace, trial_dir, context, result, marker
     real_claude = context.get("real_claude")
     if arm["harness"] != DIRECT_API and wants_capture(trial_dir):
         env, real_claude = capture_env(env, trial_dir, real_claude)
+    assert ABLATION_ENV not in env, "only the arm's condition may set the trial's ablation"
     if condition.get("ablate"):
         env = {**env, ABLATION_ENV: ",".join(condition["ablate"])}
     with _guard(arm, trial_dir, context, marker) as guard:

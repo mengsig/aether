@@ -649,6 +649,7 @@ def _verdict_json(report, overall, stop_reason):
     return {"overall": overall, "products": report["products"], "stop_reason": stop_reason,
             "incomplete": report["gaps"], "models": tiers(report["verdicts"]),
             "archon_models": tiers(report["archon_verdicts"]),
+            "ablations": report["ablations"],
             "parity": {model: {key: result[key] for key in ("status", "new", "archon_new", "pairs", "behind")}
                        for model, result in report["parity"].items()},
             "native_parity": {model: {"status": result["status"], "reasons": result["reasons"],
