@@ -261,6 +261,9 @@ def main(argv):
         treatment = MODELS.get(os.environ.get("TB_MODEL", default.model))
         if treatment is None or treatment.cli != cli:
             raise ModelRefused(f"{REFUSED}; invalid engine treatment")
+        # Archon's Claude readiness check; it runs no model.
+        if treatment.cli == "claude" and args == ["auth", "status"]:
+            os.execv(binary, [str(binary), *args])
         if treatment.cli == "codex":
             check_codex_config_args(args, treatment)
             if args and args[0] == "app-server":

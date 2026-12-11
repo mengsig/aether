@@ -19,6 +19,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 if __package__:
+    from .archon_files import WorkspaceError, workspace_files
     from .engine_gate import REFUSED
     from .secrets import (
         ACCESS,
@@ -39,6 +40,7 @@ if __package__:
         Treatment,
     )
 else:
+    from archon_files import WorkspaceError, workspace_files
     from engine_gate import REFUSED
     from tb_secrets import (
         ACCESS,
@@ -63,6 +65,8 @@ LOG_DIR = Path("/tmp/tb-logs")
 STATE_DIR = Path("/var/tmp")
 CODEX_STATE_DIR = Path("/dev/shm")
 TOKEN_LIMIT = 10_000_000
+# Graded as a harness error: the run's output never reached the task directory.
+APPLY_BACK = "Harness could not apply the Archon run to the task directory"
 INFRA_ERROR = re.compile(
     r"authentication failed|authentication_error|invalid (?:oauth|bearer) token|"
     r"not logged in|please run /login|oauth token (?:has )?expired|"
@@ -943,7 +947,11 @@ def materialize_run(trial, detail, baseline, files=None):
                 apply_run(trial, commit, baseline)
 
         if files is not None:
-            if files.apply(branch, apply_commit) or target != baseline:
+            try:
+                applied = files.apply(branch, apply_commit)
+            except WorkspaceError as error:
+                raise TrialError("harness", f"{APPLY_BACK}: {error}") from error
+            if applied or target != baseline:
                 return
         elif target != baseline:
             apply_commit()
@@ -951,10 +959,19 @@ def materialize_run(trial, detail, baseline, files=None):
 
 
 def apply_run(trial, ref, baseline):
+    """Merge the run ref; any failure here is the harness's, whatever Git printed."""
     assert ref != baseline
     assert all(
         re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid) for oid in (ref, baseline)
     )
+    try:
+        merge_run(trial, ref, baseline)
+    except TrialError as error:
+        raise TrialError("harness", f"{APPLY_BACK}: {error}") from error
+
+
+def merge_run(trial, ref, baseline):
+    assert ref != baseline and trial.workspace.is_absolute()
     head = git(trial, "rev-parse", "HEAD").stdout.strip()
     if head == baseline and not dirty_repo(trial):
         git(trial, "merge", "--ff-only", "--no-overwrite-ignore", ref)
@@ -981,10 +998,10 @@ def apply_run(trial, ref, baseline):
             if git(trial, "ls-files", "--unmerged").stdout:
                 git(trial, "merge", "--abort")
                 raise TrialError(
-                    "agent",
-                    "Archon worktree conflicts with edits in the original workspace",
+                    "harness",
+                    "Archon run ref conflicts with edits in the original workspace",
                 )
-            raise TrialError("harness", "Could not apply Archon run ref; see cli.log")
+            raise TrialError("harness", "Git merge failed; see cli.log")
 
 
 def configure_archon(trial):
@@ -1134,11 +1151,6 @@ def wait_archon(trial, item):
 
 
 def archon(trial):
-    if __package__:
-        from .archon_files import WorkspaceConflict, WorkspaceError, workspace_files
-    else:
-        from archon_files import WorkspaceConflict, WorkspaceError, workspace_files
-
     branch = prepare_repo(trial)
     baseline = git(trial, "rev-parse", "HEAD").stdout.strip()
     data, address, plan = configure_archon(trial)
@@ -1163,8 +1175,6 @@ def archon(trial):
                     else "Archon item did not complete"
                 )
                 raise engine_failure(trial, reason)
-    except WorkspaceConflict as error:
-        raise TrialError("agent", str(error)) from error
     except WorkspaceError as error:
         raise TrialError("harness", str(error)) from error
 

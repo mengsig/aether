@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from evals.terminal_bench import inside
+from evals.terminal_bench.archon_files import WorkspaceConflict
 from evals.terminal_bench.secrets import OAuth
 
 TOKEN = "sk-ant-oat01-SYNTHETIC1234567890000000"
@@ -287,9 +288,46 @@ else:
             inside.materialize_run(
                 trial, {"runs": [{"branch": "archon/run"}]}, baseline
             )
-        self.assertEqual(caught.exception.category, "agent")
+        self.assertEqual(caught.exception.category, "harness")
+        self.assertIn(inside.APPLY_BACK, str(caught.exception))
         self.assertEqual(shared.read_text(), "absolute path edit\n")
         self.assertFalse(inside.dirty_repo(trial))
+
+    def test_archon_fast_forward_failure_is_a_harness_error(self):
+        trial = self.trial()
+        # Git names the file in its error, which must not read as a provider outage.
+        name = "authentication failed"
+        (self.workspace / ".gitignore").write_text(f"{name}\n")
+        inside.prepare_repo(trial)
+        baseline = inside.git(trial, "rev-parse", "HEAD").stdout.strip()
+        worktree = trial.state / "worktree"
+        inside.git(trial, "worktree", "add", "-b", "archon/run", str(worktree))
+        (worktree / name).write_text("run\n")
+        inside.git(trial, "-C", str(worktree), "add", "-f", name)
+        inside.git(trial, "-C", str(worktree), "commit", "-m", "Force add")
+        ref = inside.git(trial, "rev-parse", "archon/run").stdout.strip()
+        (self.workspace / name).write_text("absolute\n")
+        with self.assertRaises(inside.TrialError) as caught:
+            inside.apply_run(trial, ref, baseline)
+        self.assertEqual(caught.exception.category, "harness")
+        self.assertTrue(str(caught.exception).startswith(inside.APPLY_BACK))
+        self.assertEqual((self.workspace / name).read_text(), "absolute\n")
+
+    def test_archon_file_conflict_is_a_harness_error(self):
+        trial, _, baseline, _ = self.archon_branch(conflicting=False)
+
+        class Files:
+            def apply(self, branch, apply_commits):
+                raise WorkspaceConflict(f"conflict on {branch}")
+
+        with self.assertRaises(inside.TrialError) as caught:
+            inside.materialize_run(
+                trial, {"runs": [{"branch": "archon/run"}]}, baseline, Files()
+            )
+        self.assertEqual(caught.exception.category, "harness")
+        self.assertEqual(
+            str(caught.exception), f"{inside.APPLY_BACK}: conflict on archon/run"
+        )
 
     def test_programming_error_escapes_without_json_result(self):
         def unexpected(_trial):
