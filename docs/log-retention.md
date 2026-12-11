@@ -73,8 +73,9 @@ agent's checkpoint. A wake after the run expired is refused as not found.
 Large strings in events (tool output, long messages) are stored once,
 compressed, in a side table; expiring the last event that refers to one
 removes it. The store uses SQLite's incremental auto-vacuum, and each
-maintenance sweep returns free pages to the filesystem in short passes, so
-the database file shrinks after expiry. A store created before this is
+maintenance sweep returns free pages to the filesystem after expiry: passes of
+8 MiB, each its own short write, in bursts of at most 512 MiB with a 5 s pause
+between bursts, so the file shrinks while commits carry on between passes. A store created before this is
 converted once when the daemon starts, provided the disk has room for a copy
 of it; until then it keeps its size. `aether status` shows the bytes the store
 wrote since the daemon started, the database and WAL sizes, and the record
@@ -96,12 +97,15 @@ aether --socket /path/to/aetherd.sock retention preview --json
 Preview connects to an existing daemon; it does not start one, open/recover the
 source store, delete source rows or files, publish staged payloads, append
 events, or retry cleanup. Automatic maintenance continues independently. This is a point-in-time
-estimate, not a reservation: history expiry is simulated in sweep order on an
-isolated in-memory SQLite snapshot, using the real deletion path. Deleting an
-earlier run in that snapshot can remove references protecting a later run.
-The source store and payload files are unchanged; runtime guards are checked
-as each run is evaluated, and a later sweep rechecks its guards before deletion.
-The snapshot requires memory proportional to the database size.
+estimate, not a reservation: each run is judged as the store stands, by the
+same guards the sweep uses, one run at a time, so preview needs no copy of the
+store and works on a store of any size. A sweep that expires one run can free
+another that only that run's references protected; preview reports the second
+run as protected, and a later sweep expires it. Runtime guards are checked as
+each run is evaluated, and a sweep rechecks every guard before deletion.
+Judging takes about half a second a run on a store with months of history, so
+the first preview after an upgrade can take minutes; the command waits up to
+30 minutes for it.
 
 The JSON object contains `at`, `history_before`, `runs`, `eligible_artifacts`,
 `history_payload_bytes`, `artifact_payload_bytes`, and `pending_cleanup`. Each
@@ -133,3 +137,51 @@ files awaiting publication or startup recovery; some may still have active
 publication leases. Preview only lists these records/files and leaves recovery
 to its existing lifecycle. Scan/query errors fail visibly rather than yielding
 an incomplete report.
+
+## Why a run is kept
+
+Each protection keeps a run that something still needs:
+
+| Reason | Why the run must stay |
+| --- | --- |
+| unfinished work, recent state change, recent event | A live, waiting or resumable agent, or one that can still be woken in its session, reads its own history. |
+| in-flight turn, native engine turn, held resource, lease | A process is still working on the run's agents. |
+| pending approval, pending cancellation | A decision not yet applied names the run's agents. |
+| memory scope or provenance | A memory's scope and provenance must still lead to the agent, task or event it came from. |
+| approval rule | A rule scoped to, made by or revoked by the run's agents is still enforced and audited. |
+| schedule, schedule occurrence | A schedule targets, is owned by or spawned the run, and its next firing or record reads it. |
+| artifact | Artifact metadata names the agent and task that made it, even after its payload is evicted. |
+| external snapshot, invocation, checkpoint or agent checkpoint reference | Another run resumes or replays from this run's snapshot or checkpoint. |
+| external or unscoped event reference | An event outside the run names it; expiring the run would leave that history half there. |
+| external agent, task or approval reference | Another run's agent, task or approval names this run's agent or task, and reading it would fail. |
+| submission replay record | A repeated submission replays its recorded result, which names the run's agent or task. |
+| external inbox reference | A live recipient has not read the item yet. |
+
+An inbox item carries its own message, result or error, so once its live
+recipient has read it, or the recipient has finished, the item no longer keeps
+the run it names: the run expires and the item stays, readable as before.
+Before this release every delivered item kept its run for good, so a store whose
+runs messaged each other never expired anything (#549).
+
+## Reclaiming an existing store
+
+A store from 1.5.4 or earlier may hold months of history that inbox
+references kept. After upgrading:
+
+1. Restart the daemon. It backs the store up, then builds three indexes
+   (schema 34). On a copy of an 8.7 GB store this took about four minutes,
+   and the compressed backup took 1.7 GB of disk.
+2. At the next history check (hourly, `storage.gc_interval_seconds`) the sweep
+   expires every run past its window, then returns the free pages in the
+   passes above. It runs while the daemon serves requests; no pass holds the
+   write lock for longer than one 8 MiB step.
+3. `aether retention preview` shows what the sweep will expire, and `aether
+   status` shows the database size shrink as the bursts run.
+
+Nothing else is needed. Only runs finished longer ago than
+`completed_run_days` plus `resume_window_days` (37 days by default) expire, so
+a store whose history is mostly younger shrinks as that history ages. Lowering
+`resume_window_days` expires it sooner, at the cost of resuming a woken agent
+from its checkpoint instead of its own session. To reclaim the free pages at
+once instead of in bursts, stop the daemon, run
+`sqlite3 <state dir>/aether.db 'PRAGMA incremental_vacuum;'`, then start it.

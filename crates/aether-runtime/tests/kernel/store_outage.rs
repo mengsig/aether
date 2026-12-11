@@ -79,10 +79,6 @@ impl Store for FullDisk {
         self.inner.expire_run_history(run, before, hold)
     }
 
-    fn retention_snapshot(&self) -> aether_store::Result<Box<dyn Store>> {
-        self.inner.retention_snapshot()
-    }
-
     fn preview_run_history(
         &self,
         run: aether_core::id::RunId,

@@ -497,7 +497,7 @@ async fn preview_artifact_bytes_count_shared_blobs_once_and_match_eviction() {
 }
 
 #[tokio::test]
-async fn preview_simulates_cross_run_dependencies_in_sweep_order_without_source_writes() {
+async fn preview_judges_each_run_as_it_stands_without_source_writes() {
     use aether_core::{
         event::{Actor, EventDraft, EventKind},
         id::EventId,
@@ -505,8 +505,10 @@ async fn preview_simulates_cross_run_dependencies_in_sweep_order_without_source_
     };
     use aether_store::{EventFilter, ImportedEvent};
 
-    // Forward references unlock the later run; reverse references are not revisited.
-    // A runtime-protected earlier run must keep protecting the later run.
+    // Preview judges each run as the store stands: a referenced run is
+    // protected. The sweep, in run order, frees it once a forward reference
+    // has expired; a reverse reference is not revisited. A runtime-protected
+    // earlier run must keep protecting the later run.
     for (forward, held) in [(true, false), (false, false), (true, true)] {
         let (runtime, old, _dir) = fixture().await;
         let mut other = old.clone();
@@ -594,16 +596,8 @@ async fn preview_simulates_cross_run_dependencies_in_sweep_order_without_source_
             .iter()
             .filter(|run| run.decision == RunRetentionDecision::Eligible)
             .collect();
-        assert_eq!(
-            eligible.len(),
-            if held {
-                0
-            } else if forward {
-                2
-            } else {
-                1
-            }
-        );
+        assert_eq!(eligible.len(), if held { 0 } else { 1 });
+        assert!(eligible.iter().all(|run| run.run == agents[source].run));
         for run in &eligible {
             let index = agents
                 .iter()
@@ -618,16 +612,6 @@ async fn preview_simulates_cross_run_dependencies_in_sweep_order_without_source_
                     .sum::<usize>();
             assert_eq!(run.history_payload_bytes, expected_bytes as u64);
         }
-        let sweep = runtime.sweep_run_history_at(at).unwrap();
-        assert_eq!(sweep.expired_runs, eligible.len());
-        assert_eq!(
-            sweep.expired_events as u64,
-            eligible.iter().map(|run| run.events).sum::<u64>()
-        );
-        assert_eq!(
-            sweep.expired_rows as u64,
-            eligible.iter().map(|run| run.rows).sum::<u64>()
-        );
         assert_eq!(
             preview.history_payload_bytes,
             eligible
@@ -635,8 +619,22 @@ async fn preview_simulates_cross_run_dependencies_in_sweep_order_without_source_
                 .map(|run| run.history_payload_bytes)
                 .sum::<u64>()
         );
-        for agent in &agents {
-            let deleted = eligible.iter().any(|run| run.run == agent.run);
+        let sweep = runtime.sweep_run_history_at(at).unwrap();
+        let unlocked = forward && !held;
+        assert_eq!(sweep.expired_runs, eligible.len() + usize::from(unlocked));
+        if !unlocked {
+            assert_eq!(
+                sweep.expired_events as u64,
+                eligible.iter().map(|run| run.events).sum::<u64>()
+            );
+            assert_eq!(
+                sweep.expired_rows as u64,
+                eligible.iter().map(|run| run.rows).sum::<u64>()
+            );
+        }
+        for (index, agent) in agents.iter().enumerate() {
+            let deleted =
+                eligible.iter().any(|run| run.run == agent.run) || (unlocked && index == target);
             assert_eq!(runtime.store.agent(agent.id).unwrap().is_none(), deleted);
         }
         runtime.resources.release_quarantine(agents[0].id);

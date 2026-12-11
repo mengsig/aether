@@ -1,12 +1,18 @@
 use super::connect;
 use aether_core::retention::RunRetentionDecision;
 
+/// How long a preview may take: it judges every run in turn, about half a
+/// second each on a store that kept months of history (#549).
+const PREVIEW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
 pub async fn retention_preview(
     socket: impl Into<aether_client::Endpoint>,
     json: bool,
 ) -> anyhow::Result<()> {
     let socket = socket.into();
-    let client = connect(&socket).await?;
+    let client = connect(&socket)
+        .await?
+        .with_request_timeout(PREVIEW_TIMEOUT);
     let preview = client.preview_retention().await?;
     if json {
         println!("{}", serde_json::to_string_pretty(&preview)?);

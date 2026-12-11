@@ -101,7 +101,7 @@ pub(super) fn sweep(runtime: &Runtime, filesystem_only: bool) {
     if runtime.shutdown.is_cancelled() {
         return;
     }
-    match runtime.store.reclaim_free_pages() {
+    match reclaim_free_pages(runtime) {
         Ok(pages) => {
             runtime.clear_problem("retention.vacuum");
             if pages > 0 {
@@ -114,5 +114,46 @@ pub(super) fn sweep(runtime: &Runtime, filesystem_only: bool) {
                 format!("Returning free store pages failed: {error}; the next maintenance interval will retry. Run `aether doctor` and `aether diagnose`."),
             );
         }
+    }
+}
+
+/// Bursts of short reclaim passes one maintenance cycle runs: 512 GiB at most,
+/// a bound no real store reaches, so a large expiry is returned in one cycle.
+const MAX_RECLAIM_BURSTS: u32 = 1024;
+
+/// The pause between bursts: commits and the WAL checkpointer, which runs
+/// every few seconds, catch up before the next burst.
+const RECLAIM_PAUSE: Duration = Duration::from_secs(5);
+
+/// Return every free page to the filesystem, a burst of short passes at a
+/// time, until none is left or the daemon shuts down. Never holds the writer
+/// for more than one pass.
+fn reclaim_free_pages(runtime: &Runtime) -> aether_store::Result<u64> {
+    let mut reclaimed = 0;
+    for _ in 0..MAX_RECLAIM_BURSTS {
+        if runtime.shutdown.is_cancelled() {
+            break;
+        }
+        let pages = runtime.store.reclaim_free_pages()?;
+        reclaimed += pages;
+        if pages == 0 {
+            break;
+        }
+        tracing::info!(
+            pages,
+            reclaimed,
+            "returned a burst of free store pages to the filesystem"
+        );
+        pause_unless_shutting_down(runtime);
+    }
+    Ok(reclaimed)
+}
+
+/// Sleep [`RECLAIM_PAUSE`] on this blocking thread, waking early for a shutdown.
+fn pause_unless_shutting_down(runtime: &Runtime) {
+    const STEP: Duration = Duration::from_millis(100);
+    let started = std::time::Instant::now();
+    while started.elapsed() < RECLAIM_PAUSE && !runtime.shutdown.is_cancelled() {
+        std::thread::sleep(STEP);
     }
 }

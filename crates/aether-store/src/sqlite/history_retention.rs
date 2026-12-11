@@ -8,8 +8,6 @@ mod guards;
 mod screen;
 pub use screen::HistoryScreen;
 
-const MAX_RETENTION_SNAPSHOT_BYTES: u64 = 256 * 1024 * 1024;
-
 /// The runtime's mark that it kept a finished agent's pause stamp, a meta key
 /// per agent as `<prefix><agent id>`; it is deleted with the agent.
 pub const PAUSE_STAMP_KEPT_META_PREFIX: &str = "runtime.pause_stamp_kept.";
@@ -31,44 +29,6 @@ pub enum RunExpiry {
 }
 
 impl SqliteStore {
-    /// Copy SQLite state only; the shadow has no payload directories or recovery workers.
-    pub fn retention_snapshot(&self) -> Result<Box<dyn crate::Store>> {
-        let shadow = Self::open_in_memory()?;
-        self.read_history(|source| {
-            // The read transaction pins page_count and the backup to the same snapshot.
-            let pages: i64 = source.query_row("PRAGMA page_count", [], |row| row.get(0))?;
-            let page_size: i64 = source.query_row("PRAGMA page_size", [], |row| row.get(0))?;
-            let bytes = pages.saturating_mul(page_size) as u64;
-            if bytes > MAX_RETENTION_SNAPSHOT_BYTES {
-                return Err(crate::StoreError::RetentionSnapshotTooLarge {
-                    bytes,
-                    limit: MAX_RETENTION_SNAPSHOT_BYTES,
-                });
-            }
-            let mut destination = shadow.conn.lock();
-            let backup = rusqlite::backup::Backup::new(source, &mut destination)?;
-            // One step takes a consistent snapshot, including committed WAL data.
-            // Refuse an incomplete copy rather than simulating on partial state.
-            match backup.step(-1)? {
-                rusqlite::backup::StepResult::Done => {}
-                result => {
-                    let code = match result {
-                        rusqlite::backup::StepResult::Busy => rusqlite::ffi::SQLITE_BUSY,
-                        rusqlite::backup::StepResult::Locked => rusqlite::ffi::SQLITE_LOCKED,
-                        _ => rusqlite::ffi::SQLITE_ERROR,
-                    };
-                    return Err(rusqlite::Error::SqliteFailure(
-                        rusqlite::ffi::Error::new(code),
-                        Some(format!("retention snapshot incomplete: {result:?}")),
-                    )
-                    .into());
-                }
-            }
-            Ok(())
-        })?;
-        Ok(Box::new(shadow))
-    }
-
     /// Expire a whole finished run under the caller's runtime write hold.
     /// All guards, expiry spans, and deletions share one write transaction.
     /// Artifact-owning runs remain protected until blob cleanup is integrated.
