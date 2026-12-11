@@ -7,10 +7,12 @@ import io
 import json
 import os
 import socket
+import stat
 import subprocess
 import sys
 import time
 import tomllib
+import traceback
 import uuid
 from contextlib import chdir, contextmanager, redirect_stdout
 from pathlib import Path
@@ -26,9 +28,13 @@ from evals.terminal_bench import (
     inside,
     worker,
 )
-from evals.terminal_bench.adapter import AdmittedDocker, ContainerUnavailable
+from evals.terminal_bench.adapter import (
+    AdmittedDocker,
+    ContainerUnavailable,
+    InstalledArm,
+)
 from evals.terminal_bench.common import PilotError, command
-from evals.terminal_bench.secrets import scan_directory
+from evals.terminal_bench.secrets import CredentialUnavailable, scan_directory
 from evals.terminal_bench.source import image_id
 from evals.terminal_bench.treatment import CODEX_AUTH_MOUNT, HAIKU, LUNA
 
@@ -60,6 +66,7 @@ def auth_fixture(tmp_path):
     }
     path = tmp_path / "auth.json"
     path.write_text(json.dumps(auth))
+    path.chmod(0o600)
     return path, auth
 
 
@@ -171,7 +178,10 @@ def test_codex_auth_is_only_a_read_only_runtime_mount(
     build_context = task / "environment"
     build_context.mkdir(parents=True)
     (build_context / "Dockerfile").write_text("FROM scratch\n")
-    with worker.worker_oauth(LUNA, str(path)) as oauth:
+    with (
+        worker.worker_oauth(LUNA, str(path)) as oauth,
+        worker.stage_codex_login(oauth, tmp_path) as trial_oauth,
+    ):
         config = worker.trial_config(
             task,
             "tb2-fixture",
@@ -179,19 +189,27 @@ def test_codex_auth_is_only_a_read_only_runtime_mount(
             bundle,
             tmp_path / "python",
             LUNA,
-            oauth.codex_source,
         )
-        (mount,) = [
-            volume
-            for volume in config.environment.mounts
-            if volume["target"] == str(CODEX_AUTH_MOUNT)
-        ]
-        assert mount["read_only"]
-        assert mount["bind"]["create_host_path"] is False
-        assert Path(mount["source"]).samefile(path)
-        config_text = config.model_dump_json()
-        assert all(secret not in config_text for secret in auth["tokens"].values())
-        assert oauth.codex_sha256 not in config_text
+        worker.write_agent_overlay(config, trial_oauth)
+        copy = trial_oauth.codex_mount_source
+        overlay = config.environment.extra_docker_compose[0].read_text()
+        (mount,) = json.loads(overlay)["services"]["main"]["volumes"]
+        assert mount == {
+            "type": "bind",
+            "source": str(copy),
+            "target": str(CODEX_AUTH_MOUNT),
+            "read_only": True,
+            "bind": {"create_host_path": False},
+        }
+        assert stat.S_IMODE(copy.parent.stat().st_mode) == 0o700
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        assert copy.read_bytes() == path.read_bytes() and not copy.samefile(path)
+        private = (*auth["tokens"].values(), str(path), oauth.codex_sha256)
+        assert all(
+            value not in config.model_dump_json() for value in (*private, str(copy))
+        )
+        assert all(value not in overlay for value in private)
+    assert not copy.parent.exists()
     for directory in (bundle, build_context):
         for file in directory.rglob("*"):
             if file.is_file():
@@ -204,9 +222,112 @@ def test_codex_auth_is_only_a_read_only_runtime_mount(
         "archon",
         "codex",
     ]
+
+
+def test_compose_disallows_trial_builds():
     environment = AdmittedDocker.__new__(AdmittedDocker)
     with pytest.raises(ContainerUnavailable, match="Trial builds are disabled"):
         asyncio.run(environment._run_docker_compose_command(["build"]))
+
+
+@pytest.mark.parametrize("readable", [True, False])
+def test_codex_mount_is_checked_as_non_root_before_launch(
+    auth_fixture, tmp_path, monkeypatch, readable
+):
+    path, _ = auth_fixture
+    with (
+        worker.worker_oauth(LUNA, str(path)) as oauth,
+        worker.stage_codex_login(oauth, tmp_path) as trial_oauth,
+    ):
+        copy = trial_oauth.codex_mount_source
+        mount = {
+            "Destination": str(CODEX_AUTH_MOUNT),
+            "Source": str(copy),
+            "Type": "bind",
+            "RW": False,
+        }
+        monkeypatch.setattr(adapter, "container_id", lambda *_: "a" * 64)
+        monkeypatch.setattr(adapter, "command", lambda *_: json.dumps([mount]))
+        observations = []
+
+        async def exec_probe(cid, args, *, user=None):
+            observations.append(user)
+            if len(observations) == 1:
+                assert user == 65534 and args[-1] == str(CODEX_AUTH_MOUNT)
+                assert copy.stat().st_mode & stat.S_IROTH
+                assert not copy.stat().st_mode & (
+                    stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
+                )
+                return (0 if readable else 1), copy.read_text()
+            return 0, ""
+
+        monkeypatch.setattr(adapter, "pipe_exec", exec_probe)
+        monkeypatch.setattr(adapter, "tool_versions", lambda _: {})
+        trial = InstalledArm.__new__(InstalledArm)
+        trial.configure(
+            "native", trial_oauth, "image", 5, tmp_path, path, treatment=LUNA
+        )
+        env = AdmittedDocker.__new__(AdmittedDocker)
+        env.session_id, env.default_user = "tb2-probe__env", 65534
+        if readable:
+            asyncio.run(trial.setup(env))
+            assert observations == [65534, 0]
+            assert (tmp_path / "setup.log").read_text() == ""
+        else:
+            with pytest.raises(
+                CredentialUnavailable, match="unreadable by the task's agent user"
+            ):
+                asyncio.run(trial.setup(env))
+            assert observations == [65534]
+            assert not (tmp_path / "setup.log").exists()
+
+
+def test_codex_runtime_path_and_contents_are_redacted_at_output_boundaries(
+    auth_fixture, tmp_path, monkeypatch
+):
+    path, auth = auth_fixture
+    retained = tmp_path / "retained"
+    retained.mkdir()
+    results = tmp_path / "results.jsonl"
+    with (
+        worker.worker_oauth(LUNA, str(path)) as oauth,
+        worker.stage_codex_login(oauth, tmp_path) as trial_oauth,
+    ):
+        copy = trial_oauth.codex_mount_source
+        private = (
+            str(copy),
+            str(path),
+            str(CODEX_AUTH_MOUNT),
+            trial_oauth.codex_sha256,
+            *auth["tokens"].values(),
+        )
+        diagnostic = f"mount error for {copy} and {path} at {CODEX_AUTH_MOUNT}\n{copy.read_text()}\n{trial_oauth.codex_sha256}"
+
+        async def failed_compose(*args, **kwargs):
+            raise RuntimeError(diagnostic)
+
+        monkeypatch.setattr(
+            adapter.DockerEnvironment, "_run_docker_compose_command", failed_compose
+        )
+        env = AdmittedDocker.__new__(AdmittedDocker)
+        env.redact_compose_output = trial_oauth.redact
+        with pytest.raises(RuntimeError, match="mount error for ") as error:
+            asyncio.run(env._run_docker_compose_command(["stop", "main"]))
+        trial_oauth.verify("".join(traceback.format_exception(error.value)))
+        trial = InstalledArm.__new__(InstalledArm)
+        trial.configure(
+            "native", trial_oauth, "image", 5, retained, path, treatment=LUNA
+        )
+        trial.save("harbor-error.log", diagnostic)
+        worker.seal_artifacts(retained, tmp_path / "evidence", trial_oauth)
+        row = {"task": "probe", "error_class": "infra", "detail": diagnostic}
+        driver.persist_row(results, {}, row, ["probe"], trial_oauth)
+        for output in (results, tmp_path / "evidence" / "harbor-error.log"):
+            text = output.read_text()
+            assert "mount error for [redacted] and [redacted] at [redacted]" in text
+            assert all(value not in text for value in private)
+        scan_directory(tmp_path / "evidence", trial_oauth)
+    assert not copy.exists()
 
 
 def install_fake_codex(
@@ -548,11 +669,12 @@ def test_docker_luna_uses_read_only_host_login(
     auth_fixture, tmp_path, monkeypatch, rotate
 ):
     path, auth = auth_fixture
+    monkeypatch.setattr(adapter, "LOAD_MAX", float("inf"))
     image = image_id(IMAGE)
     assert image is not None
     bundle, python = luna_probe_tools(tmp_path, monkeypatch, stall=rotate)
     task = tmp_path / "task"
-    make_luna_probe_task(task)
+    make_luna_probe_task(task, user="root" if rotate else "nobody")
     monkeypatch.setattr(worker, "unpack_task", lambda key, root: task)
     if rotate:
         restart = adapter.restart_for_grade
@@ -586,10 +708,11 @@ def test_docker_luna_uses_read_only_host_login(
                 )
                 scan_directory(retained, current)
             else:
-                assert row["error_class"] is None, row
+                assert row["error_class"] is None, row["detail"]
                 assert row["tokens"] == 10 and row["passed"] is True
                 assert json.loads(path.read_text()) == auth
-            scan_directory(retained, oauth)
+            scan_directory(retained, worker.runtime_oauth(oauth, tmp_path))
+            assert not (tmp_path / "codex-login").exists()
     finally:
         worker.cleanup(worker.trial_name(manifest["prefix"], args.task, args.arm))
 
@@ -617,10 +740,11 @@ def luna_probe_tools(tmp_path, monkeypatch, *, stall):
         "/opt/tb-python/bin/python3.12",
         stall=stall,
     )
+    (tmp_path / "codex").chmod(0o755)
     for tool, version in (("aether", "1.5.3"), ("archon", "1.7.1")):
         fake = tmp_path / tool
         fake.write_text(f"#!/bin/sh\necho {tool} {version}\n")
-        fake.chmod(0o700)
+        fake.chmod(0o755)
     assert (tmp_path / "codex").stat().st_mode & 0o100 and python.name == "python3.12"
     binaries = {
         tool: {"source": tmp_path / tool} for tool in ("codex", "aether", "archon")
@@ -628,13 +752,13 @@ def luna_probe_tools(tmp_path, monkeypatch, *, stall):
     return driver.bundle_tools(binaries), python.parents[1]
 
 
-def make_luna_probe_task(task):
+def make_luna_probe_task(task, user):
     (task / "environment").mkdir(parents=True)
     (task / "tests").mkdir()
     (task / "instruction.md").write_text("Synthetic task")
     (task / "task.toml").write_text(
-        "[agent]\ntimeout_sec = 10\n[verifier]\ntimeout_sec = 5\n"
-        f'[environment]\ndocker_image = "{IMAGE}"\n'
+        f'[agent]\ntimeout_sec = 10\nuser = "{user}"\n[verifier]\ntimeout_sec = 5\n'
+        f'[environment]\ndocker_image = "{IMAGE}"\nworkdir = "/tmp"\n'
     )
     report = {
         "results": {
@@ -652,7 +776,7 @@ def make_luna_probe_task(task):
         }
     }
     (task / "tests" / "test.sh").write_text(
-        "#!/bin/sh\nset -eu\ntest -f /app/fake-agent-ran\n"
+        "#!/bin/sh\nset -eu\ntest -f /tmp/fake-agent-ran\n"
         "echo 1 > /logs/verifier/reward.txt\n"
         f"echo '{json.dumps(report)}' > /logs/verifier/ctrf.json\n"
     )

@@ -39,7 +39,11 @@ IDs. Run the pilot with a different `--run-id` and omit `--smoke`.
 `--n-concurrent` defaults to two trials **per arm**. The three arms each
 start tasks in the same order. A shared file lock gates new Docker
 environments on at least 3 GiB available RAM and a one-minute load average
-of at most 10. Image preparation and runs stop below 15 GiB free disk.
+of at most 10. Agent and separate verifier starts wait for admission before
+their start timers begin. Each new result row records their combined wait in
+`admission_wait_seconds`. Image preparation and runs stop below 15 GiB free
+disk. All arms record tasks that request `network_mode = "no-network"` as
+ungraded infrastructure errors before starting the agent.
 
 Reissue the same run command to resume it. The model is frozen in the run
 manifest and recorded in each `results.jsonl` row and the report. The driver
@@ -66,12 +70,13 @@ for the in-container Claude CLI.
 
 For Luna, log in to Codex with ChatGPT using its file credential store.
 The driver uses `$CODEX_HOME/auth.json` (default `~/.codex/auth.json`), or
-the file named by `--credentials`. It validates ChatGPT OAuth and bind
-mounts only that file read-only at trial runtime. Codex uses a private
-tmpfs home. Keep the login current on the host, since a trial cannot
-refresh the read-only login. Each new trial opens the current file.
-Deadline recovery checks the mounted login again after restarting the
-container. A trial stays ungraded if the login changed.
+the file named by `--credentials`. Each trial validates the current ChatGPT
+OAuth login and stages a snapshot in its private host tmpfs directory. The
+worker bind mounts the snapshot read-only at runtime and checks that the task's
+agent user can read it before starting the agent. The snapshot is removed at
+teardown. Codex uses a private tmpfs home. Keep the host login current, since a
+trial cannot refresh the read-only login. Deadline recovery checks the mount
+and verifies that the host login still matches the snapshot.
 
 Keep credentials out of builds, image layers, configuration, retained
 logs, results and version control. The harness uses prepared images and

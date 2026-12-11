@@ -9,7 +9,8 @@ import shlex
 import signal
 import subprocess
 import time
-from contextlib import asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from contextvars import ContextVar
 from ipaddress import IPv4Network
 
 from harbor.agents.base import BaseAgent
@@ -30,7 +31,7 @@ from .common import (
     memory_sample,
     tool_versions,
 )
-from .secrets import LOG_LIMIT
+from .secrets import LOG_LIMIT, CredentialUnavailable, checked_codex_bytes, redact
 from .treatment import CODEX_AUTH_MOUNT
 
 MOUNT = "/opt/tb"
@@ -63,6 +64,36 @@ async def admission():
         await asyncio.sleep(1)
 
 
+class TrialAdmission:
+    def __init__(self, trial_dir):
+        self.trial_dir = trial_dir
+        self.lease = AsyncExitStack()
+        self.held = False
+        self.first_admitted_at = None
+        self.wait_seconds = 0.0
+
+    async def acquire(self):
+        assert not self.held
+        assert self.trial_dir.is_absolute()
+        started = time.monotonic()
+        try:
+            await self.lease.enter_async_context(admission())
+        finally:
+            now = time.monotonic()
+            self.wait_seconds += now - started
+        self.held = True
+        if self.first_admitted_at is None:
+            self.first_admitted_at = now
+
+    async def release(self):
+        await self.lease.aclose()
+        self.held = False
+
+
+# Harbor constructs the separate verifier internally, after its start hook.
+trial_admission = ContextVar("terminal_bench_trial_admission")
+
+
 class AdmittedDocker(DockerEnvironment):
     def __init__(self, *args, **kwargs):
         if not kwargs.get("extra_docker_compose"):
@@ -79,20 +110,11 @@ class AdmittedDocker(DockerEnvironment):
             kwargs["extra_docker_compose"] = [overlay]
         super().__init__(*args, **kwargs)
 
-    async def acquire_admission(self, lease):
-        assert not self.admission_lease
-        await lease.enter_async_context(admission())
-        self.admission_lease = lease
-        self.admitted_at = time.monotonic()
-
-    admission_lease = None
+    redact_compose_output = staticmethod(redact)
 
     async def start(self, force_build):
-        if self.admission_lease is None:
-            from contextlib import AsyncExitStack
-
-            await self.acquire_admission(AsyncExitStack())
-        assert self.admission_lease is not None
+        gate = trial_admission.get()
+        assert gate.held and gate.trial_dir == self.trial_paths.trial_dir
         try:
             (overlay,) = self.extra_docker_compose_paths
             config = json.loads(overlay.read_text())
@@ -104,7 +126,7 @@ class AdmittedDocker(DockerEnvironment):
         except RuntimeError as error:
             raise ContainerUnavailable(str(error)) from error
         finally:
-            await self.admission_lease.aclose()
+            await gate.release()
 
     async def _run_docker_compose_command(
         self,
@@ -118,13 +140,19 @@ class AdmittedDocker(DockerEnvironment):
         if command[0] == "build":
             raise ContainerUnavailable("Trial builds are disabled. Run prepare first")
         if command[0] not in {"up", "down"}:
-            return await super()._run_docker_compose_command(
-                command,
-                check=check,
-                timeout_sec=timeout_sec,
-                stdin_data=stdin_data,
-                on_output=on_output,
-            )
+            try:
+                return await super()._run_docker_compose_command(
+                    command,
+                    check=check,
+                    timeout_sec=timeout_sec,
+                    stdin_data=stdin_data,
+                    on_output=on_output,
+                )
+            except RuntimeError as error:
+                message = self.redact_compose_output(str(error))
+                if message == str(error):
+                    raise
+                raise RuntimeError(message) from None
 
         assert stdin_data is None and on_output is None
         assert self.session_id.startswith("tb2-")
@@ -151,8 +179,9 @@ class AdmittedDocker(DockerEnvironment):
             timeout,
         )
         if check and done.return_code:
+            output = self.redact_compose_output(done.stdout)
             raise ContainerUnavailable(
-                f"Docker compose {command[0]} exited {done.return_code}: {done.stdout}"
+                f"Docker compose {command[0]} exited {done.return_code}: {output}"
             )
         return done
 
@@ -346,6 +375,7 @@ class InstalledArm(BaseAgent):
         )
         assert output.parent.is_dir()
         assert (treatment.cli == "codex") == (oauth.codex_source is not None)
+        assert (treatment.cli == "codex") == (oauth.codex_mount_source is not None)
         self.arm = arm
         self.oauth = oauth
         self.image = image
@@ -373,7 +403,7 @@ class InstalledArm(BaseAgent):
         assert isinstance(environment, AdmittedDocker)
         self.cid = container_id(environment.session_id, self.image)
         if self.treatment.cli == "codex":
-            verify_auth_mount(self.cid, self.oauth.codex_source)
+            await self.check_auth_mount(environment.default_user)
         setup = """
 set -eu
 missing=
@@ -399,6 +429,30 @@ fi
             ):
                 self.save(f"{binary}-version.log", output)
                 raise SetupFailed(f"Expected {binary} {version} in container")
+
+    async def check_auth_mount(self, user):
+        assert self.treatment.cli == "codex"
+        verify_auth_mount(self.cid, self.oauth.codex_mount_source)
+        try:
+            code, _ = await pipe_exec(
+                self.cid,
+                [
+                    "sh",
+                    "-c",
+                    'test -s "$1" && cat "$1" >/dev/null',
+                    "tb-auth-check",
+                    str(CODEX_AUTH_MOUNT),
+                ],
+                user=user,
+            )
+        except OSError as error:
+            raise CredentialUnavailable(
+                "Could not check the Codex login as the agent user"
+            ) from error
+        if code:
+            raise CredentialUnavailable(
+                "Codex auth.json is unreadable by the task's agent user"
+            )
 
     def save(self, name, text):
         content = self.oauth.redact(text)
@@ -476,8 +530,12 @@ fi
         )
         if self.treatment.cli == "codex":
             await asyncio.to_thread(
-                verify_auth_mount, self.cid, self.oauth.codex_source
+                verify_auth_mount, self.cid, self.oauth.codex_mount_source
             )
+            try:
+                checked_codex_bytes(self.oauth)
+            except CredentialUnavailable as error:
+                raise DeadlineRecoveryError(str(error)) from error
 
     async def stop_and_recover(self, environment, context, cwd, user, captured):
         await self.quiesce(environment)
@@ -537,11 +595,13 @@ def verify_auth_mount(cid, source):
             command("docker", "inspect", "--format", "{{json .Mounts}}", cid)
         )
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        raise SetupFailed("Could not verify the Codex auth.json mount") from error
+        raise CredentialUnavailable(
+            "Could not verify the Codex auth.json mount"
+        ) from error
     if not isinstance(mounts, list) or any(
         not isinstance(mount, dict) for mount in mounts
     ):
-        raise SetupFailed("Docker returned invalid credential mount metadata")
+        raise CredentialUnavailable("Docker returned invalid credential mount metadata")
     matches = [
         mount for mount in mounts if mount.get("Destination") == str(CODEX_AUTH_MOUNT)
     ]
@@ -549,7 +609,7 @@ def verify_auth_mount(cid, source):
         matches[0].get(key) != value
         for key, value in {"Type": "bind", "Source": str(source), "RW": False}.items()
     ):
-        raise SetupFailed(
+        raise CredentialUnavailable(
             "Codex requires its validated auth.json as a read-only runtime bind mount"
         )
 

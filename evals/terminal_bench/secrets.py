@@ -12,8 +12,10 @@ from pathlib import Path
 
 if __package__:
     from .common import PilotError
+    from .treatment import CODEX_AUTH_MOUNT
 else:
     from common import PilotError
+    from treatment import CODEX_AUTH_MOUNT
 
 OAUTH = re.compile(r"sk-ant-o(?:at|rt)[0-9]{2}-[A-Za-z0-9_~+/=.-]+", re.ASCII)
 ACCESS = re.compile(r"sk-ant-oat[0-9]{2}-[A-Za-z0-9_~+/=.-]{20,}", re.ASCII)
@@ -32,6 +34,10 @@ LOG_LIMIT = 32 * 1024**2
 CREDENTIAL_LIMIT = 64 * 1024
 
 
+class CredentialUnavailable(PilotError):
+    """A validated trial credential could not be supplied at runtime."""
+
+
 def redact(text, values=()):
     assert isinstance(text, str)
     assert all(values)
@@ -47,11 +53,18 @@ class OAuth:
     values: tuple[str, ...]
     codex_source: Path | None = None
     codex_sha256: str | None = None
+    codex_mount_source: Path | None = None
 
     def __post_init__(self):
         assert (self.access is None) != (self.codex_source is None)
         assert (self.codex_sha256 is None) == (self.codex_source is None)
         assert self.values and all(self.values)
+        if self.codex_mount_source is not None:
+            assert self.codex_mount_source.is_absolute()
+            assert (
+                self.codex_source is not None
+                and self.codex_mount_source != self.codex_source
+            )
         if self.codex_source is not None:
             assert self.codex_source.is_absolute()
             return
@@ -60,11 +73,18 @@ class OAuth:
         assert self.access in self.values
 
     def redact(self, text):
-        return redact(text, self.values)
+        paths = ()
+        if self.codex_source is not None:
+            paths = (str(self.codex_source), str(CODEX_AUTH_MOUNT), self.codex_sha256)
+        if self.codex_mount_source is not None:
+            paths += (str(self.codex_mount_source),)
+        return redact(text, (*self.values, *paths))
 
     def verify(self, text):
         # Also catch partial tokens in a copied log, without printing the prefix.
-        if redact(text) != text or any(value[:22] in text for value in self.values):
+        if self.redact(text) != text or any(
+            value[:22] in text for value in self.values
+        ):
             raise PilotError("OAuth prefix remains in retained output")
 
     def pipe_message(self):
@@ -131,13 +151,8 @@ def codex_account_ids(token):
 def codex_oauth(stream, source):
     assert source.is_absolute()
     assert stream.readable() and not stream.writable()
+    raw = read_codex_bytes(stream)
     error = "Expected a Codex ChatGPT OAuth login in auth.json"
-    info = os.fstat(stream.fileno())
-    if not stat.S_ISREG(info.st_mode) or info.st_size > CREDENTIAL_LIMIT:
-        raise PilotError(error)
-    raw = stream.read(CREDENTIAL_LIMIT + 1)
-    if len(raw) > CREDENTIAL_LIMIT:
-        raise PilotError(error)
     try:
         data = json.loads(raw)
         if not isinstance(data, dict) or data.get("auth_mode") != "chatgpt":
@@ -179,6 +194,34 @@ def codex_oauth(stream, source):
     return OAuth(
         None, tuple(dict.fromkeys(values)), source, hashlib.sha256(raw).hexdigest()
     )
+
+
+def read_codex_bytes(stream):
+    info = os.fstat(stream.fileno())
+    error = "Expected a small regular Codex ChatGPT auth.json file"
+    if not stat.S_ISREG(info.st_mode) or info.st_size > CREDENTIAL_LIMIT:
+        raise PilotError(error)
+    raw = stream.read(CREDENTIAL_LIMIT + 1)
+    if len(raw) > CREDENTIAL_LIMIT:
+        raise PilotError(error)
+    return raw
+
+
+def checked_codex_bytes(oauth):
+    assert oauth.codex_source is not None and oauth.codex_source.is_absolute()
+    assert oauth.codex_sha256 is not None
+    try:
+        with open_codex_auth(oauth.codex_source) as stream:
+            raw = read_codex_bytes(stream)
+    except (OSError, PilotError) as error:
+        raise CredentialUnavailable(
+            "Could not read the validated Codex auth.json"
+        ) from error
+    if hashlib.sha256(raw).hexdigest() != oauth.codex_sha256:
+        raise CredentialUnavailable(
+            "Codex login changed before mount validation; retry with a fresh run ID"
+        )
+    return raw
 
 
 def safe_text(path):
