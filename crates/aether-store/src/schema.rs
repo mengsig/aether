@@ -847,10 +847,12 @@ CREATE INDEX IF NOT EXISTS agents_status_id ON agents(status, id);
 // Reads that used to scan a whole table on a large store (#549). An agent's
 // child events of one type walked every event of that type; the retention
 // guards read every invocation and snapshot body once per run judged.
+// `json_valid` keeps one malformed snapshot body from failing the index (#552).
 const V34: &str = r#"
 CREATE INDEX IF NOT EXISTS events_parent_type ON events(parent_agent_id, type, seq);
 CREATE INDEX IF NOT EXISTS invocations_snapshot ON invocations(snapshot_id);
-CREATE INDEX IF NOT EXISTS snapshots_task ON snapshots(json_extract(body, '$.task_id'));
+CREATE INDEX IF NOT EXISTS snapshots_task
+    ON snapshots(CASE WHEN json_valid(body) THEN json_extract(body, '$.task_id') END);
 "#;
 
 const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [

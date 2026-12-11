@@ -4,7 +4,7 @@ use aether_core::retention::{RunRetentionDecision, RunRetentionPreview};
 use aether_core::{agent::Agent, id::RunId, task::Task};
 use std::sync::atomic::Ordering;
 
-mod guards;
+pub(super) mod guards;
 mod screen;
 pub use screen::HistoryScreen;
 

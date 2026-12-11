@@ -28,6 +28,9 @@ release is also the text of its GitHub release.
   type (#549).** The children's half of the read went down the store-wide type
   index: 15 to 97 s per call on an 8 GiB store. It now seeks the agent, and
   takes milliseconds.
+- **A snapshot body that is not JSON no longer stops the schema 34 upgrade
+  (#552).** The snapshot task index skips such a body; before, one such row
+  failed the migration and the daemon refused to start.
 - **Retention checks no longer scan the snapshot and invocation tables per
   run.** A sweep spent about 10 s judging each run on an 8 GiB store, four
   hours per sweep; with indexes on those references it takes about 0.4 s.
