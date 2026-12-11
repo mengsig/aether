@@ -1,11 +1,12 @@
 """Offline checks for the pinned frontier trial configuration."""
 
 import asyncio
+import time
 from types import SimpleNamespace
 
 import pytest
 
-from . import driver, inside, tb4
+from . import driver, inside, tb4, worker
 from .adapter import AdmittedDocker
 from .common import PilotError, arms_for
 from .report import notional_cost, render_report
@@ -21,6 +22,35 @@ def test_stratified_selection_and_smoke():
     assert tb4.choose_tasks(subset="freehand-12") == selected
     with pytest.raises(PilotError):
         tb4.choose_tasks(["nonexistent"])
+
+
+TOKEN = "sk-ant-oat01-SYNTHETIC1234567890000000"
+
+
+@pytest.mark.parametrize("flag", ["timed_out", "token_cap_hit"])
+@pytest.mark.parametrize("error_class", ["harness", "infra", None])
+def test_capped_trial_keeps_harness_and_infra_errors(flag, error_class):
+    result = SimpleNamespace(
+        finished_at=1,
+        step_results=None,
+        agent_result=SimpleNamespace(
+            metadata={flag: True, "error_class": error_class, "detail": "Audit failed"}
+        ),
+        verifier_result=SimpleNamespace(rewards={"reward": 1}),
+        exception_info=None,
+    )
+    row = worker.summarize(
+        "task", result, time.monotonic(), OAuth(TOKEN, (TOKEN,)), False, OPUS
+    )
+    if error_class is None:
+        assert (row["error_class"], row["reward"], row["passed"]) == ("agent", 0, False)
+    else:
+        assert (row["error_class"], row["reward"], row["passed"]) == (
+            error_class,
+            None,
+            None,
+        )
+        assert row["detail"] == "Audit failed"
 
 
 def test_frontier_arms_and_notional_prices():

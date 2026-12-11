@@ -153,8 +153,11 @@ def summarize(task, result, started, oauth, verified, treatment):
     )
     token_cap_hit = bool(meta.get("token_cap_hit"))
     if treatment.effort == "high" and (timed_out or token_cap_hit):
-        detail = detail if token_cap_hit else "Trial hit the agent time cap"
-        reward, error_class = 0, "agent"
+        if error_class in ("infra", "harness"):
+            reward = None
+        else:
+            detail = detail if token_cap_hit else "Trial hit the agent time cap"
+            reward, error_class = 0, "agent"
     elif reward is not None and not verified:
         error_class = "infra"
         detail = "Verifier wrote a reward without a consistent completed pytest report"

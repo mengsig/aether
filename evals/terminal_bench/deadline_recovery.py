@@ -77,7 +77,7 @@ def recover_engine(trial, arm):
             else:
                 receipt = inside.native_receipt(trial)
                 if receipt:
-                    trial.tokens = inside.native_tokens(receipt)
+                    trial.tokens = inside.native_tokens(receipt, trial.treatment)
                 trial.cost = inside.usage_cost(receipt.get("total_cost_usd"))
     elif arm in ("aether", "aether-noprompt", "aether-noprompt-bash"):
         inside.store_usage(trial, trial.state / "aether-data" / "aether.db")

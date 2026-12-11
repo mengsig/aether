@@ -4,6 +4,7 @@ import subprocess
 import pytest
 
 from . import archon_files, deadline_recovery, inside
+from .treatment import OPUS
 
 
 def set_state(root, monkeypatch, arm):
@@ -27,6 +28,25 @@ def set_state(root, monkeypatch, arm):
         },
     )
     return workspace, state, logs
+
+
+def test_deadline_accepts_native_receipt_of_the_trial_treatment(tmp_path, monkeypatch):
+    workspace, state, logs = set_state(tmp_path, monkeypatch, "native")
+    inside.child_environment(state, {})
+    inside.write_control(
+        inside.control_dir() / "active.json",
+        {
+            "workspace": str(workspace),
+            "state": str(state),
+            "arm": "native",
+            "model": OPUS.model,
+        },
+    )
+    usage = {OPUS.model: {"inputTokens": 10, "outputTokens": 5}}
+    (logs / "trajectory.jsonl").write_text(
+        json.dumps({"type": "result", "modelUsage": usage}) + "\n"
+    )
+    assert deadline_recovery.recover("native", OPUS)["tokens"] == 15
 
 
 def fixture_git(cwd, *args, env=None):
