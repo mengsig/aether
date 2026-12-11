@@ -76,41 +76,93 @@ def entry_at(path):
     raise WorkspaceError(f"Unsupported filesystem entry in benchmark workspace: {path}")
 
 
-def index_digest(path):
-    """Digest a nested repository's staged entries without the stat cache.
+# Index extensions that only cache derived data, which any `git status` may rewrite.
+INDEX_CACHES = frozenset({b"TREE", b"UNTR", b"FSMN", b"EOIE", b"IEOT"})
 
-    Any `git status` rewrites that cache, so byte equality would flag every copy as edited.
+
+def index_digest(path):
+    """Digest a nested repository's index without its stat data or caches.
+
+    Any `git status` rewrites those, so byte equality would flag every copy as edited.
+    Returns None for a layout this parser does not cover, keeping byte comparison.
     """
     assert path.is_absolute() and path.name == "index"
-    assert path.parent.name == ".git" and path.parent.is_dir()
-    env = {
-        key: value for key, value in os.environ.items() if not key.startswith("GIT_")
-    }
-    try:
-        listed = subprocess.run(
-            (
-                "git",
-                "--git-dir",
-                str(path.parent),
-                "-c",
-                "core.fsmonitor=false",
-                "ls-files",
-                "--stage",
-                "-v",
-                "-z",
-            ),
-            env=env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            check=False,
-            timeout=30,
-        )
-    except subprocess.TimeoutExpired as error:
-        raise WorkspaceError(f"Git ls-files timed out on {path}") from error
-    if listed.returncode:
-        # An unreadable index keeps the conservative byte comparison.
+    assert path.parent.name == ".git"
+    data = path.read_bytes()
+    for hash_size, algorithm in ((20, "sha1"), (32, "sha256")):
+        trailer = data[-hash_size:]
+        if (
+            len(data) > 12 + hash_size
+            and hashlib.new(algorithm, data[:-hash_size]).digest() == trailer
+        ):
+            try:
+                return staged_state(data[:-hash_size], hash_size)
+            except (IndexError, ValueError):
+                return None
+    return None
+
+
+def staged_state(data, hash_size):
+    """Hash every on-disk entry field and flag except stat data, plus kept extensions."""
+    assert hash_size in (20, 32)
+    if data[:4] != b"DIRC":
         return None
-    return hashlib.sha256(b"git-index\0" + listed.stdout).digest()
+    version = int.from_bytes(data[4:8])
+    if version not in (2, 3, 4):
+        return None
+    digest = hashlib.sha256(b"git-index\0" + data[4:12])
+    offset, name = 12, b""
+    for _ in range(int.from_bytes(data[8:12])):
+        start = offset
+        offset += 40 + hash_size + 2
+        flags = int.from_bytes(data[offset - 2 : offset])
+        if flags & 0x4000:
+            if version < 3:
+                return None
+            offset += 2
+        # Mode at byte 24 onward; uid, gid and size are stat data like the times.
+        fields = data[start + 24 : start + 28] + data[start + 40 : offset]
+        if version == 4:
+            strip, offset = prefix_length(data, offset)
+            if strip > len(name):
+                return None
+            end = data.index(b"\0", offset)
+            name = name[: len(name) - strip] + data[offset:end]
+            offset = end + 1
+        else:
+            end = data.index(b"\0", offset)
+            name = data[offset:end]
+            offset = start + (end - start + 8) // 8 * 8
+        digest.update(fields + name + b"\0")
+    return extensions_digest(data, offset, digest)
+
+
+def prefix_length(data, offset):
+    """Decode Git's offset varint, which prefixes each index v4 path."""
+    byte = data[offset]
+    value, offset = byte & 0x7F, offset + 1
+    while byte & 0x80:
+        byte = data[offset]
+        value, offset = ((value + 1) << 7) + (byte & 0x7F), offset + 1
+    assert value >= 0 and offset <= len(data)
+    return value, offset
+
+
+def extensions_digest(data, offset, digest):
+    assert 12 <= offset
+    while offset < len(data):
+        if offset + 8 > len(data):
+            return None
+        signature = data[offset : offset + 4]
+        end = offset + 8 + int.from_bytes(data[offset + 4 : offset + 8])
+        if end > len(data) or signature == b"link":
+            # A split index keeps entries in another file this digest cannot see.
+            return None
+        if signature not in INDEX_CACHES:
+            digest.update(data[offset:end])
+        offset = end
+    assert offset == len(data)
+    return digest.digest()
 
 
 def scan(root):

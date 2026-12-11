@@ -293,6 +293,26 @@ else:
         self.assertEqual(shared.read_text(), "absolute path edit\n")
         self.assertFalse(inside.dirty_repo(trial))
 
+    def test_archon_fast_forward_failure_is_a_harness_error(self):
+        trial = self.trial()
+        # Git names the file in its error, which must not read as a provider outage.
+        name = "authentication failed"
+        (self.workspace / ".gitignore").write_text(f"{name}\n")
+        inside.prepare_repo(trial)
+        baseline = inside.git(trial, "rev-parse", "HEAD").stdout.strip()
+        worktree = trial.state / "worktree"
+        inside.git(trial, "worktree", "add", "-b", "archon/run", str(worktree))
+        (worktree / name).write_text("run\n")
+        inside.git(trial, "-C", str(worktree), "add", "-f", name)
+        inside.git(trial, "-C", str(worktree), "commit", "-m", "Force add")
+        ref = inside.git(trial, "rev-parse", "archon/run").stdout.strip()
+        (self.workspace / name).write_text("absolute\n")
+        with self.assertRaises(inside.TrialError) as caught:
+            inside.apply_run(trial, ref, baseline)
+        self.assertEqual(caught.exception.category, "harness")
+        self.assertTrue(str(caught.exception).startswith(inside.APPLY_BACK))
+        self.assertEqual((self.workspace / name).read_text(), "absolute\n")
+
     def test_archon_file_conflict_is_a_harness_error(self):
         trial, _, baseline, _ = self.archon_branch(conflicting=False)
 

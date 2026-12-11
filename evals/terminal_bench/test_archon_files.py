@@ -1,3 +1,4 @@
+import itertools
 import os
 import subprocess
 import tempfile
@@ -271,12 +272,13 @@ class ArchonFilesTests(unittest.TestCase):
                 )
         self.assertEqual(source.read_text(), "absolute")
 
-    def nested_repo(self):
+    def nested_repo(self, version=2):
         nested = self.original / "repo"
         nested.mkdir()
         self.git("init", "-b", "main", root=nested)
         (nested / "notes").write_text("keep\n")
         self.commit("nested baseline", root=nested)
+        self.git("update-index", "--index-version", str(version), root=nested)
         # A stale stat cache, as in an extracted image layer, makes `git status` rewrite it.
         os.utime(nested / "notes", (0, 0))
         self.commit("add gitlink")
@@ -289,10 +291,10 @@ class ArchonFilesTests(unittest.TestCase):
         self.assertNotEqual(index.read_bytes(), before, "status kept the stat cache")
 
     def test_nested_repo_round_trips_with_refreshed_indexes(self):
-        for edited in ("run", "original"):
-            with self.subTest(edited=edited):
+        for edited, version in itertools.product(("run", "original"), (2, 4)):
+            with self.subTest(edited=edited, version=version):
                 self.setUp()
-                nested = self.nested_repo()
+                nested = self.nested_repo(version)
                 with self.session() as files:
                     self.start()
                     copy = self.worktree / "repo"
@@ -328,6 +330,18 @@ class ArchonFilesTests(unittest.TestCase):
             with self.assertRaisesRegex(WorkspaceConflict, "repo/.git/index"):
                 files.apply("archon/run", lambda: self.fail("Git called"))
         self.assertIn("100755", self.git("ls-files", "--stage", root=nested))
+
+    def test_nested_intent_to_add_staged_by_run_round_trips(self):
+        nested = self.nested_repo()
+        (nested / "empty").touch()
+        self.git("add", "--intent-to-add", "empty", root=nested)
+        with self.session() as files:
+            self.start()
+            self.git("add", "empty", root=self.worktree / "repo")
+            self.assertTrue(files.apply("archon/run", lambda: None))
+        self.assertEqual(
+            self.git("status", "--porcelain", "--", "empty", root=nested), "A  empty"
+        )
 
     def test_cache_written_on_both_sides_takes_run_copy(self):
         cache = Path("pkg") / "__pycache__" / "mod.cpython-313.pyc"

@@ -849,10 +849,19 @@ def materialize_run(trial, detail, baseline, files=None):
 
 
 def apply_run(trial, ref, baseline):
+    """Merge the run ref; any failure here is the harness's, whatever Git printed."""
     assert ref != baseline
     assert all(
         re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid) for oid in (ref, baseline)
     )
+    try:
+        merge_run(trial, ref, baseline)
+    except TrialError as error:
+        raise TrialError("harness", f"{APPLY_BACK}: {error}") from error
+
+
+def merge_run(trial, ref, baseline):
+    assert ref != baseline and trial.workspace.is_absolute()
     head = git(trial, "rev-parse", "HEAD").stdout.strip()
     if head == baseline and not dirty_repo(trial):
         git(trial, "merge", "--ff-only", "--no-overwrite-ignore", ref)
@@ -880,10 +889,9 @@ def apply_run(trial, ref, baseline):
                 git(trial, "merge", "--abort")
                 raise TrialError(
                     "harness",
-                    f"{APPLY_BACK}: Archon run ref conflicts with edits in the "
-                    "original workspace",
+                    "Archon run ref conflicts with edits in the original workspace",
                 )
-            raise TrialError("harness", f"{APPLY_BACK}: Git merge failed; see cli.log")
+            raise TrialError("harness", "Git merge failed; see cli.log")
 
 
 def configure_archon(trial):
