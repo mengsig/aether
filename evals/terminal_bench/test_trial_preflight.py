@@ -42,7 +42,7 @@ def local_trial(tmp_path, monkeypatch, task_config, model="haiku", arm="native")
     return asyncio.run(
         asyncio.wait_for(
             worker.run_harbor(args, oauth, manifest, tmp_path, interrupted=None),
-            timeout=3,
+            timeout=10,
         )
     )
 

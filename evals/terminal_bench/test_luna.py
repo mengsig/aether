@@ -14,7 +14,7 @@ import time
 import tomllib
 import traceback
 import uuid
-from contextlib import chdir, contextmanager, redirect_stdout
+from contextlib import ExitStack, chdir, contextmanager, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -228,6 +228,20 @@ def test_compose_disallows_trial_builds():
     environment = AdmittedDocker.__new__(AdmittedDocker)
     with pytest.raises(ContainerUnavailable, match="Trial builds are disabled"):
         asyncio.run(environment._run_docker_compose_command(["build"]))
+
+
+def test_codex_teardown_revokes_copy_even_if_mount_still_references_it(
+    auth_fixture, tmp_path
+):
+    path, _ = auth_fixture
+    with ExitStack() as mount, worker.worker_oauth(LUNA, str(path)) as oauth:
+        with worker.stage_codex_login(oauth, tmp_path) as trial_oauth:
+            copy = trial_oauth.codex_mount_source
+            mounted_file = mount.enter_context(copy.open("rb"))
+            assert copy.stat().st_size > 0
+        assert not copy.parent.exists()
+        assert mounted_file.read() == b""
+        assert path.stat().st_size > 0
 
 
 @pytest.mark.parametrize("readable", [True, False])

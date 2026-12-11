@@ -197,17 +197,21 @@ def stage_codex_login(oauth, scratch):
             "Could not create the private Codex login directory"
         ) from error
     try:
-        try:
-            fd = os.open(source, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(raw)
-                stream.flush()
-                os.fchmod(stream.fileno(), 0o444)
-        except OSError as error:
-            raise CredentialUnavailable(
-                "Could not stage the Codex login for the task user"
-            ) from error
-        yield oauth
+        with contextlib.ExitStack() as cleanup:
+            try:
+                fd = os.open(source, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                cleanup.callback(os.close, fd)
+                # A delayed Docker teardown can keep the original inode mounted.
+                cleanup.callback(os.ftruncate, fd, 0)
+                with os.fdopen(fd, "wb", closefd=False) as stream:
+                    stream.write(raw)
+                    stream.flush()
+                    os.fchmod(fd, 0o444)
+            except OSError as error:
+                raise CredentialUnavailable(
+                    "Could not stage the Codex login for the task user"
+                ) from error
+            yield oauth
     finally:
         shutil.rmtree(parent)
 
