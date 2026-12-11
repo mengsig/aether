@@ -183,6 +183,9 @@ def main(argv):
             ["debug", "models", "--bundled"],
         ):
             os.execv(binary, [str(binary), *args])
+        # Archon's Claude readiness check; it runs no model.
+        if treatment == HAIKU and args == ["auth", "status"]:
+            os.execv(binary, [str(binary), *args])
         if treatment == LUNA:
             check_codex_config_args(args)
             if args and args[0] == "app-server":

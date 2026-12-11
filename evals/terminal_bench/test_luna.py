@@ -410,6 +410,36 @@ def test_gate_requires_explicit_cli_pin(treatment):
         engine_gate.check_cli_model([*args, "--model=another-model"], treatment)
 
 
+@pytest.mark.parametrize(
+    "args, passes",
+    [
+        (["auth", "status"], True),
+        (["auth", "login"], False),
+        (["auth", "logout"], False),
+        (["auth", "setup-token"], False),
+        (["auth", "status", "--foo"], False),
+        (["-p", "Synthetic task"], False),
+    ],
+)
+def test_gate_passes_only_the_claude_auth_probe(monkeypatch, capsys, args, passes):
+    executed = []
+    monkeypatch.setattr(engine_gate.os, "execv", lambda *call: executed.append(call))
+    binary = engine_gate.ENGINES / "claude"
+    if passes:
+        engine_gate.main(["claude", *args])
+        assert executed == [(binary, [str(binary), *args])]
+    else:
+        assert engine_gate.main(["claude", *args]) == 2
+        assert not executed and HAIKU.ref in capsys.readouterr().err
+
+
+def test_gate_refuses_the_claude_auth_probe_for_codex(monkeypatch, capsys):
+    executed = []
+    monkeypatch.setattr(engine_gate.os, "execv", lambda *call: executed.append(call))
+    assert engine_gate.main(["codex", "auth", "status"]) == 2
+    assert not executed and "expected Codex exec" in capsys.readouterr().err
+
+
 def replay_on_synthetic_peer(tmp_path, requests):
     binary = tmp_path / "codex"
     assert binary.is_absolute() and requests
