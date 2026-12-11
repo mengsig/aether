@@ -52,10 +52,6 @@ impl Store for SqliteStore {
         )
     }
 
-    fn retention_snapshot(&self) -> Result<Box<dyn Store>> {
-        SqliteStore::retention_snapshot(self)
-    }
-
     fn preview_run_history(
         &self,
         run: aether_core::id::RunId,

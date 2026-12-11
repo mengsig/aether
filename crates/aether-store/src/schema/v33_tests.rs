@@ -291,18 +291,16 @@ fn assert_the_previous_binary_refuses(path: &std::path::Path, directory: &std::p
     assert!(
         backups
             .iter()
-            .any(|name| name.starts_with("schema-28-before-33-")),
+            .any(|name| name.starts_with(&format!("schema-28-before-{SCHEMA_VERSION}-"))),
         "{backups:?}"
     );
     let conn = Connection::open(path).unwrap();
     assert_eq!(version(&conn), SCHEMA_VERSION);
     assert!(
         matches!(
-            refuse_newer_store(current_version(&conn).unwrap(), 32),
-            Err(StoreError::SchemaTooNew {
-                found: 33,
-                supported: 32
-            })
+            refuse_newer_store(current_version(&conn).unwrap(), SCHEMA_VERSION - 1),
+            Err(StoreError::SchemaTooNew { found, supported })
+                if found == SCHEMA_VERSION && supported == SCHEMA_VERSION - 1
         ),
         "the previous binary refuses the migrated store and restores the backup"
     );

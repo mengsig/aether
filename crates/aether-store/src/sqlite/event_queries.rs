@@ -21,7 +21,13 @@ impl SqliteStore {
         let sql = if filter.agent.is_some() && !filter.exclude_children {
             family_page_sql(filter, after, before, limit, ascending, &mut args)
         } else {
+            let source = if filter.agent.is_some() {
+                own_events(filter)
+            } else {
+                "events"
+            };
             page_sql(
+                source,
                 "seq, id, agent_id, body, type, parent_agent_id, run",
                 &predicate,
                 after,
@@ -104,6 +110,28 @@ fn read_events(
     Ok(events)
 }
 
+/// The agent's own events, read through the index that matches the filter.
+/// Left to itself the planner may pick the type index for a single type, and
+/// then walk every event of that type in the store (#549).
+pub(super) fn own_events(filter: &EventFilter) -> &'static str {
+    debug_assert!(filter.agent.is_some(), "only an agent's page names its index");
+    if filter.types.is_empty() {
+        "events INDEXED BY events_agent"
+    } else {
+        "events INDEXED BY events_agent_type"
+    }
+}
+
+/// The agent's children's events, read like [`own_events`].
+fn child_events(filter: &EventFilter) -> &'static str {
+    debug_assert!(filter.agent.is_some(), "only an agent's page names its index");
+    if filter.types.is_empty() && filter.child_types.is_empty() {
+        "events INDEXED BY events_parent"
+    } else {
+        "events INDEXED BY events_parent_type"
+    }
+}
+
 /// One page of an agent's events and its children's. Each indexed branch is
 /// bounded first and merged on `seq` alone: OR, or a UNION of bodies, sorts them all.
 pub(super) fn family_page_sql(
@@ -118,8 +146,26 @@ pub(super) fn family_page_sql(
     let first = args.len();
     let own = filter_predicate_with_agent(filter, args, Some("agent_id"));
     let child = filter_predicate_with_agent(filter, args, Some("parent_agent_id"));
-    let own = page_sql("seq", &own, after, before, limit, ascending, args);
-    let child = page_sql("seq", &child, after, before, limit, ascending, args);
+    let own = page_sql(
+        own_events(filter),
+        "seq",
+        &own,
+        after,
+        before,
+        limit,
+        ascending,
+        args,
+    );
+    let child = page_sql(
+        child_events(filter),
+        "seq",
+        &child,
+        after,
+        before,
+        limit,
+        ascending,
+        args,
+    );
     args.push(Box::new(i64::try_from(limit).unwrap_or(i64::MAX)));
     debug_assert!(
         args.len() > first + 4,
@@ -132,9 +178,12 @@ pub(super) fn family_page_sql(
     )
 }
 
-/// One page of `columns` from events matching `predicate`, newest or oldest
-/// first. Pushes its bounds after the filter's arguments.
+/// One page of `columns` from `source` (the events table, perhaps with an
+/// index named) matching `predicate`, newest or oldest first. Pushes its
+/// bounds after the filter's arguments.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn page_sql(
+    source: &str,
     columns: &str,
     predicate: &str,
     after: u64,
@@ -160,7 +209,7 @@ pub(super) fn page_sql(
     args.push(Box::new(i64::try_from(limit).unwrap_or(i64::MAX)));
     let order = if ascending { "ASC" } else { "DESC" };
     format!(
-        "SELECT {columns} FROM events WHERE {predicate}{lower}{upper} ORDER BY seq {order} LIMIT ?{}",
+        "SELECT {columns} FROM {source} WHERE {predicate}{lower}{upper} ORDER BY seq {order} LIMIT ?{}",
         args.len()
     )
 }

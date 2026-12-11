@@ -1,6 +1,6 @@
 use aether_core::{
     id::RunId,
-    retention::{RetentionPreview, RunRetentionDecision},
+    retention::{RetentionPreview, RunRetentionDecision, RunRetentionPreview},
     time::Timestamp,
 };
 use aether_store::{AgentFilter, RunExpiry};
@@ -31,7 +31,7 @@ impl Runtime {
     }
 
     /// Preview current history and artifact decisions without applying any mutation.
-    /// Simulate ordered expiry on an isolated snapshot; this is not a reservation.
+    /// Each run is judged on the live store, one read at a time; this is not a reservation.
     pub fn preview_retention(&self) -> Result<RetentionPreview> {
         self.preview_retention_at(aether_core::time::now())
     }
@@ -39,13 +39,6 @@ impl Runtime {
     fn preview_retention_at(&self, at: Timestamp) -> Result<RetentionPreview> {
         let days = self.history_days();
         let before = at - chrono::Duration::days(i64::from(days));
-        let shadow = self.store.retention_snapshot()?;
-        let gate = aether_store::WriteGate::new();
-        let runs: BTreeSet<_> = shadow
-            .agents(&AgentFilter::default())?
-            .into_iter()
-            .map(|agent| agent.run)
-            .collect();
         let mut report = RetentionPreview {
             at,
             history_before: before,
@@ -55,42 +48,13 @@ impl Runtime {
             history_payload_bytes: 0,
             pending_cleanup: Default::default(),
         };
-        for run in runs.into_iter().filter(|_| days > 0) {
-            let Some(mut preview) = shadow.preview_run_history(run, before)? else {
-                continue;
-            };
-            if preview.decision == RunRetentionDecision::Eligible {
-                let _hold = self.hold();
-                let agents: HashSet<_> = shadow
-                    .agents(&AgentFilter {
-                        run: Some(run),
-                        ..Default::default()
-                    })?
-                    .into_iter()
-                    .map(|agent| agent.id)
-                    .collect();
-                let sched = self.sched.lock();
-                if let Some(reason) = self.runtime_expiry_blocker(&agents, &sched) {
-                    preview.decision = RunRetentionDecision::Protected {
-                        reason: reason.into(),
-                    };
-                    preview.events = 0;
-                    preview.rows = 0;
-                    preview.history_payload_bytes = 0;
-                }
-            }
-            if preview.decision == RunRetentionDecision::Eligible {
-                match shadow.expire_run_history(run, before, &gate.hold())? {
-                    RunExpiry::Expired { .. } => {}
-                    other => {
-                        return Err(crate::RuntimeError::Internal(format!(
-                            "retention snapshot expiry disagreed with preview: {other:?}"
-                        )));
-                    }
-                }
-            }
-            report.history_payload_bytes += preview.history_payload_bytes;
-            report.runs.push(preview);
+        if days > 0 {
+            report.runs = self.preview_runs(before)?;
+            report.history_payload_bytes = report
+                .runs
+                .iter()
+                .map(|run| run.history_payload_bytes)
+                .sum();
         }
         let _hold = futures::executor::block_on(self.artifact_lock.lock());
         let live = self.store.live_artifacts()?;
@@ -108,6 +72,57 @@ impl Runtime {
         }
         report.pending_cleanup = self.store.pending_artifact_cleanup()?;
         Ok(report)
+    }
+
+    /// Each run's decision as the store's guards and the runtime's in-memory
+    /// guards give it now. A run kept only by another eligible run's reference
+    /// shows as protected: a sweep expires it once that run has gone.
+    fn preview_runs(&self, before: Timestamp) -> Result<Vec<RunRetentionPreview>> {
+        let runs: BTreeSet<_> = self
+            .store
+            .agents(&AgentFilter::default())?
+            .into_iter()
+            .map(|agent| agent.run)
+            .collect();
+        let mut previews = Vec::with_capacity(runs.len());
+        for run in runs {
+            let Some(mut preview) = self.store.preview_run_history(run, before)? else {
+                continue;
+            };
+            if preview.decision == RunRetentionDecision::Eligible
+                && let Some(reason) = self.preview_runtime_blocker(run)?
+            {
+                preview.decision = RunRetentionDecision::Protected {
+                    reason: reason.into(),
+                };
+                preview.events = 0;
+                preview.rows = 0;
+                preview.history_payload_bytes = 0;
+            }
+            debug_assert!(
+                preview.decision == RunRetentionDecision::Eligible
+                    || preview.history_payload_bytes == 0,
+                "a protected run frees nothing"
+            );
+            previews.push(preview);
+        }
+        Ok(previews)
+    }
+
+    /// What the runtime's own state says of `run`: a turn or resource in flight.
+    fn preview_runtime_blocker(&self, run: RunId) -> Result<Option<&'static str>> {
+        let _hold = self.hold();
+        let agents: HashSet<_> = self
+            .store
+            .agents(&AgentFilter {
+                run: Some(run),
+                ..Default::default()
+            })?
+            .into_iter()
+            .map(|agent| agent.id)
+            .collect();
+        let sched = self.sched.lock();
+        Ok(self.runtime_expiry_blocker(&agents, &sched))
     }
 
     /// Apply the configured completed-run age. Each run is its own atomic

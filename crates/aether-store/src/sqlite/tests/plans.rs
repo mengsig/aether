@@ -212,6 +212,108 @@ fn a_family_page_reads_as_much_for_a_long_history_as_for_a_short_one() {
     }
 }
 
+/// A store where `parent` and its child each have `rounds` ready and
+/// completed events, among `others` of each type by an unrelated agent.
+fn a_family_among_others(rounds: usize, others: usize) -> (SqliteStore, AgentId) {
+    let store = SqliteStore::open_in_memory().expect("open");
+    let (parent, child, stranger) = (AgentId::new(), AgentId::new(), AgentId::new());
+    let ready = || EventDraft::new(Actor::System, EventKind::AgentReady);
+    let done = || EventDraft::new(Actor::System, EventKind::AgentCompleted { summary: None });
+    let noise = (0..others).fold(Commit::new(), |commit, _| {
+        commit
+            .event(ready().agent(stranger))
+            .event(done().agent(stranger))
+    });
+    store.commit(noise).expect("commit noise");
+    let family = (0..rounds).fold(Commit::new(), |commit, _| {
+        commit
+            .event(ready().agent(parent))
+            .event(done().agent(parent))
+            .event(ready().agent(child).parent(Some(parent)))
+            .event(done().agent(child).parent(Some(parent)))
+    });
+    store.commit(family).expect("commit family");
+    (store, parent)
+}
+
+/// Rows and virtual-machine steps to read one page of 10 of `filter`, an
+/// agent's own events when it excludes children, else its family's.
+fn agent_page_work(store: &SqliteStore, filter: &EventFilter, ascending: bool) -> (usize, i32) {
+    if !filter.exclude_children {
+        return family_page_work(store, filter, ascending);
+    }
+    let mut args = Vec::new();
+    let predicate = crate::sqlite::event_queries::filter_predicate(filter, &mut args);
+    let source = crate::sqlite::event_queries::own_events(filter);
+    let sql = crate::sqlite::event_queries::page_sql(
+        source, "seq", &predicate, 0, None, 10, ascending, &mut args,
+    );
+    let refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|arg| arg.as_ref()).collect();
+    let conn = store.conn.lock();
+    let mut statement = conn.prepare(&sql).expect("prepare");
+    let rows = statement
+        .query_map(refs.as_slice(), |r| r.get::<_, i64>(0))
+        .expect("query")
+        .count();
+    (rows, statement.get_status(StatementStatus::VmStep))
+}
+
+#[test]
+fn an_agents_typed_page_does_not_walk_other_agents_events_of_that_type() {
+    // A single type sent the children's branch down the type index, through
+    // every event of that type in the store: 70-97 s on an 8 GiB store (#549).
+    let (quiet, quiet_parent) = a_family_among_others(20, 100);
+    let (busy, busy_parent) = a_family_among_others(20, 4_000);
+    let one = vec!["agent.ready".to_owned()];
+    let two = vec!["agent.ready".to_owned(), "agent.completed".to_owned()];
+    let mut shapes = 0;
+    for types in [one, two] {
+        for exclude_children in [false, true] {
+            for ascending in [true, false] {
+                let work = |store: &SqliteStore, parent: AgentId| {
+                    let mut filter = EventFilter::for_agent(parent);
+                    filter.types = types.clone();
+                    filter.exclude_children = exclude_children;
+                    agent_page_work(store, &filter, ascending)
+                };
+                let (quiet_rows, quiet_steps) = work(&quiet, quiet_parent);
+                let (rows, steps) = work(&busy, busy_parent);
+                assert_eq!((quiet_rows, rows), (10, 10), "full pages");
+                assert!(
+                    steps < quiet_steps * 2,
+                    "{types:?} exclude_children={exclude_children} ascending={ascending}: \
+                     {quiet_steps} steps, then {steps} among others' events"
+                );
+                shapes += 1;
+            }
+        }
+    }
+    assert_eq!(shapes, 8, "every shape was read");
+}
+
+#[test]
+fn an_agents_typed_page_seeks_the_agent_and_type_indexes() {
+    let store = SqliteStore::open_in_memory().expect("open");
+    let mut filter = EventFilter::for_agent(AgentId::new());
+    filter.types = vec!["inbox.delivered".to_owned()];
+    let mut args = Vec::new();
+    let sql = family_page_sql(&filter, 0, Some(u64::MAX), 1, false, &mut args);
+    let steps = plan(&store, &sql, &args);
+    for index in [
+        "events_agent_type (agent_id=? AND type=?)",
+        "events_parent_type (parent_agent_id=? AND type=?)",
+    ] {
+        assert!(
+            steps.iter().any(|s| s.2.contains(index)),
+            "{index}: {steps:?}"
+        );
+    }
+    assert!(
+        !steps.iter().any(|s| s.2.contains("INDEX events_type ")),
+        "{steps:?}"
+    );
+}
+
 /// A store where `run` billed `own` usage receipts among `others` of other runs.
 fn receipts_among_others(own: usize, others: usize) -> (SqliteStore, RunId) {
     let store = SqliteStore::open_in_memory().expect("open");
@@ -246,7 +348,7 @@ fn run_receipt_page_work(store: &SqliteStore, run: RunId) -> (usize, i32) {
     let mut args = Vec::new();
     let predicate = crate::sqlite::event_queries::filter_predicate(&filter, &mut args);
     let sql =
-        crate::sqlite::event_queries::page_sql("seq", &predicate, 0, None, 256, false, &mut args);
+        crate::sqlite::event_queries::page_sql("events", "seq", &predicate, 0, None, 256, false, &mut args);
     let refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|arg| arg.as_ref()).collect();
     let conn = store.conn.lock();
     let mut statement = conn.prepare(&sql).expect("prepare");
@@ -313,6 +415,7 @@ fn a_runs_receipts_are_read_from_the_run_and_type_index_in_order() {
         let mut args = Vec::new();
         let predicate = crate::sqlite::event_queries::filter_predicate(&filter, &mut args);
         let sql = crate::sqlite::event_queries::page_sql(
+            "events",
             "seq, body",
             &predicate,
             0,

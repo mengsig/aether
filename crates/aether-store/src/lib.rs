@@ -130,8 +130,6 @@ pub enum StoreError {
     },
     #[error("store schema version {found} is newer than supported {supported}")]
     SchemaTooNew { found: u32, supported: u32 },
-    #[error("retention snapshot is {bytes} bytes, exceeding the {limit} byte memory limit")]
-    RetentionSnapshotTooLarge { bytes: u64, limit: u64 },
     #[error("store is corrupt: {0}")]
     Corrupt(String),
     #[error(
@@ -727,10 +725,6 @@ pub trait Store: Send + Sync {
     /// [`Store::expire_run_history`] for a run `screen` found eligible, judging
     /// again only what was written since the screen.
     fn expire_screened_run(&self, screen: &HistoryScreen, hold: &Hold<'_>) -> Result<RunExpiry>;
-
-    /// Copy durable state into an isolated ephemeral store for ordered expiry simulation.
-    /// Mutating the returned store must never change source rows or payload files.
-    fn retention_snapshot(&self) -> Result<Box<dyn Store>>;
 
     /// Read the same durable guards and payload counts without modifying history.
     fn preview_run_history(

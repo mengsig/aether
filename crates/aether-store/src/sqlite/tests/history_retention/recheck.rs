@@ -92,6 +92,38 @@ fn a_reference_written_after_the_screen_keeps_the_run() {
     f.assert_preserved();
 }
 
+/// The item was in a finished agent's inbox at the screen; reopening that
+/// agent makes it unread work again, judged from the written agent row alone.
+#[test]
+fn a_recipient_reopened_after_the_screen_keeps_the_run() {
+    let f = Fixture::new();
+    let mut recipient = agent();
+    recipient.status = AgentStatus::Completed { summary: None };
+    f.mutate(Mutation::UpsertAgent(recipient.clone()));
+    let task = f.task.id;
+    deliver(
+        &f,
+        recipient.id,
+        InboxKind::TaskCancelled { task, reason: None },
+    );
+    let screen = eligible_screen(&f);
+    recipient.status = AgentStatus::Ready;
+    f.mutate(Mutation::UpsertAgent(recipient));
+    let passes = f.store.history_guard_passes();
+    assert_eq!(
+        f.store
+            .expire_screened_run(&screen, &f.gate.hold())
+            .expect("expiry"),
+        RunExpiry::Protected("external inbox reference")
+    );
+    assert_eq!(
+        f.store.history_guard_passes(),
+        passes,
+        "judged by the written rows alone"
+    );
+    f.assert_preserved();
+}
+
 #[test]
 fn a_state_change_after_the_screen_keeps_the_run() {
     let f = Fixture::new();
