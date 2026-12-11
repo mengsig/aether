@@ -272,13 +272,21 @@ class ArchonFilesTests(unittest.TestCase):
                 )
         self.assertEqual(source.read_text(), "absolute")
 
-    def nested_repo(self, version=2):
+    def nested_repo(self, layout="v2"):
         nested = self.original / "repo"
         nested.mkdir()
         self.git("init", "-b", "main", root=nested)
+        settings = {
+            "v2": {},
+            "v4": {"index.version": "4"},
+            "split": {"core.splitIndex": "true"},
+            "skip-hash": {"index.skipHash": "true"},
+        }[layout]
+        for key, value in settings.items():
+            self.git("config", key, value, root=nested)
         (nested / "notes").write_text("keep\n")
         self.commit("nested baseline", root=nested)
-        self.git("update-index", "--index-version", str(version), root=nested)
+        self.git("update-index", "--force-write-index", root=nested)
         # A stale stat cache, as in an extracted image layer, makes `git status` rewrite it.
         os.utime(nested / "notes", (0, 0))
         self.commit("add gitlink")
@@ -291,10 +299,11 @@ class ArchonFilesTests(unittest.TestCase):
         self.assertNotEqual(index.read_bytes(), before, "status kept the stat cache")
 
     def test_nested_repo_round_trips_with_refreshed_indexes(self):
-        for edited, version in itertools.product(("run", "original"), (2, 4)):
-            with self.subTest(edited=edited, version=version):
+        layouts = ("v2", "v4", "split", "skip-hash")
+        for edited, layout in itertools.product(("run", "original"), layouts):
+            with self.subTest(edited=edited, layout=layout):
                 self.setUp()
-                nested = self.nested_repo(version)
+                nested = self.nested_repo(layout)
                 with self.session() as files:
                     self.start()
                     copy = self.worktree / "repo"
@@ -341,6 +350,25 @@ class ArchonFilesTests(unittest.TestCase):
             self.assertTrue(files.apply("archon/run", lambda: None))
         self.assertEqual(
             self.git("status", "--porcelain", "--", "empty", root=nested), "A  empty"
+        )
+
+    def test_empty_nested_index_gaining_untracked_cache_takes_run_staging(self):
+        nested = self.nested_repo()
+        index = nested / ".git" / "index"
+        index.unlink()
+        self.git("update-index", "--force-write-index", root=nested)
+        self.git("config", "core.untrackedCache", "true", root=nested)
+        self.assertEqual(len(index.read_bytes()), 32, "expected a header-only index")
+        with self.session() as files:
+            self.start()
+            before = index.read_bytes()
+            self.git("status", "--porcelain", root=nested)
+            self.assertIn(b"UNTR", index.read_bytes())
+            self.assertNotIn(b"UNTR", before)
+            self.git("add", "notes", root=self.worktree / "repo")
+            self.assertTrue(files.apply("archon/run", lambda: None))
+        self.assertEqual(
+            self.git("ls-files", "--stage", root=nested).split()[-1], "notes"
         )
 
     def test_cache_written_on_both_sides_takes_run_copy(self):

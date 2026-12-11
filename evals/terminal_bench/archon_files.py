@@ -84,22 +84,67 @@ def index_digest(path):
     """Digest a nested repository's index without its stat data or caches.
 
     Any `git status` rewrites those, so byte equality would flag every copy as edited.
-    Returns None for a layout this parser does not cover, keeping byte comparison.
+    Returns None for an index Git cannot normalize, keeping byte comparison.
     """
     assert path.is_absolute() and path.name == "index"
     assert path.parent.name == ".git"
-    data = path.read_bytes()
+    with tempfile.TemporaryDirectory(prefix="tb-index-") as directory:
+        data = normalized_index(path, Path(directory))
+    if data is None:
+        return None
     for hash_size, algorithm in ((20, "sha1"), (32, "sha256")):
-        trailer = data[-hash_size:]
         if (
-            len(data) > 12 + hash_size
-            and hashlib.new(algorithm, data[:-hash_size]).digest() == trailer
+            len(data) >= 12 + hash_size
+            and hashlib.new(algorithm, data[:-hash_size]).digest() == data[-hash_size:]
         ):
             try:
                 return staged_state(data[:-hash_size], hash_size)
             except (IndexError, ValueError):
                 return None
     return None
+
+
+def normalized_index(path, directory):
+    """Rewrite a private copy of the index unsplit and checksummed, as the parser expects."""
+    assert directory.is_absolute() and directory.is_dir()
+    assert not directory.is_relative_to(path.parent)
+    copy = directory / "index"
+    shutil.copyfile(path, copy)
+    env = {
+        key: value for key, value in os.environ.items() if not key.startswith("GIT_")
+    }
+    env.update(GIT_DIR=str(path.parent), GIT_INDEX_FILE=str(copy))
+    settings = (
+        "core.hooksPath=/dev/null",
+        "core.fsmonitor=false",
+        "core.untrackedCache=false",
+        "core.splitIndex=false",
+        "index.skipHash=false",
+    )
+    try:
+        result = subprocess.run(
+            (
+                "git",
+                *(arg for setting in settings for arg in ("-c", setting)),
+                "update-index",
+                "--no-split-index",
+                "--force-write-index",
+            ),
+            cwd=directory,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise WorkspaceError(
+            f"Git update-index timed out on a copy of {path}"
+        ) from error
+    if result.returncode:
+        # An index Git cannot read keeps the conservative byte comparison.
+        return None
+    return copy.read_bytes()
 
 
 def staged_state(data, hash_size):
