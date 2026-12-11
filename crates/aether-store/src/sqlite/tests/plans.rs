@@ -3,6 +3,7 @@
 use super::*;
 use crate::sqlite::event_queries::{Arguments, family_page_sql};
 use crate::sqlite::store::{agent_list_sql, task_list_sql};
+use aether_core::id::TaskId;
 use rusqlite::StatementStatus;
 
 /// `(id, parent, detail)` for each step of `sql`'s plan.
@@ -310,6 +311,59 @@ fn an_agents_typed_page_seeks_the_agent_and_type_indexes() {
     }
     assert!(
         !steps.iter().any(|s| s.2.contains("INDEX events_type ")),
+        "{steps:?}"
+    );
+}
+
+#[test]
+fn an_agents_page_for_a_pending_task_does_not_walk_the_agents_history() {
+    // A task is narrower than its agent: forcing the agent indexes walked the
+    // whole family history to find no event of a task not yet reported.
+    let (short, short_parent) = a_family_among_others(20, 0);
+    let (long, long_parent) = a_family_among_others(2_000, 0);
+    let mut shapes = 0;
+    for types in [vec![], vec!["task.completed".to_owned()]] {
+        for exclude_children in [false, true] {
+            for ascending in [true, false] {
+                let work = |store: &SqliteStore, parent: AgentId| {
+                    let mut filter = EventFilter::for_agent(parent);
+                    filter.task = Some(TaskId::new());
+                    filter.types = types.clone();
+                    filter.exclude_children = exclude_children;
+                    agent_page_work(store, &filter, ascending)
+                };
+                let (short_rows, short_steps) = work(&short, short_parent);
+                let (rows, steps) = work(&long, long_parent);
+                assert_eq!((short_rows, rows), (0, 0), "a pending task has no events");
+                assert!(
+                    steps < short_steps * 2,
+                    "{types:?} exclude_children={exclude_children} ascending={ascending}: \
+                     {short_steps} steps, then {steps} for a longer history"
+                );
+                shapes += 1;
+            }
+        }
+    }
+    assert_eq!(shapes, 8, "every shape was read");
+}
+
+#[test]
+fn an_agents_page_for_a_task_seeks_the_task_index() {
+    let store = SqliteStore::open_in_memory().expect("open");
+    let mut filter = EventFilter::for_agent(AgentId::new());
+    filter.task = Some(TaskId::new());
+    let mut args = Vec::new();
+    let sql = family_page_sql(&filter, 0, Some(u64::MAX), 1, false, &mut args);
+    let steps = plan(&store, &sql, &args);
+    let task_seeks = steps
+        .iter()
+        .filter(|s| s.2.contains("INDEX events_task (task_id=?"))
+        .count();
+    assert_eq!(task_seeks, 2, "both branches seek the task: {steps:?}");
+    assert!(
+        !steps
+            .iter()
+            .any(|s| s.2.contains("INDEX events_agent") || s.2.contains("INDEX events_parent")),
         "{steps:?}"
     );
 }

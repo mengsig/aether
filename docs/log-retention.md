@@ -123,6 +123,21 @@ submission replay records, pending cancellation, in-flight/native engine turns,
 and held resources. Only the first blocker is reported, not every reference.
 Artifact metadata protects its run even after payload eviction.
 
+`history_payload_bytes` estimates serialized JSON payload bytes removed from
+SQLite, excluding indexes, page overhead, and the expiry spans retained for
+cursor safety. Freed pages go back to the filesystem at the next sweep.
+`artifact_payload_bytes` is the logical size selected by the same artifact
+policy as eviction, counting shared digests once. It is not a guaranteed disk
+reclamation figure (files can be missing, external, or share other live paths).
+Neither figure includes pending cleanup.
+
+`pending_cleanup.pending_unlinks` lists durable unlink retry records, which may
+still share live payloads. `pending_cleanup.staged_publications` lists staged
+files awaiting publication or startup recovery; some may still have active
+publication leases. Preview only lists these records/files and leaves recovery
+to its existing lifecycle. Scan/query errors fail visibly rather than yielding
+an incomplete report.
+
 ## Why a run is kept
 
 Each protection keeps a run that something still needs:
@@ -170,18 +185,3 @@ a store whose history is mostly younger shrinks as that history ages. Lowering
 from its checkpoint instead of its own session. To reclaim the free pages at
 once instead of in bursts, stop the daemon, run
 `sqlite3 <state dir>/aether.db 'PRAGMA incremental_vacuum;'`, then start it.
-
-`history_payload_bytes` estimates serialized JSON payload bytes removed from
-SQLite, excluding indexes, page overhead, and the expiry spans retained for
-cursor safety. Freed pages go back to the filesystem at the next sweep.
-`artifact_payload_bytes` is the logical size selected by the same artifact
-policy as eviction, counting shared digests once. It is not a guaranteed disk
-reclamation figure (files can be missing, external, or share other live paths).
-Neither figure includes pending cleanup.
-
-`pending_cleanup.pending_unlinks` lists durable unlink retry records, which may
-still share live payloads. `pending_cleanup.staged_publications` lists staged
-files awaiting publication or startup recovery; some may still have active
-publication leases. Preview only lists these records/files and leaves recovery
-to its existing lifecycle. Scan/query errors fail visibly rather than yielding
-an incomplete report.

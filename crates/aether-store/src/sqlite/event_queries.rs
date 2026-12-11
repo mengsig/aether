@@ -112,13 +112,16 @@ fn read_events(
 
 /// The agent's own events, read through the index that matches the filter.
 /// Left to itself the planner may pick the type index for a single type, and
-/// then walk every event of that type in the store (#549).
+/// then walk every event of that type in the store (#549). A task is narrower
+/// than its agent, so a task filter seeks the task's events.
 pub(super) fn own_events(filter: &EventFilter) -> &'static str {
     debug_assert!(
         filter.agent.is_some(),
         "only an agent's page names its index"
     );
-    if filter.types.is_empty() {
+    if filter.task.is_some() {
+        "events INDEXED BY events_task"
+    } else if filter.types.is_empty() {
         "events INDEXED BY events_agent"
     } else {
         "events INDEXED BY events_agent_type"
@@ -131,7 +134,9 @@ fn child_events(filter: &EventFilter) -> &'static str {
         filter.agent.is_some(),
         "only an agent's page names its index"
     );
-    if filter.types.is_empty() && filter.child_types.is_empty() {
+    if filter.task.is_some() {
+        "events INDEXED BY events_task"
+    } else if filter.types.is_empty() && filter.child_types.is_empty() {
         "events INDEXED BY events_parent"
     } else {
         "events INDEXED BY events_parent_type"
