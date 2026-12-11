@@ -4,18 +4,27 @@ What each release of Aether brings, newest first. Aether follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The section of a
 release is also the text of its GitHub release.
 
-## Unreleased
+## 1.5.5
+
+Released 2026-12-11. Event reads are faster on large stores, old finished runs
+expire again, and retention preview works without copying the database into
+memory. The workspace and Python and TypeScript clients are 1.5.5. The wire
+protocol is version 26 and the store schema is version 34.
 
 ### Before updating
 
-- **The store migrates to schema 34.** The daemon backs the store up, then
-  builds three indexes: about four minutes, and a 1.7 GB backup, for an
-  8.7 GB store. A 1.5.4 daemon refuses a schema 34 store; restore the
-  [backup](docs/migration-backups.md) to go back.
-- **Old history is reclaimed after the update.** The first hourly sweep
-  expires the runs past their window that inbox references used to keep, then
-  returns the freed pages to the filesystem while the daemon runs
-  ([reclaiming an existing store](docs/log-retention.md#reclaiming-an-existing-store)).
+- **First start runs a one-way upgrade to schema 34.** The daemon takes a
+  compressed backup in `migration-backups/` beside the database before
+  building three indexes. On a copy of an 8.7 GB store, this took about four
+  minutes and the backup used 1.7 GB.
+- **The hourly sweep expires eligible finished runs and gradually returns their
+  disk space.** To reclaim already freed pages sooner, stop the daemon and run
+  SQLite's incremental vacuum as described in
+  [Reclaiming an existing store](docs/log-retention.md#reclaiming-an-existing-store).
+- **Downgrading to 1.5.4 requires restoring the pre-upgrade backup.** The 1.5.4
+  daemon refuses to open a schema 34 store. Stop the daemon and
+  [restore the backup](docs/migration-backups.md#restoring-a-backup)
+  before starting 1.5.4. The restored store contains data up to the backup.
 
 ### Fixed
 

@@ -41,7 +41,7 @@ export class SubscriptionLaggedError extends Error {
 }
 
 const CLIENT_NAME = "aether-typescript";
-const CLIENT_VERSION = "1.5.4";
+const CLIENT_VERSION = "1.5.5";
 /** Command fields an older daemon ignores, with the feature that announces them. */
 const FEATURE_FIELDS: ReadonlyArray<readonly [string, string, string]> = [
   ["wake", "message", "wake_message"],
