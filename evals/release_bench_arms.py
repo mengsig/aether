@@ -29,8 +29,10 @@ DIRECT_API_PROVIDERS = {"haiku": "anthropic", "luna": "openai-responses", "sol":
 # Records of earlier runs name a second native arm this way: it ran without --max-budget-usd, which makes
 # Claude Code tell the model its spend. The native arm now omits the flag too, so this is an alias.
 NATIVE_NO_BUDGET = "native-nobudget"
-ARCHON_FREEHAND = "archon-new-freehand"
-ARCHON_HARNESSES = ("archon-old", "archon-new", ARCHON_FREEHAND)
+# Switch sets that each get an opt-in arm on both candidates: `new-<name>` and `archon-new-<name>`.
+CANDIDATE_SWITCHES = {"freehand": ("vendor_prompt", "bash_only"), "noprompt": ("vendor_prompt",)}
+ARCHON_ABLATIONS = {f"archon-new-{name}": switches for name, switches in CANDIDATE_SWITCHES.items()}
+ARCHON_HARNESSES = ("archon-old", "archon-new", *ARCHON_ABLATIONS)
 # Runs recorded before Archon had two sides name the candidate side `archon`.
 LEGACY_ARCHON = "archon"
 # Condition keys that would hand the harness under test a budget or limit of its own; no arm may carry one.
@@ -40,14 +42,13 @@ CONDITION_KEYS = {model: (f"native-{model}-{effort}", f"aether-single-{model}-{e
 RELEASE_LABEL = re.compile(r"v\d+\.\d+\.\d+")
 # Explicit opt-in treatments on the candidate Aether daemon.
 ABLATION_ENV = "AETHER_PARITY_ABLATE"
-FREEHAND_SWITCHES = ("vendor_prompt", "bash_only")
 ABLATIONS = {"new-no-sysprompt": ("system_prompt",), "new-no-envelope": ("envelope",), "new-no-mcp": ("mcp",),
              "new-no-compact": ("compaction",), "new-approval-never": ("approval",),
              "new-bare": ("system_prompt", "envelope", "mcp", "compaction", "approval"),
              # Claude launch tuning, with the native tool restrictions and containment retained.
              "new-launch-off": ("native_tools", "settings", "engine_env"),
              "new-all-off": ("native_tools", "settings", "engine_env", "system_prompt", "envelope", "mcp"),
-             "new-freehand": FREEHAND_SWITCHES, ARCHON_FREEHAND: FREEHAND_SWITCHES}
+             **{f"new-{name}": switches for name, switches in CANDIDATE_SWITCHES.items()}, **ARCHON_ABLATIONS}
 ARCHON_REVIEWS = ("none", "standard", "strict")
 # Archon runs its own reviewers on the arm's model, under the same guards as every other arm of the tier.
 # `adaptive` by default: `direct` escalates risky work (migrations, concurrency) rather than doing it.

@@ -27,6 +27,7 @@ from release_bench_wire import behaviour_table, session_dir, treatment_table, tr
 from test_release_bench_shared import MODELS, matrix, plan, rec
 
 NATIVE_AND_NEW = ("haiku/native", "haiku/old", "haiku/new")
+VARIANT_SWITCHES = {"freehand": ["vendor_prompt", "bash_only"], "noprompt": ["vendor_prompt"]}
 
 
 class AblationArmTests(unittest.TestCase):
@@ -61,25 +62,33 @@ class AblationArmTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             build_arm("haiku", "new-no-everything")
 
-    def test_freehand_is_opt_in_and_uses_the_same_candidates_and_effort(self):
+    def test_candidate_variants_are_opt_in_and_use_the_same_candidates_and_effort(self):
         for tier, effort in (("haiku", "low"), ("sol", "medium")):
             for baseline in ("new", "archon-new"):
-                with self.subTest(tier=tier, baseline=baseline):
-                    harness = f"{baseline}-freehand"
-                    key = f"{tier}/{harness}"
-                    self.assertEqual(parse_arms(key, ("new",)), [key])
-                    self.assertNotIn(key, parse_arms(tier, ("new",)))
-                    arm = build_arm(tier, harness, allow_delegation=True)
-                    self.assertEqual(arm["condition"].pop("ablate"), ["vendor_prompt", "bash_only"])
-                    self.assertEqual(arm["condition"]["effort"], effort)
-                    expected = build_arm(tier, baseline, allow_delegation=True)
-                    self.assertEqual(arm, {**expected, "key": key, "harness": harness})
-        with self.assertRaisesRegex(ValueError, "needs --archon-new"):
-            parse_arms("sol/archon-new-freehand", ("old",))
+                for variant, switches in VARIANT_SWITCHES.items():
+                    with self.subTest(tier=tier, baseline=baseline, variant=variant):
+                        harness = f"{baseline}-{variant}"
+                        key = f"{tier}/{harness}"
+                        self.assertEqual(parse_arms(key, ("new",)), [key])
+                        self.assertNotIn(key, parse_arms(tier, ("new",)))
+                        self.assertNotIn(key, parse_arms("all", ("old", "new")))
+                        arm = build_arm(tier, harness, allow_delegation=True)
+                        self.assertEqual(arm["condition"].pop("ablate"), switches)
+                        self.assertEqual(arm["condition"]["effort"], effort)
+                        expected = build_arm(tier, baseline, allow_delegation=True)
+                        self.assertEqual(arm, {**expected, "key": key, "harness": harness})
+        for variant in VARIANT_SWITCHES:
+            with self.assertRaisesRegex(ValueError, "needs --archon-new"):
+                parse_arms(f"sol/archon-new-{variant}", ("old",))
 
-    def test_v3_dry_run_plans_both_freehand_arms_and_controls_for_each_tier(self):
-        keys = [f"{tier}/{harness}" for tier in ("haiku", "sol")
-                for harness in ("new", "new-freehand", "archon-new", "archon-new-freehand")]
+    def test_v3_dry_run_plans_each_variant_arm_and_its_controls_for_each_tier(self):
+        harnesses = {"freehand": ("new", "new-freehand", "archon-new", "archon-new-freehand"),
+                     "noprompt": ("native", "new", "new-noprompt", "archon-new", "archon-new-noprompt")}
+        for variant, names in harnesses.items():
+            with self.subTest(variant=variant):
+                self._assert_dry_run_plans([f"{tier}/{name}" for tier in ("haiku", "sol") for name in names])
+
+    def _assert_dry_run_plans(self, keys):
         argv = ["run", "--set", "v3", "--old", "/unused/old", "--new", "/unused/new",
                 "--archon-new", "/unused/archon", "--arms", ",".join(keys), "--repeats", "2",
                 "--run-memory", "4G", "--dry-run"]
@@ -94,9 +103,9 @@ class AblationArmTests(unittest.TestCase):
         self.assertEqual((len(tasks), planned, repeats), (20, keys, 2))
         order = schedule(tasks, planned, repeats, seed)
         self.assertCountEqual(order, [(task, repeat, key) for task in tasks for repeat in range(2) for key in keys])
-        self.assertIn("20 tasks x 2 repeats = 40 blocks, 320 trials", output.getvalue())
+        self.assertIn(f"20 tasks x 2 repeats = 40 blocks, {40 * len(keys)} trials", output.getvalue())
 
-    def test_freehand_env_is_passed_once_to_each_harness_and_stripped_from_controls(self):
+    def test_variant_env_is_passed_once_to_each_harness_and_stripped_from_controls(self):
         context = {"timeout": 1, "binaries": {"new": sys.executable}, "archon_bins": {"new": "/fake-archon"},
                    "price_manifest": {"price_table": {}}}
         extra_env = {"AETHER_ENGINE_SCOPE": "0"}
@@ -109,12 +118,15 @@ class AblationArmTests(unittest.TestCase):
               mock.patch.object(harness_bench, "install_claude_receipt_proxy", return_value=None),
               mock.patch.object(harness_bench, "start_daemon", side_effect=OSError("fixture daemon")) as daemon,
               mock.patch.object(harness_bench, "stop_daemon", return_value=None),
+              mock.patch.object(release_bench_trial, "run_native_trial") as native,
               mock.patch.object(release_bench_archon, "archon") as archon,
               mock.patch.object(release_bench_archon, "enqueue", side_effect=release_bench_archon.ArchonError(
                   "fixture stops before queueing"))):
             guard.return_value.__enter__.return_value = mock.Mock(allowance_usd=5, peak_usd=0, tripped=None)
             expected_env = {"new-freehand": "vendor_prompt,bash_only", "new": None, "new-no-mcp": "mcp",
-                            "archon-new-freehand": "vendor_prompt,bash_only", "archon-new": None}
+                            "archon-new-freehand": "vendor_prompt,bash_only", "archon-new": None,
+                            "new-noprompt": "vendor_prompt", "archon-new-noprompt": "vendor_prompt",
+                            "native": None}
             for harness, expected in expected_env.items():
                 with self.subTest(harness=harness):
                     daemon.reset_mock()
@@ -124,7 +136,10 @@ class AblationArmTests(unittest.TestCase):
                     result = {}
                     release_bench_trial._guarded_solve(build_arm("haiku", harness), "task", directory,
                                                        str(trial_dir), context, result, "marker", extra_env)
-                    if harness.startswith("archon-"):
+                    if harness == "native":
+                        native.assert_called_once()
+                        launch_envs = [native.call_args.kwargs["extra_env"]]
+                    elif harness.startswith("archon-"):
                         commands = [(call.args[2][:2], call.args[1]) for call in archon.call_args_list]
                         self.assertEqual([args for args, _ in commands], [["setup", "--json"], ["daemon", "run"],
                                                                           ["daemon", "stop"]])
@@ -135,7 +150,8 @@ class AblationArmTests(unittest.TestCase):
                     for env in launch_envs:
                         self.assertEqual(env.get(ABLATION_ENV), expected)
                         self.assertNotIn("AETHER_TOKEN", env)
-                    self.assertIn(ABLATION_ENV, result["env_isolation"]["stripped_vars"])
+                    if harness != "native":
+                        self.assertIn(ABLATION_ENV, result["env_isolation"]["stripped_vars"])
             self.assertEqual(os.environ[ABLATION_ENV], "approval")
         self.assertEqual(extra_env, {"AETHER_ENGINE_SCOPE": "0"})
 
@@ -269,10 +285,10 @@ class FailureTableTests(unittest.TestCase):
 
 
 class AblationTableTests(unittest.TestCase):
-    def test_release_report_and_verdict_pair_each_freehand_arm_with_its_candidate(self):
-        pairs = {"haiku/new-freehand": "haiku/new", "haiku/archon-new-freehand": "haiku/archon-new",
-                 "sol/new-freehand": "sol/new", "sol/archon-new-freehand": "sol/archon-new"}
-        arms = [*pairs, *pairs.values()]
+    def test_release_report_and_verdict_pair_each_variant_arm_with_its_candidate(self):
+        pairs = {f"{tier}/{baseline}-{variant}": f"{tier}/{baseline}" for tier in ("haiku", "sol")
+                 for baseline in ("new", "archon-new") for variant in VARIANT_SWITCHES}
+        arms = [*pairs, *dict.fromkeys(pairs.values())]
         records = matrix(dict.fromkeys(arms, lambda i: i == 0), tasks=2)
         records = [dict(item, infra_error="outage") if item["arm"] in pairs and item["task"] == "task-1" else item
                    for item in records]
@@ -289,7 +305,8 @@ class AblationTableTests(unittest.TestCase):
             self.assertIn(f"({arm} vs {reference}, 1 tasks, 1 pairs)", report["text"])
 
     def test_standalone_ablation_report_includes_sol_and_the_archon_reference(self):
-        arms = ("sol/new", "sol/new-freehand", "sol/archon-new", "sol/archon-new-freehand")
+        variants = [f"sol/{baseline}-{variant}" for baseline in ("new", "archon-new") for variant in VARIANT_SWITCHES]
+        arms = ("sol/new", "sol/archon-new", *variants)
         records = matrix(dict.fromkeys(arms, lambda i: i == 0), tasks=2)
         with tempfile.TemporaryDirectory() as directory, unittest.mock.patch("builtins.print"):
             root = Path(directory)
@@ -297,7 +314,7 @@ class AblationTableTests(unittest.TestCase):
             command_ablation(root, [root])
             report = (root / "ablation.md").read_text()
         self.assertIn("| vs sol/new | vs sol/archon-new | Cost / trial |", report)
-        for arm in ("sol/new-freehand", "sol/archon-new-freehand"):
+        for arm in variants:
             self.assertIn(f"| {arm} | 2 / 2 | 50%", report)
 
     def test_each_arm_is_compared_with_both_native_arms(self):

@@ -365,12 +365,15 @@ ablation trial's private daemon environment.
 | `<model>/new-all-off` | the `new-launch-off`, `new-no-sysprompt`, `new-no-envelope` and `new-no-mcp` switches together |
 | `<model>/new-freehand` | the vendor's default system prompt and built-in tools other than the shell, on the candidate Aether |
 | `<model>/archon-new-freehand` | the same switches for all agents on the Archon candidate's dedicated Aether daemon |
+| `<model>/new-noprompt` | the vendor's default system prompt only (`vendor_prompt`); the engines keep their native tools, on the candidate Aether |
+| `<model>/archon-new-noprompt` | the same switch for all agents on the Archon candidate's dedicated Aether daemon |
 
 The Freehand-style arms reuse the Terminal-Bench adapter switches
 (`vendor_prompt,bash_only`). Aether's instructions and MCP bridge remain
 available for Archon to coordinate workers and reviewers. See the
 [Freehand paper](https://arxiv.org/abs/2612.02442) for the approach that
-inspired these arms.
+inspired these arms. The noprompt arms set `vendor_prompt` alone, so the
+engines keep their native tools.
 
 - `vendor_prompt` uses Aether's turn contract as Claude Code's
   `--system-prompt` and Codex's `baseInstructions`. When Aether has no base
@@ -401,6 +404,15 @@ largest trial reservation.
 make bench-release SET=v3 OLD=path/to/last-release NEW=path/to/candidate \
   ARCHON_NEW=path/to/archon-candidate JOBS=1 BUDGET=100 \
   ARMS=haiku/new,haiku/new-freehand,haiku/archon-new,haiku/archon-new-freehand,sol/new,sol/new-freehand,sol/archon-new,sol/archon-new-freehand
+```
+
+The noprompt comparison runs on [set v3.1](#set-v31) at the same efforts and
+adds the native reference.
+
+```sh
+make bench-release SET=v3.1 OLD=path/to/last-release NEW=path/to/candidate \
+  ARCHON_NEW=path/to/archon-candidate JOBS=1 BUDGET=100 \
+  ARMS=haiku/native,haiku/new,haiku/new-noprompt,haiku/archon-new,haiku/archon-new-noprompt,sol/native,sol/new,sol/new-noprompt,sol/archon-new,sol/archon-new-noprompt
 ```
 
 The report and `verdict.json` include pass rate, cost and time for each
