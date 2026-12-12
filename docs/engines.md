@@ -1083,6 +1083,17 @@ settings only take effect when the relevant session/configuration is refreshed.
 See [current limitations](known-limitations.md); the retired migration checklist
 is retained in the historical archive.
 
+When an engine cannot reopen the agent's session (Codex refuses
+`thread/resume`, Claude Code reports "No conversation found"), the turn runs
+once more on a fresh session. An `engine.session_lost` event records the
+engine, the lost session, the engine's redacted error and how many transcript
+messages the fresh session is sent. That session gets every hoisted layer,
+then the transcript since the checkpoint, tool calls and results included,
+as data whose record and end markers carry the turn's nonce, then the
+message. The agent continues instead of starting the task over. A Codex turn
+is reported over only once its app-server's process group has exited: the
+server holds the thread's writer lock until then.
+
 Aether exposes `inspect_state`, `list_models`, and `wait_for(wake_at=...)` to
 engines as well as API models. Absolute wake times include a timezone, must be
 within one year, and use the existing durable wait scheduler. Inbox messages

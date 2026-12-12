@@ -19,6 +19,15 @@ release is also the text of its GitHub release.
 
 ### Fixed
 
+- **A woken Codex agent keeps its thread (#565).** A turn was reported over
+  before its app-server exited, and the server holds the thread's writer
+  lock until it does, so an immediate wake such as the completion reminder
+  met "thread … already has an active writer" and started a fresh thread
+  holding only the task. A turn now ends once the server's process group is
+  gone. When a session is lost after all, on Codex or Claude Code, an
+  `engine.session_lost` event records the engine's error, and the fresh
+  session is sent the transcript since the checkpoint, so the agent
+  continues instead of starting over.
 - **Finished runs expire although an inbox item names them (#549).** An inbox
   item carries its own message, result or error, so it keeps the run it names
   only while its live recipient has not read it. The item itself stays.
