@@ -1,4 +1,5 @@
 use std::{sync::Arc, time::Duration};
+use tokio_util::sync::CancellationToken;
 
 use crate::{Runtime, RuntimeError};
 
@@ -101,7 +102,11 @@ pub(super) fn sweep(runtime: &Runtime, filesystem_only: bool) {
     if runtime.shutdown.is_cancelled() {
         return;
     }
-    match reclaim_free_pages(runtime) {
+    match reclaim_free_pages(
+        &runtime.shutdown,
+        || runtime.store.reclaim_free_pages(),
+        RECLAIM_PAUSE,
+    ) {
         Ok(pages) => {
             runtime.clear_problem("retention.vacuum");
             if pages > 0 {
@@ -128,13 +133,17 @@ const RECLAIM_PAUSE: Duration = Duration::from_secs(5);
 /// Return every free page to the filesystem, a burst of short passes at a
 /// time, until none is left or the daemon shuts down. Never holds the writer
 /// for more than one pass.
-fn reclaim_free_pages(runtime: &Runtime) -> aether_store::Result<u64> {
+fn reclaim_free_pages(
+    shutdown: &CancellationToken,
+    mut reclaim_burst: impl FnMut() -> aether_store::Result<u64>,
+    pause: Duration,
+) -> aether_store::Result<u64> {
     let mut reclaimed = 0;
     for _ in 0..MAX_RECLAIM_BURSTS {
-        if runtime.shutdown.is_cancelled() {
+        if shutdown.is_cancelled() {
             break;
         }
-        let pages = runtime.store.reclaim_free_pages()?;
+        let pages = reclaim_burst()?;
         reclaimed += pages;
         if pages == 0 {
             break;
@@ -144,16 +153,19 @@ fn reclaim_free_pages(runtime: &Runtime) -> aether_store::Result<u64> {
             reclaimed,
             "returned a burst of free store pages to the filesystem"
         );
-        pause_unless_shutting_down(runtime);
+        pause_unless_shutting_down(shutdown, pause);
     }
     Ok(reclaimed)
 }
 
-/// Sleep [`RECLAIM_PAUSE`] on this blocking thread, waking early for a shutdown.
-fn pause_unless_shutting_down(runtime: &Runtime) {
+/// Sleep on this blocking thread, waking early for a shutdown.
+fn pause_unless_shutting_down(shutdown: &CancellationToken, pause: Duration) {
     const STEP: Duration = Duration::from_millis(100);
     let started = std::time::Instant::now();
-    while started.elapsed() < RECLAIM_PAUSE && !runtime.shutdown.is_cancelled() {
+    while started.elapsed() < pause && !shutdown.is_cancelled() {
         std::thread::sleep(STEP);
     }
 }
+
+#[cfg(test)]
+mod tests;

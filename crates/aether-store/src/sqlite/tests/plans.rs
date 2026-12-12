@@ -828,29 +828,31 @@ fn the_active_tasks_and_pending_approvals_are_counted_by_index() {
     );
 }
 
-/// The external-snapshot guard seeks each of the run's tasks in the
-/// `snapshots_task` index, whose expression tolerates a malformed body (#552).
+/// The snapshot guards seek the run's tasks or NULL keys in `snapshots_task`.
 #[test]
 fn the_snapshot_guard_seeks_the_task_index_instead_of_reading_every_body() {
     use crate::sqlite::history_retention::guards::{GUARDS, whole};
     let store = SqliteStore::open_in_memory().expect("open");
-    let guard = GUARDS
+    let guards: Vec<_> = GUARDS
         .iter()
-        .find(|guard| guard.table == "snapshots")
-        .expect("a snapshot guard");
-    let steps = plan(
-        &store,
-        &whole(guard),
-        &boxed(vec![RunId::new().to_string()]),
-    );
-    assert!(
-        steps
-            .iter()
-            .any(|s| s.2 == "SEARCH src USING INDEX snapshots_task (<expr>=?)"),
-        "{steps:?}"
-    );
-    assert!(
-        steps.iter().all(|s| !s.2.starts_with("SCAN src")),
-        "{steps:?}"
-    );
+        .filter(|guard| guard.table == "snapshots")
+        .collect();
+    assert_eq!(guards.len(), 2, "check both valid and malformed bodies");
+    for guard in guards {
+        let steps = plan(
+            &store,
+            &whole(guard),
+            &boxed(vec![RunId::new().to_string()]),
+        );
+        assert!(
+            steps
+                .iter()
+                .any(|s| s.2 == "SEARCH src USING INDEX snapshots_task (<expr>=?)"),
+            "{steps:?}"
+        );
+        assert!(
+            steps.iter().all(|s| !s.2.starts_with("SCAN src")),
+            "{steps:?}"
+        );
+    }
 }

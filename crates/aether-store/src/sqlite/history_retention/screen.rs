@@ -185,7 +185,7 @@ fn written_protection(
             tx.query_row(&sql, params![run, rowids(rows)?], |row| row.get(0))?
         };
         if tripped {
-            return Ok(Some(guard.reason));
+            return Ok(Some(guard.matched_reason(run)));
         }
     }
     Ok(None)

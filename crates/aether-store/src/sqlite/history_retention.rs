@@ -217,7 +217,7 @@ fn protection(
     passes.fetch_add(1, Ordering::Relaxed);
     for guard in guards::GUARDS {
         if tx.query_row(&guards::whole(guard), [run], |row| row.get::<_, bool>(0))? {
-            return Ok(Some(guard.reason));
+            return Ok(Some(guard.matched_reason(run)));
         }
     }
     Ok(None)

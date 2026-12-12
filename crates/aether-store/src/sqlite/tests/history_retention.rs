@@ -408,6 +408,32 @@ fn external_snapshot_preserves_its_task_reference() {
 }
 
 #[test]
+fn malformed_snapshot_preserves_its_task_reference() {
+    for same_run in [false, true] {
+        let f = Fixture::new();
+        f.snapshot_from_another_run();
+        let damaged = format!(r#"{{"task_id":"{}","#, f.task.id);
+        let owner = same_run.then(|| f.agent.id.to_string());
+        let changed = f
+            .store
+            .conn
+            .lock()
+            .execute(
+                "UPDATE snapshots SET body=?1, agent_id=COALESCE(?2,agent_id)",
+                params![damaged, owner],
+            )
+            .expect("damage the snapshot");
+        assert_eq!(changed, 1);
+        assert_eq!(
+            f.expire().unwrap(),
+            RunExpiry::Protected("malformed snapshot task reference"),
+            "snapshot owned by the same run: {same_run}"
+        );
+        f.assert_preserved();
+    }
+}
+
+#[test]
 fn durable_memory_preserves_scope_and_provenance_targets() {
     for reference in 0..5 {
         let f = Fixture::new();

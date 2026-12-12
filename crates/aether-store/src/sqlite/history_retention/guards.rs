@@ -11,6 +11,17 @@ pub(in crate::sqlite) struct Guard {
     pub reads_owner: bool,
 }
 
+const MALFORMED_SNAPSHOT_REFERENCE: &str = "malformed snapshot task reference";
+
+impl Guard {
+    pub(super) fn matched_reason(&self, run: &str) -> &'static str {
+        if self.reason == MALFORMED_SNAPSHOT_REFERENCE {
+            tracing::warn!(%run, "retaining run because a malformed snapshot names its task");
+        }
+        self.reason
+    }
+}
+
 // Protect references before removing their target rows. An inbox item carries
 // its own message, result or error, so it keeps a run only while a live
 // recipient has not read it yet (#549); the item itself stays either way.
@@ -64,6 +75,16 @@ pub(in crate::sqlite) const GUARDS: &[Guard] = &[
         reason: "external snapshot task reference",
         table: "snapshots",
         sql: "SELECT EXISTS(SELECT 1 FROM snapshots AS src WHERE {rows} AND agent_id NOT IN (SELECT id FROM agents WHERE run=?1) AND CASE WHEN json_valid(body) THEN json_extract(body,'$.task_id') END IN (SELECT +id FROM tasks WHERE run=?1))",
+    },
+    Guard {
+        reads_owner: false,
+        reason: MALFORMED_SNAPSHOT_REFERENCE,
+        table: "snapshots",
+        // The indexed NULL key limits which bodies need checking.
+        sql: "SELECT EXISTS(SELECT 1 FROM snapshots AS src WHERE {rows}
+            AND CASE WHEN json_valid(body) THEN json_extract(body,'$.task_id') END IS NULL
+            AND NOT json_valid(body)
+            AND EXISTS(SELECT 1 FROM tasks AS t WHERE t.run=?1 AND instr(src.body,t.id)>0))",
     },
     Guard {
         reads_owner: false,
