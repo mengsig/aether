@@ -1,6 +1,7 @@
 //! Native engine execution.
 use super::lost_session;
 use super::outcome::{engine_failure_text, record_engine_incident};
+use super::steering::PendingInbox;
 use super::{
     Actor, AgentFilter, ApprovalRequest, Arc, CancellationToken, Commit, CompletionSource,
     ContentBlock, ContextInputs, DriveResult, EngineKind, EngineLink, EngineTurn, EngineTurnGuard,
@@ -280,6 +281,24 @@ pub(crate) async fn execute(
     };
     let vision = resolved.model.capabilities.vision;
     let images = with_reference_images(runtime, ctx, &snapshot, vision, message_images);
+    let mut initial_input = lost_session::submitted_inbox(runtime, ctx, pending_replay.as_ref())?;
+    let stage_inbox = pending_replay.is_some()
+        || (kind == EngineKind::CODEX && ctx.agent.engine_session.is_some());
+    let defer_current = stage_inbox && assembled.consumed_up_to.is_some();
+    if defer_current
+        && let (Some(message), Some(up_to)) =
+            (&assembled.new_user_message, assembled.consumed_up_to)
+    {
+        debug_assert!(initial_input.is_none());
+        debug_assert!(up_to > ctx.agent.inbox_cursor);
+        initial_input = Some(PendingInbox {
+            message: message.clone(),
+            ids: assembled.consumed_inbox.clone(),
+            up_to,
+            from_user: crate::turn::has_direct_user_message(pending_inbox),
+            more_queued: false,
+        });
+    }
     recompute_snapshot_accounting(&mut snapshot);
     let mut commit = Commit::new()
         .event(ctx.draft(EventKind::SnapshotCreated {
@@ -290,14 +309,14 @@ pub(crate) async fn execute(
             layers: snapshot.layers.clone(),
         }))
         .mutate(Mutation::PutSnapshot(snapshot.clone()));
-    if let Some(user) = &assembled.new_user_message {
+    if !defer_current && let Some(user) = &assembled.new_user_message {
         commit.push_event(ctx.draft(EventKind::AgentMessage {
             role: MessageRole::User,
             content: user.content.clone(),
             invocation: None,
         }));
     }
-    if let Some(up_to) = assembled.consumed_up_to {
+    if !defer_current && let Some(up_to) = assembled.consumed_up_to {
         ctx.agent.inbox_cursor = up_to;
         ctx.agent.updated_at = now();
         commit.push_event(ctx.draft(EventKind::InboxConsumed {
@@ -312,7 +331,7 @@ pub(crate) async fn execute(
     // commit writes back, so both run under it.
     {
         let hold = runtime.hold();
-        if assembled.consumed_up_to.is_some() {
+        if !defer_current && assembled.consumed_up_to.is_some() {
             commit.push_mutation(Mutation::UpsertAgent(crate::turn::agent_row(
                 runtime, ctx, &hold,
             )?));
@@ -424,12 +443,14 @@ pub(crate) async fn execute(
             });
         turn.temp_dir = crate::turn::agent_temp_dir(runtime, ctx.agent.id)?;
         turn.build_env = crate::build_cache::prepare(runtime, &ctx.agent)?;
-        turn.session_recorder = Some(match &pending_replay {
-            Some(pending) => {
-                lost_session::recorder(runtime, ctx, pending.clone(), kind, &turn.prompt)?
-            }
-            None => super::session_recorder(runtime, ctx.agent.id),
-        });
+        turn.session_recorder = Some(lost_session::recorder(
+            runtime,
+            ctx,
+            pending_replay.as_ref(),
+            kind,
+            &turn.prompt,
+            initial_input.as_ref(),
+        )?);
         let (req_tx, mut req_rx) = mpsc::channel(16);
         let registered = EngineTurnGuard::register(
             runtime,
@@ -447,6 +468,7 @@ pub(crate) async fn execute(
             &mut effects,
             resolved,
             &cancel,
+            &mut initial_input,
         )
         .await?;
         let pending_request = !req_rx.is_empty();
@@ -1309,6 +1331,7 @@ mod fallback_regressions {
 pub(super) fn test_run() -> DriveResult {
     DriveResult {
         outcome: aether_engine::EngineOutcome::default(),
+        received_done: true,
         receipt_seen: true,
         user_cancelled: false,
         activity_seen: false,

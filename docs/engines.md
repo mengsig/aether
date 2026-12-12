@@ -1098,7 +1098,9 @@ records that fit after reserving room for the new input, adapter additions
 and output. Codex records that replay is pending when it clears the lost
 session. Opening a Codex replacement thread leaves the obligation pending.
 An unsent replay goes to whichever native link the chain selects, together
-with the new input. API links build their ordinary request from the durable
+with the new input. The inbox stays unread until the engine acknowledges the
+input, so a replacement that fails before submission leaves the request and
+its attachments available. API links build their ordinary request from the durable
 transcript and record `engine.replay_abandoned` for the native replay.
 After an interrupted Codex submission, the app-server checks the replacement's
 saved user input before continuing. Other native links record possible

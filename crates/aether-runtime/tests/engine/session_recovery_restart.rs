@@ -17,6 +17,9 @@ enum Cut {
     FallbackReplayRemoved,
     FallbackReplaySubmitting,
     FallbackTransferSubmitting,
+    RestartBeforeReplayDispatch,
+    RestartAfterReplayDispatch,
+    ReplayPreTurnQuotaRefusal,
 }
 
 impl Cut {
@@ -36,11 +39,21 @@ impl Cut {
             Self::ReplaySubmitting | Self::FallbackReplaySubmitting
         )
     }
+
+    fn codex_primary_on_restart(self) -> bool {
+        matches!(
+            self,
+            Self::RestartBeforeReplayDispatch
+                | Self::RestartAfterReplayDispatch
+                | Self::ReplayPreTurnQuotaRefusal
+        )
+    }
 }
 
 enum Mode {
     Crash(Cut),
     Restart(Cut),
+    ConfirmReplay,
     EditDuringResume(Arc<tokio::sync::Notify>),
 }
 
@@ -81,14 +94,17 @@ impl Engine for RestartEngine {
             Mode::Crash(cut) => {
                 reach_crash_cut(cut, call - usize::from(cut.uses_fallback()), &turn, &tx)
             }
-            Mode::Restart(Cut::FallbackTransferSubmitting) => true,
-            Mode::Restart(cut) => {
-                if cut.verifies_replay() && turn.session.as_deref() == Some(REPLACEMENT) {
-                    tx.try_send(refusal()).unwrap();
-                } else {
-                    for event in history_with_receipt("after-restart".into(), false) {
-                        tx.try_send(event).unwrap();
-                    }
+            Mode::Restart(cut) => restart_events(cut, call, &turn, &tx),
+            Mode::ConfirmReplay => {
+                if call == 0 {
+                    let recorder = turn.session_recorder.as_ref().unwrap();
+                    assert!(recorder.codex_replay_to_confirm().is_some());
+                    recorder
+                        .before_codex_prompt(Some(REPLACEMENT), &turn.prompt)
+                        .unwrap();
+                }
+                for event in history_with_receipt(REPLACEMENT.into(), false) {
+                    tx.try_send(event).unwrap();
                 }
                 false
             }
@@ -111,6 +127,59 @@ impl Engine for RestartEngine {
             stop: None,
         })
     }
+}
+
+fn restart_events(
+    cut: Cut,
+    call: usize,
+    turn: &EngineTurn,
+    tx: &mpsc::Sender<EngineEvent>,
+) -> bool {
+    match cut {
+        Cut::FallbackTransferSubmitting => return true,
+        Cut::RestartBeforeReplayDispatch | Cut::RestartAfterReplayDispatch => {
+            assert!(turn.session.is_none());
+            assert!(!turn.images.is_empty());
+            if cut == Cut::RestartAfterReplayDispatch {
+                turn.session_recorder
+                    .as_ref()
+                    .unwrap()
+                    .before_codex_prompt(Some(REPLACEMENT), &turn.prompt)
+                    .unwrap();
+            }
+            tx.try_send(EngineEvent::Session {
+                id: REPLACEMENT.into(),
+                model: None,
+                tools: vec![],
+            })
+            .unwrap();
+            return true;
+        }
+        Cut::ReplayPreTurnQuotaRefusal if call == 0 => {
+            tx.try_send(EngineEvent::Done(EngineOutcome {
+                is_error: true,
+                prompt_not_submitted: true,
+                error: Some("You've hit your Fable limit; resets tomorrow 14:00".into()),
+                ..Default::default()
+            }))
+            .unwrap();
+            return false;
+        }
+        _ => {}
+    }
+    if cut.verifies_replay() && turn.session.as_deref() == Some(REPLACEMENT) {
+        tx.try_send(refusal()).unwrap();
+    } else {
+        for mut event in history_with_receipt("after-restart".into(), false) {
+            if cut == Cut::FallbackReplayUnsent
+                && let EngineEvent::Done(outcome) = &mut event
+            {
+                outcome.closing_accounting = false;
+            }
+            tx.try_send(event).unwrap();
+        }
+    }
+    false
 }
 
 fn edit_during_resume(
@@ -203,6 +272,7 @@ async fn restart_harness_with(
     let holder = match mode {
         Mode::Crash(_) => "before-restart",
         Mode::Restart(_) => "after-restart",
+        Mode::ConfirmReplay => "confirm-replay",
         Mode::EditDuringResume(_) => "editing-chain",
     };
     let engine = Arc::new(RestartEngine {
@@ -250,7 +320,13 @@ async fn restart_at(
         |config| config.attachment_dir = Some(attachments.clone()),
     )
     .await;
-    let id = if cut.uses_fallback() {
+    let id = if cut.codex_primary_on_restart() {
+        start_recovery_agent(
+            &before,
+            ModelRef::new("codex", "gpt-6.1-sol"),
+            vec![ModelRef::new("claude-code", "haiku")],
+        )
+    } else if cut.uses_fallback() {
         let id = start_recovery_agent(
             &before,
             ModelRef::new("claude-code", "haiku"),
@@ -313,7 +389,7 @@ async fn await_persisted_cut(before: &Harness, id: AgentId, cut: Cut) {
     )
     .await
     .expect("the persisted row reaches the crash cut");
-    if cut.uses_fallback() && !cut.verifies_replay() {
+    if (cut.uses_fallback() && !cut.verifies_replay()) || cut.codex_primary_on_restart() {
         crate::attachments::send_screenshot(before, id, RESTART_MESSAGE);
     } else if cut.verifies_replay() || cut == Cut::LegacySubmittingWithoutThread {
         before
@@ -415,13 +491,27 @@ async fn assert_replay_transfers_to_claude(cut: Cut) {
     let turn = launch(&mut resumed, "unsent fallback replay").await;
     assert_eq!(turn.model.as_deref(), Some("claude-haiku-5-5"));
     assert!(turn.session.is_none());
+    assert_current_request(&turn, database.path());
+    assert_completed_replay(&after, id).await;
+    after.runtime.shutdown().await;
+}
+
+fn assert_current_request(turn: &EngineTurn, directory: &std::path::Path) {
     assert!(turn.prompt.contains(PRIOR_COMMAND));
     assert!(turn.prompt.contains(PRIOR_OUTPUT));
     assert_eq!(turn.prompt.matches(RESTART_MESSAGE).count(), 1);
-    crate::attachments::assert_is_the_screenshot(
-        &turn.images,
-        &database.path().join("attachments"),
+    let (_, current) = turn
+        .prompt
+        .rsplit_once("--- end replay [")
+        .expect("replay end marker");
+    assert!(
+        current.contains(RESTART_MESSAGE),
+        "the request is current input"
     );
+    crate::attachments::assert_is_the_screenshot(&turn.images, &directory.join("attachments"));
+}
+
+async fn assert_completed_replay(after: &Harness, id: AgentId) {
     let settled = tokio::time::timeout(
         RESTART_WAIT,
         wait_for(after.store.as_ref(), id, |row| {
@@ -436,7 +526,116 @@ async fn assert_replay_transfers_to_claude(cut: Cut) {
         after.store.meta(&format!("engine.replay.{id}")).unwrap(),
         None
     );
+}
+
+#[tokio::test]
+async fn a_codex_pre_turn_refusal_passes_the_current_attachment_to_claude() {
+    let database = tempfile::tempdir().unwrap();
+    let (after, id, mut resumed, _before) = restart_at(
+        &database.path().join("recovery.db"),
+        Cut::ReplayPreTurnQuotaRefusal,
+        |_| {},
+    )
+    .await;
+    let codex = launch(&mut resumed, "Codex before its quota refusal").await;
+    assert_eq!(codex.model.as_deref(), Some("gpt-6.1-sol"));
+    assert_current_request(&codex, database.path());
+    let claude = launch(&mut resumed, "Claude after a proven-unsent attempt").await;
+    assert_eq!(claude.model.as_deref(), Some("claude-haiku-5-5"));
+    assert_current_request(&claude, database.path());
+    assert_completed_replay(&after, id).await;
     after.runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn restart_before_codex_dispatch_keeps_the_current_attachment_unread() {
+    let database = tempfile::tempdir().unwrap();
+    let (after, id, mut resumed, _before) = restart_at(
+        &database.path().join("recovery.db"),
+        Cut::RestartBeforeReplayDispatch,
+        |_| {},
+    )
+    .await;
+    let codex = launch(&mut resumed, "Codex replacement before submission").await;
+    assert_eq!(codex.model.as_deref(), Some("gpt-6.1-sol"));
+    assert_current_request(&codex, database.path());
+    await_persisted_cut(&after, id, Cut::ReplacementOpened).await;
+    let restarted = database.path().join("opened.db");
+    copy_crash_state(&database.path().join("crashed.db"), &restarted);
+    after.runtime.shutdown().await;
+    let (recovered, mut launches) = restart_harness_with(
+        Arc::new(SqliteStore::open(restarted).unwrap()),
+        Mode::Restart(Cut::ResumeRefused),
+        |config| config.attachment_dir = Some(database.path().join("attachments")),
+    )
+    .await;
+    let replay = launch(&mut launches, "recovered before replay submission").await;
+    assert_eq!(replay.model.as_deref(), Some("gpt-6.1-sol"));
+    assert_current_request(&replay, database.path());
+    assert_completed_replay(&recovered, id).await;
+    recovered.runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn restart_verifies_submitted_input_before_consuming_it_without_resending() {
+    let database = tempfile::tempdir().unwrap();
+    let (after, id, mut resumed, _before) = restart_at(
+        &database.path().join("recovery.db"),
+        Cut::RestartAfterReplayDispatch,
+        |_| {},
+    )
+    .await;
+    let originally_submitted = launch(&mut resumed, "Codex replay submission").await;
+    assert_current_request(&originally_submitted, database.path());
+    let last = after.store.inbox_last_seq(id).unwrap();
+    let pending = after.store.agent(id).unwrap().unwrap();
+    assert!(
+        pending.inbox_cursor < last,
+        "submission alone cannot consume the inbox"
+    );
+    let restarted = database.path().join("submitted.db");
+    copy_crash_state(&database.path().join("crashed.db"), &restarted);
+    after.runtime.shutdown().await;
+
+    let (recovered, mut launches) = restart_harness_with(
+        Arc::new(SqliteStore::open(restarted).unwrap()),
+        Mode::ConfirmReplay,
+        |config| config.attachment_dir = Some(database.path().join("attachments")),
+    )
+    .await;
+    let verification = launch(&mut launches, "verification without resending the request").await;
+    assert_eq!(verification.session.as_deref(), Some(REPLACEMENT));
+    assert!(!verification.prompt.contains(RESTART_MESSAGE));
+    assert!(verification.images.is_empty());
+    let settled = tokio::time::timeout(
+        RESTART_WAIT,
+        wait_for(recovered.store.as_ref(), id, |row| {
+            row.status.kind() == AgentStatusKind::Waiting && row.inbox_cursor >= last
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(settled.engine_session.as_deref(), Some(REPLACEMENT));
+    while let Ok(follow_up) = launches.try_recv() {
+        assert!(!follow_up.prompt.contains(RESTART_MESSAGE));
+        assert!(follow_up.images.is_empty());
+    }
+    assert_eq!(
+        recovered
+            .store
+            .meta(&format!("engine.replay.{id}"))
+            .unwrap(),
+        None
+    );
+    let transcript = recovered.store.transcript(id, 0).unwrap();
+    assert_eq!(
+        transcript
+            .iter()
+            .filter(|entry| entry.message.text().contains(RESTART_MESSAGE))
+            .count(),
+        1
+    );
+    recovered.runtime.shutdown().await;
 }
 
 #[tokio::test]
@@ -545,11 +744,13 @@ async fn a_chain_edit_during_resume_defers_replay_until_the_next_turn() {
             .as_deref(),
         Some(ORIGINAL)
     );
-    let fallbacks = vec![ModelRef::new("codex", "gpt-6.1-terra")];
+    let selected = ModelRef::new("codex", "gpt-6.1-terra");
+    let fallbacks = vec![ModelRef::new("codex", "gpt-6.1-sol")];
     h.runtime
         .update_agent(
             id,
             aether_runtime::AgentUpdate {
+                model: Some(selected.clone()),
                 fallbacks: Some(fallbacks.clone()),
                 ..Default::default()
             },
@@ -557,34 +758,21 @@ async fn a_chain_edit_during_resume_defers_replay_until_the_next_turn() {
         )
         .unwrap();
     release.notify_one();
-    let deferred = tokio::time::timeout(
+    let recovered = launch(&mut started, "replacement using the new chain").await;
+    assert_eq!(recovered.model.as_deref(), Some(selected.model.as_str()));
+    assert!(recovered.session.is_none());
+    assert!(recovered.prompt.contains(PRIOR_OUTPUT));
+    let row = tokio::time::timeout(
         RESTART_WAIT,
         wait_for(h.store.as_ref(), id, |a| {
-            a.stats.turns >= 2 && a.status.kind() == AgentStatusKind::Waiting
+            a.stats.turns >= 3 && a.status.kind() == AgentStatusKind::Waiting
         }),
     )
     .await
-    .expect("the old resume settled");
-    assert_eq!(deferred.fallbacks, fallbacks);
-    assert!(deferred.engine_session.is_none());
-    assert!(
-        started.try_recv().is_err(),
-        "the old model chain must not dispatch a replay"
-    );
-
-    h.runtime
-        .send_message(
-            id,
-            vec![ContentBlock::text("resume with the new chain")],
-            Actor::user(),
-        )
-        .unwrap();
-    let recovered = launch(&mut started, "replacement using the new chain").await;
-    assert!(recovered.session.is_none());
-    assert!(
-        recovered.prompt.contains(PRIOR_OUTPUT),
-        "the edit must preserve the replay obligation"
-    );
+    .expect("the new chain delivered the replay");
+    assert_eq!(row.model, selected);
+    assert_eq!(row.fallbacks, fallbacks);
+    assert_eq!(row.engine_session.as_deref(), Some("after-edit"));
     h.runtime.shutdown().await;
 }
 

@@ -29,7 +29,8 @@ pub(crate) fn agent_row(runtime: &Runtime, ctx: &TurnCtx, _hold: &CommitHold<'_>
         agent.status_since = ctx.agent.status_since;
     }
     agent.current_task = ctx.agent.current_task;
-    agent.inbox_cursor = ctx.agent.inbox_cursor;
+    // A replay verifier may commit input before the turn sees the receipt.
+    agent.inbox_cursor = agent.inbox_cursor.max(ctx.agent.inbox_cursor);
     agent.checkpoint = ctx.agent.checkpoint;
     agent.stats = ctx.agent.stats.clone();
     agent.resume_wait.clone_from(&ctx.agent.resume_wait);

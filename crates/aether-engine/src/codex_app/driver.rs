@@ -804,7 +804,6 @@ impl Driver {
 
     fn error_outcome(&self, error: String) -> EngineOutcome {
         debug_assert!(!error.is_empty());
-        debug_assert!(!self.turn_submitted || self.state.thread_id.is_some());
         EngineOutcome {
             usage: self.state.usage_total,
             is_error: true,

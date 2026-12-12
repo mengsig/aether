@@ -26,8 +26,10 @@ fn send(event: EngineEvent) -> Step {
 /// Runs one script per launch. It takes steered input and never answers it,
 /// like a CLI stuck inside a tool call.
 struct BoundEngine {
+    kind: EngineKind,
     runs: Mutex<VecDeque<Vec<Step>>>,
     prompts: Mutex<Vec<String>>,
+    sessions: Mutex<Vec<Option<String>>>,
     /// When each launch started, and when each one's stream closed.
     launched: Mutex<Vec<Instant>>,
     closed: Arc<Mutex<Vec<Instant>>>,
@@ -36,7 +38,7 @@ struct BoundEngine {
 #[async_trait::async_trait]
 impl Engine for BoundEngine {
     fn kind(&self) -> EngineKind {
-        EngineKind::CLAUDE_CODE
+        self.kind
     }
 
     fn adapter(&self) -> String {
@@ -51,6 +53,7 @@ impl Engine for BoundEngine {
         let (tx, rx) = mpsc::channel(64);
         let (input, mut steered) = mpsc::channel(8);
         self.prompts.lock().unwrap().push(turn.prompt);
+        self.sessions.lock().unwrap().push(turn.session);
         self.launched.lock().unwrap().push(Instant::now());
         let closed = self.closed.clone();
         let steps = self
@@ -89,10 +92,12 @@ impl Engine for BoundEngine {
     }
 }
 
-async fn bounded(runs: Vec<Vec<Step>>) -> (Harness, Arc<BoundEngine>, AgentId) {
+async fn bounded_engine(kind: EngineKind, runs: Vec<Vec<Step>>) -> (Harness, Arc<BoundEngine>) {
     let engine = Arc::new(BoundEngine {
+        kind,
         runs: Mutex::new(runs.into()),
         prompts: Mutex::default(),
+        sessions: Mutex::default(),
         launched: Mutex::default(),
         closed: Arc::default(),
     });
@@ -100,6 +105,11 @@ async fn bounded(runs: Vec<Vec<Step>>) -> (Harness, Arc<BoundEngine>, AgentId) {
         config.tool_call_bound = BOUND;
     })
     .await;
+    (h, engine)
+}
+
+async fn bounded(runs: Vec<Vec<Step>>) -> (Harness, Arc<BoundEngine>, AgentId) {
+    let (h, engine) = bounded_engine(EngineKind::CLAUDE_CODE, runs).await;
     let id = chat_agent(&h);
     (h, engine, id)
 }
@@ -163,6 +173,56 @@ async fn turn_count_settles(h: &Harness, id: AgentId, turns: u32) -> aether_core
         a.stats.turns >= turns && a.status.kind() == AgentStatusKind::Waiting
     })
     .await
+}
+
+#[tokio::test]
+async fn codex_an_overdue_tool_without_a_teardown_receipt_fences_its_thread() {
+    let grace = aether_engine::codex_app::REAP_GRACE;
+    let stuck = vec![
+        send(session("still-owned")),
+        send(tool_use("stuck", "Bash")),
+        Step::HangThenLinger(grace * 2),
+    ];
+    let (h, engine) = bounded_engine(EngineKind::CODEX, vec![stuck]).await;
+    let (agent, _) = h
+        .runtime
+        .create_agent(
+            CreateAgentSpec {
+                role: "assistant".into(),
+                model: Some(ModelRef::new("codex", "gpt-6.1-sol")),
+                start: true,
+                config: Some(AgentConfig {
+                    long_lived: true,
+                    approval: ApprovalPolicy::none(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            Actor::user(),
+        )
+        .unwrap();
+    h.runtime
+        .send_message(
+            agent.id,
+            vec![ContentBlock::text("run the bounded tool")],
+            Actor::user(),
+        )
+        .unwrap();
+    let resumed = tokio::time::timeout(
+        grace + Duration::from_secs(4),
+        wait_until("the wake after the Codex tool bound", || {
+            let sessions = engine.sessions.lock().unwrap();
+            (sessions.len() >= 2).then(|| sessions[1].clone())
+        }),
+    )
+    .await
+    .expect("the runtime must leave the stuck stream by its reap deadline");
+    assert_eq!(resumed, None, "the wake must use a fresh thread");
+    assert_eq!(overdue(&h, agent.id).len(), 1);
+    let fenced = customs(&h, agent.id, "engine.teardown_unconfirmed");
+    assert_eq!(fenced.len(), 1);
+    assert_eq!(fenced[0]["session"], "still-owned");
+    h.runtime.shutdown().await;
 }
 
 #[tokio::test]

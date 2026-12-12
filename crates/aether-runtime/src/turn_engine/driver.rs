@@ -1,6 +1,7 @@
 //! Native engine driver.
 use std::collections::VecDeque;
 
+use super::steering::PendingInbox;
 use super::{
     Arc, BACKGROUND_GRACE, BTreeSet, BusMessage, CancellationToken, Commit, ContentBlock, Crossed,
     DeltaKind, Engine, EngineEvent, EngineOutcome, EngineRequest, EngineTurn, EventKind,
@@ -19,6 +20,8 @@ use super::{
 /// run's provisional accounting.
 pub(super) struct DriveResult {
     pub(super) outcome: EngineOutcome,
+    /// An adapter returned Done, independently of whether it supplied usage.
+    pub(super) received_done: bool,
     /// Later activity invalidates an earlier closing outcome.
     pub(super) receipt_seen: bool,
     /// The caller's token was cancelled; local harness stops use the engine child.
@@ -163,6 +166,18 @@ fn event_may_start_request(event: &EngineEvent) -> bool {
     )
 }
 
+fn confirms_prompt_delivery(event: &EngineEvent) -> bool {
+    match event {
+        EngineEvent::Done(outcome) => {
+            !outcome.prompt_not_submitted
+                && !outcome.is_error
+                && !outcome.interrupted
+                && !outcome.forced
+        }
+        _ => event_may_start_request(event),
+    }
+}
+
 /// Begin the wind-down for the end a harness action just recorded.
 #[allow(clippy::too_many_arguments)]
 fn begin_park(
@@ -213,6 +228,7 @@ fn failed_launch(
             .all(|cost| cost.rates().all(|rate| rate.is_finite() && rate >= 0.0))
     );
     DriveResult {
+        received_done: false,
         outcome: EngineOutcome {
             is_error: true,
             error: Some(error.to_string()),
@@ -282,6 +298,7 @@ pub(super) async fn drive(
     effects: &mut ToolEffects,
     resolved: &ResolvedModel,
     cancel: &CancellationToken,
+    initial_input: &mut Option<PendingInbox>,
 ) -> Result<DriveResult> {
     // The registry's price is the cost authority when it has one, exactly as
     // on the API path. The engine's own turn total is the fallback, so a
@@ -312,9 +329,13 @@ pub(super) async fn drive(
     let mut input = run.input.take();
     let decisions = run.decisions.take();
     let stop = run.stop.take();
-    let inbox_before = ctx.agent.inbox_cursor;
+    let initial_cursor = initial_input
+        .as_ref()
+        .map_or(ctx.agent.inbox_cursor, |input| input.up_to);
+    let inbox_before = initial_cursor;
     let mut activity_seen = false;
     let mut receipt_seen = false;
+    let mut received_done = false;
     let mut request_after_stop = false;
     let mut receipt_input_cursor = inbox_before;
     let mut steering = Steering::new(inbox_before);
@@ -564,8 +585,14 @@ pub(super) async fn drive(
                     subtree.note_own_commits(runtime.store.commits().saturating_sub(commits_before));
                 }
                 let active = ev.as_ref().is_some_and(|event| event_has_activity(event, ctx));
+                if ev.as_ref().is_some_and(confirms_prompt_delivery)
+                    && let Some(input) = initial_input.take()
+                {
+                    record_consumed(runtime, ctx, input)?;
+                }
                 tool_touch_pending |= active;
                 if let Some(EngineEvent::Done(outcome)) = &ev {
+                    received_done = true;
                     // A requested park stop only loses usage if a request began after it.
                     let stopped = engine_cancel.is_cancelled() || (request_after_stop && park.as_ref().is_some_and(|park| park.stop_requested));
                     observe_closing(outcome, stopped, steering.sent_up_to, &mut receipt_seen, &mut receipt_input_cursor);
@@ -573,6 +600,7 @@ pub(super) async fn drive(
                     let starts_request = event_may_start_request(event);
                     if starts_request || (settled.is_some() && uncovers_held_receipt(event)) {
                         receipt_seen = false;
+                        received_done = false;
                     }
                     request_after_stop |= starts_request && park.as_ref().is_some_and(|park| park.stop_requested);
                     if continues_after_result(event) && park.is_none() && reap_grace.is_none() {
@@ -680,7 +708,7 @@ pub(super) async fn drive(
                     if park.is_some() {
                         // Taken in after the turn's end was decided, only to be stopped:
                         // the model never acts on it, so it stays queued and wakes the next turn.
-                        steering.rewind(ctx.agent.inbox_cursor);
+                        steering.rewind(ctx.agent.inbox_cursor.max(initial_cursor));
                     } else if let Some(pending) = steering.outstanding.pop_front() {
                         record_consumed(runtime, ctx, pending)?;
                     }
@@ -692,7 +720,7 @@ pub(super) async fn drive(
                 }
                 Some(EngineEvent::InputRejected { reason }) => {
                     tracing::warn!(agent = %ctx.agent.id, %reason, "engine refused a steered message; it waits for the next turn");
-                    steering.rewind(ctx.agent.inbox_cursor);
+                    steering.rewind(ctx.agent.inbox_cursor.max(initial_cursor));
                     // Nothing else owed: the result already in hand is final.
                     if background.is_empty()
                         && let Some(o) = settled.take()
@@ -857,10 +885,7 @@ pub(super) async fn drive(
                 }
             } => {
                 tracing::warn!(agent = %ctx.agent.id, "stopped engine did not exit within the reap grace");
-                break settled.take().unwrap_or_else(|| EngineOutcome {
-                    teardown_unconfirmed: engine.kind() == super::EngineKind::CODEX,
-                    ..Default::default()
-                });
+                break settled.take().unwrap_or_default();
             }
             // What the engine owed was not answered in time.
             () = tokio::time::sleep_until(settle_deadline.unwrap_or_else(tokio::time::Instant::now)), if settle_deadline.is_some() && released.is_none() => {
@@ -895,6 +920,7 @@ pub(super) async fn drive(
                     {
                         // Received all the same: no earlier result ends the turn under it.
                         receipt_seen = false;
+                        received_done = false;
                         activity_seen = true;
                         events_ahead = buffered;
                         released = Some((req, settled));
@@ -906,7 +932,11 @@ pub(super) async fn drive(
                 events_ahead = 0;
                 if let Some((req, settled)) = next {
                     receipt_seen = false;
+                    received_done = false;
                     activity_seen = true;
+                    if let Some(input) = initial_input.take() {
+                        record_consumed(runtime, ctx, input)?;
+                    }
                     // What the engine spent before it asked is on the record
                     // before whatever the request commits.
                     flush_accounting(runtime, ctx, &mut state.accounting)?;
@@ -1062,6 +1092,9 @@ pub(super) async fn drive(
     if let Some(reason) = overdue_reason {
         super::overdue::keep_reason(&mut outcome, reason);
     }
+    if reap_grace.is_some() && !received_done && engine.kind() == super::EngineKind::CODEX {
+        outcome.teardown_unconfirmed = true;
+    }
     let class = crate::exhaustion::engine_error_class(outcome.error.as_deref().unwrap_or(""));
     let mut cleaned_up = false;
     // A refused sign-in may be relaunched too, so it waits for cleanup as well.
@@ -1104,6 +1137,7 @@ pub(super) async fn drive(
                         break;
                     }
                     Some(EngineEvent::Done(receipt)) => {
+                        received_done = true;
                         observe_closing(&receipt, true, steering.sent_up_to, &mut receipt_seen, &mut receipt_input_cursor);
                         activity_seen = true;
                         merge_cleanup_receipt(&mut outcome, receipt);
@@ -1215,6 +1249,7 @@ pub(super) async fn drive(
     };
     Ok(DriveResult {
         answer_jobs,
+        received_done,
         receipt_seen: receipt_seen
             && !outcome.interrupted
             && steering.sent_up_to <= receipt_input_cursor,
