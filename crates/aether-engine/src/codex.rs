@@ -378,7 +378,7 @@ impl CodexEngine {
 
     async fn launch(
         &self,
-        turn: EngineTurn,
+        mut turn: EngineTurn,
         context: Option<EngineLaunchContext>,
         cancel: CancellationToken,
     ) -> Result<EngineRun, EngineError> {
@@ -386,6 +386,9 @@ impl CodexEngine {
             self.validate_network_policy(turn.network_access)?;
         }
         let ablations = LaunchAblations::from_env()?;
+        if ablations.vendor_prompt {
+            crate::instruction_files::append_codex(&mut turn).await?;
+        }
         let mut args = self.args_with_ablation(&turn, ablations);
         let catalog = ablations
             .bash_catalog(&self.program, &turn, &cancel)

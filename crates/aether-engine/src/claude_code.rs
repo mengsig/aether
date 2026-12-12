@@ -507,12 +507,23 @@ impl ClaudeCodeEngine {
             self.validate_network_policy(turn.network_access)?;
         }
         let git_dir = sandbox_git_dir(&turn).await;
-        let args = self.args_with_git_dir(&turn, git_dir.as_deref(), LaunchAblations::from_env()?);
+        let ablations = LaunchAblations::from_env()?;
+        let args = self.args_with_git_dir(&turn, git_dir.as_deref(), ablations);
         let build_env = if can_ablate_launch_tuning(&turn) && crate::parity_ablated("engine_env") {
             &[][..]
         } else {
             &turn.build_env
         };
+        // Native /compact needs the exact slash command.
+        if ablations.vendor_prompt && !turn.compact_session {
+            let files = crate::instruction_files::read(
+                &turn,
+                crate::instruction_files::Profile::Claude,
+                build_env,
+            )
+            .await?;
+            turn.prompt.push_str(&files);
+        }
         let cwd: PathBuf = turn.cwd.clone();
         let mut state = ParseState::for_turn(&turn);
         let outstanding = state.outstanding.clone();

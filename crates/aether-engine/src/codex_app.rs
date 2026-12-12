@@ -481,6 +481,9 @@ impl CodexAppEngine {
     ) -> Result<EngineRun, EngineError> {
         let ablations = crate::codex::LaunchAblations::from_env()?;
         crate::ensure_workspace(&turn.cwd)?;
+        if ablations.vendor_prompt {
+            crate::instruction_files::append_codex(&mut turn).await?;
+        }
         if !turn.summary_only
             && sandbox_scope::uses_linux_writable_roots(
                 turn.network_access,
