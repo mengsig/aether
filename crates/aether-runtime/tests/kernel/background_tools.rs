@@ -14,7 +14,7 @@ async fn a_background_process_is_polled_and_dies_with_its_agent() {
             }),
         ),
         ScriptedClient::tool_call("shell_processes", json!({})),
-        ScriptedClient::text("it is running in the background"),
+        ScriptedClient::tool_call("wait_for", json!({})),
     ])
     .await;
     let mut s = spec("start a server");
@@ -76,7 +76,7 @@ async fn a_background_process_is_polled_and_dies_with_its_agent() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn an_engine_descendant_that_left_its_group_dies_with_its_agent() {
-    let h = harness(vec![ScriptedClient::text("waiting")]).await;
+    let h = harness(vec![ScriptedClient::tool_call("wait_for", json!({}))]).await;
     let mut s = spec("wait");
     s.config = Some(AgentConfig {
         long_lived: true,
@@ -320,7 +320,7 @@ async fn a_daemon_stop_reaps_what_its_waiting_agents_detached() {
     let marker_name = "detached-at-stop.pid";
     let h = harness(vec![
         ScriptedClient::tool_call("bash", json!({ "command": detach_sleep(marker_name) })),
-        ScriptedClient::text("started it"),
+        ScriptedClient::tool_call("wait_for", json!({})),
     ])
     .await;
     let sibling = Sibling::start();
@@ -494,7 +494,7 @@ async fn a_budget_stop_takes_the_agent_s_background_processes_with_it() {
                 "background": true
             }),
         ),
-        ScriptedClient::text("it is running in the background"),
+        ScriptedClient::tool_call("wait_for", json!({})),
     ])
     .await;
     let mut s = spec("start a server, then idle");

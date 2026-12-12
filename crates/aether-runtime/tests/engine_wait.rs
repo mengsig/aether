@@ -214,6 +214,7 @@ fn coordinator_spec() -> CreateAgentSpec {
         start: true,
         config: Some(AgentConfig {
             long_lived: true,
+            interactive: Some(true),
             approval: ApprovalPolicy::none(),
             ..Default::default()
         }),

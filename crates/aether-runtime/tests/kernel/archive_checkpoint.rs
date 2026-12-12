@@ -169,6 +169,7 @@ async fn closing_a_task_defers_its_checkpoint_until_new_work_arrives() {
     .to_string();
     let h = harness(vec![
         ScriptedClient::text("started"),
+        ScriptedClient::text("still working"),
         ScriptedClient::text("halfway"),
         ScriptedClient::text("nearly there"),
         ScriptedClient::tool_call("complete_task", json!({"summary": "indexed"})),

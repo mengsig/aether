@@ -19,13 +19,12 @@ Native Claude and Codex agents retain their own guidance even when profiles
 are enabled globally; task instructions and Aether orchestration tools remain
 available.
 
-The first time a one-shot agent ends a turn in nonblank prose with its task
-still active, Aether schedules a turn in the same conversation with a
-reminder to call `complete_task` or `fail_task`. A queued reminder must reach
-the agent before its prose can complete the task. A first prose answer on
-the last allowed turn is used immediately because there is no turn left for
-a reminder. In either case, Aether records the final answer as the result
-with `"ended_without_completion": true` (1.5.1 and 1.5.2 wrote it as
+The task assignment tells its owner to finish with `complete_task` or
+`fail_task`. A one-shot agent with no live children can also complete its
+task by ending the turn with a nonblank prose answer. With live children,
+Aether sends one completion reminder first if another turn is available.
+An implicit completion records the final answer with
+`"ended_without_completion": true` (1.5.1 and 1.5.2 wrote it as
 `"implicit": true`, which is still read) and labels the completion as
 implicit in the creator's inbox prompt. The worker then reaches its terminal
 `Completed` state. Its parent or task creator can send a follow-up to resume
@@ -36,9 +35,11 @@ follow-up results with `send_message`. Processes it already handed to an
 ancestor stay with the ancestor.
 
 Both native and API agents follow this rule. Aether uses the task's state
-without interpreting the prose. An outstanding wait takes precedence, and
-long-lived agents return to waiting for input with their task open. Blank
-or unanswered turns retain bounded recovery.
+without interpreting the prose. An outstanding wait takes precedence.
+Long-lived agents get one reminder after a prose reply and then return to
+waiting for input with their task open. They wait on their inbox when their
+reply came while native jobs were running. Blank or unanswered worker turns
+retain bounded recovery.
 
 `aether wake AGENT_ID [MESSAGE]`, or the protocol `wake`, reopens a completed or failed agent in the same
 conversation on a new task; a message is the new task's objective. The old
@@ -110,9 +111,8 @@ naming the task: at once when the jobs finished after the answer without the
 engine answering again, and 2 minutes after the turn
 (`RuntimeConfig::native_job_wake_after`) when they were still running as it
 ended, since the ended turn no longer tracks them. A task gets at most 2 such
-wakes; after that such an answer gets the single completion reminder above
-like any other. Long-lived agents, and answers given once every job had
-finished, get no job wakes.
+wakes, after which the usual prose completion rules apply. Long-lived agents
+and answers given once every job had finished get no job wakes.
 
 ## Which tools Aether owns
 
