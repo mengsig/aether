@@ -22,6 +22,7 @@ max_output_tokens = 1024
 enum Cut {
     ResumeRefused,
     LegacyResumeRefused,
+    RetainedDispatch,
     ReplacementOpened,
     ReplaySubmitting,
     LegacySubmittingWithoutThread,
@@ -117,14 +118,15 @@ impl Engine for RestartEngine {
             }
             Mode::Restart(cut) => restart_events(cut, call, &turn, &tx),
             Mode::ConfirmReplay => {
+                let session = turn.session.as_deref().unwrap_or(REPLACEMENT);
                 if call == 0 {
                     let recorder = turn.session_recorder.as_ref().unwrap();
                     assert!(recorder.codex_replay_to_confirm().is_some());
                     recorder
-                        .before_codex_prompt(Some(REPLACEMENT), &turn.prompt)
+                        .before_codex_prompt(Some(session), &turn.prompt)
                         .unwrap();
                 }
-                for event in history_with_receipt(REPLACEMENT.into(), false) {
+                for event in history_with_receipt(session.into(), false) {
                     tx.try_send(event).unwrap();
                 }
                 false
@@ -315,10 +317,21 @@ fn reach_crash_cut(
 ) -> bool {
     if call == 0 {
         assert!(turn.session.is_none());
-        for event in history_with_receipt(ORIGINAL.into(), !cut.refuses_resume()) {
+        let unconfirmed = !cut.refuses_resume() && cut != Cut::RetainedDispatch;
+        for event in history_with_receipt(ORIGINAL.into(), unconfirmed) {
             events.try_send(event).unwrap();
         }
         return false;
+    }
+    if cut == Cut::RetainedDispatch {
+        assert_eq!(call, 1);
+        assert_eq!(turn.session.as_deref(), Some(ORIGINAL));
+        turn.session_recorder
+            .as_ref()
+            .unwrap()
+            .before_codex_prompt(turn.session.as_deref(), &turn.prompt)
+            .unwrap();
+        return true;
     }
     if cut.refuses_resume() && call == 1 {
         assert_eq!(turn.session.as_deref(), Some(ORIGINAL));
@@ -716,6 +729,79 @@ async fn restart_after_legacy_resume_refusal_keeps_the_current_screenshot() {
 }
 
 #[tokio::test]
+async fn restart_verifies_retained_codex_input_before_acknowledging_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("live.db");
+    let attachments = dir.path().join("attachments");
+    let (before, mut launches) = restart_harness_with(
+        Arc::new(SqliteStore::open(&path).unwrap()),
+        Mode::Crash(Cut::RetainedDispatch),
+        |config| {
+            config.default_model = Some(ModelRef::new("codex", "gpt-6.1-sol"));
+            config.attachment_dir = Some(attachments.clone());
+        },
+    )
+    .await;
+    let id = chat_agent(&before);
+    tokio::time::timeout(
+        RESTART_WAIT,
+        engine_turn(&before, id, "establish a session"),
+    )
+    .await
+    .expect("the original thread completes its first turn");
+    launch(&mut launches, "the original thread").await;
+    crate::attachments::send_screenshot(&before, id, RESTART_MESSAGE);
+    let dispatched = launch(&mut launches, "retained thread after turn/start").await;
+    assert!(dispatched.prompt.contains(RESTART_MESSAGE));
+    crate::attachments::assert_is_the_screenshot(&dispatched.images, &attachments);
+    let row = before.store.agent(id).unwrap().unwrap();
+    assert!(!before.store.inbox(id, row.inbox_cursor).unwrap().is_empty());
+    let crashed = dir.path().join("crashed.db");
+    copy_crash_state(&path, &crashed);
+    before.runtime.shutdown().await;
+
+    let (after, mut launches) = restart_harness_with(
+        Arc::new(SqliteStore::open(crashed).unwrap()),
+        Mode::ConfirmReplay,
+        |config| config.attachment_dir = Some(attachments),
+    )
+    .await;
+    let verifier = launch(&mut launches, "verification of the retained prompt").await;
+    assert_eq!(verifier.session.as_deref(), Some(ORIGINAL));
+    let digest = aether_core::agent::EngineSentLayers::digest(&dispatched.prompt);
+    assert_eq!(
+        verifier
+            .session_recorder
+            .as_ref()
+            .unwrap()
+            .codex_replay_to_confirm(),
+        Some(digest.as_str())
+    );
+    assert!(!verifier.prompt.contains(RESTART_MESSAGE));
+    assert!(verifier.images.is_empty());
+    let settled = tokio::time::timeout(
+        RESTART_WAIT,
+        wait_for(after.store.as_ref(), id, |row| {
+            row.status.kind() == AgentStatusKind::Waiting
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        after
+            .store
+            .inbox(id, settled.inbox_cursor)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        after.store.meta(&format!("engine.replay.{id}")).unwrap(),
+        None
+    );
+    after.runtime.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_synthetic_claude_refusal_keeps_the_attachment_for_operator_resume() {
     let database = tempfile::tempdir().unwrap();
     let (after, id, mut launches, _before) = restart_at(
@@ -1100,7 +1186,7 @@ async fn assert_waits_for_inspection(after: &Harness, id: AgentId) {
     .expect("uncertain submission is surfaced");
     assert!(
         matches!(blocked.status, AgentStatus::Blocked { reason: BlockReason::Inspection { ref detail } }
-        if detail.contains("Codex transcript replay"))
+        if detail.contains("The native prompt may have been submitted"))
     );
     assert!(after.store.inbox(id, blocked.inbox_cursor).unwrap().iter().any(|item| {
         matches!(&item.kind, aether_core::inbox::InboxKind::Message { content, .. }

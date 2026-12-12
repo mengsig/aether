@@ -154,8 +154,7 @@ mod availability;
 mod driver;
 mod lost_session;
 pub(crate) use lost_session::{
-    REPLAY_UNCERTAIN, ReplayDispatch, acknowledge_api_replay, clear_replay_inspection,
-    replay_dispatch,
+    REPLAY_UNCERTAIN, ReplayDispatch, StagedApiReplay, clear_replay_inspection, replay_dispatch,
 };
 mod native_wait;
 mod overdue;

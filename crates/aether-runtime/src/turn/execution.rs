@@ -477,9 +477,9 @@ pub(super) async fn run_link(
         now: now(),
     });
 
-    let staged_input = replay_pending
-        .then(|| crate::turn_engine::PendingInbox::from_assembled(&assembled, pending_inbox))
-        .flatten();
+    let staged_replay = replay_pending.then(|| crate::turn_engine::StagedApiReplay {
+        input: crate::turn_engine::PendingInbox::from_assembled(&assembled, pending_inbox),
+    });
     let mut snapshot = assembled.snapshot;
     if replaying {
         super::responses_reasoning::clean_snapshot(&mut snapshot);
@@ -528,6 +528,7 @@ pub(super) async fn run_link(
             rest,
             error,
             ModelResponse::default(),
+            None,
             &cancel,
         )
         .await;
@@ -637,6 +638,7 @@ pub(super) async fn run_link(
                 rest,
                 e,
                 ModelResponse::default(),
+                None,
                 &cancel,
             )
             .await;
@@ -731,6 +733,7 @@ pub(super) async fn run_link(
                 rest,
                 failure.error,
                 failure.partial,
+                staged_replay.as_ref(),
                 &cancel,
             )
             .await;
@@ -764,6 +767,7 @@ pub(super) async fn run_link(
                 ),
             ),
             partial,
+            staged_replay.as_ref(),
             &cancel,
         )
         .await;
@@ -838,38 +842,26 @@ pub(super) async fn run_link(
     // episode check is reset so a retry builds the same commit again.
     let checked = ctx.recovery_checked_for.clone();
     let mut answered_refused = None;
-    let mut response_cursor = ctx.agent.inbox_cursor;
-    super::contention::write_through_lock(runtime, ctx.agent.id, "the model's response", || {
-        let hold = runtime.hold();
-        ctx.recovery_checked_for.clone_from(&checked);
-        let mut row = agent_row(runtime, ctx, &hold)?;
-        let mut response_commit = Commit::new();
-        if replay_pending {
-            crate::turn_engine::acknowledge_api_replay(
-                runtime,
-                ctx,
-                &hold,
-                &mut row,
-                &mut response_commit,
-                staged_input.as_ref(),
-            )?;
-        }
-        response_cursor = row.inbox_cursor;
-        response_commit.events.extend(commit.events.iter().cloned());
-        response_commit
-            .mutations
-            .extend(commit.mutations.iter().cloned());
-        response_commit.push_mutation(Mutation::UpsertAgent(row));
-        answered_refused = close_exhaustion_episode(
-            runtime,
-            ctx,
-            &hold,
-            &mut response_commit,
-            model,
-            finished_at,
-        )?;
-        runtime.apply_held(hold, response_commit)
-    })
+    let response_cursor = super::contention::write_through_lock(
+        runtime,
+        ctx.agent.id,
+        "the model's response",
+        || {
+            let hold = runtime.hold();
+            ctx.recovery_checked_for.clone_from(&checked);
+            let mut row = agent_row(runtime, ctx, &hold)?;
+            let mut commit = commit.clone();
+            if let Some(replay) = &staged_replay {
+                replay.record_delivery(runtime, ctx, &hold, &mut row, &mut commit)?;
+            }
+            let cursor = row.inbox_cursor;
+            commit.push_mutation(Mutation::UpsertAgent(row));
+            answered_refused =
+                close_exhaustion_episode(runtime, ctx, &hold, &mut commit, model, finished_at)?;
+            runtime.apply_held(hold, commit)?;
+            Ok(cursor)
+        },
+    )
     .await?;
     ctx.agent.inbox_cursor = response_cursor;
     if let Some((provider, at)) = answered_refused {

@@ -182,7 +182,7 @@ impl Runtime {
             crate::turn_engine::clear_replay_inspection(self, &mut agent, &hold)?
         {
             commit.push_mutation(discard);
-            "restarted by operator after an unverifiable transcript replay"
+            "restarted by operator after an unverifiable native prompt"
         } else {
             "resumed by operator"
         };

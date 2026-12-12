@@ -185,8 +185,7 @@ pub(crate) async fn execute(
     status.push_str(&resume_notes);
     let mut initial_input = lost_session::submitted_inbox(runtime, ctx, pending_replay.as_ref())?;
     let stage_inbox = pending_replay.is_some()
-        || (matches!(kind, EngineKind::CODEX | EngineKind::CLAUDE_CODE)
-            && ctx.agent.engine_session.is_some());
+        || (kind == EngineKind::CODEX && ctx.agent.engine_session.is_some());
     if stage_inbox && !verifying_replay {
         debug_assert!(initial_input.is_none());
         initial_input = PendingInbox::from_assembled(&assembled, pending_inbox);
@@ -280,8 +279,10 @@ pub(crate) async fn execute(
     );
     let prompt = if let Some(pending) = pending_replay.as_ref().filter(|p| p.submission.is_none()) {
         let replacement = prepared.replacement_prompt(&mut replay, replay_limit);
-        if pending.report_teardown {
-            lost_session::report_teardown_replay(runtime, ctx, &pending.lost_session, &replay)?;
+        if pending.report_teardown
+            && let Some(session) = pending.lost_session.as_deref()
+        {
+            lost_session::report_teardown_replay(runtime, ctx, session, &replay)?;
         }
         contract::resend_everything(&mut snapshot, &prepared, replacement)
             .unwrap_or_else(|| prepared.prompt.clone())
@@ -456,6 +457,7 @@ pub(crate) async fn execute(
             ctx.agent.id,
             EngineTurnHandle { token, tx: req_tx },
         );
+        let tracking_input = pending_replay.is_some() || initial_input.is_some();
         let mut run = drive(
             runtime,
             ctx,
@@ -468,16 +470,17 @@ pub(crate) async fn execute(
             resolved,
             &cancel,
             &mut initial_input,
-            pending_replay
-                .as_ref()
-                .is_some_and(|p| p.submission.is_none()),
+            tracking_input
+                && pending_replay
+                    .as_ref()
+                    .is_none_or(|p| p.submission.is_none()),
         )
         .await?;
         let pending_request = !req_rx.is_empty();
         drop(registered);
         drop(req_rx);
-        if let Some(before) = &pending_replay {
-            pending_replay = lost_session::after_run(runtime, ctx, &run, before)?;
+        if tracking_input {
+            pending_replay = lost_session::after_run(runtime, ctx, &run, pending_replay.as_ref())?;
         }
         replay_inspection =
             lost_session::inspect_uncertain_submission(runtime, &run, pending_replay.as_ref());
@@ -567,7 +570,7 @@ pub(crate) async fn execute(
             debug_assert!(
                 pending_replay
                     .as_ref()
-                    .is_some_and(|p| p.submission.is_none())
+                    .is_none_or(|p| p.submission.is_none())
             );
             return Ok(EngineLink::Done(Next::Ready));
         }

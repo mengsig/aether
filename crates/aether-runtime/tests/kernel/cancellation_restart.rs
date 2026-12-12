@@ -43,8 +43,7 @@ async fn cancelled_agent_stops_and_receives_no_new_work() {
     assert!(h.store.lease(agent.id).expect("lease").is_none());
 }
 
-#[tokio::test]
-async fn interrupt_stops_the_turn_and_the_agent_keeps_talking() {
+fn slow_reply() -> Vec<aether_core::model::StreamEvent> {
     use aether_core::model::{BlockStart, StreamEvent};
     // A reply that streams word by word, so an interrupt lands mid-sentence.
     let mut slow = vec![
@@ -68,7 +67,12 @@ async fn interrupt_stops_the_turn_and_the_agent_keeps_talking() {
         reason: aether_core::model::StopReason::EndTurn,
     });
     slow.push(StreamEvent::MessageStop);
-    let h = harness(vec![Ok(slow), ScriptedClient::text("Back again.")]).await;
+    slow
+}
+
+#[tokio::test]
+async fn interrupt_stops_the_turn_and_the_agent_keeps_talking() {
+    let h = harness(vec![Ok(slow_reply()), ScriptedClient::text("Back again.")]).await;
     h.client.set_delay(Duration::from_millis(60));
     let (agent, _) = h
         .runtime
@@ -157,6 +161,58 @@ async fn interrupt_stops_the_turn_and_the_agent_keeps_talking() {
                 && m.text().starts_with("word0")),
         "the next request carries the interrupted reply"
     );
+}
+
+#[tokio::test]
+async fn a_partial_api_response_settles_replay_input_before_interrupting() {
+    use aether_core::model::MessageRole;
+    use aether_runtime::{BusMessage, DeltaKind};
+
+    let h = harness(vec![Ok(slow_reply())]).await;
+    h.client.set_delay(Duration::from_millis(60));
+    let mut chat = spec("talk");
+    chat.objective = None;
+    chat.config.as_mut().unwrap().long_lived = true;
+    let (agent, _) = h.runtime.create_agent(chat, Actor::user()).unwrap();
+    let id = agent.id;
+    let key = format!("engine.replay.{id}");
+    h.store
+        .commit(Commit::new().mutate(Mutation::SetMeta {
+            key: key.clone(),
+            value:
+                r#"{"lost_session":"old-thread","report_teardown":false,"submission":null}"#.into(),
+        }))
+        .unwrap();
+    let mut bus = h.runtime.subscribe();
+    h.runtime
+        .send_message(id, vec![ContentBlock::text("tell me")], Actor::user())
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !matches!(bus.recv().await.unwrap(),
+            BusMessage::Delta { agent, delta: DeltaKind::Text { .. }, .. } if agent == id
+        ) {}
+    })
+    .await
+    .expect("the API starts answering the staged prompt");
+    assert!(h.runtime.interrupt_agent(id, Actor::user()).unwrap());
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        h.wait_until(id, |status| status.kind() == AgentStatusKind::Waiting),
+    )
+    .await
+    .unwrap();
+
+    let transcript = h.store.transcript(id, 0).unwrap();
+    assert_eq!(transcript.len(), 2);
+    assert_eq!(transcript[0].message.role, MessageRole::User);
+    assert!(transcript[0].message.text().ends_with("tell me"));
+    assert_eq!(transcript[1].message.role, MessageRole::Assistant);
+    assert!(transcript[1].message.text().starts_with("word0"));
+    let stopped = h.store.agent(id).unwrap().unwrap();
+    assert!(h.store.inbox(id, stopped.inbox_cursor).unwrap().is_empty());
+    assert_eq!(h.store.meta(&key).unwrap(), None);
+    assert_eq!(h.client.requests().len(), 1);
+    h.runtime.shutdown().await;
 }
 
 #[tokio::test]

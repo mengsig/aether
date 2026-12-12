@@ -18,12 +18,15 @@ use super::{
 pub(super) const SESSION_LOST_EVENT: &str = "engine.session_lost";
 const TEARDOWN_UNCONFIRMED_EVENT: &str = "engine.teardown_unconfirmed";
 const TEARDOWN_UNCONFIRMED: &str = "could not confirm codex app-server group exit";
-pub(crate) const REPLAY_UNCERTAIN: &str =
+const LEGACY_REPLAY_UNCERTAIN: &str =
     "Codex transcript replay may have been submitted. Sending it again could duplicate work.";
+pub(crate) const REPLAY_UNCERTAIN: &str =
+    "The native prompt may have been submitted. Sending it again could duplicate work.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub(super) struct PendingReplay {
-    pub(super) lost_session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) lost_session: Option<String>,
     pub(super) report_teardown: bool,
     pub(super) submission: Option<ReplaySubmission>,
 }
@@ -66,14 +69,31 @@ pub(super) fn read_replay(runtime: &Runtime, agent: AgentId) -> Result<Option<Pe
     };
     let pending: PendingReplay = serde_json::from_str(&value)
         .map_err(|error| RuntimeError::Internal(format!("invalid engine replay state: {error}")))?;
-    debug_assert!(!pending.lost_session.is_empty());
-    debug_assert!(
-        pending
-            .submission
-            .as_ref()
-            .and_then(|s| s.session.as_deref())
-            != Some(pending.lost_session.as_str())
-    );
+    let valid = match pending.lost_session.as_deref() {
+        Some(lost) => {
+            !lost.is_empty()
+                && pending
+                    .submission
+                    .as_ref()
+                    .and_then(|s| s.session.as_deref())
+                    != Some(lost)
+        }
+        None => {
+            !pending.report_teardown
+                && pending.submission.as_ref().is_some_and(|s| {
+                    s.session
+                        .as_ref()
+                        .is_some_and(|session| !session.is_empty())
+                        && s.inbox_up_to.is_some()
+                        && s.transferred_to.is_none()
+                })
+        }
+    };
+    if !valid {
+        return Err(RuntimeError::Internal(
+            "invalid native prompt recovery state".into(),
+        ));
+    }
     Ok(Some(pending))
 }
 
@@ -107,7 +127,7 @@ pub(crate) fn clear_replay_inspection(
     else {
         return Ok(None);
     };
-    if !detail.starts_with(REPLAY_UNCERTAIN)
+    if !(detail.starts_with(REPLAY_UNCERTAIN) || detail.starts_with(LEGACY_REPLAY_UNCERTAIN))
         || !read_replay(runtime, agent.id)?.is_some_and(|replay| replay.submission.is_some())
     {
         return Ok(None);
@@ -118,44 +138,57 @@ pub(crate) fn clear_replay_inspection(
     Ok(Some(delete_replay(agent.id)))
 }
 
-/// Commit an API response and its input together when it carried the replay.
-pub(crate) fn acknowledge_api_replay(
-    runtime: &Runtime,
-    ctx: &TurnCtx,
-    _hold: &crate::CommitHold<'_>,
-    row: &mut Agent,
-    commit: &mut Commit,
-    input: Option<&PendingInbox>,
-) -> Result<()> {
-    debug_assert_eq!(row.id, ctx.agent.id);
-    if let Some(input) = input {
-        input.receipt(ctx).append_to(row, commit);
+pub(crate) struct StagedApiReplay {
+    pub(crate) input: Option<PendingInbox>,
+}
+
+impl StagedApiReplay {
+    /// Put acknowledged input before the response that proves delivery.
+    pub(crate) fn record_delivery(
+        &self,
+        runtime: &Runtime,
+        ctx: &TurnCtx,
+        _hold: &crate::CommitHold<'_>,
+        row: &mut Agent,
+        response: &mut Commit,
+    ) -> Result<()> {
+        debug_assert_eq!(row.id, ctx.agent.id);
+        let mut delivery = Commit::new();
+        if let Some(input) = &self.input {
+            input.receipt(ctx).append_to(row, &mut delivery);
+        }
+        if let Some(pending) = read_replay(runtime, ctx.agent.id)? {
+            let Some(session) = pending
+                .lost_session
+                .filter(|_| pending.submission.is_none())
+            else {
+                return Err(RuntimeError::Internal(REPLAY_UNCERTAIN.into()));
+            };
+            debug_assert!(!session.is_empty());
+            delivery.push_mutation(delete_replay(ctx.agent.id));
+            if pending.report_teardown {
+                delivery.push_event(loss_event(
+                    runtime,
+                    ctx,
+                    EngineKind::CODEX,
+                    &session,
+                    TEARDOWN_UNCONFIRMED,
+                    &Replay::default(),
+                ));
+            }
+            delivery.push_event(ctx.draft(EventKind::Custom {
+                name: "engine.replay_abandoned".into(),
+                payload: json!({
+                    "session": session,
+                    "reason": "the selected API link rebuilds from the durable transcript",
+                }),
+            }));
+        }
+        delivery.events.append(&mut response.events);
+        response.events = delivery.events;
+        response.mutations.extend(delivery.mutations);
+        Ok(())
     }
-    let Some(pending) = read_replay(runtime, ctx.agent.id)? else {
-        return Ok(());
-    };
-    if pending.submission.is_some() {
-        return Err(RuntimeError::Internal(REPLAY_UNCERTAIN.into()));
-    }
-    commit.push_mutation(delete_replay(ctx.agent.id));
-    if pending.report_teardown {
-        commit.push_event(loss_event(
-            runtime,
-            ctx,
-            EngineKind::CODEX,
-            &pending.lost_session,
-            TEARDOWN_UNCONFIRMED,
-            &Replay::default(),
-        ));
-    }
-    commit.push_event(ctx.draft(EventKind::Custom {
-        name: "engine.replay_abandoned".into(),
-        payload: json!({
-            "session": pending.lost_session,
-            "reason": "the selected API link rebuilds from the durable transcript",
-        }),
-    }));
-    Ok(())
 }
 
 /// Delivery evidence settles staged native input and the replay it accompanied.
@@ -251,7 +284,7 @@ pub(super) fn replace(
         commit.push_event(teardown_event(ctx, session));
     }
     let pending = (engine == EngineKind::CODEX).then(|| PendingReplay {
-        lost_session: session.into(),
+        lost_session: Some(session.into()),
         report_teardown: false,
         submission: None,
     });
@@ -272,7 +305,7 @@ pub(super) fn fence(
     };
     let commit = Commit::new().event(teardown_event(ctx, &session));
     let new_replay = pending.is_none().then(|| PendingReplay {
-        lost_session: session.clone(),
+        lost_session: Some(session.clone()),
         report_teardown: true,
         submission: None,
     });
@@ -368,21 +401,24 @@ pub(super) fn after_run(
     runtime: &Runtime,
     ctx: &TurnCtx,
     run: &DriveResult,
-    before: &PendingReplay,
+    before: Option<&PendingReplay>,
 ) -> Result<Option<PendingReplay>> {
     let hold = runtime.hold();
     let pending = read_replay(runtime, ctx.agent.id)?;
-    // Exec records dispatch before spawn. A proven launch failure leaves a replay to send.
-    if before.submission.is_none()
+    // Exec records dispatch before spawn, including attempts to reopen a missing thread.
+    let refused =
+        run.outcome.prompt_not_submitted || (before.is_none() && run.outcome.session_lost);
+    if before.is_none_or(|p| p.submission.is_none())
         && pending.as_ref().is_some_and(|p| p.submission.is_some())
-        && run.outcome.prompt_not_submitted
+        && refused
         && run.unanswered()
     {
-        runtime.apply_held(
-            hold,
-            Commit::new().mutate(save_replay(ctx.agent.id, before)?),
-        )?;
-        return Ok(Some(before.clone()));
+        let mutation = match before {
+            Some(replay) => save_replay(ctx.agent.id, replay)?,
+            None => delete_replay(ctx.agent.id),
+        };
+        runtime.apply_held(hold, Commit::new().mutate(mutation))?;
+        return Ok(before.cloned());
     }
     Ok(pending)
 }
@@ -414,9 +450,10 @@ pub(super) fn recorder(
     input: Option<&PendingInbox>,
 ) -> std::result::Result<Arc<dyn SessionRecorder>, EngineError> {
     let owner = super::session_recorder(runtime, ctx.agent.id);
-    let Some(pending) = pending else {
+    if pending.is_none() && input.is_none() {
         return Ok(owner);
-    };
+    }
+    debug_assert!(pending.is_some() || engine == EngineKind::CODEX);
     let recorder = ReplayRecorder {
         owner,
         runtime: runtime.clone(),
@@ -424,10 +461,10 @@ pub(super) fn recorder(
         model: ctx.agent.model.clone(),
         fallbacks: ctx.agent.fallbacks.clone(),
         generation: ctx.agent.generation,
-        pending: pending.clone(),
+        pending: pending.cloned(),
         inbox_up_to: input.map(|input| input.up_to),
         verified_input: input
-            .filter(|_| pending.submission.is_some())
+            .filter(|_| pending.is_some_and(|p| p.submission.is_some()))
             .map(|input| input.receipt(ctx)),
     };
     if engine != EngineKind::CODEX {
@@ -446,7 +483,7 @@ struct ReplayRecorder {
     model: ModelRef,
     fallbacks: Vec<ModelRef>,
     generation: u32,
-    pending: PendingReplay,
+    pending: Option<PendingReplay>,
     inbox_up_to: Option<u64>,
     verified_input: Option<InboxReceipt>,
 }
@@ -471,8 +508,8 @@ impl SessionRecorder for ReplayRecorder {
 
     fn codex_replay_to_confirm(&self) -> Option<&str> {
         self.pending
-            .submission
             .as_ref()
+            .and_then(|p| p.submission.as_ref())
             .map(|submission| submission.digest.as_str())
     }
 
@@ -501,10 +538,9 @@ impl ReplayRecorder {
             .agent(agent)
             .map_err(|error| EngineError::SessionOwnership(error.to_string()))?
             .ok_or_else(|| EngineError::SessionOwnership(format!("missing agent {agent}")))?;
-        let replay = &self.pending;
         self.check_selection(&row, session)?;
         let mut commit = Commit::new();
-        if let Some(submission) = &replay.submission {
+        if let Some(submission) = self.pending.as_ref().and_then(|p| p.submission.as_ref()) {
             if engine != EngineKind::CODEX
                 || !submission.matches_thread(session)
                 || row.engine_session.as_deref() != session
@@ -519,15 +555,24 @@ impl ReplayRecorder {
             }
             commit.push_mutation(delete_replay(agent));
         } else {
-            debug_assert_ne!(Some(replay.lost_session.as_str()), session);
-            let mut pending = replay.clone();
+            let lost_session = self.pending.as_ref().and_then(|p| p.lost_session.clone());
+            debug_assert!(
+                lost_session
+                    .as_deref()
+                    .is_none_or(|lost| Some(lost) != session)
+            );
             row.engine_session = session.map(str::to_owned);
-            pending.submission = Some(ReplaySubmission {
-                session: row.engine_session.clone(),
-                digest: EngineSentLayers::digest(prompt),
-                transferred_to: (engine != EngineKind::CODEX).then(|| engine.as_str().to_owned()),
-                inbox_up_to: self.inbox_up_to,
-            });
+            let pending = PendingReplay {
+                lost_session,
+                report_teardown: self.pending.as_ref().is_some_and(|p| p.report_teardown),
+                submission: Some(ReplaySubmission {
+                    session: row.engine_session.clone(),
+                    digest: EngineSentLayers::digest(prompt),
+                    transferred_to: (engine != EngineKind::CODEX)
+                        .then(|| engine.as_str().to_owned()),
+                    inbox_up_to: self.inbox_up_to,
+                }),
+            };
             commit.push_mutation(Mutation::UpsertAgent(row));
             commit.push_mutation(
                 save_replay(agent, &pending)
@@ -546,23 +591,30 @@ impl ReplayRecorder {
         session: Option<&str>,
     ) -> std::result::Result<(), EngineError> {
         debug_assert_eq!(row.id, self.agent);
-        debug_assert!(!self.pending.lost_session.is_empty());
+        debug_assert!(self.pending.is_some() || self.inbox_up_to.is_some());
         if session.is_some_and(str::is_empty)
             || row.status != AgentStatus::Running
             || row.generation != self.generation
             || read_replay(&self.runtime, row.id)
                 .map_err(|error| EngineError::SessionOwnership(error.to_string()))?
                 .as_ref()
-                != Some(&self.pending)
+                != self.pending.as_ref()
         {
             return Err(EngineError::SessionOwnership(
                 "the agent or its replay state changed".into(),
             ));
         }
         if row.model == self.model && row.fallbacks == self.fallbacks {
+            if self.pending.is_none()
+                && (session.is_none() || row.engine_session.as_deref() != session)
+            {
+                return Err(EngineError::SessionOwnership(
+                    "the retained Codex thread changed".into(),
+                ));
+            }
             return Ok(());
         }
-        if self.pending.submission.is_none() {
+        if self.pending.as_ref().is_none_or(|p| p.submission.is_none()) {
             return Err(EngineError::StaleReplaySelection);
         }
         Err(EngineError::SessionOwnership(

@@ -66,6 +66,7 @@ pub(super) async fn record_failure(
     rest: &[aether_core::model::ModelRef],
     error: ModelError,
     mut partial: ModelResponse,
+    staged_replay: Option<&crate::turn_engine::StagedApiReplay>,
     cancel: &CancellationToken,
 ) -> Result<LinkOutcome> {
     let mut error = error;
@@ -109,7 +110,8 @@ pub(super) async fn record_failure(
         .filter(|b| matches!(b, ContentBlock::Text { text } if !text.trim().is_empty()))
         .cloned()
         .collect();
-    if cancelled && !kept.is_empty() {
+    let keep_reply = cancelled && !kept.is_empty();
+    if keep_reply {
         commit.push_event(ctx.draft(EventKind::AgentMessage {
             role: MessageRole::Assistant,
             content: kept,
@@ -127,13 +129,25 @@ pub(super) async fn record_failure(
     }));
     commit.push_mutation(Mutation::PutInvocation(invocation));
     // The partial usage is spent either way; a locked database is waited out.
-    super::contention::write_through_lock(runtime, ctx.agent.id, "the failed invocation", || {
-        let hold = runtime.hold();
-        let mut commit = commit.clone();
-        commit.push_mutation(Mutation::UpsertAgent(agent_row(runtime, ctx, &hold)?));
-        runtime.apply_held(hold, commit)
-    })
+    let cursor = super::contention::write_through_lock(
+        runtime,
+        ctx.agent.id,
+        "the failed invocation",
+        || {
+            let hold = runtime.hold();
+            let mut commit = commit.clone();
+            let mut row = agent_row(runtime, ctx, &hold)?;
+            if keep_reply && let Some(replay) = staged_replay {
+                replay.record_delivery(runtime, ctx, &hold, &mut row, &mut commit)?;
+            }
+            let cursor = row.inbox_cursor;
+            commit.push_mutation(Mutation::UpsertAgent(row));
+            runtime.apply_held(hold, commit)?;
+            Ok(cursor)
+        },
+    )
     .await?;
+    ctx.agent.inbox_cursor = cursor;
     if cancelled {
         return Ok(LinkOutcome::Done(Next::Cancelled(Some("cancelled".into()))));
     }

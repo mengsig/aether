@@ -1102,9 +1102,11 @@ with the new input. The inbox stays unread until the engine acknowledges the
 input, so a replacement that fails before submission leaves the request and
 its attachments available. An API link builds its ordinary request from the durable
 transcript and clears the native replay with `engine.replay_abandoned` when it
-records a response. A failed API attempt leaves the replay and inbox for the fallback.
-After an interrupted Codex submission, the app-server checks the replacement's
-saved user input before continuing. Other native links record possible
+records a response, including text kept after an operator interrupt. An API
+attempt rejected before delivery leaves the replay and inbox for the fallback.
+If the daemon restarts after a possible Codex submission, the app-server checks
+the thread's saved input before continuing. This covers replacement replay and
+staged input on a retained thread. Other native links record possible
 submission before launch and clear it on a successful receipt. When delivery
 cannot be confirmed, the agent waits for inspection with later messages queued.
 A per-agent operator resume clears the replay and starts a fresh session.
