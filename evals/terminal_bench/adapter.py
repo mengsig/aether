@@ -34,7 +34,7 @@ from .common import (
 )
 from .secrets import LOG_LIMIT, CredentialUnavailable, checked_codex_bytes, redact
 from .token_guard import TOKEN_FIELDS
-from .treatment import CODEX_AUTH_MOUNT
+from .treatment import CODEX_AUTH_MOUNT, HAIKU, LUNA
 
 MOUNT = "/opt/tb"
 LOGS = "/tmp/tb-logs"
@@ -423,7 +423,7 @@ fi
             )
             if (
                 code
-                or (binary != "aether" or self.treatment.effort != "high")
+                or (binary != "aether" or self.treatment in (HAIKU, LUNA))
                 and version not in output
             ):
                 self.save(f"{binary}-version.log", output)

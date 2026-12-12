@@ -39,7 +39,7 @@ from .common import (
 )
 from .secrets import codex_oauth, open_codex_auth, read_oauth, redact, scan_directory
 from .source import prepare, prepared_images
-from .treatment import HAIKU, LUNA, TREATMENTS
+from .treatment import HAIKU, LUNA, SONNET, TREATMENTS
 
 CODEX_CODE_MODE_HOST = "codex-code-mode-host"
 
@@ -50,9 +50,10 @@ def file_hash(path):
 
 
 def toolchain(treatment=HAIKU, aether_binary=None):
-    if treatment.effort == "high" and aether_binary is None:
+    if (treatment == SONNET or treatment.effort == "high") and aether_binary is None:
         raise PilotError(
-            "Frontier runs require --aether-binary with an absolute branch-built binary path"
+            f"{treatment.model} runs require --aether-binary with an absolute "
+            "branch-built binary path"
         )
     if aether_binary is not None and not aether_binary.is_absolute():
         raise PilotError("--aether-binary must be an absolute path")
