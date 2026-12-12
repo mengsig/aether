@@ -258,12 +258,15 @@ pub(crate) async fn execute(
     } else {
         replay
     };
+    let network_access = ctx.agent.scope.network == aether_core::agent::NetworkPolicy::Allowed;
+    let bypass_permissions = ctx.agent.config.approval.require_for.is_empty();
     let replay_limit = (kind == EngineKind::CODEX).then(|| {
         replay_byte_budget(
             &snapshot,
             &prepared,
             resolved.model.capabilities.context_window,
             replay_image_count,
+            aether_engine::codex_app::fresh_turn_network_note(network_access, bypass_permissions),
         )
     });
     let prompt = if let Some(pending) = pending_replay.as_ref().filter(|p| p.submission.is_none()) {
@@ -366,8 +369,8 @@ pub(crate) async fn execute(
                     || *tokens < resolved.model.capabilities.context_window
             }),
         lean_host_context: ctx.agent.config.host_context.is_lean(),
-        network_access: ctx.agent.scope.network == aether_core::agent::NetworkPolicy::Allowed,
-        bypass_permissions: ctx.agent.config.approval.require_for.is_empty(),
+        network_access,
+        bypass_permissions,
         temp_dir: None,
         build_env: Vec::new(),
         mcp: None,
@@ -1335,6 +1338,7 @@ fn replay_byte_budget(
     prepared: &contract::Prepared,
     context_window: u32,
     image_count: usize,
+    network_note: Option<&str>,
 ) -> usize {
     use aether_context::estimate::TokenEstimator;
     use aether_core::snapshot::LayerKind;
@@ -1346,10 +1350,12 @@ fn replay_byte_budget(
         .fold(0_u32, |total, layer| total.saturating_add(layer.tokens));
     debug_assert!(prepared.prompt.ends_with(&prepared.message));
     debug_assert!(!prepared.nonce.is_empty());
+    let network_tokens = network_note.map_or(0, |note| TokenEstimator.text(note) + 4);
     // A fresh thread receives even the layers omitted from a resumed prompt.
     let text_tokens = context_window
         .saturating_sub(snapshot.params.max_output_tokens.unwrap_or_default())
         .saturating_sub(fixed_tokens)
+        .saturating_sub(network_tokens)
         .saturating_sub(TokenEstimator.stored_image_tokens(image_count))
         .saturating_sub(4);
     TokenEstimator

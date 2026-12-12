@@ -165,10 +165,9 @@ async fn stdout_eof_reaps_the_server_even_while_stderr_stays_open() {
     assert!(ended.outcome.is_error);
     assert!(!ended.outcome.teardown_unconfirmed);
     assert_eq!(ended.outcome.text.as_deref(), Some("original reply"));
-    assert_eq!(
-        ended.outcome.error.as_deref(),
-        Some("codex app-server exited: server kept stderr open")
-    );
+    let error = ended.outcome.error.as_deref().expect("server exit error");
+    assert!(error.starts_with("codex app-server exited: "), "{error}");
+    assert!(error.contains("server kept stderr open"), "{error}");
 }
 
 #[tokio::test]

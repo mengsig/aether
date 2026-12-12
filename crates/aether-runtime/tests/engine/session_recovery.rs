@@ -17,6 +17,7 @@ struct LostSessionEngine {
     kind: EngineKind,
     failure: SessionFailure,
     prompts: Arc<Mutex<Vec<String>>>,
+    fresh_wire_input: Option<Arc<Mutex<serde_json::Value>>>,
 }
 
 impl LostSessionEngine {
@@ -25,6 +26,7 @@ impl LostSessionEngine {
             kind,
             failure,
             prompts,
+            fresh_wire_input: None,
         }
     }
 }
@@ -48,6 +50,12 @@ impl Engine for LostSessionEngine {
         turn: EngineTurn,
         _cancel: CancellationToken,
     ) -> Result<EngineRun, EngineError> {
+        if turn.session.is_none()
+            && let Some(input) = &self.fresh_wire_input
+        {
+            *input.lock().unwrap() =
+                aether_engine::codex_app::turn_params(&turn, "fresh", false)["input"].take();
+        }
         let (first_launch, refusal) = {
             let mut prompts = self.prompts.lock().unwrap();
             let first_launch = prompts.is_empty();
@@ -457,7 +465,8 @@ fn assert_codex_retry_prompts(sent: &[String]) {
 async fn codex_replay_fits_a_merged_run_of_historical_user_messages() {
     const WAKE: &str = "report the recent notes";
     let prompts = Arc::new(Mutex::new(Vec::new()));
-    let engine = Arc::new(LostSessionEngine::new(
+    let wire_input = Arc::new(Mutex::new(serde_json::Value::Null));
+    let mut engine = LostSessionEngine::new(
         EngineKind::CODEX,
         SessionFailure::ResumeRefused {
             reason: "could not resume thread: active writer",
@@ -465,8 +474,9 @@ async fn codex_replay_fits_a_merged_run_of_historical_user_messages() {
             teardown_unconfirmed: false,
         },
         prompts.clone(),
-    ));
-    let h = harness_with_engine(engine, prompts.clone(), Arc::default()).await;
+    );
+    engine.fresh_wire_input = Some(wire_input.clone());
+    let h = harness_with_engine(Arc::new(engine), prompts.clone(), Arc::default()).await;
     let id = start_codex_recovery_agent(&h);
     let waiting = |row: &aether_core::agent::Agent, turns| {
         row.stats.turns >= turns && row.status.kind() == AgentStatusKind::Waiting
@@ -477,6 +487,16 @@ async fn codex_replay_fits_a_merged_run_of_historical_user_messages() {
     )
     .await
     .expect("the completion reminder settled");
+    h.runtime
+        .update_agent(
+            id,
+            aether_runtime::AgentUpdate {
+                approval: Some(ApprovalPolicy::default()),
+                ..Default::default()
+            },
+            Actor::user(),
+        )
+        .unwrap();
     add_large_user_history(h.store.as_ref(), id);
     h.runtime
         .send_message(id, vec![ContentBlock::text(WAKE)], Actor::user())
@@ -489,11 +509,18 @@ async fn codex_replay_fits_a_merged_run_of_historical_user_messages() {
     .expect("the replacement settled");
 
     let sent = prompts.lock().unwrap().clone();
-    assert_fitted_codex_replay(&h, id, &sent, WAKE);
+    let wire_input = wire_input.lock().unwrap().take();
+    assert_fitted_codex_replay(&h, id, &sent, WAKE, &wire_input);
     h.runtime.shutdown().await;
 }
 
-fn assert_fitted_codex_replay(h: &Harness, id: AgentId, sent: &[String], wake: &str) {
+fn assert_fitted_codex_replay(
+    h: &Harness,
+    id: AgentId,
+    sent: &[String],
+    wake: &str,
+    wire_input: &serde_json::Value,
+) {
     use aether_context::estimate::TokenEstimator;
 
     assert_eq!(
@@ -518,7 +545,13 @@ fn assert_fitted_codex_replay(h: &Harness, id: AgentId, sent: &[String], wake: &
     let snapshot = h.store.snapshot(snapshot).unwrap().unwrap();
     assert_eq!(snapshot.messages[0].text(), *fresh);
     let window = snapshot.capabilities.unwrap().context_window;
-    let input = snapshot.token_estimate.max(TokenEstimator.text(fresh));
+    let [note, user] = wire_input.as_array().unwrap().as_slice() else {
+        panic!("gated Codex should receive a network note and the replay prompt");
+    };
+    assert_eq!(user["text"].as_str(), Some(fresh.as_str()));
+    let note = note["text"].as_str().unwrap();
+    assert!(note.starts_with("Network for this turn:"));
+    let input = snapshot.token_estimate + TokenEstimator.text(note) + 4;
     assert!(
         input + snapshot.params.max_output_tokens.unwrap() <= window,
         "{input} input tokens exceed the {window}-token window with output reserved"
@@ -534,14 +567,16 @@ fn add_large_user_history(store: &dyn Store, id: AgentId) {
     use aether_store::Commit;
 
     let mut commit = Commit::new();
-    let note = "details ".repeat(2_025);
+    let paragraph = ContentBlock::text("details ".repeat(16));
     for i in 0..64 {
+        let mut content = vec![ContentBlock::text(format!("historical note {i}:"))];
+        content.extend(std::iter::repeat_n(paragraph.clone(), 128));
         commit.push_event(
             EventDraft::new(
                 Actor::user(),
                 EventKind::AgentMessage {
                     role: MessageRole::User,
-                    content: vec![ContentBlock::text(format!("historical note {i}: {note}"))],
+                    content,
                     invocation: None,
                 },
             )
