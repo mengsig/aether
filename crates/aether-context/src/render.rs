@@ -66,6 +66,9 @@ pub(super) fn role_task_prefix(agent: &Agent, task: Option<&Task>) -> String {
     out
 }
 
+const KEEP_SERVICE_GUIDANCE: &str = "On Linux, to leave a required service running, use \
+    `AETHER_KEEP_PROCESS=1 setsid -w sh -c './server </dev/null >server.log 2>&1 & echo $!'`.";
+
 fn assignment(
     agent: &Agent,
     task: Option<&Task>,
@@ -117,16 +120,13 @@ fn assignment(
             .collect();
         let _ = write!(scope_line, "; also allowed {}", paths.join(", "));
     }
-    let _ = write!(
-        scope_line,
-        "; network {}",
-        match scope.network {
-            NetworkPolicy::Allowed => "allowed",
-            NetworkPolicy::Denied => "denied",
-        }
-    );
-    let _ = writeln!(out, "\n{scope_line}");
-    out.trim_end().to_owned()
+    let network = match scope.network {
+        NetworkPolicy::Allowed => "allowed",
+        NetworkPolicy::Denied => "denied",
+    };
+    let _ = writeln!(out, "\n{scope_line}; network {network}");
+    out.push_str(KEEP_SERVICE_GUIDANCE);
+    out
 }
 
 /// Shared by both positions: what decides whether a question is worth asking.
