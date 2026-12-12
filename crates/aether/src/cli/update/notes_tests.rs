@@ -195,3 +195,16 @@ fn the_real_changelog_gives_1_5_4_before_updating_notes() {
         .collect();
     assert_eq!(crossed, ["1.5.3", "1.5.4"], "1.5.4 is shown last");
 }
+
+#[test]
+fn the_real_changelog_requires_confirmation_for_schema_35() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../CHANGELOG.md");
+    let changelog = std::fs::read_to_string(path).expect("CHANGELOG.md");
+    let notes = notes::parse(&changelog, version("1.5.4"), version("1.5.5")).expect("notes");
+    assert_eq!(notes.before_updating.len(), 1, "{notes:?}");
+    assert!(
+        notes.before_updating[0].text.contains("schema 35"),
+        "{notes:?}"
+    );
+    assert!(notes.one_way_migration(), "{notes:?}");
+}

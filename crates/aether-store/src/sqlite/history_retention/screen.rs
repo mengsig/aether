@@ -141,7 +141,6 @@ fn agent_ids(tx: &Transaction<'_>, run: &str) -> Result<Vec<String>> {
 }
 
 fn rowids(rows: &[i64]) -> Result<String> {
-    debug_assert!(!rows.is_empty(), "only written tables are judged again");
     Ok(serde_json::to_string(rows)?)
 }
 
@@ -163,23 +162,30 @@ fn member_written(tx: &Transaction<'_>, run: &str, changes: &Changes) -> Result<
 }
 
 /// The first guard, in the full check's order, that a row written since the
-/// screen now trips. Rows the screen read unchanged still trip none.
+/// screen now trips, or a row whose owning agent was written since. Rows the
+/// screen read unchanged, of owners unchanged, still trip none.
 fn written_protection(
     tx: &Transaction<'_>,
     run: &str,
     changes: &Changes,
 ) -> Result<Option<&'static str>> {
+    let owners = changes.rows("agents").unwrap_or_default();
     for guard in guards::GUARDS {
-        let Some(rows) = changes.rows(guard.table) else {
+        let rows = changes.rows(guard.table).unwrap_or_default();
+        let owners = if guard.reads_owner { owners } else { &[] };
+        if rows.is_empty() && owners.is_empty() {
             continue;
+        }
+        let sql = guards::written(guard);
+        let tripped: bool = if guard.reads_owner {
+            tx.query_row(&sql, params![run, rowids(rows)?, rowids(owners)?], |row| {
+                row.get(0)
+            })?
+        } else {
+            tx.query_row(&sql, params![run, rowids(rows)?], |row| row.get(0))?
         };
-        let tripped: bool = tx.query_row(
-            &guards::written(guard),
-            params![run, rowids(rows)?],
-            |row| row.get(0),
-        )?;
         if tripped {
-            return Ok(Some(guard.reason));
+            return Ok(Some(guard.matched_reason(run)));
         }
     }
     Ok(None)

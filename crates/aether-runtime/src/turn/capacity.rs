@@ -50,9 +50,6 @@ pub(super) fn store_error_class(e: &StoreError) -> &'static str {
         StoreError::InboxSequence { .. } => "an inbox sequence mismatch",
         StoreError::NoArtifactDir => "no artifact directory configured",
         StoreError::HistoryExpired { .. } => "requested event history has expired",
-        StoreError::RetentionSnapshotTooLarge { .. } => {
-            "retention snapshot exceeds its memory limit"
-        }
         StoreError::AliasRefused(_) => "a refused repository alias",
         StoreError::OwnershipRefused(_) => "refused engine session ownership evidence",
     }

@@ -1,10 +1,13 @@
 use super::*;
 use crate::{EngineSessionOwnership, ExpiredEngineSessionOwner, RunExpiry, WriteGate};
 use aether_core::agent::AgentStatusKind;
+use aether_core::id::{SnapshotId, TaskId};
 use aether_core::task::TaskStatus;
 
 mod provenance;
 mod recheck;
+mod v34_upgrade;
+mod v35_upgrade;
 
 #[test]
 fn engine_session_ownership_survives_history_expiry_and_reopen() {
@@ -354,6 +357,32 @@ impl Fixture {
         }
     }
 
+    fn snapshot_from_another_run(&self, task_id: Option<TaskId>) -> SnapshotId {
+        use aether_core::snapshot::{InvocationParams, InvocationSnapshot};
+        let observer = agent();
+        assert_ne!(observer.run, self.agent.run);
+        let id = SnapshotId::new();
+        self.mutate(Mutation::UpsertAgent(observer.clone()));
+        self.mutate(Mutation::PutSnapshot(InvocationSnapshot {
+            id,
+            agent_id: observer.id,
+            task_id,
+            turn: 1,
+            model: observer.model,
+            adapter: None,
+            capabilities: None,
+            memory_ids: vec![],
+            layers: vec![],
+            messages: vec![],
+            tools: vec![],
+            params: InvocationParams::default(),
+            token_estimate: 0,
+            created_at: self.agent.created_at,
+            memory_retrieval: None,
+        }));
+        id
+    }
+
     fn assert_preserved(&self) {
         assert!(self.store.agent(self.agent.id).expect("agent").is_some());
         assert!(self.store.task(self.task.id).expect("task").is_some());
@@ -369,36 +398,55 @@ impl Fixture {
 
 #[test]
 fn external_snapshot_preserves_its_task_reference() {
-    use aether_core::{
-        id::SnapshotId,
-        snapshot::{InvocationParams, InvocationSnapshot},
-    };
     let f = Fixture::new();
-    let observer = agent();
-    f.mutate(Mutation::UpsertAgent(observer.clone()));
-    let snapshot = InvocationSnapshot {
-        id: SnapshotId::new(),
-        agent_id: observer.id,
-        task_id: Some(f.task.id),
-        turn: 1,
-        model: observer.model,
-        adapter: None,
-        capabilities: None,
-        memory_ids: vec![],
-        layers: vec![],
-        messages: vec![],
-        tools: vec![],
-        params: InvocationParams::default(),
-        token_estimate: 0,
-        created_at: f.agent.created_at,
-        memory_retrieval: None,
-    };
-    f.mutate(Mutation::PutSnapshot(snapshot));
+    f.snapshot_from_another_run(Some(f.task.id));
     assert_eq!(
         f.expire().unwrap(),
         RunExpiry::Protected("external snapshot task reference")
     );
     f.assert_preserved();
+}
+
+#[test]
+fn malformed_snapshot_preserves_its_task_reference() {
+    for same_run in [false, true] {
+        let f = Fixture::new();
+        let taskless = f.snapshot_from_another_run(None);
+        let changed = f
+            .store
+            .conn
+            .lock()
+            .execute(
+                "UPDATE snapshots SET body=json_set(body,'$.note',?1) WHERE id=?2",
+                params![f.task.id.to_string(), taskless.to_string()],
+            )
+            .expect("add a task mention to a valid taskless snapshot");
+        assert_eq!(changed, 1);
+        assert_eq!(
+            f.store.recheck_screened(&f.early).unwrap(),
+            None,
+            "a task mentioned in valid JSON without a task_id does not pin its run"
+        );
+        let snapshot = f.snapshot_from_another_run(Some(f.task.id));
+        let damaged = format!(r#"{{"task_id":"{}","#, f.task.id);
+        let owner = same_run.then(|| f.agent.id.to_string());
+        let changed = f
+            .store
+            .conn
+            .lock()
+            .execute(
+                "UPDATE snapshots SET body=?1, agent_id=COALESCE(?2,agent_id) WHERE id=?3",
+                params![damaged, owner, snapshot.to_string()],
+            )
+            .expect("damage the snapshot");
+        assert_eq!(changed, 1);
+        assert_eq!(
+            f.expire().unwrap(),
+            RunExpiry::Protected("malformed snapshot task reference"),
+            "snapshot owned by the same run: {same_run}"
+        );
+        f.assert_preserved();
+    }
 }
 
 #[test]
@@ -850,6 +898,50 @@ fn unrelated_external_inbox_does_not_prevent_expiry() {
     assert_eq!(f.store.inbox(recipient.id, 0).unwrap().len(), 1);
 }
 
+/// An inbox item carries its own result: once its recipient has read it, or
+/// has finished, it no longer keeps the run it names, and stays itself (#549).
+#[test]
+fn a_read_or_finished_recipients_inbox_item_lets_the_run_expire() {
+    use aether_core::{
+        id::InboxItemId,
+        inbox::{InboxItem, InboxKind},
+    };
+
+    for finished in [false, true] {
+        let f = Fixture::new();
+        let mut recipient = agent();
+        if finished {
+            recipient.status = AgentStatus::Completed { summary: None };
+        } else {
+            recipient.status = AgentStatus::Ready;
+            recipient.inbox_cursor = 1;
+        }
+        f.mutate(Mutation::UpsertAgent(recipient.clone()));
+        let result = TaskResult::summary("the child's answer");
+        f.mutate(Mutation::DeliverInbox(InboxItem {
+            id: InboxItemId::new(),
+            agent_id: recipient.id,
+            seq: 1,
+            kind: InboxKind::TaskCompleted {
+                task: f.task.id,
+                result: result.clone(),
+                agent: Some(f.agent.id),
+            },
+            delivered_at: f.agent.created_at,
+        }));
+        assert!(matches!(f.expire().unwrap(), RunExpiry::Expired { .. }));
+        assert!(f.store.agent(f.agent.id).unwrap().is_none());
+        assert!(f.store.task(f.task.id).unwrap().is_none());
+        let kept = f.store.inbox(recipient.id, 0).unwrap();
+        assert_eq!(kept.len(), 1, "the recipient keeps its item");
+        assert!(
+            matches!(&kept[0].kind, InboxKind::TaskCompleted { result: kept, .. } if kept == &result),
+            "{:?}",
+            kept[0].kind
+        );
+    }
+}
+
 #[test]
 fn paused_delivery_schedules_protect_their_target_even_without_next_due() {
     use aether_core::{
@@ -1010,101 +1102,6 @@ fn external_resolved_approval_preserves_its_task_reference() {
 }
 
 #[test]
-fn retention_snapshot_expiry_preserves_source_in_memory_and_committed_wal() {
-    let dir = tempfile::tempdir().expect("directory");
-    for store in [
-        SqliteStore::open_in_memory().expect("memory store"),
-        SqliteStore::open(dir.path().join("store.sqlite")).expect("file store"),
-    ] {
-        let f = Fixture::on(store);
-        let changes = f.store.conn.lock().total_changes();
-        let seq = f.store.last_seq().expect("cursor");
-        let commits = f.store.commits();
-        let spans: i64 = f
-            .store
-            .conn
-            .lock()
-            .query_row("SELECT COUNT(*) FROM expired_event_spans", [], |row| {
-                row.get(0)
-            })
-            .expect("spans");
-        let snapshot = f.store.retention_snapshot().expect("snapshot");
-        assert_eq!(
-            snapshot.agent(f.agent.id).expect("agent").as_ref(),
-            Some(&f.agent)
-        );
-        assert_eq!(
-            snapshot.task(f.task.id).expect("task").as_ref(),
-            Some(&f.task)
-        );
-        assert_eq!(snapshot.last_seq().expect("cursor"), seq);
-        let preview = snapshot
-            .preview_run_history(f.agent.run, f.cutoff)
-            .expect("preview")
-            .expect("run");
-        assert_eq!(
-            snapshot
-                .expire_run_history(f.agent.run, f.cutoff, &f.gate.hold())
-                .expect("expire"),
-            RunExpiry::Expired {
-                events: preview.events as usize,
-                rows: preview.rows as usize
-            }
-        );
-        assert!(snapshot.agent(f.agent.id).expect("expired agent").is_none());
-        f.assert_preserved();
-        assert_eq!(f.store.conn.lock().total_changes(), changes);
-        assert_eq!(f.store.last_seq().expect("cursor"), seq);
-        assert_eq!(f.store.commits(), commits);
-        assert_eq!(
-            f.store
-                .conn
-                .lock()
-                .query_row("SELECT COUNT(*) FROM expired_event_spans", [], |row| row
-                    .get::<_, i64>(0))
-                .expect("spans"),
-            spans
-        );
-    }
-}
-
-#[test]
-fn retention_snapshot_rejects_a_database_over_the_memory_limit() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = SqliteStore::open(dir.path().join("history.db")).unwrap();
-    {
-        let conn = store.conn.lock();
-        conn.execute("CREATE TABLE snapshot_size_fixture (body BLOB)", [])
-            .unwrap();
-        conn.execute(
-            "INSERT INTO snapshot_size_fixture VALUES (zeroblob(?1))",
-            [256 * 1024 * 1024],
-        )
-        .unwrap();
-    }
-    let error = match store.retention_snapshot() {
-        Ok(_) => panic!("oversized snapshot accepted"),
-        Err(error) => error,
-    };
-    assert!(
-        matches!(error, StoreError::RetentionSnapshotTooLarge { bytes, limit } if bytes > limit && limit == 256 * 1024 * 1024),
-        "{error}"
-    );
-    assert_eq!(
-        store
-            .conn
-            .lock()
-            .query_row(
-                "SELECT length(body) FROM snapshot_size_fixture",
-                [],
-                |row| row.get::<_, i64>(0)
-            )
-            .unwrap(),
-        256 * 1024 * 1024
-    );
-}
-
-#[test]
 fn feedback_rows_survive_expiring_their_task_history() {
     use aether_core::memory_feedback::{
         FeedbackTally, MemoryEvidence, MemoryFeedback, MemoryFeedbackSpec, MemoryVerdict,
@@ -1128,13 +1125,8 @@ fn feedback_rows_survive_expiring_their_task_history() {
     f.mutate(Mutation::RecordMemoryFeedback(record.clone()));
     assert!(matches!(f.expire().unwrap(), RunExpiry::Expired { .. }));
     assert!(f.store.task(f.task.id).unwrap().is_none());
-    let snapshot = f.store.retention_snapshot().unwrap();
     assert_eq!(
-        snapshot.memory_feedback_record(record.id).unwrap(),
-        Some(record.clone())
-    );
-    assert_eq!(
-        snapshot
+        f.store
             .memory_feedback_tallies(&[record.spec.memory])
             .unwrap()
             .get(&record.spec.memory),

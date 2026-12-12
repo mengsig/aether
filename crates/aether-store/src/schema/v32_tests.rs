@@ -74,7 +74,7 @@ fn the_backup_taken_before_v32_is_a_v31_store_the_previous_binary_opens_with_its
     ));
     // Opening a store also stamps meta and rebuilds the FTS shadow rows, and
     // V33 adds its usage and tree tables, archived indexes and column and swaps the
-    // status index for `(status, id)`; V32 adds nothing.
+    // status index for `(status, id)`. V34 and V35 add read indexes.
     let migration_visible = |rows: Vec<String>| -> Vec<String> {
         rows.into_iter()
             .filter(|line| !line.starts_with("meta ") && !line.starts_with("memories_fts"))
@@ -82,6 +82,16 @@ fn the_backup_taken_before_v32_is_a_v31_store_the_previous_binary_opens_with_its
             .filter(|line| !line.contains("agent_tree"))
             .filter(|line| !line.contains("archived_id ON agents"))
             .filter(|line| !line.starts_with("index agents_status"))
+            .filter(|line| {
+                ![
+                    "events_parent_type",
+                    "invocations_snapshot",
+                    "snapshots_task",
+                    "snapshots_malformed",
+                ]
+                .iter()
+                .any(|index| line.starts_with(&format!("index {index} ")))
+            })
             .map(|line| line.replace(", archived INTEGER NOT NULL DEFAULT 0)", ")"))
             .collect()
     };

@@ -4,6 +4,58 @@ What each release of Aether brings, newest first. Aether follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The section of a
 release is also the text of its GitHub release.
 
+## 1.5.5
+
+Released 2026-12-11. Event reads are faster on large stores, old finished runs
+expire again, and retention preview works without copying the database into
+memory. The workspace and Python and TypeScript clients are 1.5.5. The wire
+protocol is version 26 and the store schema is version 35.
+
+### Before updating
+
+- **First start runs a one-way upgrade to schema 35.** The daemon takes a
+  compressed backup in `migration-backups/` beside the database before
+  building the read indexes. On a copy of an 8.7 GB store, the backup used
+  1.7 GB.
+- `archon update` and `aether update --yes` confirm this migration automatically.
+  A plain `aether update` asks first. In Archon 1.7.1 and earlier, the chat
+  command `/upgrade aether` stops at that question. Run `archon update` in a
+  terminal instead.
+- **The hourly sweep expires eligible finished runs and gradually returns their
+  disk space.** To reclaim already freed pages sooner, stop the daemon and run
+  SQLite's incremental vacuum as described in
+  [Reclaiming an existing store](docs/log-retention.md#reclaiming-an-existing-store).
+- **Downgrading to 1.5.4 requires restoring the pre-upgrade backup.** The 1.5.4
+  daemon refuses to open a schema 35 store. Stop the daemon and
+  [restore the backup](docs/migration-backups.md#restoring-a-backup)
+  before starting 1.5.4. The restored store contains data up to the backup.
+
+### Fixed
+
+- **Finished runs expire although an inbox item names them (#549).** An inbox
+  item carries its own message, result or error, so it keeps the run it names
+  only while its live recipient has not read it. The item itself stays.
+  Before, every delivered item kept its run for good, and a store whose runs
+  messaged each other expired nothing.
+- **Reading an agent's events of one type no longer walks every event of that
+  type (#549).** The children's half of the read went down the store-wide type
+  index: 15 to 97 s per call on an 8 GiB store. It now seeks the agent, and
+  takes milliseconds.
+- **A snapshot body that is not JSON no longer stops the schema 34 upgrade
+  (#552).** The snapshot task index skips such a body; before, one such row
+  failed the migration and the daemon refused to start.
+- **Retention checks use indexes for snapshots and invocations.** A separate
+  index lets retention check damaged snapshots for task references without
+  reading valid taskless snapshots for every run.
+- **`aether retention preview` works on a store of any size.** It judged runs
+  on an in-memory copy of the store and failed past 256 MiB; it now judges
+  each run as the store stands. A run freed only by another run's expiry shows
+  as protected until a later sweep expires it. The command waits up to 30
+  minutes for the reply instead of 60 s.
+- **Freed pages return to the filesystem in bounded bursts.** A sweep reclaims
+  in 8 MiB passes, each its own write, until none are left, pausing 5 s after
+  every 512 MiB; before, it stopped after 512 MiB per sweep.
+
 ## 1.5.4
 
 Released 2026-12-10. The runtime from the 1.5.1/1.5.2 line, which scores best

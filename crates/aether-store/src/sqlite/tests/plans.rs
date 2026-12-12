@@ -3,6 +3,7 @@
 use super::*;
 use crate::sqlite::event_queries::{Arguments, family_page_sql};
 use crate::sqlite::store::{agent_list_sql, task_list_sql};
+use aether_core::id::TaskId;
 use rusqlite::StatementStatus;
 
 /// `(id, parent, detail)` for each step of `sql`'s plan.
@@ -212,6 +213,161 @@ fn a_family_page_reads_as_much_for_a_long_history_as_for_a_short_one() {
     }
 }
 
+/// A store where `parent` and its child each have `rounds` ready and
+/// completed events, among `others` of each type by an unrelated agent.
+fn a_family_among_others(rounds: usize, others: usize) -> (SqliteStore, AgentId) {
+    let store = SqliteStore::open_in_memory().expect("open");
+    let (parent, child, stranger) = (AgentId::new(), AgentId::new(), AgentId::new());
+    let ready = || EventDraft::new(Actor::System, EventKind::AgentReady);
+    let done = || EventDraft::new(Actor::System, EventKind::AgentCompleted { summary: None });
+    let noise = (0..others).fold(Commit::new(), |commit, _| {
+        commit
+            .event(ready().agent(stranger))
+            .event(done().agent(stranger))
+    });
+    store.commit(noise).expect("commit noise");
+    let family = (0..rounds).fold(Commit::new(), |commit, _| {
+        commit
+            .event(ready().agent(parent))
+            .event(done().agent(parent))
+            .event(ready().agent(child).parent(Some(parent)))
+            .event(done().agent(child).parent(Some(parent)))
+    });
+    store.commit(family).expect("commit family");
+    (store, parent)
+}
+
+/// Rows and virtual-machine steps to read one page of 10 of `filter`, an
+/// agent's own events when it excludes children, else its family's.
+fn agent_page_work(store: &SqliteStore, filter: &EventFilter, ascending: bool) -> (usize, i32) {
+    if !filter.exclude_children {
+        return family_page_work(store, filter, ascending);
+    }
+    let mut args = Vec::new();
+    let predicate = crate::sqlite::event_queries::filter_predicate(filter, &mut args);
+    let source = crate::sqlite::event_queries::own_events(filter);
+    let sql = crate::sqlite::event_queries::page_sql(
+        source, "seq", &predicate, 0, None, 10, ascending, &mut args,
+    );
+    let refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|arg| arg.as_ref()).collect();
+    let conn = store.conn.lock();
+    let mut statement = conn.prepare(&sql).expect("prepare");
+    let rows = statement
+        .query_map(refs.as_slice(), |r| r.get::<_, i64>(0))
+        .expect("query")
+        .count();
+    (rows, statement.get_status(StatementStatus::VmStep))
+}
+
+#[test]
+fn an_agents_typed_page_does_not_walk_other_agents_events_of_that_type() {
+    // A single type sent the children's branch down the type index, through
+    // every event of that type in the store: 70-97 s on an 8 GiB store (#549).
+    let (quiet, quiet_parent) = a_family_among_others(20, 100);
+    let (busy, busy_parent) = a_family_among_others(20, 4_000);
+    let one = vec!["agent.ready".to_owned()];
+    let two = vec!["agent.ready".to_owned(), "agent.completed".to_owned()];
+    let mut shapes = 0;
+    for types in [one, two] {
+        for exclude_children in [false, true] {
+            for ascending in [true, false] {
+                let work = |store: &SqliteStore, parent: AgentId| {
+                    let mut filter = EventFilter::for_agent(parent);
+                    filter.types = types.clone();
+                    filter.exclude_children = exclude_children;
+                    agent_page_work(store, &filter, ascending)
+                };
+                let (quiet_rows, quiet_steps) = work(&quiet, quiet_parent);
+                let (rows, steps) = work(&busy, busy_parent);
+                assert_eq!((quiet_rows, rows), (10, 10), "full pages");
+                assert!(
+                    steps < quiet_steps * 2,
+                    "{types:?} exclude_children={exclude_children} ascending={ascending}: \
+                     {quiet_steps} steps, then {steps} among others' events"
+                );
+                shapes += 1;
+            }
+        }
+    }
+    assert_eq!(shapes, 8, "every shape was read");
+}
+
+#[test]
+fn an_agents_typed_page_seeks_the_agent_and_type_indexes() {
+    let store = SqliteStore::open_in_memory().expect("open");
+    let mut filter = EventFilter::for_agent(AgentId::new());
+    filter.types = vec!["inbox.delivered".to_owned()];
+    let mut args = Vec::new();
+    let sql = family_page_sql(&filter, 0, Some(u64::MAX), 1, false, &mut args);
+    let steps = plan(&store, &sql, &args);
+    for index in [
+        "events_agent_type (agent_id=? AND type=?)",
+        "events_parent_type (parent_agent_id=? AND type=?)",
+    ] {
+        assert!(
+            steps.iter().any(|s| s.2.contains(index)),
+            "{index}: {steps:?}"
+        );
+    }
+    assert!(
+        !steps.iter().any(|s| s.2.contains("INDEX events_type ")),
+        "{steps:?}"
+    );
+}
+
+#[test]
+fn an_agents_page_for_a_pending_task_does_not_walk_the_agents_history() {
+    // A task is narrower than its agent: forcing the agent indexes walked the
+    // whole family history to find no event of a task not yet reported.
+    let (short, short_parent) = a_family_among_others(20, 0);
+    let (long, long_parent) = a_family_among_others(2_000, 0);
+    let mut shapes = 0;
+    for types in [vec![], vec!["task.completed".to_owned()]] {
+        for exclude_children in [false, true] {
+            for ascending in [true, false] {
+                let work = |store: &SqliteStore, parent: AgentId| {
+                    let mut filter = EventFilter::for_agent(parent);
+                    filter.task = Some(TaskId::new());
+                    filter.types = types.clone();
+                    filter.exclude_children = exclude_children;
+                    agent_page_work(store, &filter, ascending)
+                };
+                let (short_rows, short_steps) = work(&short, short_parent);
+                let (rows, steps) = work(&long, long_parent);
+                assert_eq!((short_rows, rows), (0, 0), "a pending task has no events");
+                assert!(
+                    steps < short_steps * 2,
+                    "{types:?} exclude_children={exclude_children} ascending={ascending}: \
+                     {short_steps} steps, then {steps} for a longer history"
+                );
+                shapes += 1;
+            }
+        }
+    }
+    assert_eq!(shapes, 8, "every shape was read");
+}
+
+#[test]
+fn an_agents_page_for_a_task_seeks_the_task_index() {
+    let store = SqliteStore::open_in_memory().expect("open");
+    let mut filter = EventFilter::for_agent(AgentId::new());
+    filter.task = Some(TaskId::new());
+    let mut args = Vec::new();
+    let sql = family_page_sql(&filter, 0, Some(u64::MAX), 1, false, &mut args);
+    let steps = plan(&store, &sql, &args);
+    let task_seeks = steps
+        .iter()
+        .filter(|s| s.2.contains("INDEX events_task (task_id=?"))
+        .count();
+    assert_eq!(task_seeks, 2, "both branches seek the task: {steps:?}");
+    assert!(
+        !steps
+            .iter()
+            .any(|s| s.2.contains("INDEX events_agent") || s.2.contains("INDEX events_parent")),
+        "{steps:?}"
+    );
+}
+
 /// A store where `run` billed `own` usage receipts among `others` of other runs.
 fn receipts_among_others(own: usize, others: usize) -> (SqliteStore, RunId) {
     let store = SqliteStore::open_in_memory().expect("open");
@@ -245,8 +401,9 @@ fn run_receipt_page_work(store: &SqliteStore, run: RunId) -> (usize, i32) {
     };
     let mut args = Vec::new();
     let predicate = crate::sqlite::event_queries::filter_predicate(&filter, &mut args);
-    let sql =
-        crate::sqlite::event_queries::page_sql("seq", &predicate, 0, None, 256, false, &mut args);
+    let sql = crate::sqlite::event_queries::page_sql(
+        "events", "seq", &predicate, 0, None, 256, false, &mut args,
+    );
     let refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|arg| arg.as_ref()).collect();
     let conn = store.conn.lock();
     let mut statement = conn.prepare(&sql).expect("prepare");
@@ -313,6 +470,7 @@ fn a_runs_receipts_are_read_from_the_run_and_type_index_in_order() {
         let mut args = Vec::new();
         let predicate = crate::sqlite::event_queries::filter_predicate(&filter, &mut args);
         let sql = crate::sqlite::event_queries::page_sql(
+            "events",
             "seq, body",
             &predicate,
             0,
@@ -668,4 +826,65 @@ fn the_active_tasks_and_pending_approvals_are_counted_by_index() {
         steps.iter().map(|s| s.2.as_str()).collect::<Vec<_>>(),
         ["SEARCH approvals USING COVERING INDEX approvals_state (state=?)"]
     );
+}
+
+fn snapshot_guard_steps(store: &SqliteStore, sql: &str, run: &str) -> i32 {
+    let conn = store.conn.lock();
+    let mut statement = conn.prepare(sql).expect("prepare snapshot guard");
+    let found: bool = statement.query_row([run], |row| row.get(0)).expect("guard");
+    assert!(!found, "no snapshot should pin the run");
+    let steps = statement.get_status(StatementStatus::VmStep);
+    assert!(steps > 0, "the guard ran");
+    steps
+}
+
+#[test]
+fn snapshot_guards_do_not_scan_valid_taskless_bodies() {
+    use crate::sqlite::history_retention::guards::{GUARDS, whole};
+    let store = SqliteStore::open_in_memory().expect("open");
+    let run = RunId::new().to_string();
+    let task = TaskId::new().to_string();
+    store.conn.lock().execute(
+        "INSERT INTO tasks(id,status,run,created_at,updated_at,body) VALUES (?1,'completed',?2,'','','{}')",
+        params![task, run],
+    ).expect("give the guard a task to look for");
+    let guards: Vec<_> = GUARDS
+        .iter()
+        .filter(|guard| guard.table == "snapshots")
+        .map(whole)
+        .map(|sql| {
+            let steps = snapshot_guard_steps(&store, &sql, &run);
+            (sql, steps)
+        })
+        .collect();
+    assert_eq!(guards.len(), 2, "check both snapshot guards");
+    let inserted = store
+        .conn
+        .lock()
+        .execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<512)
+             INSERT INTO snapshots(id,agent_id,turn,created_at,body)
+             SELECT 'snapshot-' || i, 'external', i, '', json_object('note',?1) FROM n",
+            [task],
+        )
+        .expect("seed valid taskless snapshots");
+    assert_eq!(inserted, 512);
+    for ((sql, before), index) in guards.iter().zip(["snapshots_task", "snapshots_malformed"]) {
+        let after = snapshot_guard_steps(&store, sql, &run);
+        assert!(
+            after < before * 2,
+            "{index}: taskless snapshots cost {after} VM steps, against {before} with none"
+        );
+        let steps = plan(&store, sql, &boxed(vec![run.clone()]));
+        assert!(
+            steps
+                .iter()
+                .any(|s| s.2 == format!("SEARCH src USING INDEX {index} (<expr>=?)")),
+            "{steps:?}"
+        );
+        assert!(
+            steps.iter().all(|s| !s.2.starts_with("SCAN src")),
+            "{steps:?}"
+        );
+    }
 }

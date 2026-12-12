@@ -22,6 +22,13 @@ POLL_SECONDS = 0.002
 # What undoes the newest migration block, for when the previous release is
 # already on this build's schema. Add the next block's undo when it lands.
 REWINDS = {
+    35: ("DROP INDEX snapshots_malformed",),
+    # V34 is three read indexes; it replays in full.
+    34: (
+        "DROP INDEX snapshots_task",
+        "DROP INDEX invocations_snapshot",
+        "DROP INDEX events_parent_type",
+    ),
     # V33's triggers name its tables and its indexes the column, so they go
     # first; V33 adds the column back and replays in full, backfill included.
     33: (
