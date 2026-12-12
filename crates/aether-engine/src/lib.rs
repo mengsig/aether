@@ -974,7 +974,7 @@ pub(crate) async fn kill_group(pid: Option<u32>) {
 /// Send one signal to the whole group; false when the group is already gone.
 /// Any other failure means a process may have been leaked, so it is logged
 /// with its errno rather than discarded.
-fn signal_group(pid: u32, signal: Signal) -> bool {
+pub(crate) fn signal_group(pid: u32, signal: Signal) -> bool {
     // Negative pid targets the process group created by setsid.
     match killpg(Pid::from_raw(pid as i32), signal) {
         Ok(()) => true,

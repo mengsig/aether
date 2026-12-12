@@ -17,6 +17,7 @@ mod live;
 mod permissions;
 #[cfg(target_os = "linux")]
 mod sandbox;
+mod server_exit;
 mod usage;
 
 /// A turn resuming thread `th` with what the previous turn persisted.

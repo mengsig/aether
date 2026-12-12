@@ -152,6 +152,7 @@ use outcome::{
 mod auth_retry;
 mod availability;
 mod driver;
+mod lost_session;
 mod native_wait;
 mod overdue;
 mod stall;

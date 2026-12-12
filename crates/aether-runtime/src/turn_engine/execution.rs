@@ -197,6 +197,12 @@ pub(crate) async fn execute(
     // task or checkpoint is not repeated into it; the nonce marks this
     // turn's harness blocks as unforgeable by earlier-written content.
     let nonce = ulid::Ulid::generate().to_string();
+    // Sent only if the engine loses its session: then the fresh one replays it.
+    let replay = contract::Replay::from_tail(
+        std::mem::take(&mut snapshot.messages),
+        assembled.reference_turn,
+        assembled.new_user_message.as_ref(),
+    );
     let prepared = contract::prepare_user_prompt(
         &mut snapshot,
         &message,
@@ -427,7 +433,14 @@ pub(crate) async fn execute(
             && turn.session.is_some()
         {
             recovered_session = true;
-            tracing::warn!(agent = %ctx.agent.id, "engine session could not be resumed; starting a fresh one");
+            super::lost_session::record(
+                runtime,
+                ctx,
+                engine.kind(),
+                &run,
+                turn.session.as_deref(),
+                &replay,
+            )?;
             turn.session = None;
             turn.session_usage = Usage::default();
             turn.session_model_usage = None;
@@ -439,8 +452,8 @@ pub(crate) async fn execute(
             // `SnapshotCreated` re-announced so a store rebuilt from events
             // matches the stored row instead of the trimmed turn's record.
             ctx.agent.engine_sent = None;
-            if turn.prompt != prepared.full_prompt {
-                turn.prompt = contract::resend_everything(&mut snapshot, &prepared);
+            if let Some(prompt) = contract::resend_everything(&mut snapshot, &prepared, &replay) {
+                turn.prompt = prompt;
                 let message_images = std::mem::take(&mut turn.images);
                 turn.images =
                     with_reference_images(runtime, ctx, &snapshot, vision, message_images);

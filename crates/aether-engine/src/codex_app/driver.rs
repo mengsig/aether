@@ -20,6 +20,9 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 /// After `turn/interrupt`, how long to wait for the server to wind down
 /// before the process is killed.
 const INTERRUPT_GRACE: Duration = Duration::from_secs(3);
+/// How long the server may take to exit on SIGTERM before it is killed. The
+/// turn's outcome waits for that exit: see [`Driver::stop_server`].
+const SERVER_EXIT_GRACE: Duration = Duration::from_secs(2);
 // Nested shell filters and preserved model auth verified against codex-cli 0.162.0.
 const COMMAND_FILTER_MIN_VERSION: EngineVersion = EngineVersion::new(0, 162, 0);
 
@@ -62,6 +65,10 @@ pub(super) struct Driver {
     mcp_cursors: HashSet<String>,
     /// The model of a thread whose session event waits for the tool list; `None` once emitted.
     pending_session_model: Option<Option<String>>,
+    /// Set while [`Driver::drive`] owns the server process: the turn's `Done`
+    /// is kept in `held_done` until that process has exited.
+    hold_done: bool,
+    held_done: Option<EngineEvent>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -147,6 +154,8 @@ impl Driver {
             mcp_poll: false,
             mcp_cursors: HashSet::new(),
             pending_session_model: None,
+            hold_done: false,
+            held_done: None,
         }
     }
 
@@ -157,6 +166,64 @@ impl Driver {
         &mut self,
         mut child: tokio::process::Child,
         stdout: tokio::process::ChildStdout,
+        input_rx: mpsc::Receiver<crate::EngineInput>,
+        decision_rx: mpsc::Receiver<PermissionDecision>,
+        stop_rx: mpsc::Receiver<Duration>,
+        cancel: CancellationToken,
+        stderr_task: tokio::task::JoinHandle<crate::output::StderrCapture>,
+        sandbox_exit: impl std::future::Future<Output = String>,
+    ) {
+        let pid = child.id();
+        self.hold_done = true;
+        self.converse(
+            stdout,
+            input_rx,
+            decision_rx,
+            stop_rx,
+            cancel,
+            stderr_task,
+            sandbox_exit,
+        )
+        .await;
+        let settled = self.state.completed || self.forced;
+        Self::stop_server(&mut child, pid, settled).await;
+        if let Some(done) = self.held_done.take() {
+            let _ = self.events.send(done).await;
+        }
+        kill_group(pid).await;
+        let _ = child.kill().await;
+    }
+
+    /// End the server before the turn is reported over. It holds the thread's
+    /// writer lock until it exits, and Codex refuses the next turn's
+    /// `thread/resume` while it does ("thread … already has an active writer").
+    /// Its own shutdown waits about 2s on its MCP servers, so a `settled`
+    /// server (turn completed and saved, or past its interrupt grace) is
+    /// killed at once; any other gets SIGTERM and a bounded wait.
+    async fn stop_server(child: &mut tokio::process::Child, pid: Option<u32>, settled: bool) {
+        let Some(pid) = pid else {
+            return;
+        };
+        debug_assert!(pid > 1, "not an engine child pid: {pid}");
+        if settled || !crate::signal_group(pid, nix::sys::signal::Signal::SIGTERM) {
+            let _ = child.kill().await;
+            return;
+        }
+        if tokio::time::timeout(SERVER_EXIT_GRACE, child.wait())
+            .await
+            .is_err()
+        {
+            tracing::debug!(pid, "codex app-server outlived SIGTERM; killing it");
+            let _ = child.kill().await;
+        }
+        debug_assert!(child.try_wait().is_ok_and(|status| status.is_some()));
+    }
+
+    /// Run the JSON-RPC conversation until the turn ends or the server goes away.
+    #[allow(clippy::too_many_arguments)]
+    async fn converse(
+        &mut self,
+        stdout: tokio::process::ChildStdout,
         mut input_rx: mpsc::Receiver<crate::EngineInput>,
         mut decision_rx: mpsc::Receiver<PermissionDecision>,
         mut stop_rx: mpsc::Receiver<Duration>,
@@ -164,7 +231,6 @@ impl Driver {
         stderr_task: tokio::task::JoinHandle<crate::output::StderrCapture>,
         sandbox_exit: impl std::future::Future<Output = String>,
     ) {
-        let pid = child.id();
         tokio::pin!(sandbox_exit);
         let mut lines = crate::output::BoundedLines::new(stdout);
         if !self
@@ -262,8 +328,6 @@ impl Driver {
                 }
             }
         }
-        kill_group(pid).await;
-        let _ = child.kill().await;
     }
 
     /// Ask the app-server to end the current turn. The caller starts the
@@ -656,6 +720,11 @@ impl Driver {
     }
 
     async fn emit(&mut self, event: EngineEvent) -> bool {
+        if self.hold_done && matches!(event, EngineEvent::Done(_)) {
+            debug_assert!(self.held_done.is_none(), "a turn ends once");
+            self.held_done = Some(event);
+            return true;
+        }
         self.events.send(event).await.is_ok()
     }
 
@@ -678,8 +747,7 @@ impl Driver {
                 .await;
         }
         let _ = self
-            .events
-            .send(EngineEvent::Done(EngineOutcome {
+            .emit(EngineEvent::Done(EngineOutcome {
                 usage: self.state.usage_total,
                 is_error: true,
                 error: Some(error),
