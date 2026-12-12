@@ -62,6 +62,82 @@ async fn app_ownership_failure_prevents_turn_submission() {
     assert!(events.iter().any(|event| matches!(event, EngineEvent::Done(outcome) if outcome.is_error && outcome.prompt_not_submitted && outcome.error.as_deref().is_some_and(|error| error.contains("storage unavailable")))));
 }
 
+#[derive(Debug)]
+struct ReplayConfirmation {
+    digest: String,
+    verified: std::sync::Mutex<Vec<String>>,
+}
+
+impl crate::SessionRecorder for ReplayConfirmation {
+    fn record(
+        &self,
+        _: crate::EngineKind,
+        _: &str,
+        _: Vec<std::path::PathBuf>,
+    ) -> Result<(), String> {
+        panic!("confirming a previously submitted replay must resume its thread");
+    }
+
+    fn codex_replay_to_confirm(&self) -> Option<&str> {
+        Some(&self.digest)
+    }
+
+    fn before_codex_prompt(&self, session: &str, prompt: &str) -> Result<(), String> {
+        assert_eq!(session, "th");
+        assert_eq!(prompt, "new input");
+        self.verified.lock().unwrap().push(session.into());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn codex_requires_the_prior_replay_in_resumed_user_input() {
+    const REPLAY: &str = "replayed user input";
+    for (role, text, confirmed) in [
+        ("userMessage", REPLAY, true),
+        ("userMessage", "different input", false),
+        ("agentMessage", REPLAY, false),
+    ] {
+        let recorder = std::sync::Arc::new(ReplayConfirmation {
+            digest: aether_core::agent::EngineSentLayers::digest(REPLAY),
+            verified: Default::default(),
+        });
+        let mut t = turn(Some("th"), false);
+        t.mcp = None;
+        t.prompt = "new input".into();
+        t.session_recorder = Some(recorder.clone());
+        let (requests, running, events) = handshake(
+            t,
+            None,
+            vec![
+                json!({}),
+                json!({"thread": {"id": "th", "turns": [{"items": [
+                    {"type": role, "content": [{"type": "text", "text": text}]}
+                ]}]}}),
+            ],
+        )
+        .await;
+        assert_eq!(running, confirmed);
+        if confirmed {
+            assert_eq!(
+                methods(&requests),
+                ["initialize", "thread/resume", "turn/start"]
+            );
+            assert_eq!(recorder.verified.lock().unwrap().as_slice(), ["th"]);
+            assert!(!requests[2].to_string().contains(REPLAY));
+        } else {
+            assert_eq!(methods(&requests), ["initialize", "thread/resume"]);
+            assert!(recorder.verified.lock().unwrap().is_empty());
+            assert!(
+                events
+                    .iter()
+                    .any(|event| matches!(event, EngineEvent::Done(outcome)
+                if outcome.is_error && outcome.prompt_not_submitted))
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn startup_failure_before_turn_dispatch_proves_prompt_was_not_submitted() {
     check_startup_failure(false).await;

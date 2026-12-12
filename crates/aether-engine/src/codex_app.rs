@@ -70,6 +70,8 @@ const NETWORK_RESTORED_INSTRUCTIONS: &str = "Network for this turn: external hos
 pub struct CodexAppEngine {
     program: String,
     version: String,
+    #[cfg(all(test, target_os = "linux"))]
+    group_proc_root: Option<&'static std::path::Path>,
 }
 
 impl CodexAppEngine {
@@ -77,6 +79,8 @@ impl CodexAppEngine {
         Self {
             program: program.into(),
             version: version.into(),
+            #[cfg(all(test, target_os = "linux"))]
+            group_proc_root: None,
         }
     }
 
@@ -536,6 +540,8 @@ impl CodexAppEngine {
             turn.redactor.clone(),
         ));
         let version = EngineVersion::parse(&self.version);
+        #[cfg(all(test, target_os = "linux"))]
+        let group_proc_root = self.group_proc_root;
         tokio::spawn(async move {
             let _engine_record = engine_record;
             let mut sandbox = sandbox;
@@ -547,6 +553,10 @@ impl CodexAppEngine {
             };
             let mut driver = Driver::new(stdin, events_tx, turn, environment, version);
             driver.watchdog = group_watch.watchdog();
+            #[cfg(all(test, target_os = "linux"))]
+            {
+                driver.group_proc_root = group_proc_root;
+            }
             driver
                 .drive(
                     child,

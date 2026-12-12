@@ -1,8 +1,9 @@
 //! Native engine execution.
+use super::lost_session;
 use super::outcome::{engine_failure_text, record_engine_incident};
 use super::{
     Actor, AgentFilter, ApprovalRequest, Arc, CancellationToken, Commit, CompletionSource,
-    ContentBlock, ContextInputs, DriveResult, EngineLink, EngineTurn, EngineTurnGuard,
+    ContentBlock, ContextInputs, DriveResult, EngineKind, EngineLink, EngineTurn, EngineTurnGuard,
     EngineTurnHandle, EngineVerdict, EventKind, McpBridge, MessageRole, ModelResponse, Mutation,
     Next, PROTOCOL_NOTE_EVENT, ResolvedModel, Result, Runtime, RuntimeError, SHRUNK_CLOSING_USAGE,
     SubtreeUsage, Task, TaskFilter, ToolEffects, ToolSpec, TurnCtx, Uncommitted, Usage,
@@ -50,6 +51,14 @@ pub(crate) async fn execute(
             "engine bridge is not configured on this daemon".into(),
         )));
     };
+    let mut pending_replay = if kind == EngineKind::CODEX {
+        lost_session::pending_replay(runtime, ctx)?
+    } else {
+        None
+    };
+    if lost_session::missing_submission_thread(runtime, ctx, pending_replay.as_ref())? {
+        return Ok(EngineLink::Done(Next::Interrupted));
+    }
     // Long-lived agents keep a settled task as `current_task`, so only a
     // settlement made during this turn may outrank a late provider failure.
     let task_open_at_start = ctx
@@ -152,7 +161,11 @@ pub(crate) async fn execute(
     let ablation = runtime.parity_ablation;
     let status = aether_context::render::engine_runtime_state(&context_inputs);
     let resume_notes = crate::tool_interruption::resume_notes(runtime, ctx.agent.id)?;
-    let assembled = runtime.context.assemble_for_engine(context_inputs);
+    let assembled = if kind == EngineKind::CODEX {
+        runtime.context.assemble_for_codex(context_inputs)
+    } else {
+        runtime.context.assemble_for_engine(context_inputs)
+    };
     let mut status = if ablation.keeps_runtime_status(assembled.synthesized_task_message) {
         status
     } else {
@@ -203,6 +216,11 @@ pub(crate) async fn execute(
         assembled.reference_turn,
         assembled.new_user_message.as_ref(),
     );
+    let replay = if kind == EngineKind::CODEX {
+        replay.with_tool_ids()
+    } else {
+        replay
+    };
     let prepared = contract::prepare_user_prompt(
         &mut snapshot,
         &message,
@@ -211,15 +229,10 @@ pub(crate) async fn execute(
             nonce: &nonce,
         },
     );
-    let prompt = if let Some(session) = super::lost_session::pending_replay(runtime, ctx)? {
-        super::lost_session::record(
-            runtime,
-            ctx,
-            engine.kind(),
-            &session,
-            super::lost_session::TEARDOWN_UNCONFIRMED,
-            &replay,
-        )?;
+    let prompt = if let Some(pending) = pending_replay.as_ref().filter(|p| p.submission.is_none()) {
+        if pending.report_teardown {
+            lost_session::report_teardown_replay(runtime, ctx, &pending.lost_session, &replay)?;
+        }
         contract::resend_everything(&mut snapshot, &prepared, &replay)
             .unwrap_or_else(|| prepared.prompt.clone())
     } else {
@@ -290,7 +303,7 @@ pub(crate) async fn execute(
             .filter(|usage| Some(&usage.session) == ctx.agent.engine_session.as_ref())
             .and_then(|usage| usage.models.clone()),
         new_session_id: aether_engine::new_session_id(),
-        session_recorder: Some(super::session_recorder(runtime, ctx.agent.id)),
+        session_recorder: None,
         model: Some(resolved.model.id.clone()),
         // Launch the same explicit override (or omission) the ledger recorded.
         effort: snapshot.params.effort_effective,
@@ -370,6 +383,10 @@ pub(crate) async fn execute(
             });
         turn.temp_dir = crate::turn::agent_temp_dir(runtime, ctx.agent.id)?;
         turn.build_env = crate::build_cache::prepare(runtime, &ctx.agent)?;
+        turn.session_recorder = Some(match &pending_replay {
+            Some(pending) => lost_session::recorder(runtime, ctx, pending.clone()),
+            None => super::session_recorder(runtime, ctx.agent.id),
+        });
         let (req_tx, mut req_rx) = mpsc::channel(16);
         let registered = EngineTurnGuard::register(
             runtime,
@@ -392,8 +409,15 @@ pub(crate) async fn execute(
         let pending_request = !req_rx.is_empty();
         drop(registered);
         drop(req_rx);
-        if run.outcome.teardown_unconfirmed {
-            super::lost_session::fence(runtime, ctx)?;
+        if pending_replay.is_some() {
+            pending_replay = lost_session::after_run(runtime, ctx, &run)?;
+        }
+        if lost_session::stop_if_submission_uncertain(
+            runtime,
+            ctx,
+            &mut run,
+            pending_replay.as_ref(),
+        )? {
             break run;
         }
         // The provider answered, so whatever failed earlier is over: the stall
@@ -415,24 +439,6 @@ pub(crate) async fn execute(
                 run.outcome.error.as_deref().unwrap_or("unknown error"),
             ),
         };
-        if run.stalled.is_none() {
-            super::stall::clear_problem(runtime, ctx);
-        }
-        if let Some(silent) = run.stalled {
-            stalls += 1;
-            super::stall::record(
-                runtime,
-                ctx,
-                engine.kind(),
-                &resolved.model.id,
-                silent,
-                stalls,
-            )?;
-            if stalls > super::stall::MAX_RETRIES {
-                gave_up = Some(super::stall::gave_up(silent, stalls));
-                break run;
-            }
-        }
         // A crossed grant is not a lost session: retrying would spend past a
         // budget that is already gone. Nor is a transient failure to reopen
         // it: that session still holds its context and is waited out below.
@@ -447,28 +453,21 @@ pub(crate) async fn execute(
             && !pending_request
             && !recovered_session
             && !delivered
+            && (!run.outcome.teardown_unconfirmed || run.outcome.prompt_not_submitted)
             && let Some(session) = turn.session.as_deref()
         {
             recovered_session = true;
-            super::lost_session::record(
-                runtime,
-                ctx,
-                engine.kind(),
-                session,
-                run.outcome.error.as_deref().unwrap_or("no reason given"),
-                &replay,
-            )?;
+            pending_replay =
+                lost_session::replace(runtime, ctx, kind, session, &run.outcome, &replay)?;
             turn.session = None;
             turn.session_usage = Usage::default();
             turn.session_model_usage = None;
-            ctx.agent.engine_session = None;
             // The refused session retained nothing, so anything left out of
             // this prompt because it already held it must go in after all.
             // The snapshot is rewritten to what is really sent, its tail and
             // token_estimate recomputed over the rewritten messages, and the
             // `SnapshotCreated` re-announced so a store rebuilt from events
             // matches the stored row instead of the trimmed turn's record.
-            ctx.agent.engine_sent = None;
             if let Some(prompt) = contract::resend_everything(&mut snapshot, &prepared, &replay) {
                 turn.prompt = prompt;
                 let message_images = std::mem::take(&mut turn.images);
@@ -488,10 +487,29 @@ pub(crate) async fn execute(
                         .mutate(Mutation::PutSnapshot(snapshot.clone())),
                 )?;
             }
-            let hold = runtime.hold();
-            let row = crate::turn::agent_row_with_session(runtime, ctx, &hold)?;
-            runtime.apply_held(hold, Commit::new().mutate(Mutation::UpsertAgent(row)))?;
             continue;
+        }
+        if run.outcome.teardown_unconfirmed {
+            lost_session::fence(runtime, ctx, pending_replay.as_ref())?;
+            break run;
+        }
+        if run.stalled.is_none() {
+            super::stall::clear_problem(runtime, ctx);
+        }
+        if let Some(silent) = run.stalled {
+            stalls += 1;
+            super::stall::record(
+                runtime,
+                ctx,
+                engine.kind(),
+                &resolved.model.id,
+                silent,
+                stalls,
+            )?;
+            if stalls > super::stall::MAX_RETRIES {
+                gave_up = Some(super::stall::gave_up(silent, stalls));
+                break run;
+            }
         }
         let auth = auth_retry.applies(runtime, &ctx.agent, engine.kind(), model, class)?;
         let session_known = ctx.agent.engine_session.is_some();
@@ -615,7 +633,11 @@ pub(crate) async fn execute(
             }
         }
         run_settled = false;
-        turn.session.clone_from(&ctx.agent.engine_session);
+        if pending_replay.is_some() {
+            turn.session = None;
+        } else {
+            turn.session.clone_from(&ctx.agent.engine_session);
+        }
         if turn.session.is_none() {
             // Nothing reported a session, so nothing in one can be lost; a
             // fresh id keeps a half-created one from colliding with the retry.

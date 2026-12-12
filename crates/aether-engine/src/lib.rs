@@ -129,9 +129,19 @@ pub struct McpBridge {
     pub args: Vec<String>,
 }
 
-/// Persists evidence only for sessions explicitly created by this launch.
+/// Persists native session ownership and, for a Codex replay, prompt delivery state.
 pub trait SessionRecorder: Send + Sync + std::fmt::Debug {
     fn record(&self, engine: EngineKind, id: &str, log_paths: Vec<PathBuf>) -> Result<(), String>;
+
+    /// Digest of a previously submitted replay that a resumed thread must prove it holds.
+    fn codex_replay_to_confirm(&self) -> Option<&str> {
+        None
+    }
+
+    /// Persist the replay's dispatch before writing to the app-server, or confirm a verified replay.
+    fn before_codex_prompt(&self, _session: &str, _prompt: &str) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// One turn handed to an engine.

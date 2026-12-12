@@ -11,6 +11,13 @@ use aether_core::model::{ContentBlock, Message, MessageRole, ToolResultBlock};
 /// - tool calls without a following result get an error result;
 /// - the list starts with a user message.
 pub fn sanitize(messages: Vec<Message>) -> Vec<Message> {
+    sanitize_with_overlap(messages, false)
+}
+
+pub(crate) fn sanitize_with_overlap(
+    messages: Vec<Message>,
+    overlapping_calls: bool,
+) -> Vec<Message> {
     let mut out: Vec<Message> = Vec::with_capacity(messages.len());
     let mut open_calls: BTreeSet<String> = BTreeSet::new();
 
@@ -28,7 +35,7 @@ pub fn sanitize(messages: Vec<Message>) -> Vec<Message> {
             continue;
         }
         if message.role == MessageRole::Assistant {
-            if !open_calls.is_empty() {
+            if !overlapping_calls && !open_calls.is_empty() {
                 out.push(interrupted_results(&open_calls));
                 open_calls.clear();
             }
@@ -44,8 +51,21 @@ pub fn sanitize(messages: Vec<Message>) -> Vec<Message> {
         }
     }
     if !open_calls.is_empty() {
-        out.push(interrupted_results(&open_calls));
+        let interrupted = interrupted_results(&open_calls);
+        if overlapping_calls
+            && let Some(user) = out.last_mut().filter(|m| m.role == MessageRole::User)
+        {
+            // Keep the current inbox message at the end so replay can separate it.
+            user.content.splice(..0, interrupted.content);
+        } else {
+            out.push(interrupted);
+        }
     }
+    ensure_initial_user(&mut out);
+    out
+}
+
+fn ensure_initial_user(out: &mut Vec<Message>) {
     if out.first().is_some_and(|m| {
         m.role == MessageRole::Assistant
             && !m
@@ -55,7 +75,6 @@ pub fn sanitize(messages: Vec<Message>) -> Vec<Message> {
     }) {
         out.insert(0, Message::user_text("(session resumed)"));
     }
-    out
 }
 
 /// Signed summaries replace the history they summarize, including older summaries.
@@ -203,6 +222,30 @@ mod tests {
         let mut fresh = Vec::new();
         assert!(ensure_ends_with_user(&mut fresh, Some("ship it")));
         assert_eq!(fresh[0].text(), "Your task:\nship it");
+    }
+
+    #[test]
+    fn codex_calls_stay_open_across_later_starts_and_partial_results() {
+        let result =
+            |id, text| Message::user_blocks(vec![ContentBlock::tool_result_text(id, text, false)]);
+        let first = result("c1", "first output");
+        let second = result("c2", "second output");
+        let third = result("c3", "third output");
+        let out = sanitize_with_overlap(
+            vec![
+                Message::user_text("go"),
+                Message::assistant_blocks(vec![tool_use("c1")]),
+                Message::assistant_blocks(vec![tool_use("c2")]),
+                second.clone(),
+                Message::assistant_blocks(vec![tool_use("c3")]),
+                third.clone(),
+                first.clone(),
+            ],
+            true,
+        );
+        assert_eq!(out.len(), 5);
+        assert_eq!(out[2], second);
+        assert_eq!(out[4].content, [third.content, first.content].concat());
     }
 
     #[test]

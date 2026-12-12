@@ -39,6 +39,7 @@ read -r start
 echo '{{"jsonrpc":"2.0","id":2,"result":{{"thread":{{"id":"t1"}},"model":"m"}}}}'
 read -r turn
 echo '{{"jsonrpc":"2.0","id":3,"result":{{"turn":{{"id":"u1"}}}}}}'
+echo '{{"jsonrpc":"2.0","method":"item/completed","params":{{"item":{{"type":"agentMessage","id":"reply","text":"original reply"}}}}}}'
 {end}
 while :; do sleep 0.1; done
 "#
@@ -150,4 +151,42 @@ async fn a_launched_server_is_gone_too_when_its_turn_completes() {
 async fn a_failed_turn_lets_its_server_exit_before_reporting() {
     let ended = assert_turn_ends_with_server_gone(Ending::Failed, false).await;
     assert!(ended.outcome.is_error, "{:?}", ended.outcome);
+}
+
+#[tokio::test]
+async fn indeterminate_group_exit_preserves_one_flagged_done_inside_the_reap_budget() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    codex(dir.path(), Ending::Completed, false);
+    let mut engine = CodexAppEngine::new(dir.path().join("codex").to_string_lossy(), "test");
+    // Reading a file as a directory fails even for a privileged test runner.
+    engine.group_proc_root = Some(Path::new("/dev/null"));
+    let mut t = turn(None, false);
+    t.cwd = dir.path().to_path_buf();
+    t.extra_dirs.clear();
+    t.mcp = None;
+    let mut run = engine
+        .run(t, CancellationToken::new())
+        .await
+        .expect("spawns");
+    let receipts = tokio::time::timeout(crate::codex_app::REAP_GRACE, async {
+        let mut receipts = Vec::new();
+        while let Some(event) = run.events.recv().await {
+            if let EngineEvent::Done(outcome) = event {
+                receipts.push(outcome);
+            }
+        }
+        receipts
+    })
+    .await
+    .expect("the adapter closes inside the runtime reap budget");
+
+    let [receipt] = receipts.as_slice() else {
+        panic!("expected exactly one Done, got {receipts:?}");
+    };
+    assert!(receipt.teardown_unconfirmed);
+    assert!(!receipt.is_error);
+    assert!(receipt.closing_accounting);
+    assert_eq!(receipt.session.as_deref(), Some("t1"));
+    assert_eq!(receipt.stop_reason.as_deref(), Some("completed"));
+    assert_eq!(receipt.text.as_deref(), Some("original reply"));
 }

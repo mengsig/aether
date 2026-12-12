@@ -76,6 +76,8 @@ pub(super) struct Driver {
     held_done: Option<EngineOutcome>,
     /// The server group's lifeline watchdog, which outlives the server by design.
     pub(super) watchdog: Option<u32>,
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) group_proc_root: Option<&'static std::path::Path>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -164,6 +166,8 @@ impl Driver {
             hold_done: false,
             held_done: None,
             watchdog: None,
+            #[cfg(all(test, target_os = "linux"))]
+            group_proc_root: None,
         }
     }
 
@@ -219,6 +223,8 @@ impl Driver {
         let settled = self.state.completed || self.forced;
         let term_grace = (!settled).then_some(SERVER_EXIT_GRACE);
         let group = crate::group_stop::Group::new(pid, self.watchdog);
+        #[cfg(all(test, target_os = "linux"))]
+        let group = group.with_proc_root(self.group_proc_root);
         let confirmed = crate::group_stop::stop(group, child, term_grace).await;
         if !confirmed {
             tracing::warn!(
@@ -449,6 +455,18 @@ impl Driver {
                 Err(reason) => self.start_without_command_filters(reason).await,
             },
             Sent::ThreadStart | Sent::ThreadResume => {
+                if sent == Sent::ThreadResume
+                    && let Some(digest) = self
+                        .state
+                        .turn
+                        .session_recorder
+                        .as_ref()
+                        .and_then(|recorder| recorder.codex_replay_to_confirm())
+                    && !thread_holds_replay(&result["thread"], digest)
+                {
+                    self.finish_error("could not verify that the resumed Codex thread received the transcript replay".into()).await;
+                    return false;
+                }
                 self.environment_confirmed = loopback::confirms(result);
                 self.loopback_note_in_effect =
                     sent == Sent::ThreadResume && loopback_note_in_effect(&result["thread"]);
@@ -695,6 +713,17 @@ impl Driver {
     }
 
     async fn request(&mut self, sent: Sent, method: &str, params: Value) -> bool {
+        if sent == Sent::TurnStart
+            && let Some(recorder) = self.state.turn.session_recorder.as_ref()
+            && let Err(error) = recorder.before_codex_prompt(
+                self.state.thread_id.as_deref().unwrap_or_default(),
+                &self.state.turn.prompt,
+            )
+        {
+            self.finish_error(format!("could not record Codex replay delivery: {error}"))
+                .await;
+            return false;
+        }
         let id = self.next_id;
         self.next_id += 1;
         self.pending.insert(id, sent);
@@ -774,6 +803,22 @@ impl Driver {
             .await;
     }
 }
+
+fn thread_holds_replay(thread: &Value, digest: &str) -> bool {
+    debug_assert_eq!(digest.len(), 32);
+    thread["turns"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|turn| turn["items"].as_array())
+        .flatten()
+        .filter(|item| item["type"] == "userMessage")
+        .filter_map(|item| item["content"].as_array())
+        .flatten()
+        .filter_map(|input| input["text"].as_str())
+        .any(|text| aether_core::agent::EngineSentLayers::digest(text) == digest)
+}
+
 pub(super) fn init_params() -> Value {
     json!({
         "clientInfo": {

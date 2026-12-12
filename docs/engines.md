@@ -1094,6 +1094,11 @@ message. The agent continues instead of starting the task over. Codex holds
 the turn outcome while its app-server's process group exits and releases the
 thread's writer lock. If the teardown deadline expires, Aether keeps the
 outcome and replays the transcript into a fresh session on the next wake.
+The replay pairs parallel tool calls and results by ID. Codex records that
+replay is pending when it clears the lost session. Opening the replacement
+thread leaves the obligation pending. After an interrupted submission,
+Aether checks the replacement's saved user input before continuing. If it
+cannot confirm delivery, it keeps the obligation and pauses the agent.
 
 Aether exposes `inspect_state`, `list_models`, and `wait_for(wake_at=...)` to
 engines as well as API models. Absolute wake times include a timezone, must be

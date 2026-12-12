@@ -156,22 +156,32 @@ impl ContextManager {
     }
 
     pub fn assemble(&self, inputs: ContextInputs<'_>) -> Assembled {
-        self.assemble_with_placement(inputs, false)
+        self.assemble_with_placement(inputs, false, false)
     }
 
     /// Native sessions hoist the original assignment and status into their user turn.
     pub fn assemble_for_engine(&self, inputs: ContextInputs<'_>) -> Assembled {
-        self.assemble_with_placement(inputs, true)
+        self.assemble_with_placement(inputs, true, false)
     }
 
-    fn assemble_with_placement(&self, mut inputs: ContextInputs<'_>, native: bool) -> Assembled {
+    /// Codex records each native tool start separately, including overlapping calls.
+    pub fn assemble_for_codex(&self, inputs: ContextInputs<'_>) -> Assembled {
+        self.assemble_with_placement(inputs, true, true)
+    }
+
+    fn assemble_with_placement(
+        &self,
+        mut inputs: ContextInputs<'_>,
+        native: bool,
+        overlapping_calls: bool,
+    ) -> Assembled {
         let mut budget =
             ContextBudget::for_profile(inputs.capabilities, inputs.agent.config.max_output_tokens);
         inputs.tools.sort_by(|a, b| a.name.cmp(&b.name));
         let (mut layers, memory_ids) = self.prompt_layers(&inputs, &budget, native);
         let tool_tokens = self.estimator.tools(&inputs.tools);
         let fixed = layers.iter().map(|layer| layer.tokens).sum::<u32>() + tool_tokens;
-        let tail = self.fit_transcript(&inputs, &mut budget, fixed);
+        let tail = self.fit_transcript(&inputs, &mut budget, fixed, overlapping_calls);
         let evidence_tokens = add_checkpoint_evidence(
             &mut layers,
             inputs.checkpoint,
@@ -308,6 +318,7 @@ impl ContextManager {
         inputs: &ContextInputs<'_>,
         budget: &mut ContextBudget,
         fixed_tokens: u32,
+        overlapping_calls: bool,
     ) -> FittedTail {
         let mut messages: Vec<_> = inputs
             .transcript
@@ -324,7 +335,7 @@ impl ContextManager {
         if signed {
             budget.server_compaction = false;
         }
-        let mut messages = transcript::sanitize(messages);
+        let mut messages = transcript::sanitize_with_overlap(messages, overlapping_calls);
         let objective = inputs.task.map(|task| task.objective.as_str());
         let synthesized_task_message = new_user_message.is_none()
             && messages.is_empty()
@@ -340,6 +351,7 @@ impl ContextManager {
             count,
             budget.tail_budget(fixed_tokens),
             signed,
+            overlapping_calls,
         );
         let reference_turn = references::attach_reference_images(
             &mut messages,
@@ -472,6 +484,7 @@ fn trim_transcript(
     count: impl Fn(&[Message]) -> u32,
     budget: u32,
     signed: bool,
+    overlapping_calls: bool,
 ) -> (usize, u32) {
     let mut dropped = 0;
     let mut tokens = count(messages);
@@ -481,7 +494,7 @@ fn trim_transcript(
         dropped += transcript::drop_oldest_exchange(messages);
         debug_assert!(messages.len() < before);
         let before_sanitize = messages.len();
-        *messages = transcript::sanitize(std::mem::take(messages));
+        *messages = transcript::sanitize_with_overlap(std::mem::take(messages), overlapping_calls);
         debug_assert!(messages.len() <= before_sanitize);
         tokens = count(messages);
     }

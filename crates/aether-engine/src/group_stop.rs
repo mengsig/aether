@@ -23,6 +23,8 @@ pub(crate) struct Group {
     leader: u32,
     /// The group's lifeline watchdog: a member that outlives the stop by design.
     watchdog: Option<u32>,
+    #[cfg(all(test, target_os = "linux"))]
+    proc_root: Option<&'static std::path::Path>,
 }
 
 impl Group {
@@ -32,7 +34,17 @@ impl Group {
             "not an engine child pid: {leader}"
         );
         assert_ne!(watchdog, Some(leader), "the watchdog never leads the group");
-        Self { leader, watchdog }
+        Self {
+            leader,
+            watchdog,
+            #[cfg(all(test, target_os = "linux"))]
+            proc_root: None,
+        }
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn with_proc_root(self, proc_root: Option<&'static std::path::Path>) -> Self {
+        Self { proc_root, ..self }
     }
 }
 
@@ -87,7 +99,10 @@ async fn finish_kill(group: Group, _child: &mut Child) -> bool {
 fn running(group: Group) -> bool {
     let (pgid, watchdog) = (group.leader.to_string(), group.watchdog);
     let mut found = false;
-    let listed = aether_spawn::visit_processes(std::path::Path::new("/proc"), |member| {
+    let proc_root = std::path::Path::new("/proc");
+    #[cfg(test)]
+    let proc_root = group.proc_root.unwrap_or(proc_root);
+    let listed = aether_spawn::visit_processes(proc_root, |member| {
         found = found || (Some(member) != watchdog && running_member(member, pgid.as_bytes())?);
         Ok(())
     });

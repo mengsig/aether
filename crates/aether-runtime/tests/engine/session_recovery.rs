@@ -1,9 +1,13 @@
 //! Lost sessions and context-collapse recovery.
 use super::*;
+
+#[path = "session_recovery_restart.rs"]
+mod restart;
 enum SessionFailure {
     ResumeRefused {
         reason: &'static str,
         follow_up: &'static str,
+        teardown_unconfirmed: bool,
     },
     TeardownUnconfirmed,
 }
@@ -27,6 +31,7 @@ impl LostSessionEngine {
 
 const PRIOR_COMMAND: &str = "grep -c sentinel ledger.csv";
 const PRIOR_OUTPUT: &str = "41 sentinel rows";
+const OVERLAPPING_OUTPUT: &str = "9 processed entries";
 
 #[async_trait::async_trait]
 impl Engine for LostSessionEngine {
@@ -47,12 +52,15 @@ impl Engine for LostSessionEngine {
             let mut prompts = self.prompts.lock().unwrap();
             let first_launch = prompts.is_empty();
             let refusal = match self.failure {
-                SessionFailure::ResumeRefused { reason, follow_up }
-                    if turn.session.is_some()
-                        && turn.prompt.contains(follow_up)
-                        && !prompts.iter().any(|prompt| prompt.contains(follow_up)) =>
+                SessionFailure::ResumeRefused {
+                    reason,
+                    follow_up,
+                    teardown_unconfirmed,
+                } if turn.session.is_some()
+                    && turn.prompt.contains(follow_up)
+                    && !prompts.iter().any(|prompt| prompt.contains(follow_up)) =>
                 {
-                    Some(reason)
+                    Some((reason, teardown_unconfirmed))
                 }
                 _ => None,
             };
@@ -61,13 +69,15 @@ impl Engine for LostSessionEngine {
         };
         let teardown_unconfirmed =
             matches!(self.failure, SessionFailure::TeardownUnconfirmed) && first_launch;
-        let (events, rx) = mpsc::channel(4);
-        if let Some(refusal) = refusal {
+        let (events, rx) = mpsc::channel(6);
+        if let Some((refusal, teardown_unconfirmed)) = refusal {
             events
                 .try_send(EngineEvent::Done(EngineOutcome {
                     is_error: true,
                     error: Some(refusal.into()),
                     session_lost: true,
+                    prompt_not_submitted: true,
+                    teardown_unconfirmed,
                     ..Default::default()
                 }))
                 .expect("refused resume receipt");
@@ -75,10 +85,15 @@ impl Engine for LostSessionEngine {
             let session = turn
                 .session
                 .unwrap_or_else(|| format!("s{}", ulid::Ulid::generate()));
-            for event in history_with_receipt(session, teardown_unconfirmed) {
-                events
-                    .try_send(event)
-                    .expect("one tool, one session, one receipt");
+            let [call, result, session, done] = history_with_receipt(session, teardown_unconfirmed);
+            events.try_send(call).unwrap();
+            if first_launch && self.kind == EngineKind::CODEX {
+                let [call, result] = overlapping_tool();
+                events.try_send(call).unwrap();
+                events.try_send(result).unwrap();
+            }
+            for event in [result, session, done] {
+                events.try_send(event).unwrap();
             }
         }
         Ok(EngineRun {
@@ -88,6 +103,26 @@ impl Engine for LostSessionEngine {
             stop: None,
         })
     }
+}
+
+fn overlapping_tool() -> [EngineEvent; 2] {
+    [
+        EngineEvent::Assistant {
+            content: vec![ContentBlock::ToolUse {
+                id: "overlapping-call".into(),
+                name: "shell".into(),
+                input: serde_json::json!({"command": "grep -c processed ledger.csv"}),
+            }],
+            usage: None,
+            model: None,
+        },
+        EngineEvent::ToolResult {
+            tool_use_id: "overlapping-call".into(),
+            content: OVERLAPPING_OUTPUT.into(),
+            is_error: false,
+            exit_code: Some(0),
+        },
+    ]
 }
 
 fn history_with_receipt(session: String, teardown_unconfirmed: bool) -> [EngineEvent; 4] {
@@ -116,6 +151,7 @@ fn history_with_receipt(session: String, teardown_unconfirmed: bool) -> [EngineE
         },
         EngineEvent::Done(EngineOutcome {
             text: Some("done".into()),
+            closing_accounting: true,
             teardown_unconfirmed,
             ..Default::default()
         }),
@@ -133,6 +169,7 @@ async fn a_refused_session_is_re_sent_everything_the_gate_left_out() {
         SessionFailure::ResumeRefused {
             reason: "No conversation found with session ID: s1",
             follow_up: "carry on",
+            teardown_unconfirmed: false,
         },
         prompts.clone(),
     ));
@@ -295,6 +332,15 @@ fn start_codex_recovery_agent(h: &Harness) -> AgentId {
 /// transcript - the tool already run and what it printed - not start over.
 #[tokio::test]
 async fn a_lost_codex_thread_is_recorded_and_its_transcript_replayed() {
+    assert_codex_replays_after_refusal(false).await;
+}
+
+#[tokio::test]
+async fn a_refused_codex_resume_with_unconfirmed_teardown_retries_fresh() {
+    assert_codex_replays_after_refusal(true).await;
+}
+
+async fn assert_codex_replays_after_refusal(teardown_unconfirmed: bool) {
     const REFUSAL: &str = "could not resume thread: thread t1 already has an active writer";
     let prompts = Arc::new(Mutex::new(Vec::new()));
     let engine: Arc<dyn Engine> = Arc::new(LostSessionEngine::new(
@@ -302,6 +348,7 @@ async fn a_lost_codex_thread_is_recorded_and_its_transcript_replayed() {
         SessionFailure::ResumeRefused {
             reason: REFUSAL,
             follow_up: "now report it",
+            teardown_unconfirmed,
         },
         prompts.clone(),
     ));
@@ -319,12 +366,51 @@ async fn a_lost_codex_thread_is_recorded_and_its_transcript_replayed() {
     h.runtime
         .send_message(id, vec![ContentBlock::text("now report it")], Actor::user())
         .expect("send");
-    wait_for(h.store.as_ref(), id, |a| {
-        a.stats.turns > started.stats.turns && a.status.kind() == AgentStatusKind::Waiting
-    })
-    .await;
+    let recovered = tokio::time::timeout(
+        Duration::from_secs(4),
+        wait_for(h.store.as_ref(), id, |a| {
+            a.status.is_terminal()
+                || (a.stats.turns > started.stats.turns
+                    && a.status.kind() == AgentStatusKind::Waiting)
+        }),
+    )
+    .await
+    .expect("the resume or replacement finished");
+    assert_eq!(recovered.status.kind(), AgentStatusKind::Waiting);
+    assert_ne!(
+        recovered.engine_session.as_deref(),
+        Some(lost_session.as_str())
+    );
+    if teardown_unconfirmed {
+        assert_eq!(
+            recovery_event(&h, id, "engine.teardown_unconfirmed")["session"],
+            lost_session
+        );
+    }
 
-    let sent = prompts.lock().unwrap().clone();
+    assert_codex_retry_prompts(&prompts.lock().unwrap());
+    let recorded = recovery_event(&h, id, "engine.session_lost");
+    let events = h
+        .store
+        .events(0, 10_000, &EventFilter::for_agent(id))
+        .unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(
+                &e.kind, EventKind::Custom { name, .. } if name == "engine.session_lost"
+            ))
+            .count(),
+        1
+    );
+    assert_eq!(recorded["error"], REFUSAL);
+    assert_eq!(recorded["engine"], "codex");
+    assert_eq!(recorded["session"], lost_session.as_str());
+    assert!(recorded["replayed_messages"].as_u64() > Some(0));
+    h.runtime.shutdown().await;
+}
+
+fn assert_codex_retry_prompts(sent: &[String]) {
     assert_eq!(
         sent.len(),
         4,
@@ -337,7 +423,12 @@ async fn a_lost_codex_thread_is_recorded_and_its_transcript_replayed() {
         sent[2]
     );
     let fresh = &sent[3];
-    for prior in [PRIOR_COMMAND, PRIOR_OUTPUT, "count the ledger sentinels"] {
+    for prior in [
+        PRIOR_COMMAND,
+        PRIOR_OUTPUT,
+        OVERLAPPING_OUTPUT,
+        "count the ledger sentinels",
+    ] {
         assert!(
             fresh.contains(prior),
             "the fresh thread lacks {prior:?}: {fresh}"
@@ -348,24 +439,10 @@ async fn a_lost_codex_thread_is_recorded_and_its_transcript_replayed() {
         "the replayed work comes before the message that wakes the agent: {fresh}"
     );
     assert_eq!(fresh.matches("now report it").count(), 1, "{fresh}");
-
-    let events = h
-        .store
-        .events(0, 10_000, &EventFilter::for_agent(id))
-        .expect("events");
-    let recorded: Vec<&serde_json::Value> = events
-        .iter()
-        .filter_map(|e| match &e.kind {
-            EventKind::Custom { name, payload } if name == "engine.session_lost" => Some(payload),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(recorded.len(), 1, "one lost thread, one record");
-    assert_eq!(recorded[0]["error"], REFUSAL);
-    assert_eq!(recorded[0]["engine"], "codex");
-    assert_eq!(recorded[0]["session"], lost_session.as_str());
-    assert!(recorded[0]["replayed_messages"].as_u64() > Some(0));
-    h.runtime.shutdown().await;
+    assert!(
+        !fresh.contains("Interrupted before this tool ran"),
+        "{fresh}"
+    );
 }
 
 #[tokio::test]

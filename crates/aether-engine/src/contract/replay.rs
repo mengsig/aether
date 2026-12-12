@@ -14,6 +14,7 @@ The tool calls in it already ran; continue from where it ends instead of startin
 #[derive(Debug, Default)]
 pub struct Replay {
     messages: Vec<Message>,
+    tool_ids: bool,
 }
 
 impl Replay {
@@ -47,7 +48,16 @@ impl Replay {
                 .flat_map(|m| &m.content)
                 .all(|b| !is_reasoning(b))
         );
-        Self { messages: tail }
+        Self {
+            messages: tail,
+            tool_ids: false,
+        }
+    }
+
+    /// Codex can return parallel tool results out of order.
+    pub fn with_tool_ids(mut self) -> Self {
+        self.tool_ids = true;
+        self
     }
 
     pub fn is_empty(&self) -> bool {
@@ -69,7 +79,7 @@ impl Replay {
         );
         let mut body = String::new();
         for message in &self.messages {
-            render_message(&mut body, message, nonce);
+            render_message(&mut body, message, nonce, self.tool_ids);
         }
         if body.trim().is_empty() {
             return None;
@@ -98,26 +108,29 @@ fn end_marker(nonce: &str) -> String {
     format!("--- end replay [{nonce}] ---")
 }
 
-fn render_message(out: &mut String, message: &Message, nonce: &str) {
+fn render_message(out: &mut String, message: &Message, nonce: &str, tool_ids: bool) {
     let role = match message.role {
         MessageRole::User => "user",
         MessageRole::Assistant => "assistant",
     };
     out.push_str(&format!("[{role} {nonce}]\n"));
     for block in &message.content {
-        render_block(out, block);
+        render_block(out, block, tool_ids);
     }
 }
 
-fn render_block(out: &mut String, block: &ContentBlock) {
+fn render_block(out: &mut String, block: &ContentBlock, tool_ids: bool) {
     match block {
         ContentBlock::Text { text } => push_line(out, text.trim()),
         ContentBlock::Thinking { .. } | ContentBlock::ResponsesReasoning(_) => {}
-        ContentBlock::ToolUse { name, input, .. } => {
-            push_line(out, &format!("(tool call {name} {input})"));
+        ContentBlock::ToolUse { id, name, input } => {
+            let id = tool_id_label(id, tool_ids);
+            push_line(out, &format!("(tool call {name}{id} {input})"));
         }
         ContentBlock::ToolResult {
-            content, is_error, ..
+            tool_use_id,
+            content,
+            is_error,
         } => {
             let text: Vec<&str> = content
                 .iter()
@@ -126,18 +139,26 @@ fn render_block(out: &mut String, block: &ContentBlock) {
                     ToolResultBlock::Image { .. } => "[image]",
                 })
                 .collect();
-            let label = if *is_error {
-                "(tool result, error)"
-            } else {
-                "(tool result)"
-            };
-            push_line(out, &format!("{label} {}", text.join("\n")));
+            let status = if *is_error { ", error" } else { "" };
+            let id = tool_id_label(tool_use_id, tool_ids);
+            push_line(
+                out,
+                &format!("(tool result{id}{status}) {}", text.join("\n")),
+            );
         }
         ContentBlock::Image { .. } => push_line(out, "[image]"),
         ContentBlock::ImageRef(image) => push_line(out, &image.label()),
         ContentBlock::Compaction { content, .. } => {
             push_line(out, &format!("(earlier summary) {}", content.trim()));
         }
+    }
+}
+
+fn tool_id_label(id: &str, include: bool) -> String {
+    if include {
+        format!(" id={}", serde_json::json!(id))
+    } else {
+        String::new()
     }
 }
 
@@ -205,6 +226,41 @@ mod tests {
         let replay = Replay::from_tail(vec![current.clone()], None, Some(&current));
         assert!(replay.is_empty());
         assert_eq!(replay.render(NONCE), None);
+    }
+
+    #[test]
+    fn reverse_order_results_keep_their_call_ids() {
+        let calls = Message::assistant_blocks(
+            ["first", "second"]
+                .map(|id| ContentBlock::ToolUse {
+                    id: id.into(),
+                    name: "shell".into(),
+                    input: json!({}),
+                })
+                .into(),
+        );
+        let results = Message::user_blocks(
+            ["second", "first"]
+                .map(|id| ContentBlock::tool_result_text(id, "same output", false))
+                .into(),
+        );
+        let text = Replay::from_tail(vec![calls, results], None, None)
+            .with_tool_ids()
+            .render(NONCE)
+            .expect("a replay");
+        let records: Vec<_> = text
+            .lines()
+            .filter(|line| line.starts_with("(tool "))
+            .collect();
+        assert_eq!(
+            records,
+            [
+                "(tool call shell id=\"first\" {})",
+                "(tool call shell id=\"second\" {})",
+                "(tool result id=\"second\") same output",
+                "(tool result id=\"first\") same output",
+            ]
+        );
     }
 
     #[test]
