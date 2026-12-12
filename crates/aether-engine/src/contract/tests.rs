@@ -190,8 +190,8 @@ fn session_loss_replays_the_transcript_after_the_fence_and_before_the_message() 
     assert!(fence_end < history, "{restored}");
     assert!(restored.contains("saved progress"), "{restored}");
     assert!(
-        restored.ends_with("\n\nreminder: finish the task"),
-        "{restored}"
+        restored.ends_with("--- end replay [abcdefgh] ---\n\nreminder: finish the task"),
+        "the replay ends at this turn's own marker, right before the message: {restored}"
     );
     assert_eq!(restored.matches("reminder: finish the task").count(), 1);
     assert_eq!(resumed.messages[0].text(), restored);

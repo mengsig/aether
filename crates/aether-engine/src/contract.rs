@@ -36,6 +36,8 @@ pub struct Prepared {
     pub full_head: String,
     /// The turn's own message, after every harness block.
     pub message: String,
+    /// The turn's fence nonce, shortened as the markers carry it.
+    pub nonce: String,
     /// Digest of every hoistable layer this turn rendered - including one
     /// left out because the session already holds it, which is why the whole
     /// map can be recorded as what the session has been sent.
@@ -170,6 +172,7 @@ pub fn prepare_user_prompt(
         prompt,
         full_head,
         message: message.to_owned(),
+        nonce: short_nonce(plan.nonce).to_owned(),
         sent,
     }
 }
@@ -185,7 +188,7 @@ pub fn resend_everything(
     prepared: &Prepared,
     replay: &Replay,
 ) -> Option<String> {
-    let prompt = match replay.render() {
+    let prompt = match replay.render(&prepared.nonce) {
         Some(history) if prepared.message.is_empty() => format!("{}{history}", prepared.full_head),
         Some(history) => format!("{}{history}\n\n{}", prepared.full_head, prepared.message),
         None => format!("{}{}", prepared.full_head, prepared.message),

@@ -986,6 +986,55 @@ pub(crate) fn signal_group(pid: u32, signal: Signal) -> bool {
     }
 }
 
+/// Whether the group led by `pid` still has a running member that is not
+/// this process's own child: the leader its owner reaps, or the group's
+/// lifeline watchdog. A member that exited holds no files or locks, even
+/// before it is reaped.
+#[cfg(target_os = "linux")]
+pub(crate) fn group_has_running_stranger(pid: u32) -> bool {
+    assert!(
+        (2..=i32::MAX as u32).contains(&pid),
+        "not an engine child pid: {pid}"
+    );
+    let (group, own) = (pid.to_string(), std::process::id().to_string());
+    let mut found = false;
+    let listed = aether_spawn::visit_processes(Path::new("/proc"), |member| {
+        found = found || running_stranger(member, &group, &own);
+        Ok(())
+    });
+    if let Err(error) = listed {
+        tracing::warn!(pid, %error, "could not list the engine process group");
+        return false;
+    }
+    found
+}
+
+/// Off Linux no watchdog joins the group, so any member counts.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn group_has_running_stranger(pid: u32) -> bool {
+    match killpg(Pid::from_raw(pid as i32), None) {
+        Ok(()) | Err(Errno::EPERM) => true,
+        Err(_) => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn running_stranger(member: u32, group: &str, own: &str) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{member}/stat")) else {
+        return false;
+    };
+    // The command name may hold spaces and parentheses; fields follow the last ')'.
+    let Some(end) = stat.rfind(')') else {
+        return false;
+    };
+    let mut fields = stat[end + 1..].split_whitespace();
+    let (Some(state), Some(parent), Some(pgrp)) = (fields.next(), fields.next(), fields.next())
+    else {
+        return false;
+    };
+    pgrp == group && parent != own && state != "Z" && state != "X"
+}
+
 /// A fresh session id in the UUID form both CLIs accept.
 pub fn new_session_id() -> String {
     let u = ulid::Ulid::generate().to_bytes();

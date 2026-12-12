@@ -1,26 +1,37 @@
 //! Issue #565: the app-server holds its thread's writer lock until it exits,
-//! so a turn is reported over only once its server is gone.
+//! so a turn is reported over only once its server is gone - including a
+//! native server the npm launcher runs as its child.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use super::*;
 
-/// A `codex app-server` stand-in that records its pid, runs one turn and then
-/// lingers: ignoring SIGTERM after a completed turn, and after a failed one -
-/// its output closed, as a crashing server's is - obeying it.
-fn lingering_app_server(dir: &Path, complete: bool) {
-    let (trap, end) = if complete {
-        (
+/// How the stand-in ends its one turn.
+#[derive(Clone, Copy)]
+enum Ending {
+    /// `turn/completed`, then it lingers ignoring SIGTERM.
+    Completed,
+    /// Its output closes, as a crashing server's does, and it lingers until SIGTERM.
+    Failed,
+}
+
+/// A `codex app-server` stand-in, `server`, that takes the thread's writer
+/// lock (an flock on `lock`, as Codex does), records its pid and runs one turn.
+fn native_server(dir: &Path, ending: Ending) {
+    let (trap, end) = match ending {
+        Ending::Completed => (
             "trap '' TERM",
             r#"echo '{"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"id":"u1","status":"completed","items":[]}}}'"#,
-        )
-    } else {
-        ("trap 'exit 0' TERM", "exec >&- 2>&-")
+        ),
+        Ending::Failed => ("trap 'exit 0' TERM", "exec >&- 2>&-"),
     };
     let script = format!(
         r#"#!/bin/sh
-echo $$ > "$(dirname "$0")/pid"
+here="$(dirname "$0")"
+exec 9>"$here/lock"
+flock 9
+echo $$ > "$here/pid"
 {trap}
 read -r init
 echo '{{"jsonrpc":"2.0","id":1,"result":{{}}}}'
@@ -32,12 +43,30 @@ echo '{{"jsonrpc":"2.0","id":3,"result":{{"turn":{{"id":"u1"}}}}}}'
 while :; do sleep 0.1; done
 "#
     );
-    crate::test_script::write(&dir.join("codex"), &script);
+    crate::test_script::write(&dir.join("server"), &script);
 }
 
-/// Run one turn on the stand-in in `dir`; the outcome, and whether its
-/// server was still alive when the outcome arrived.
-async fn run_turn(dir: &Path) -> (EngineOutcome, bool, Duration) {
+/// The `codex` Aether launches: the server itself, or a launcher that runs it
+/// as a child and waits, as the npm `codex` launcher does.
+fn codex(dir: &Path, ending: Ending, launched: bool) {
+    native_server(dir, ending);
+    let script = match launched {
+        false => "#!/bin/sh\nexec \"$(dirname \"$0\")/server\"\n",
+        true => "#!/bin/sh\n\"$(dirname \"$0\")/server\" <&0 &\nwait\n",
+    };
+    crate::test_script::write(&dir.join("codex"), script);
+}
+
+/// What one turn on the stand-in in `dir` reported, and the state of its
+/// server and writer lock at the moment the outcome arrived.
+struct Ended {
+    outcome: EngineOutcome,
+    server_alive: bool,
+    lock_free: bool,
+    elapsed: Duration,
+}
+
+async fn run_turn(dir: &Path) -> Ended {
     let engine = CodexAppEngine::new(dir.join("codex").to_string_lossy(), "test");
     let mut t = turn(None, false);
     t.cwd = dir.to_path_buf();
@@ -60,40 +89,59 @@ async fn run_turn(dir: &Path) -> (EngineOutcome, bool, Duration) {
     .await
     .expect("the stand-in ends the turn");
     let elapsed = started.elapsed();
+    let lock = std::fs::File::open(dir.join("lock")).expect("the server made its lock");
+    let lock_free = lock.try_lock().is_ok();
     let pid: i32 = std::fs::read_to_string(dir.join("pid"))
-        .expect("the stand-in recorded its pid")
+        .expect("the server recorded its pid")
         .trim()
         .parse()
         .expect("a pid");
     assert!(pid > 1, "not a server pid: {pid}");
-    let alive = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok();
-    (outcome, alive, elapsed)
+    let server_alive = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok();
+    Ended {
+        outcome,
+        server_alive,
+        lock_free,
+        elapsed,
+    }
+}
+
+async fn assert_turn_ends_with_server_gone(ending: Ending, launched: bool) -> Ended {
+    let dir = tempfile::tempdir().expect("tempdir");
+    codex(dir.path(), ending, launched);
+    let ended = run_turn(dir.path()).await;
+    assert!(
+        ended.lock_free,
+        "the next turn's thread/resume would meet the writer lock"
+    );
+    assert!(!ended.server_alive, "the server outlived its turn");
+    ended
 }
 
 #[tokio::test]
 async fn a_completed_turn_ends_only_once_its_server_is_gone() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    lingering_app_server(dir.path(), true);
-    let (outcome, alive, elapsed) = run_turn(dir.path()).await;
-    assert!(!outcome.is_error, "{outcome:?}");
+    let ended = assert_turn_ends_with_server_gone(Ending::Completed, false).await;
+    assert!(!ended.outcome.is_error, "{:?}", ended.outcome);
     assert!(
-        !alive,
-        "the next turn's thread/resume would meet its writer lock"
+        ended.elapsed < Duration::from_secs(2),
+        "a completed turn's server is killed, not waited on: {:?}",
+        ended.elapsed
     );
+}
+
+#[tokio::test]
+async fn a_launched_server_is_gone_too_when_its_turn_completes() {
+    let ended = assert_turn_ends_with_server_gone(Ending::Completed, true).await;
+    assert!(!ended.outcome.is_error, "{:?}", ended.outcome);
     assert!(
-        elapsed < Duration::from_secs(2),
-        "a completed turn's server is killed, not waited on: {elapsed:?}"
+        ended.elapsed < Duration::from_secs(2),
+        "{:?}",
+        ended.elapsed
     );
 }
 
 #[tokio::test]
 async fn a_failed_turn_lets_its_server_exit_before_reporting() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    lingering_app_server(dir.path(), false);
-    let (outcome, alive, _) = run_turn(dir.path()).await;
-    assert!(outcome.is_error, "{outcome:?}");
-    assert!(
-        !alive,
-        "the next turn's thread/resume would meet its writer lock"
-    );
+    let ended = assert_turn_ends_with_server_gone(Ending::Failed, false).await;
+    assert!(ended.outcome.is_error, "{:?}", ended.outcome);
 }
