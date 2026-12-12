@@ -146,7 +146,7 @@ pub(super) async fn answer_question(
 }
 
 /// The unconsumed inbox items one input line may carry, as one user message.
-pub(super) struct PendingInbox {
+pub(crate) struct PendingInbox {
     pub(super) message: aether_core::model::Message,
     pub(super) ids: Vec<aether_core::id::InboxItemId>,
     pub(super) up_to: u64,
@@ -156,7 +156,24 @@ pub(super) struct PendingInbox {
 }
 
 impl PendingInbox {
-    pub(super) fn consumption_events(&self, ctx: &TurnCtx) -> Vec<aether_core::event::EventDraft> {
+    pub(crate) fn from_assembled(
+        assembled: &aether_context::Assembled,
+        items: &[aether_core::inbox::InboxItem],
+    ) -> Option<Self> {
+        let up_to = assembled.consumed_up_to?;
+        debug_assert_eq!(items.last().map(|item| item.seq), Some(up_to));
+        debug_assert_eq!(assembled.consumed_inbox.len(), items.len());
+        debug_assert!(assembled.new_user_message.is_some());
+        Some(Self {
+            message: assembled.new_user_message.clone()?,
+            ids: assembled.consumed_inbox.clone(),
+            up_to,
+            from_user: crate::turn::has_direct_user_message(items),
+            more_queued: false,
+        })
+    }
+
+    pub(super) fn receipt(&self, ctx: &TurnCtx) -> InboxReceipt {
         debug_assert_eq!(self.message.role, MessageRole::User);
         debug_assert!(!self.ids.is_empty());
         let mut events = vec![
@@ -173,7 +190,31 @@ impl PendingInbox {
         if self.from_user {
             events.push(crate::turn::reply_obligation::owed_draft(ctx, self.up_to));
         }
-        events
+        InboxReceipt {
+            up_to: self.up_to,
+            events,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct InboxReceipt {
+    up_to: u64,
+    events: Vec<aether_core::event::EventDraft>,
+}
+
+impl InboxReceipt {
+    pub(super) fn append_to(self, row: &mut aether_core::agent::Agent, commit: &mut Commit) {
+        debug_assert!(!self.events.is_empty());
+        debug_assert!(
+            self.events
+                .iter()
+                .all(|event| event.agent_id == Some(row.id))
+        );
+        if self.up_to > row.inbox_cursor {
+            row.inbox_cursor = self.up_to;
+            commit.events.extend(self.events);
+        }
     }
 }
 
@@ -209,18 +250,33 @@ pub(super) fn record_consumed(
     // Acceptance orders the message after any text still arriving for the
     // previous input. A reply emitted before this point cannot answer it.
     let hold = runtime.hold();
-    let mut row = crate::turn::agent_row(runtime, ctx, &hold)?;
+    let mut commit = Commit::new();
+    append_consumption(runtime, ctx, &hold, &mut commit, &pending)?;
+    if !commit.mutations.is_empty() {
+        runtime.apply_held(hold, commit)?;
+    }
+    Ok(())
+}
+
+/// Add acknowledged input to the same commit as the effect that proves delivery.
+pub(super) fn append_consumption(
+    runtime: &Runtime,
+    ctx: &mut TurnCtx,
+    hold: &crate::CommitHold<'_>,
+    commit: &mut Commit,
+    pending: &PendingInbox,
+) -> Result<()> {
+    let mut row = crate::turn::agent_row(runtime, ctx, hold)?;
+    let before = row.inbox_cursor;
+    pending.receipt(ctx).append_to(&mut row, commit);
     if pending.up_to > ctx.agent.inbox_cursor {
         crate::turn::reply_obligation::owe(ctx, pending.from_user);
     }
-    ctx.agent.inbox_cursor = row.inbox_cursor.max(pending.up_to);
-    if row.inbox_cursor < pending.up_to {
+    ctx.agent.inbox_cursor = row.inbox_cursor;
+    if row.inbox_cursor > before {
         ctx.agent.updated_at = now();
-        row.inbox_cursor = pending.up_to;
         row.updated_at = ctx.agent.updated_at;
-        let mut commit = Commit::new().mutate(Mutation::UpsertAgent(row));
-        commit.events = pending.consumption_events(ctx);
-        runtime.apply_held(hold, commit)?;
+        commit.push_mutation(Mutation::UpsertAgent(row));
     }
     Ok(())
 }

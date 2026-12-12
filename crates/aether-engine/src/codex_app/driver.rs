@@ -723,8 +723,11 @@ impl Driver {
             && let Err(error) = recorder
                 .before_codex_prompt(self.state.thread_id.as_deref(), &self.state.turn.prompt)
         {
-            self.finish_error(format!("could not record Codex replay delivery: {error}"))
-                .await;
+            let mut outcome =
+                self.error_outcome(format!("could not record Codex replay delivery: {error}"));
+            outcome.stale_replay_selection =
+                matches!(error, crate::EngineError::StaleReplaySelection);
+            self.finish_with_error(outcome).await;
             return false;
         }
         let id = self.next_id;
@@ -780,6 +783,12 @@ impl Driver {
     }
 
     async fn finish_error(&mut self, error: String) {
+        self.finish_with_error(self.error_outcome(error)).await;
+    }
+
+    async fn finish_with_error(&mut self, outcome: EngineOutcome) {
+        debug_assert!(outcome.is_error);
+        debug_assert!(outcome.error.is_some());
         if self.state.done {
             return;
         }
@@ -797,9 +806,7 @@ impl Driver {
                 })
                 .await;
         }
-        let _ = self
-            .emit(EngineEvent::Done(self.error_outcome(error)))
-            .await;
+        let _ = self.emit(EngineEvent::Done(outcome)).await;
     }
 
     fn error_outcome(&self, error: String) -> EngineOutcome {

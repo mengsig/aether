@@ -82,7 +82,11 @@ impl crate::SessionRecorder for ReplayConfirmation {
         Some(&self.digest)
     }
 
-    fn before_codex_prompt(&self, session: Option<&str>, prompt: &str) -> Result<(), String> {
+    fn before_codex_prompt(
+        &self,
+        session: Option<&str>,
+        prompt: &str,
+    ) -> Result<(), crate::EngineError> {
         assert_eq!(session, Some("th"));
         assert_eq!(prompt, "new input");
         self.verified.lock().unwrap().push(session.unwrap().into());

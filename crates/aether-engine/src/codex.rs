@@ -357,9 +357,7 @@ fn prepare_replay(turn: &EngineTurn) -> Result<(), EngineError> {
             "verifying an uncertain Codex replay requires an app-server capable CLI".into(),
         ));
     }
-    recorder
-        .before_codex_prompt(turn.session.as_deref(), &turn.prompt)
-        .map_err(EngineError::SessionOwnership)
+    recorder.before_codex_prompt(turn.session.as_deref(), &turn.prompt)
 }
 
 /// What one `codex exec` run carries from line to line.

@@ -84,7 +84,7 @@ pub struct Assembled {
     pub snapshot: InvocationSnapshot,
     pub request: ModelRequest,
     /// The user message this turn introduces (inbox items rendered), which
-    /// the runtime must persist as a transcript entry before invoking.
+    /// the runtime persists as a transcript entry when it consumes the inbox.
     pub new_user_message: Option<Message>,
     /// The assembler generated this message from the task because no input
     /// existed. Native engines can omit its duplicate text when hoisting the
@@ -96,6 +96,8 @@ pub struct Assembled {
     /// Index in `request.messages` of the task's reference-image turn, which
     /// the image budget charges first; `None` when the request has none.
     pub reference_turn: Option<usize>,
+    /// Native replay fits individual records, preserving the tail before exchange trimming.
+    pub native_history_before_trim: Option<Vec<Message>>,
     /// The tail exceeded its budget or the context is near the threshold.
     pub needs_compaction: bool,
     /// The size at which this model's context is compacted.
@@ -156,32 +158,22 @@ impl ContextManager {
     }
 
     pub fn assemble(&self, inputs: ContextInputs<'_>) -> Assembled {
-        self.assemble_with_placement(inputs, false, false)
+        self.assemble_with_placement(inputs, false)
     }
 
     /// Native sessions hoist the original assignment and status into their user turn.
     pub fn assemble_for_engine(&self, inputs: ContextInputs<'_>) -> Assembled {
-        self.assemble_with_placement(inputs, true, false)
+        self.assemble_with_placement(inputs, true)
     }
 
-    /// Codex records each native tool start separately, including overlapping calls.
-    pub fn assemble_for_codex(&self, inputs: ContextInputs<'_>) -> Assembled {
-        self.assemble_with_placement(inputs, true, true)
-    }
-
-    fn assemble_with_placement(
-        &self,
-        mut inputs: ContextInputs<'_>,
-        native: bool,
-        overlapping_calls: bool,
-    ) -> Assembled {
+    fn assemble_with_placement(&self, mut inputs: ContextInputs<'_>, native: bool) -> Assembled {
         let mut budget =
             ContextBudget::for_profile(inputs.capabilities, inputs.agent.config.max_output_tokens);
         inputs.tools.sort_by(|a, b| a.name.cmp(&b.name));
         let (mut layers, memory_ids) = self.prompt_layers(&inputs, &budget, native);
         let tool_tokens = self.estimator.tools(&inputs.tools);
         let fixed = layers.iter().map(|layer| layer.tokens).sum::<u32>() + tool_tokens;
-        let tail = self.fit_transcript(&inputs, &mut budget, fixed, native, overlapping_calls);
+        let tail = self.fit_transcript(&inputs, &mut budget, fixed, native);
         let evidence_tokens = add_checkpoint_evidence(
             &mut layers,
             inputs.checkpoint,
@@ -232,6 +224,7 @@ impl ContextManager {
             consumed_inbox: tail.consumed_inbox,
             consumed_up_to: tail.consumed_up_to,
             reference_turn: tail.reference_turn,
+            native_history_before_trim: tail.native_history_before_trim,
             needs_compaction: tail.dropped > 0 || budget.over_threshold(used),
             threshold_tokens: budget.threshold_tokens(),
             dropped_messages: tail.dropped,
@@ -319,7 +312,6 @@ impl ContextManager {
         budget: &mut ContextBudget,
         fixed_tokens: u32,
         native: bool,
-        overlapping_calls: bool,
     ) -> FittedTail {
         let mut messages: Vec<_> = inputs
             .transcript
@@ -336,7 +328,7 @@ impl ContextManager {
         if signed {
             budget.server_compaction = false;
         }
-        let mut messages = transcript::sanitize_with_overlap(messages, overlapping_calls);
+        let mut messages = transcript::sanitize_with_overlap(messages, native);
         if native && let Some(message) = &new_user_message {
             // History repairs belong before the new input so native replay can strip it.
             transcript::append_current_user(&mut messages, message);
@@ -351,12 +343,12 @@ impl ContextManager {
             true => self.estimator.messages_after_compaction(messages),
             false => self.estimator.messages(messages),
         };
-        let (dropped, mut tokens) = trim_transcript(
+        let (dropped, mut tokens, native_history_before_trim) = trim_transcript(
             &mut messages,
             count,
             budget.tail_budget(fixed_tokens),
             signed,
-            overlapping_calls,
+            native,
         );
         let reference_turn = references::attach_reference_images(
             &mut messages,
@@ -378,6 +370,7 @@ impl ContextManager {
             consumed_inbox,
             consumed_up_to,
             reference_turn,
+            native_history_before_trim,
             dropped,
             tokens,
         }
@@ -467,6 +460,7 @@ struct FittedTail {
     consumed_inbox: Vec<InboxItemId>,
     consumed_up_to: Option<u64>,
     reference_turn: Option<usize>,
+    native_history_before_trim: Option<Vec<Message>>,
     dropped: usize,
     tokens: u32,
 }
@@ -489,21 +483,24 @@ fn trim_transcript(
     count: impl Fn(&[Message]) -> u32,
     budget: u32,
     signed: bool,
-    overlapping_calls: bool,
-) -> (usize, u32) {
+    native: bool,
+) -> (usize, u32, Option<Vec<Message>>) {
     let mut dropped = 0;
     let mut tokens = count(messages);
+    let before_trim =
+        (native && !signed && tokens > budget && messages.len() > 1).then(|| messages.clone());
     while tokens > budget && messages.len() > 1 && !signed {
         // Drop whole exchanges so the tail still starts at a user turn.
         let before = messages.len();
         dropped += transcript::drop_oldest_exchange(messages);
         debug_assert!(messages.len() < before);
         let before_sanitize = messages.len();
-        *messages = transcript::sanitize_with_overlap(std::mem::take(messages), overlapping_calls);
+        *messages = transcript::sanitize_with_overlap(std::mem::take(messages), native);
         debug_assert!(messages.len() <= before_sanitize);
         tokens = count(messages);
     }
-    (dropped, tokens)
+    debug_assert!(before_trim.is_none() || dropped > 0);
+    (dropped, tokens, before_trim)
 }
 
 /// Build the model request from a snapshot. Stable layers come first and

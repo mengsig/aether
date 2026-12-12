@@ -102,7 +102,7 @@ impl Engine for LostSessionEngine {
                 .unwrap_or_else(|| format!("s{}", ulid::Ulid::generate()));
             let [call, result, session, done] = history_with_receipt(session, teardown_unconfirmed);
             events.try_send(call).unwrap();
-            if first_launch && self.kind == EngineKind::CODEX {
+            if first_launch {
                 let [call, result] = overlapping_tool();
                 events.try_send(call).unwrap();
                 events.try_send(result).unwrap();
@@ -243,6 +243,13 @@ async fn a_refused_session_is_re_sent_everything_the_gate_left_out() {
         "the retry runs on a session that retains nothing: {}",
         sent[3]
     );
+    assert!(
+        sent[3].contains(PRIOR_OUTPUT),
+        "the first parallel result survived"
+    );
+    assert!(sent[3].contains(&format!(
+        r#"(tool result id="overlapping-call") {OVERLAPPING_OUTPUT}"#
+    )));
     // A fresh turn hoists the role/task assignment, which
     // carries authority - it must be fenced, with the shortened markers.
     assert!(

@@ -499,6 +499,53 @@ fn recent_tool_exchange(result: ContentBlock) -> [TranscriptEntry; 3] {
     transcript
 }
 
+#[test]
+fn native_replay_keeps_recent_tool_evidence_from_a_trimmed_exchange() {
+    let a = agent();
+    let c = CapabilityProfile {
+        context_window: 4096,
+        max_output_tokens: 1024,
+        ..caps()
+    };
+    let result = ContentBlock::ToolResult {
+        tool_use_id: "recent".into(),
+        content: vec![aether_core::model::ToolResultBlock::Text {
+            text: "small recent result".into(),
+        }],
+        is_error: false,
+    };
+    let mut transcript = recent_tool_exchange(result.clone());
+    transcript[0].message = Message::user_text("older context ".repeat(3000));
+    let inbox = [InboxItem {
+        id: InboxItemId::new(),
+        agent_id: a.id,
+        seq: 4,
+        kind: InboxKind::Wake {
+            reason: "report the result".into(),
+        },
+        delivered_at: now(),
+    }];
+    let assembled =
+        ContextManager::new().assemble_for_engine(inputs(&a, None, &transcript, &inbox, &c));
+    assert!(assembled.dropped_messages > 0);
+    assert!(
+        !assembled
+            .snapshot
+            .messages
+            .iter()
+            .any(|m| m.content.contains(&result))
+    );
+    let history = assembled
+        .native_history_before_trim
+        .expect("repaired native history");
+    assert!(
+        history
+            .iter()
+            .any(|m| m.content.contains(&transcript[1].message.content[0]))
+    );
+    assert!(history.last().unwrap().content.contains(&result));
+}
+
 fn tool_evidence_checkpoint(a: &Agent) -> Checkpoint {
     use aether_core::checkpoint::{
         CheckpointDraft, CheckpointProvenance, ToolEvidence, ToolEvidenceRecord,

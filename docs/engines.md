@@ -1093,15 +1093,16 @@ block carries its role, type and the turn's nonce. Codex holds
 the turn outcome while its app-server's process group exits and releases the
 thread's writer lock. If the teardown deadline expires, Aether keeps the
 outcome and replays the transcript into a fresh session on the next wake.
-The replay pairs parallel tool calls and results by ID and sends the newest
-records that fit after reserving room for the new input, adapter additions
+Both engines pair parallel tool calls and results by ID before fitting the
+newest replay records. The replay reserves room for the new input, adapter additions
 and output. Codex records that replay is pending when it clears the lost
 session. Opening a Codex replacement thread leaves the obligation pending.
 An unsent replay goes to whichever native link the chain selects, together
 with the new input. The inbox stays unread until the engine acknowledges the
 input, so a replacement that fails before submission leaves the request and
-its attachments available. API links build their ordinary request from the durable
-transcript and record `engine.replay_abandoned` for the native replay.
+its attachments available. An API link builds its ordinary request from the durable
+transcript and clears the native replay with `engine.replay_abandoned` when it
+records a response. A failed API attempt leaves the replay and inbox for the fallback.
 After an interrupted Codex submission, the app-server checks the replacement's
 saved user input before continuing. Other native links record possible
 submission before launch and clear it on a successful receipt. When delivery

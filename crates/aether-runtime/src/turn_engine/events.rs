@@ -300,7 +300,7 @@ fn push_capped(buf: &mut String, text: &str) -> bool {
 const MAX_PROTOCOL_NOTES: u32 = 8;
 
 /// The model Claude Code names on the message it writes for a failed API call.
-const SYNTHETIC_ERROR_MODEL: &str = "<synthetic>";
+pub(super) const SYNTHETIC_ERROR_MODEL: &str = "<synthetic>";
 const MAX_STREAMED_BYTES: usize = 4 * 1024 * 1024;
 
 const PROTOCOL_NOTE_CHARS: usize = 300;
@@ -484,8 +484,8 @@ pub(super) fn handle_event(
             usage,
             model,
         } => {
-            state.progressed |=
-                !content.is_empty() && model.as_deref() != Some(SYNTHETIC_ERROR_MODEL);
+            let model_answered = model.as_deref() != Some(SYNTHETIC_ERROR_MODEL);
+            state.progressed |= !content.is_empty() && model_answered;
             let thinking = state.take_for_commit();
             if !thinking.trim().is_empty()
                 && !content
@@ -502,11 +502,12 @@ pub(super) fn handle_event(
                     },
                 );
             }
-            let has_text = content.iter().any(|block| {
-                matches!(block,
-                    ContentBlock::Text { text } if !text.trim().is_empty()
-                )
-            });
+            let has_text = model_answered
+                && content.iter().any(|block| {
+                    matches!(block,
+                        ContentBlock::Text { text } if !text.trim().is_empty()
+                    )
+                });
             if has_text {
                 crate::turn::reply_obligation::answer(ctx);
             }

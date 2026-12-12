@@ -20,10 +20,8 @@ pub struct Replay {
 }
 
 impl Replay {
-    /// Take the assembler's fitted tail - the transcript since the checkpoint,
-    /// trimmed to the context budget - minus the task's reference-image turn
-    /// (re-attached separately) and the trailing blocks of `current`, the
-    /// message this turn sends anyway.
+    /// Take the transcript since the checkpoint, minus the reference-image turn
+    /// and the trailing blocks of `current` sent separately.
     pub fn from_tail(
         mut tail: Vec<Message>,
         reference_turn: Option<usize>,
@@ -56,7 +54,7 @@ impl Replay {
         }
     }
 
-    /// Codex can return parallel tool results out of order.
+    /// Native engines can return parallel tool results out of order.
     pub fn with_tool_ids(mut self) -> Self {
         self.tool_ids = true;
         self

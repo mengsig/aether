@@ -341,6 +341,7 @@ pub fn parse_line(line: &str, state: &mut ParseState) -> Vec<EngineEvent> {
                 session_lost: false,
                 teardown_unconfirmed: false,
                 prompt_not_submitted: false,
+                stale_replay_selection: false,
                 interrupted: false,
                 forced: false,
             }));

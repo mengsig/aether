@@ -83,10 +83,11 @@ impl crate::SessionRecorder for ReplayRecorder {
         self.prior_digest.as_deref()
     }
 
-    fn before_codex_prompt(&self, session: Option<&str>, prompt: &str) -> Result<(), String> {
+    fn before_codex_prompt(&self, session: Option<&str>, prompt: &str) -> Result<(), EngineError> {
         assert!(session.is_none(), "exec has no fresh thread ID at dispatch");
         assert!(!prompt.is_empty());
-        std::fs::write(&self.marker, prompt).map_err(|error| error.to_string())
+        std::fs::write(&self.marker, prompt)
+            .map_err(|error| EngineError::SessionOwnership(error.to_string()))
     }
 }
 

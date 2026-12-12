@@ -6,10 +6,22 @@ const ORIGINAL: &str = "original-thread";
 const REPLACEMENT: &str = "replacement-thread";
 const RESTART_MESSAGE: &str = "include this new request after restoring the ledger";
 const RESTART_WAIT: Duration = Duration::from_secs(4);
+const TINY_API: &str = r#"
+[providers.tiny]
+protocol = "openai-chat-completions"
+base_url = "http://127.0.0.1:1"
+auth = { none = true }
+[[providers.tiny.models]]
+id = "small"
+[providers.tiny.models.capabilities]
+context_window = 1024
+max_output_tokens = 1024
+"#;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Cut {
     ResumeRefused,
+    LegacyResumeRefused,
     ReplacementOpened,
     ReplaySubmitting,
     LegacySubmittingWithoutThread,
@@ -20,6 +32,8 @@ enum Cut {
     RestartBeforeReplayDispatch,
     RestartAfterReplayDispatch,
     ReplayPreTurnQuotaRefusal,
+    ApiContextRejected,
+    FallbackSyntheticRefusal,
 }
 
 impl Cut {
@@ -30,6 +44,7 @@ impl Cut {
                 | Self::FallbackReplayRemoved
                 | Self::FallbackReplaySubmitting
                 | Self::FallbackTransferSubmitting
+                | Self::FallbackSyntheticRefusal
         )
     }
 
@@ -46,7 +61,12 @@ impl Cut {
             Self::RestartBeforeReplayDispatch
                 | Self::RestartAfterReplayDispatch
                 | Self::ReplayPreTurnQuotaRefusal
+                | Self::ApiContextRejected
         )
+    }
+
+    fn refuses_resume(self) -> bool {
+        matches!(self, Self::ResumeRefused | Self::LegacyResumeRefused)
     }
 }
 
@@ -55,6 +75,7 @@ enum Mode {
     Restart(Cut),
     ConfirmReplay,
     EditDuringResume(Arc<tokio::sync::Notify>),
+    EditBeforeDispatch(Arc<tokio::sync::Notify>),
 }
 
 struct RestartEngine {
@@ -112,6 +133,10 @@ impl Engine for RestartEngine {
                 edit_during_resume(call, &turn, &tx, release.clone());
                 false
             }
+            Mode::EditBeforeDispatch(ref release) => {
+                edit_before_dispatch(call, &turn, &tx, release.clone());
+                false
+            }
         };
         self.started.send(turn).expect("the probe is listening");
         if stopped_at_cut {
@@ -137,6 +162,10 @@ fn restart_events(
 ) -> bool {
     match cut {
         Cut::FallbackTransferSubmitting => return true,
+        Cut::FallbackSyntheticRefusal if call == 0 => {
+            send_synthetic_refusal(tx);
+            return false;
+        }
         Cut::RestartBeforeReplayDispatch | Cut::RestartAfterReplayDispatch => {
             assert!(turn.session.is_none());
             assert!(!turn.images.is_empty());
@@ -182,6 +211,18 @@ fn restart_events(
     false
 }
 
+fn send_synthetic_refusal(events: &mpsc::Sender<EngineEvent>) {
+    let mut parser = aether_engine::claude_code::ParseState::default();
+    for line in [
+        r#"{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"API Error: request rejected before inference"}]}}"#,
+        r#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"API Error: request rejected before inference"}"#,
+    ] {
+        for event in aether_engine::claude_code::parse_line(line, &mut parser) {
+            events.try_send(event).unwrap();
+        }
+    }
+}
+
 fn edit_during_resume(
     call: usize,
     turn: &EngineTurn,
@@ -216,6 +257,56 @@ fn refusal() -> EngineEvent {
     })
 }
 
+fn edit_before_dispatch(
+    call: usize,
+    turn: &EngineTurn,
+    events: &mpsc::Sender<EngineEvent>,
+    release: Arc<tokio::sync::Notify>,
+) {
+    if call == 2 {
+        assert!(turn.session.is_none());
+        assert!(turn.prompt.contains(PRIOR_OUTPUT));
+        events
+            .try_send(EngineEvent::Session {
+                id: REPLACEMENT.into(),
+                model: None,
+                tools: vec![],
+            })
+            .unwrap();
+        let events = events.clone();
+        let turn = turn.clone();
+        tokio::spawn(async move {
+            tokio::time::timeout(RESTART_WAIT, release.notified())
+                .await
+                .unwrap();
+            let error = turn
+                .session_recorder
+                .as_ref()
+                .unwrap()
+                .before_codex_prompt(Some(REPLACEMENT), &turn.prompt)
+                .unwrap_err();
+            events
+                .send(EngineEvent::Done(EngineOutcome {
+                    is_error: true,
+                    prompt_not_submitted: true,
+                    stale_replay_selection: matches!(error, EngineError::StaleReplaySelection),
+                    error: Some(error.to_string()),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap();
+        });
+    } else if call == 1 {
+        assert_eq!(turn.session.as_deref(), Some(ORIGINAL));
+        events.try_send(refusal()).unwrap();
+    } else {
+        let id = if call == 0 { ORIGINAL } else { "after-edit" };
+        for event in history_with_receipt(id.into(), false) {
+            events.try_send(event).unwrap();
+        }
+    }
+}
+
 fn reach_crash_cut(
     cut: Cut,
     call: usize,
@@ -224,17 +315,32 @@ fn reach_crash_cut(
 ) -> bool {
     if call == 0 {
         assert!(turn.session.is_none());
-        for event in history_with_receipt(ORIGINAL.into(), cut != Cut::ResumeRefused) {
+        for event in history_with_receipt(ORIGINAL.into(), !cut.refuses_resume()) {
             events.try_send(event).unwrap();
         }
         return false;
     }
-    if cut == Cut::ResumeRefused && call == 1 {
+    if cut.refuses_resume() && call == 1 {
         assert_eq!(turn.session.as_deref(), Some(ORIGINAL));
-        events.try_send(refusal()).unwrap();
+        if cut == Cut::LegacyResumeRefused {
+            assert!(!turn.images.is_empty());
+            turn.session_recorder
+                .as_ref()
+                .unwrap()
+                .before_codex_prompt(turn.session.as_deref(), &turn.prompt)
+                .unwrap();
+            for event in aether_engine::codex::parse_line(
+                r#"{"type":"error","message":"stored session not found"}"#,
+                &mut aether_engine::codex::ParseState::default(),
+            ) {
+                events.try_send(event).unwrap();
+            }
+        } else {
+            events.try_send(refusal()).unwrap();
+        }
         return false;
     }
-    assert_eq!(call, if cut == Cut::ResumeRefused { 2 } else { 1 });
+    assert_eq!(call, if cut.refuses_resume() { 2 } else { 1 });
     assert!(turn.session.is_none());
     if cut == Cut::ReplacementOpened || cut.verifies_replay() {
         events
@@ -273,8 +379,13 @@ async fn restart_harness_with(
         Mode::Crash(_) => "before-restart",
         Mode::Restart(_) => "after-restart",
         Mode::ConfirmReplay => "confirm-replay",
-        Mode::EditDuringResume(_) => "editing-chain",
+        Mode::EditDuringResume(_) | Mode::EditBeforeDispatch(_) => "editing-chain",
     };
+    let providers = matches!(
+        mode,
+        Mode::Crash(Cut::ApiContextRejected) | Mode::Restart(Cut::ApiContextRejected)
+    )
+    .then_some(TINY_API);
     let engine = Arc::new(RestartEngine {
         mode,
         calls: AtomicUsize::new(0),
@@ -284,7 +395,7 @@ async fn restart_harness_with(
         engine,
         Arc::default(),
         Arc::default(),
-        None,
+        providers,
         None,
         Some(store),
         |config| {
@@ -338,7 +449,10 @@ async fn restart_at(
         start_codex_recovery_agent(&before)
     };
     launch(&mut launches, "the original turn").await;
-    if cut == Cut::ResumeRefused {
+    if cut == Cut::LegacyResumeRefused {
+        crate::attachments::send_screenshot(&before, id, RESTART_MESSAGE);
+    }
+    if cut.refuses_resume() {
         launch(&mut launches, "the refused resume").await;
     }
     let at_cut = launch(&mut launches, "the interrupted replacement").await;
@@ -355,6 +469,20 @@ async fn restart_at(
                 id,
                 aether_runtime::AgentUpdate {
                     fallbacks: Some(vec![]),
+                    ..Default::default()
+                },
+                Actor::user(),
+            )
+            .unwrap();
+    }
+    if cut == Cut::ApiContextRejected {
+        before
+            .runtime
+            .update_agent(
+                id,
+                aether_runtime::AgentUpdate {
+                    model: Some(ModelRef::new("tiny", "small")),
+                    fallbacks: Some(vec![ModelRef::new("codex", "gpt-6.1-sol")]),
                     ..Default::default()
                 },
                 Actor::user(),
@@ -543,6 +671,93 @@ async fn a_codex_pre_turn_refusal_passes_the_current_attachment_to_claude() {
     let claude = launch(&mut resumed, "Claude after a proven-unsent attempt").await;
     assert_eq!(claude.model.as_deref(), Some("claude-haiku-5-5"));
     assert_current_request(&claude, database.path());
+    assert_completed_replay(&after, id).await;
+    after.runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_local_api_context_rejection_passes_replay_and_attachment_to_codex() {
+    let database = tempfile::tempdir().unwrap();
+    let (after, id, mut launches, _before) = restart_at(
+        &database.path().join("recovery.db"),
+        Cut::ApiContextRejected,
+        |_| {},
+    )
+    .await;
+    let replacement = launch(&mut launches, "native fallback after API context rejection").await;
+    assert_eq!(replacement.model.as_deref(), Some("gpt-6.1-sol"));
+    assert_current_request(&replacement, database.path());
+    let events = after
+        .store
+        .events(0, 1000, &EventFilter::for_agent(id))
+        .unwrap();
+    assert!(events.iter().any(|event| matches!(&event.kind,
+        EventKind::SnapshotCreated { model, .. } if model.provider == "tiny")));
+    assert!(!events.iter().any(|event| matches!(&event.kind,
+        EventKind::Custom { name, .. } if name == "engine.replay_abandoned")));
+    assert_completed_replay(&after, id).await;
+    after.runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn restart_after_legacy_resume_refusal_keeps_the_current_screenshot() {
+    let database = tempfile::tempdir().unwrap();
+    let (after, id, mut launches, _before) = restart_at(
+        &database.path().join("recovery.db"),
+        Cut::LegacyResumeRefused,
+        |_| {},
+    )
+    .await;
+    let replay = launch(&mut launches, "legacy replacement after restart").await;
+    assert!(replay.session.is_none());
+    assert_current_request(&replay, database.path());
+    assert_completed_replay(&after, id).await;
+    after.runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_synthetic_claude_refusal_keeps_the_attachment_for_operator_resume() {
+    let database = tempfile::tempdir().unwrap();
+    let (after, id, mut launches, _before) = restart_at(
+        &database.path().join("recovery.db"),
+        Cut::FallbackSyntheticRefusal,
+        |_| {},
+    )
+    .await;
+    let refused = launch(&mut launches, "Claude replacement before synthetic error").await;
+    assert_current_request(&refused, database.path());
+    let blocked = tokio::time::timeout(
+        RESTART_WAIT,
+        wait_for(after.store.as_ref(), id, |row| {
+            row.status.kind() == AgentStatusKind::Blocked
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        blocked.status,
+        AgentStatus::Blocked {
+            reason: BlockReason::Inspection { .. }
+        }
+    ));
+    assert!(
+        !after
+            .store
+            .inbox(id, blocked.inbox_cursor)
+            .unwrap()
+            .is_empty()
+    );
+    after
+        .runtime
+        .resume_agent(id, false, Actor::user())
+        .unwrap();
+    let resumed = launch(&mut launches, "Claude after operator inspection").await;
+    assert!(resumed.session.is_none());
+    assert!(resumed.prompt.contains(RESTART_MESSAGE));
+    crate::attachments::assert_is_the_screenshot(
+        &resumed.images,
+        &database.path().join("attachments"),
+    );
     assert_completed_replay(&after, id).await;
     after.runtime.shutdown().await;
 }
@@ -773,6 +988,51 @@ async fn a_chain_edit_during_resume_defers_replay_until_the_next_turn() {
     assert_eq!(row.model, selected);
     assert_eq!(row.fallbacks, fallbacks);
     assert_eq!(row.engine_session.as_deref(), Some("after-edit"));
+    h.runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_fallback_edit_after_thread_start_reselects_the_unsent_replay() {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (h, mut launches) = restart_harness(
+        Arc::new(SqliteStore::open_in_memory().unwrap()),
+        Mode::EditBeforeDispatch(release.clone()),
+    )
+    .await;
+    let id = start_codex_recovery_agent(&h);
+    launch(&mut launches, "original turn").await;
+    launch(&mut launches, "refused resume").await;
+    launch(&mut launches, "replacement before turn/start").await;
+    await_persisted_cut(&h, id, Cut::ReplacementOpened).await;
+    let fallbacks = vec![ModelRef::new("claude-code", "haiku")];
+    h.runtime
+        .update_agent(
+            id,
+            aether_runtime::AgentUpdate {
+                fallbacks: Some(fallbacks.clone()),
+                ..Default::default()
+            },
+            Actor::user(),
+        )
+        .unwrap();
+    release.notify_one();
+    let replay = launch(&mut launches, "fresh turn selected after the fallback edit").await;
+    assert!(
+        replay.session.is_none(),
+        "the unused replacement must not be resumed"
+    );
+    assert!(replay.prompt.contains(PRIOR_OUTPUT));
+    let row = tokio::time::timeout(
+        RESTART_WAIT,
+        wait_for(h.store.as_ref(), id, |row| {
+            row.engine_session.as_deref() == Some("after-edit")
+                && row.status.kind() == AgentStatusKind::Waiting
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(row.fallbacks, fallbacks);
+    assert_eq!(h.store.meta(&format!("engine.replay.{id}")).unwrap(), None);
     h.runtime.shutdown().await;
 }
 

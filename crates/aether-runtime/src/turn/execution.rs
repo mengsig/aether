@@ -381,7 +381,10 @@ pub(super) async fn run_link(
             Err(e) => return unusable_link(runtime, ctx, model, rest, e.to_string()),
         },
     };
-    crate::turn_engine::abandon_unsent_replay(runtime, ctx)?;
+    let replay_pending = matches!(
+        crate::turn_engine::replay_dispatch(runtime, ctx.agent.id)?,
+        Some(ReplayDispatch::Unsent)
+    );
     let children = runtime.store.agents(&AgentFilter {
         parent: Some(ctx.agent.id),
         ..Default::default()
@@ -474,6 +477,9 @@ pub(super) async fn run_link(
         now: now(),
     });
 
+    let staged_input = replay_pending
+        .then(|| crate::turn_engine::PendingInbox::from_assembled(&assembled, pending_inbox))
+        .flatten();
     let mut snapshot = assembled.snapshot;
     if replaying {
         super::responses_reasoning::clean_snapshot(&mut snapshot);
@@ -542,14 +548,14 @@ pub(super) async fn run_link(
                 snapshot.clone(),
                 &canonical,
             ));
-        if let Some(user) = &assembled.new_user_message {
+        if !replay_pending && let Some(user) = &assembled.new_user_message {
             commit.push_event(ctx.draft(EventKind::AgentMessage {
                 role: MessageRole::User,
                 content: user.content.clone(),
                 invocation: None,
             }));
         }
-        if let Some(up_to) = assembled.consumed_up_to {
+        if !replay_pending && let Some(up_to) = assembled.consumed_up_to {
             ctx.agent.inbox_cursor = up_to;
             ctx.agent.updated_at = now();
             commit.push_event(ctx.draft(EventKind::InboxConsumed {
@@ -689,6 +695,22 @@ pub(super) async fn run_link(
         .bus
         .publish_delta(ctx.agent.id, &mut deltas, DeltaKind::TurnFinished);
 
+    let outcome = outcome.and_then(|response| {
+        if replay_pending
+            && !receipt_seen
+            && response.content.is_empty()
+            && response.stop_reason.is_none()
+        {
+            return Err(Box::new(aether_model::client::PartialFailure {
+                error: ModelError::new(
+                    ModelErrorClass::Server,
+                    "the API stream ended without a response to the replay",
+                ),
+                partial: response,
+            }));
+        }
+        Ok(response)
+    });
     let mut response = match outcome {
         Ok(r) => r,
         Err(mut failure) => {
@@ -816,16 +838,40 @@ pub(super) async fn run_link(
     // episode check is reset so a retry builds the same commit again.
     let checked = ctx.recovery_checked_for.clone();
     let mut answered_refused = None;
+    let mut response_cursor = ctx.agent.inbox_cursor;
     super::contention::write_through_lock(runtime, ctx.agent.id, "the model's response", || {
         let hold = runtime.hold();
-        let mut commit = commit.clone();
         ctx.recovery_checked_for.clone_from(&checked);
-        commit.push_mutation(Mutation::UpsertAgent(agent_row(runtime, ctx, &hold)?));
-        answered_refused =
-            close_exhaustion_episode(runtime, ctx, &hold, &mut commit, model, finished_at)?;
-        runtime.apply_held(hold, commit)
+        let mut row = agent_row(runtime, ctx, &hold)?;
+        let mut response_commit = Commit::new();
+        if replay_pending {
+            crate::turn_engine::acknowledge_api_replay(
+                runtime,
+                ctx,
+                &hold,
+                &mut row,
+                &mut response_commit,
+                staged_input.as_ref(),
+            )?;
+        }
+        response_cursor = row.inbox_cursor;
+        response_commit.events.extend(commit.events.iter().cloned());
+        response_commit
+            .mutations
+            .extend(commit.mutations.iter().cloned());
+        response_commit.push_mutation(Mutation::UpsertAgent(row));
+        answered_refused = close_exhaustion_episode(
+            runtime,
+            ctx,
+            &hold,
+            &mut response_commit,
+            model,
+            finished_at,
+        )?;
+        runtime.apply_held(hold, response_commit)
     })
     .await?;
+    ctx.agent.inbox_cursor = response_cursor;
     if let Some((provider, at)) = answered_refused {
         crate::scheduler::settle_auth_answer(runtime, &provider, at);
     }

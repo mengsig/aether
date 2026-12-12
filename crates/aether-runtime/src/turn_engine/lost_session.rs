@@ -6,10 +6,10 @@ use aether_core::agent::{Agent, AgentStatus, BlockReason, EngineSentLayers};
 use aether_core::event::EventDraft;
 use aether_core::id::AgentId;
 use aether_core::model::ModelRef;
-use aether_engine::{EngineOutcome, SessionRecorder, contract::Replay};
+use aether_engine::{EngineError, EngineOutcome, SessionRecorder, contract::Replay};
 use serde::{Deserialize, Serialize};
 
-use super::steering::PendingInbox;
+use super::steering::{InboxReceipt, PendingInbox, append_consumption};
 use super::{
     Commit, DriveResult, EngineKind, EventKind, Mutation, Result, Runtime, RuntimeError, TurnCtx,
     json,
@@ -118,19 +118,26 @@ pub(crate) fn clear_replay_inspection(
     Ok(Some(delete_replay(agent.id)))
 }
 
-/// API links rebuild from the durable transcript in their ordinary request.
-pub(crate) fn abandon_unsent_replay(runtime: &Runtime, ctx: &TurnCtx) -> Result<()> {
-    if runtime.store.meta(&replay_key(ctx.agent.id))?.is_none() {
-        return Ok(());
+/// Commit an API response and its input together when it carried the replay.
+pub(crate) fn acknowledge_api_replay(
+    runtime: &Runtime,
+    ctx: &TurnCtx,
+    _hold: &crate::CommitHold<'_>,
+    row: &mut Agent,
+    commit: &mut Commit,
+    input: Option<&PendingInbox>,
+) -> Result<()> {
+    debug_assert_eq!(row.id, ctx.agent.id);
+    if let Some(input) = input {
+        input.receipt(ctx).append_to(row, commit);
     }
-    let hold = runtime.hold();
     let Some(pending) = read_replay(runtime, ctx.agent.id)? else {
         return Ok(());
     };
     if pending.submission.is_some() {
         return Err(RuntimeError::Internal(REPLAY_UNCERTAIN.into()));
     }
-    let mut commit = Commit::new().mutate(delete_replay(ctx.agent.id));
+    commit.push_mutation(delete_replay(ctx.agent.id));
     if pending.report_teardown {
         commit.push_event(loss_event(
             runtime,
@@ -148,7 +155,30 @@ pub(crate) fn abandon_unsent_replay(runtime: &Runtime, ctx: &TurnCtx) -> Result<
             "reason": "the selected API link rebuilds from the durable transcript",
         }),
     }));
-    runtime.apply_held(hold, commit)?;
+    Ok(())
+}
+
+/// Delivery evidence settles staged native input and the replay it accompanied.
+pub(super) fn acknowledge_native_input(
+    runtime: &Runtime,
+    ctx: &mut TurnCtx,
+    input: &mut Option<PendingInbox>,
+    replay: &mut bool,
+) -> Result<()> {
+    if input.is_none() && !*replay {
+        return Ok(());
+    }
+    let hold = runtime.hold();
+    let mut commit = Commit::new();
+    if let Some(input) = input.take() {
+        append_consumption(runtime, ctx, &hold, &mut commit, &input)?;
+    }
+    if std::mem::take(replay) {
+        commit.push_mutation(delete_replay(ctx.agent.id));
+    }
+    if !commit.mutations.is_empty() {
+        runtime.apply_held(hold, commit)?;
+    }
     Ok(())
 }
 
@@ -268,18 +298,14 @@ fn invalidate(
     ctx.agent.engine_session = None;
     ctx.agent.engine_sent = None;
     let hold = runtime.hold();
-    let current = crate::turn::agent_row(runtime, ctx, &hold)?;
-    let current_session = current.engine_session.as_deref();
-    if current_session.is_some_and(|current| current != session)
-        || current.generation != ctx.agent.generation
-    {
+    let mut row = crate::turn::agent_row(runtime, ctx, &hold)?;
+    let owns_thread = row.engine_session.as_deref() == Some(session);
+    if (row.engine_session.is_some() && !owns_thread) || row.generation != ctx.agent.generation {
         return Ok(None);
     }
-    let same_chain = current.model == ctx.agent.model && current.fallbacks == ctx.agent.fallbacks;
-    let row = crate::turn::agent_row_with_session(runtime, ctx, &hold)?;
-    let pending = pending.filter(|_| {
-        row.engine_session.is_none() && (same_chain || current_session == Some(session))
-    });
+    let same_chain = row.model == ctx.agent.model && row.fallbacks == ctx.agent.fallbacks;
+    row.engine_session = None;
+    let pending = pending.filter(|_| same_chain || owns_thread);
     if let Some(pending) = &pending {
         debug_assert!(pending.submission.is_none());
         commit.push_mutation(save_replay(ctx.agent.id, pending)?);
@@ -358,39 +384,16 @@ pub(super) fn after_run(
         )?;
         return Ok(Some(before.clone()));
     }
-    let transfer = pending
-        .as_ref()
-        .and_then(|p| p.submission.as_ref())
-        .is_some_and(|s| s.transferred_to.is_some());
-    if pending.is_some()
-        && (run.receipt_seen || (transfer && run.received_done))
-        && !run.outcome.is_error
-        && !run.outcome.interrupted
-        && !run.outcome.forced
-        && !run.outcome.prompt_not_submitted
-        && (ctx.agent.engine_session.is_some() || transfer)
-    {
-        // A replacement with uncertain teardown also needs fencing. Let
-        // that transaction replace the obligation rather than clearing it here.
-        if !run.outcome.teardown_unconfirmed {
-            runtime.apply_held(hold, Commit::new().mutate(delete_replay(ctx.agent.id)))?;
-        }
-        return Ok(None);
-    }
     Ok(pending)
 }
 
 pub(super) fn inspect_uncertain_submission(
     runtime: &Runtime,
-    ctx: &mut TurnCtx,
     run: &DriveResult,
     pending: Option<&PendingReplay>,
-) -> Result<Option<String>> {
+) -> Option<String> {
     if !pending.is_some_and(|p| p.submission.is_some()) {
-        return Ok(None);
-    }
-    if run.outcome.teardown_unconfirmed {
-        fence(runtime, ctx, pending)?;
+        return None;
     }
     let detail = match run.outcome.error.as_deref() {
         Some(error) => format!(
@@ -399,7 +402,7 @@ pub(super) fn inspect_uncertain_submission(
         ),
         None => REPLAY_UNCERTAIN.into(),
     };
-    Ok(Some(super::clamp(&detail, super::MAX_ENGINE_ERROR)))
+    Some(super::clamp(&detail, super::MAX_ENGINE_ERROR))
 }
 
 pub(super) fn recorder(
@@ -409,14 +412,11 @@ pub(super) fn recorder(
     engine: EngineKind,
     prompt: &str,
     input: Option<&PendingInbox>,
-) -> Result<Arc<dyn SessionRecorder>> {
+) -> std::result::Result<Arc<dyn SessionRecorder>, EngineError> {
     let owner = super::session_recorder(runtime, ctx.agent.id);
-    if pending.is_none() && input.is_none() {
+    let Some(pending) = pending else {
         return Ok(owner);
-    }
-    let consumption_events = input
-        .filter(|_| pending.is_none_or(|p| p.submission.is_some()))
-        .map_or_else(Vec::new, |input| input.consumption_events(ctx));
+    };
     let recorder = ReplayRecorder {
         owner,
         runtime: runtime.clone(),
@@ -424,9 +424,11 @@ pub(super) fn recorder(
         model: ctx.agent.model.clone(),
         fallbacks: ctx.agent.fallbacks.clone(),
         generation: ctx.agent.generation,
-        pending: pending.cloned(),
+        pending: pending.clone(),
         inbox_up_to: input.map(|input| input.up_to),
-        consumption_events,
+        verified_input: input
+            .filter(|_| pending.submission.is_some())
+            .map(|input| input.receipt(ctx)),
     };
     if engine != EngineKind::CODEX {
         // These adapters have no replay verification hook. Fence before launch.
@@ -444,9 +446,9 @@ struct ReplayRecorder {
     model: ModelRef,
     fallbacks: Vec<ModelRef>,
     generation: u32,
-    pending: Option<PendingReplay>,
+    pending: PendingReplay,
     inbox_up_to: Option<u64>,
-    consumption_events: Vec<EventDraft>,
+    verified_input: Option<InboxReceipt>,
 }
 
 impl std::fmt::Debug for ReplayRecorder {
@@ -469,8 +471,8 @@ impl SessionRecorder for ReplayRecorder {
 
     fn codex_replay_to_confirm(&self) -> Option<&str> {
         self.pending
+            .submission
             .as_ref()
-            .and_then(|p| p.submission.as_ref())
             .map(|submission| submission.digest.as_str())
     }
 
@@ -478,9 +480,8 @@ impl SessionRecorder for ReplayRecorder {
         &self,
         session: Option<&str>,
         prompt: &str,
-    ) -> std::result::Result<(), String> {
+    ) -> std::result::Result<(), EngineError> {
         self.record_submission(EngineKind::CODEX, session, prompt)
-            .map_err(|error| error.to_string())
     }
 }
 
@@ -490,42 +491,32 @@ impl ReplayRecorder {
         engine: EngineKind,
         session: Option<&str>,
         prompt: &str,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), EngineError> {
         debug_assert!(engine == EngineKind::CODEX || session.is_none());
         let agent = self.agent;
         let hold = self.runtime.hold();
         let mut row = self
             .runtime
             .store
-            .agent(agent)?
-            .ok_or_else(|| RuntimeError::NotFound(agent.to_string()))?;
-        if session.is_some_and(str::is_empty)
-            || row.status != AgentStatus::Running
-            || row.generation != self.generation
-            || (self.pending.is_some()
-                && (row.model != self.model || row.fallbacks != self.fallbacks))
-            || read_replay(&self.runtime, agent)? != self.pending
-        {
-            return Err(RuntimeError::Internal(
-                "the agent or its replay state changed".into(),
-            ));
-        }
+            .agent(agent)
+            .map_err(|error| EngineError::SessionOwnership(error.to_string()))?
+            .ok_or_else(|| EngineError::SessionOwnership(format!("missing agent {agent}")))?;
+        let replay = &self.pending;
+        self.check_selection(&row, session)?;
         let mut commit = Commit::new();
-        let Some(replay) = &self.pending else {
-            self.consume_input(row, &mut commit);
-            if !commit.mutations.is_empty() {
-                self.runtime.apply_held(hold, commit)?;
-            }
-            return Ok(());
-        };
         if let Some(submission) = &replay.submission {
             if engine != EngineKind::CODEX
                 || !submission.matches_thread(session)
                 || row.engine_session.as_deref() != session
             {
-                return Err(RuntimeError::Internal("the replay thread changed".into()));
+                return Err(EngineError::SessionOwnership(
+                    "the replay thread changed".into(),
+                ));
             }
-            self.consume_input(row, &mut commit);
+            if let Some(input) = self.verified_input.clone() {
+                input.append_to(&mut row, &mut commit);
+                commit.push_mutation(Mutation::UpsertAgent(row));
+            }
             commit.push_mutation(delete_replay(agent));
         } else {
             debug_assert_ne!(Some(replay.lost_session.as_str()), session);
@@ -538,21 +529,44 @@ impl ReplayRecorder {
                 inbox_up_to: self.inbox_up_to,
             });
             commit.push_mutation(Mutation::UpsertAgent(row));
-            commit.push_mutation(save_replay(agent, &pending)?);
+            commit.push_mutation(
+                save_replay(agent, &pending)
+                    .map_err(|error| EngineError::SessionOwnership(error.to_string()))?,
+            );
         }
-        self.runtime.apply_held(hold, commit)?;
+        self.runtime
+            .apply_held(hold, commit)
+            .map_err(|error| EngineError::SessionOwnership(error.to_string()))?;
         Ok(())
     }
 
-    fn consume_input(&self, mut row: Agent, commit: &mut Commit) {
-        if let Some(up_to) = self.inbox_up_to.filter(|&up_to| up_to > row.inbox_cursor) {
-            debug_assert_eq!(row.id, self.agent);
-            debug_assert!(!self.consumption_events.is_empty());
-            row.inbox_cursor = up_to;
-            commit
-                .events
-                .extend(self.consumption_events.iter().cloned());
-            commit.push_mutation(Mutation::UpsertAgent(row));
+    fn check_selection(
+        &self,
+        row: &Agent,
+        session: Option<&str>,
+    ) -> std::result::Result<(), EngineError> {
+        debug_assert_eq!(row.id, self.agent);
+        debug_assert!(!self.pending.lost_session.is_empty());
+        if session.is_some_and(str::is_empty)
+            || row.status != AgentStatus::Running
+            || row.generation != self.generation
+            || read_replay(&self.runtime, row.id)
+                .map_err(|error| EngineError::SessionOwnership(error.to_string()))?
+                .as_ref()
+                != Some(&self.pending)
+        {
+            return Err(EngineError::SessionOwnership(
+                "the agent or its replay state changed".into(),
+            ));
         }
+        if row.model == self.model && row.fallbacks == self.fallbacks {
+            return Ok(());
+        }
+        if self.pending.submission.is_none() {
+            return Err(EngineError::StaleReplaySelection);
+        }
+        Err(EngineError::SessionOwnership(
+            "the model chain changed during replay verification".into(),
+        ))
     }
 }
