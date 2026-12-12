@@ -1,5 +1,5 @@
 use super::*;
-use crate::turn_engine::ReplayDispatch;
+use crate::turn_engine::{PendingInbox, ReplayDispatch};
 
 pub(super) fn latest_invocation_id(
     runtime: &Runtime,
@@ -65,6 +65,7 @@ pub(super) async fn execute_inner(
     // ---- 2b. walk the model chain (VISION §4.5) ------------------------------
     let chain = ctx.agent.chain();
     let links: Vec<ModelRef> = chain.links().cloned().collect();
+    let mut refused_input = None;
     for (position, model) in links.iter().enumerate() {
         let rest = &links[position + 1..];
         // A link the scheduler would not have admitted - backed off, or at its
@@ -86,7 +87,18 @@ pub(super) async fn execute_inner(
                 }
             }
         }
-        match run_link(runtime, ctx, &tool_ctx, model, rest, cancel.clone(), false).await? {
+        match run_link(
+            runtime,
+            ctx,
+            &tool_ctx,
+            model,
+            rest,
+            cancel.clone(),
+            false,
+            &mut refused_input,
+        )
+        .await?
+        {
             LinkOutcome::Done(next) => return Ok(next),
             LinkOutcome::FellBack => continue,
         }
@@ -122,7 +134,7 @@ async fn verify_codex_replay(
             crate::turn_engine::REPLAY_UNCERTAIN
         )));
     }
-    match run_link(runtime, ctx, tool_ctx, &codex, &[], cancel, true).await? {
+    match run_link(runtime, ctx, tool_ctx, &codex, &[], cancel, true, &mut None).await? {
         LinkOutcome::Done(next) => Ok(next),
         LinkOutcome::FellBack => unreachable!("replay verification cannot fall back"),
     }
@@ -311,6 +323,7 @@ pub(super) fn prepare_fallback_session(
 }
 
 /// One attempt at one model. `rest` is what remains of the chain after it.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_link(
     runtime: &Arc<Runtime>,
     ctx: &mut TurnCtx,
@@ -319,6 +332,7 @@ pub(super) async fn run_link(
     rest: &[aether_core::model::ModelRef],
     cancel: CancellationToken,
     verifying_replay: bool,
+    refused_input: &mut Option<PendingInbox>,
 ) -> Result<LinkOutcome> {
     // ---- 3. assemble context and freeze the snapshot -------------------------
     // A link that cannot even be built was never usable: an unknown or
@@ -350,7 +364,16 @@ pub(super) async fn run_link(
     }
     if runtime.client_override.is_none() && resolved.provider.protocol.is_engine() {
         use crate::turn_engine::EngineLink;
-        return match crate::turn_engine::execute(runtime, ctx, &resolved, model, cancel).await? {
+        return match crate::turn_engine::execute(
+            runtime,
+            ctx,
+            &resolved,
+            model,
+            cancel,
+            refused_input,
+        )
+        .await?
+        {
             EngineLink::Exhausted { class, error } => match rest.first() {
                 Some(fallback) => {
                     super::failure::bench_left_link(runtime, &model.provider, class, None)?;
@@ -381,6 +404,8 @@ pub(super) async fn run_link(
             Err(e) => return unusable_link(runtime, ctx, model, rest, e.to_string()),
         },
     };
+    // API links already see the consumed input in the transcript.
+    *refused_input = None;
     let replay_pending = matches!(
         crate::turn_engine::replay_dispatch(runtime, ctx.agent.id)?,
         Some(ReplayDispatch::Unsent)

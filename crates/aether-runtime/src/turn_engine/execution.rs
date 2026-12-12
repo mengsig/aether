@@ -22,6 +22,7 @@ pub(crate) async fn execute(
     resolved: &ResolvedModel,
     model: &aether_core::model::ModelRef,
     cancel: CancellationToken,
+    refused_input: &mut Option<PendingInbox>,
 ) -> Result<EngineLink> {
     let Some(kind) = engine_kind(resolved.provider.protocol) else {
         return Err(RuntimeError::Internal("not an engine provider".into()));
@@ -93,8 +94,15 @@ pub(crate) async fn execute(
         .filter(|t| t.creator == Actor::agent(ctx.agent.id))
         .collect();
     let queued_inbox = runtime.store.inbox(ctx.agent.id, ctx.agent.inbox_cursor)?;
-    // Until a replay check succeeds, steering keeps new messages queued and ack-gated.
-    let pending_inbox = if verifying_replay {
+    let refused = refused_input.take().filter(|_| pending_replay.is_none());
+    debug_assert!(
+        refused
+            .as_ref()
+            .is_none_or(|input| input.up_to <= ctx.agent.inbox_cursor)
+    );
+    let retrying_refused = refused.is_some();
+    // Keep new messages queued behind a replay check or a refused request.
+    let pending_inbox = if verifying_replay || retrying_refused {
         &[]
     } else {
         aether_context::render::deliverable_prefix(&queued_inbox)
@@ -183,11 +191,13 @@ pub(crate) async fn execute(
         String::new()
     };
     status.push_str(&resume_notes);
-    let mut initial_input = lost_session::submitted_inbox(runtime, ctx, pending_replay.as_ref())?;
+    let mut initial_input =
+        lost_session::submitted_inbox(runtime, ctx, pending_replay.as_ref())?.or(refused);
     let stage_inbox = pending_replay.is_some()
-        || (matches!(kind, EngineKind::CODEX | EngineKind::CLAUDE_CODE)
-            && ctx.agent.engine_session.is_some());
-    if stage_inbox && !verifying_replay {
+        || (kind == EngineKind::CODEX && ctx.agent.engine_session.is_some());
+    // Retained Claude input is committed before dispatch but tracked for live fallback.
+    let retained_claude = kind == EngineKind::CLAUDE_CODE && ctx.agent.engine_session.is_some();
+    if (stage_inbox || retained_claude) && !verifying_replay && !retrying_refused {
         debug_assert!(initial_input.is_none());
         initial_input = PendingInbox::from_assembled(&assembled, pending_inbox);
         debug_assert!(
@@ -214,21 +224,22 @@ pub(crate) async fn execute(
     {
         layer.text = Some(status);
     }
-    let message = if assembled.synthesized_task_message {
+    let current_user = if retrying_refused {
+        initial_input.as_ref().map(|input| &input.message)
+    } else {
+        assembled.new_user_message.as_ref()
+    };
+    let message = if assembled.synthesized_task_message && !retrying_refused {
         // The hoisted assignment already carries the complete objective.
         // Use provenance, never text matching, to distinguish real user input.
         String::new()
     } else {
-        assembled
-            .new_user_message
-            .as_ref()
+        current_user
             .map(|m| m.text())
             .filter(|text| !text.trim().is_empty())
             .unwrap_or_else(|| "Continue with your task.".into())
     };
-    let message_images = assembled
-        .new_user_message
-        .as_ref()
+    let message_images = current_user
         .map(|message| runtime.engine_images(message))
         .unwrap_or_default();
     // A retained session already holds what it was sent, so an unchanged
@@ -255,8 +266,7 @@ pub(crate) async fn execute(
         ),
     };
     let mut replay =
-        contract::Replay::from_tail(history, reference_turn, assembled.new_user_message.as_ref())
-            .with_tool_ids();
+        contract::Replay::from_tail(history, reference_turn, current_user).with_tool_ids();
     let prepared = contract::prepare_user_prompt(
         &mut snapshot,
         &message,
@@ -302,7 +312,10 @@ pub(crate) async fn execute(
             layers: snapshot.layers.clone(),
         }))
         .mutate(Mutation::PutSnapshot(snapshot.clone()));
-    if !defer_current && let Some(user) = &assembled.new_user_message {
+    if !defer_current
+        && !retrying_refused
+        && let Some(user) = current_user
+    {
         commit.push_event(ctx.draft(EventKind::AgentMessage {
             role: MessageRole::User,
             content: user.content.clone(),
@@ -436,6 +449,9 @@ pub(crate) async fn execute(
             });
         turn.temp_dir = crate::turn::agent_temp_dir(runtime, ctx.agent.id)?;
         turn.build_env = crate::build_cache::prepare(runtime, &ctx.agent)?;
+        let staged_input = initial_input
+            .as_ref()
+            .filter(|input| input.up_to > ctx.agent.inbox_cursor);
         turn.session_recorder = Some(
             match lost_session::recorder(
                 runtime,
@@ -443,7 +459,7 @@ pub(crate) async fn execute(
                 pending_replay.as_ref(),
                 kind,
                 &turn.prompt,
-                initial_input.as_ref(),
+                staged_input,
             ) {
                 Ok(recorder) => recorder,
                 Err(aether_engine::EngineError::StaleReplaySelection) => {
@@ -459,7 +475,7 @@ pub(crate) async fn execute(
             EngineTurnHandle { token, tx: req_tx },
         );
         let tracking_input =
-            pending_replay.is_some() || (kind == EngineKind::CODEX && initial_input.is_some());
+            pending_replay.is_some() || (kind == EngineKind::CODEX && staged_input.is_some());
         let checking_submission = pending_replay
             .as_ref()
             .is_some_and(|p| p.submission.is_some());
@@ -931,6 +947,7 @@ pub(crate) async fn execute(
             return Ok(EngineLink::Done(Next::Interrupted));
         }
         if crate::exhaustion::native_suspends(class) {
+            *refused_input = initial_input.filter(|input| input.up_to <= ctx.agent.inbox_cursor);
             return Ok(EngineLink::Exhausted { class, error });
         }
         return Ok(EngineLink::Done(Next::Failed(error)));

@@ -26,6 +26,7 @@ enum Cut {
     ResumeRefused,
     LegacyResumeRefused,
     RetainedDispatch,
+    RetainedClaudeDispatch,
     ReplacementOpened,
     ReplaySubmitting,
     LegacySubmittingWithoutThread,
@@ -92,7 +93,11 @@ struct RestartEngine {
 #[async_trait::async_trait]
 impl Engine for RestartEngine {
     fn kind(&self) -> EngineKind {
-        EngineKind::CODEX
+        match self.mode {
+            Mode::Crash(Cut::RetainedClaudeDispatch)
+            | Mode::Restart(Cut::RetainedClaudeDispatch) => EngineKind::CLAUDE_CODE,
+            _ => EngineKind::CODEX,
+        }
     }
 
     fn adapter(&self) -> String {
@@ -209,7 +214,12 @@ fn restart_events(
     if cut.verifies_replay() && turn.session.as_deref() == Some(REPLACEMENT) {
         tx.try_send(refusal()).unwrap();
     } else {
-        for mut event in history_with_receipt("after-restart".into(), false) {
+        let session = if cut == Cut::RetainedClaudeDispatch {
+            ORIGINAL
+        } else {
+            "after-restart"
+        };
+        for mut event in history_with_receipt(session.into(), false) {
             if cut == Cut::FallbackReplayUnsent
                 && let EngineEvent::Done(outcome) = &mut event
             {
@@ -325,20 +335,23 @@ fn reach_crash_cut(
 ) -> bool {
     if call == 0 {
         assert!(turn.session.is_none());
-        let unconfirmed = !cut.refuses_resume() && cut != Cut::RetainedDispatch;
+        let unconfirmed = !cut.refuses_resume()
+            && !matches!(cut, Cut::RetainedDispatch | Cut::RetainedClaudeDispatch);
         for event in history_with_receipt(ORIGINAL.into(), unconfirmed) {
             events.try_send(event).unwrap();
         }
         return false;
     }
-    if cut == Cut::RetainedDispatch {
+    if matches!(cut, Cut::RetainedDispatch | Cut::RetainedClaudeDispatch) {
         assert_eq!(call, 1);
         assert_eq!(turn.session.as_deref(), Some(ORIGINAL));
-        turn.session_recorder
-            .as_ref()
-            .unwrap()
-            .before_codex_prompt(turn.session.as_deref(), &turn.prompt)
-            .unwrap();
+        if cut == Cut::RetainedDispatch {
+            turn.session_recorder
+                .as_ref()
+                .unwrap()
+                .before_codex_prompt(turn.session.as_deref(), &turn.prompt)
+                .unwrap();
+        }
         return true;
     }
     if cut.refuses_resume() && call == 1 {
@@ -808,6 +821,63 @@ async fn restart_verifies_retained_codex_input_before_acknowledging_it() {
         None
     );
     after.runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn restart_does_not_resubmit_retained_claude_input_before_the_first_model_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("live.db");
+    let attachments = dir.path().join("attachments");
+    let cut = Cut::RetainedClaudeDispatch;
+    let (before, mut launches) = restart_harness_with(
+        Arc::new(SqliteStore::open(&path).unwrap()),
+        Mode::Crash(cut),
+        |config| config.attachment_dir = Some(attachments.clone()),
+    )
+    .await;
+    let id = chat_agent(&before);
+    tokio::time::timeout(
+        RESTART_WAIT,
+        engine_turn(&before, id, "establish a session"),
+    )
+    .await
+    .expect("the original Claude session completes its first turn");
+    launch(&mut launches, "the original session").await;
+
+    crate::attachments::send_screenshot(&before, id, RESTART_MESSAGE);
+    let dispatched = launch(&mut launches, "retained Claude after dispatch").await;
+    assert_eq!(dispatched.session.as_deref(), Some(ORIGINAL));
+    assert!(dispatched.prompt.contains(RESTART_MESSAGE));
+    crate::attachments::assert_is_the_screenshot(&dispatched.images, &attachments);
+    let row = before.store.agent(id).unwrap().unwrap();
+    assert_eq!(row.status, AgentStatus::Running);
+    let last = before.store.inbox_last_seq(id).unwrap();
+    let crashed = dir.path().join("crashed.db");
+    copy_crash_state(&path, &crashed);
+    tokio::time::timeout(RESTART_WAIT, before.runtime.shutdown())
+        .await
+        .expect("stop the first runtime after the crash copy");
+
+    let (after, mut launches) = restart_harness_with(
+        Arc::new(SqliteStore::open(crashed).unwrap()),
+        Mode::Restart(cut),
+        |config| config.attachment_dir = Some(attachments),
+    )
+    .await;
+    let resumed = launch(&mut launches, "restart of the retained Claude session").await;
+    tokio::time::timeout(RESTART_WAIT, after.runtime.shutdown())
+        .await
+        .expect("stop the recovered runtime");
+    assert_eq!(resumed.session.as_deref(), Some(ORIGINAL));
+    assert_eq!(
+        (
+            row.inbox_cursor,
+            resumed.prompt.contains(RESTART_MESSAGE),
+            resumed.images.len()
+        ),
+        (last, false, 0),
+        "the dispatched cursor must be durable before any model event, and recovery must not resend the request or image"
+    );
 }
 
 #[tokio::test]
