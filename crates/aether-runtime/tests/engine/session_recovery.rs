@@ -30,7 +30,7 @@ impl LostSessionEngine {
 }
 
 const PRIOR_COMMAND: &str = "grep -c sentinel ledger.csv";
-const PRIOR_OUTPUT: &str = "41 sentinel rows";
+pub(super) const PRIOR_OUTPUT: &str = "41 sentinel rows";
 const OVERLAPPING_OUTPUT: &str = "9 processed entries";
 
 #[async_trait::async_trait]
@@ -125,7 +125,10 @@ fn overlapping_tool() -> [EngineEvent; 2] {
     ]
 }
 
-fn history_with_receipt(session: String, teardown_unconfirmed: bool) -> [EngineEvent; 4] {
+pub(super) fn history_with_receipt(
+    session: String,
+    teardown_unconfirmed: bool,
+) -> [EngineEvent; 4] {
     assert!(!session.is_empty());
     let call = format!("call-{}", ulid::Ulid::generate());
     [

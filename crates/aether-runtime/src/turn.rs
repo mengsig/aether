@@ -564,6 +564,8 @@ pub(crate) enum Next {
     Cancelled(Option<String>),
     /// The operator stopped the turn; the agent idles until spoken to.
     Interrupted,
+    /// A possibly submitted operation requires inspection before another turn.
+    NeedsInspection(String),
     /// Every link of the chain is spent: park the agent on a probe schedule
     /// instead of failing it, with the task and the descendants left alone.
     Suspended(Box<crate::exhaustion::Exhausted>),

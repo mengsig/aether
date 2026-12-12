@@ -56,8 +56,8 @@ pub(crate) async fn execute(
     } else {
         None
     };
-    if lost_session::missing_submission_thread(runtime, ctx, pending_replay.as_ref())? {
-        return Ok(EngineLink::Done(Next::Interrupted));
+    if let Some(detail) = lost_session::missing_submission_thread(ctx, pending_replay.as_ref()) {
+        return Ok(EngineLink::Done(Next::NeedsInspection(detail)));
     }
     // Long-lived agents keep a settled task as `current_task`, so only a
     // settlement made during this turn may outrank a late provider failure.
@@ -82,9 +82,15 @@ pub(crate) async fn execute(
         .filter(|t| t.creator == Actor::agent(ctx.agent.id))
         .collect();
     let queued_inbox = runtime.store.inbox(ctx.agent.id, ctx.agent.inbox_cursor)?;
-    // Messages whose images would not fit one input line stay queued: they
-    // are steered in mid-turn or open the next turn.
-    let pending_inbox = aether_context::render::deliverable_prefix(&queued_inbox);
+    // Until a replay check succeeds, steering keeps new messages queued and ack-gated.
+    let pending_inbox = if pending_replay
+        .as_ref()
+        .is_some_and(|p| p.submission.is_some())
+    {
+        &[]
+    } else {
+        aether_context::render::deliverable_prefix(&queued_inbox)
+    };
     ctx.user_reply_pending |= crate::turn::has_direct_user_message(pending_inbox);
     let pending_approvals: Vec<ApprovalRequest> = runtime
         .store
@@ -361,6 +367,7 @@ pub(crate) async fn execute(
     // A fold replaced what the session held, the pictures included.
     let mut folded_this_turn = false;
     let mut recovered_session = false;
+    let mut replay_inspection = None;
     let mut stalls = 0u32;
     let mut run = loop {
         if cancel.is_cancelled() {
@@ -409,15 +416,13 @@ pub(crate) async fn execute(
         let pending_request = !req_rx.is_empty();
         drop(registered);
         drop(req_rx);
-        if pending_replay.is_some() {
-            pending_replay = lost_session::after_run(runtime, ctx, &run)?;
+        if let Some(before) = &pending_replay {
+            pending_replay = lost_session::after_run(runtime, ctx, &run, before)?;
         }
-        if lost_session::stop_if_submission_uncertain(
-            runtime,
-            ctx,
-            &mut run,
-            pending_replay.as_ref(),
-        )? {
+        if let Some(detail) =
+            lost_session::inspect_uncertain_submission(runtime, ctx, &run, pending_replay.as_ref())?
+        {
+            replay_inspection = Some(detail);
             break run;
         }
         // The provider answered, so whatever failed earlier is over: the stall
@@ -793,6 +798,10 @@ pub(crate) async fn execute(
             return Ok(EngineLink::Done(Next::Cancelled(Some("cancelled".into()))));
         }
         EngineVerdict::Ran => {}
+    }
+    if let Some(detail) = replay_inspection {
+        super::outcome::record_engine_partial(runtime, ctx, &snapshot, &detail, uncommitted)?;
+        return Ok(EngineLink::Done(Next::NeedsInspection(detail)));
     }
     if outcome.interrupted && !hard_exhaustion {
         let next = super::outcome::record_engine_interrupted(

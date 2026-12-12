@@ -715,10 +715,8 @@ impl Driver {
     async fn request(&mut self, sent: Sent, method: &str, params: Value) -> bool {
         if sent == Sent::TurnStart
             && let Some(recorder) = self.state.turn.session_recorder.as_ref()
-            && let Err(error) = recorder.before_codex_prompt(
-                self.state.thread_id.as_deref().unwrap_or_default(),
-                &self.state.turn.prompt,
-            )
+            && let Err(error) = recorder
+                .before_codex_prompt(self.state.thread_id.as_deref(), &self.state.turn.prompt)
         {
             self.finish_error(format!("could not record Codex replay delivery: {error}"))
                 .await;

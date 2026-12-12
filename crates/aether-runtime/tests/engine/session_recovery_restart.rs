@@ -11,6 +11,7 @@ enum Cut {
     ResumeRefused,
     ReplacementOpened,
     ReplaySubmitting,
+    LegacySubmittingWithoutThread,
 }
 
 enum Mode {
@@ -100,7 +101,7 @@ fn reach_crash_cut(
     }
     assert_eq!(call, if cut == Cut::ResumeRefused { 2 } else { 1 });
     assert!(turn.session.is_none());
-    if cut != Cut::ResumeRefused {
+    if matches!(cut, Cut::ReplacementOpened | Cut::ReplaySubmitting) {
         events
             .try_send(EngineEvent::Session {
                 id: REPLACEMENT.into(),
@@ -109,11 +110,15 @@ fn reach_crash_cut(
             })
             .unwrap();
     }
-    if cut == Cut::ReplaySubmitting {
+    if matches!(
+        cut,
+        Cut::ReplaySubmitting | Cut::LegacySubmittingWithoutThread
+    ) {
+        let session = (cut == Cut::ReplaySubmitting).then_some(REPLACEMENT);
         turn.session_recorder
             .as_ref()
             .unwrap()
-            .before_codex_prompt(REPLACEMENT, &turn.prompt)
+            .before_codex_prompt(session, &turn.prompt)
             .unwrap();
     }
     true
@@ -175,7 +180,8 @@ async fn restart_at(
         at_cut.prompt.contains(PRIOR_OUTPUT),
         "the old daemon owed a replay"
     );
-    let session_at_cut = (cut != Cut::ResumeRefused).then_some(REPLACEMENT);
+    let session_at_cut =
+        matches!(cut, Cut::ReplacementOpened | Cut::ReplaySubmitting).then_some(REPLACEMENT);
     tokio::time::timeout(
         RESTART_WAIT,
         wait_for(before.store.as_ref(), id, |row| {
@@ -184,6 +190,19 @@ async fn restart_at(
     )
     .await
     .expect("the persisted row reaches the crash cut");
+    if matches!(
+        cut,
+        Cut::ReplaySubmitting | Cut::LegacySubmittingWithoutThread
+    ) {
+        before
+            .runtime
+            .send_message(
+                id,
+                vec![ContentBlock::text("keep this unread until verified")],
+                Actor::user(),
+            )
+            .unwrap();
+    }
 
     // Recover a consistent copy of the database at the cut, before shutdown can settle the lease.
     let crashed = path.with_file_name("crashed.db");
@@ -272,19 +291,48 @@ async fn ambiguous_replay_is_never_resent_after_restart() {
             .is_some()
     );
     assert!(!turn.prompt.contains(PRIOR_OUTPUT));
-    let parked = tokio::time::timeout(
-        RESTART_WAIT,
-        wait_for(after.store.as_ref(), id, |a| {
-            a.status.is_terminal() || a.status.kind() == AgentStatusKind::Waiting
-        }),
-    )
-    .await
-    .expect("uncertain submission is surfaced");
-    assert_eq!(parked.status.kind(), AgentStatusKind::Waiting);
+    assert!(!turn.prompt.contains("keep this unread until verified"));
+    assert_waits_for_inspection(&after, id).await;
     assert!(
         resumed.try_recv().is_err(),
         "the runtime launched an unsafe retry"
     );
+    after.runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn legacy_replay_without_a_known_thread_stays_fenced_with_unread_input() {
+    let database = tempfile::tempdir().unwrap();
+    let (after, id, mut resumed, _before) = restart_at(
+        &database.path().join("recovery.db"),
+        Cut::LegacySubmittingWithoutThread,
+    )
+    .await;
+    assert_waits_for_inspection(&after, id).await;
+    assert!(
+        resumed.try_recv().is_err(),
+        "an unknown legacy submission must not launch again"
+    );
+    after.runtime.shutdown().await;
+}
+
+async fn assert_waits_for_inspection(after: &Harness, id: AgentId) {
+    let blocked = tokio::time::timeout(
+        RESTART_WAIT,
+        wait_for(after.store.as_ref(), id, |a| {
+            a.status.is_terminal() || a.status.kind() == AgentStatusKind::Blocked
+        }),
+    )
+    .await
+    .expect("uncertain submission is surfaced");
+    assert!(
+        matches!(blocked.status, AgentStatus::Blocked { reason: BlockReason::Inspection { ref detail } }
+        if detail.contains("Codex transcript replay"))
+    );
+    assert!(after.store.inbox(id, blocked.inbox_cursor).unwrap().iter().any(|item| {
+        matches!(&item.kind, aether_core::inbox::InboxKind::Message { content, .. }
+            if content.iter().any(|block| matches!(block, ContentBlock::Text { text } if text == "keep this unread until verified")))
+    }));
     assert!(
         after
             .store
@@ -292,5 +340,4 @@ async fn ambiguous_replay_is_never_resent_after_restart() {
             .unwrap()
             .is_some()
     );
-    after.runtime.shutdown().await;
 }

@@ -181,6 +181,23 @@ pub(super) fn record_end(runtime: &Runtime, ctx: &TurnCtx, next: Next) -> Result
             // An operator stop stands: an owed fold waits for the next turn.
             commit.push_mutation(Mutation::UpsertAgent(agent));
         }
+        Next::NeedsInspection(detail) => {
+            let reason = BlockReason::Inspection { detail };
+            agent.transition(
+                AgentStatus::Blocked {
+                    reason: reason.clone(),
+                },
+                at,
+            )?;
+            commit.push_mutation(Mutation::ClearLease(agent.id));
+            commit.push_event(ctx.draft(EventKind::LeaseReleased));
+            commit.push_event(ctx.draft(EventKind::AgentBlocked {
+                reason: reason.describe(),
+                dependency: None,
+            }));
+            push_turn_completed(&mut commit, ctx, invocation, AgentStatusKind::Blocked, at);
+            commit.push_mutation(Mutation::UpsertAgent(agent));
+        }
         Next::Suspended(cause) => {
             // §5 fence: only a turn whose row is still Running suspends it. A
             // replay or a racing attempt sees Blocked and writes nothing, so

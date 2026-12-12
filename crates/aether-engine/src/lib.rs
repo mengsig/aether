@@ -138,8 +138,9 @@ pub trait SessionRecorder: Send + Sync + std::fmt::Debug {
         None
     }
 
-    /// Persist the replay's dispatch before writing to the app-server, or confirm a verified replay.
-    fn before_codex_prompt(&self, _session: &str, _prompt: &str) -> Result<(), String> {
+    /// Record dispatch before writing the replay, or confirm a verified replay.
+    /// Codex exec may send its first prompt before reporting the thread ID.
+    fn before_codex_prompt(&self, _session: Option<&str>, _prompt: &str) -> Result<(), String> {
         Ok(())
     }
 }

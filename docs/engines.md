@@ -1097,8 +1097,9 @@ outcome and replays the transcript into a fresh session on the next wake.
 The replay pairs parallel tool calls and results by ID. Codex records that
 replay is pending when it clears the lost session. Opening the replacement
 thread leaves the obligation pending. After an interrupted submission,
-Aether checks the replacement's saved user input before continuing. If it
-cannot confirm delivery, it keeps the obligation and pauses the agent.
+Aether uses the app-server to check the replacement's saved user input
+before continuing. If it cannot confirm delivery, it keeps the replay
+obligation and blocks the agent for inspection, leaving new messages queued.
 
 Aether exposes `inspect_state`, `list_models`, and `wait_for(wake_at=...)` to
 engines as well as API models. Absolute wake times include a timezone, must be

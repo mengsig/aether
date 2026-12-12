@@ -292,6 +292,7 @@ impl CodexEngine {
         let ownership_turn = turn.clone();
         let ownership_cancel = cancel.clone();
         let mut ownership_recorded = false;
+        prepare_replay(&turn)?;
         let run = run_process_with_env(
             &self.program,
             args,
@@ -345,6 +346,20 @@ impl CodexEngine {
             Ok(run)
         }
     }
+}
+
+fn prepare_replay(turn: &EngineTurn) -> Result<(), EngineError> {
+    let Some(recorder) = &turn.session_recorder else {
+        return Ok(());
+    };
+    if recorder.codex_replay_to_confirm().is_some() {
+        return Err(EngineError::Unsupported(
+            "verifying an uncertain Codex replay requires an app-server capable CLI".into(),
+        ));
+    }
+    recorder
+        .before_codex_prompt(turn.session.as_deref(), &turn.prompt)
+        .map_err(EngineError::SessionOwnership)
 }
 
 /// What one `codex exec` run carries from line to line.
