@@ -206,7 +206,7 @@ impl Tool for WaitFor {
             json!({
                 "type": "object",
                 "properties": {
-                    "tasks": {"type": "array", "items": {"type": "string"}, "description": "Copy task IDs (`tsk_...`) exactly from delegate.task_id or combine delegate.wait_for_args.tasks. Agent and task IDs are independent: never change an agt_ prefix to tsk_."},
+                    "tasks": {"type": "array", "items": {"type": "string"}, "description": "Copy task IDs (`tsk_...`) exactly from delegate.task_id or combine delegate.wait_for_args.tasks. Agent and task IDs are independent: never change an agt_ prefix to tsk_. Native job IDs (e.g. `bigoplw09`) are not task IDs."},
                     "any": {"type": "boolean", "default": false, "description": "Wake when any listed task finishes instead of all."},
                     "at_least": {"type": "integer", "minimum": 1, "description": "Wake when this many distinct listed tasks have finished. Requires tasks; must be between 1 and the number of distinct task IDs."},
                     "message_from": {"type": "string", "description": "Agent ID (`agt_...`) from delegate.agent_id or an Aether inbox sender whose message wakes you."},
@@ -260,7 +260,18 @@ impl Tool for WaitFor {
         } = parse_input(input)?;
         let ids: BTreeSet<TaskId> = tasks
             .iter()
-            .map(|t| parse_id(t, "task id"))
+            .map(|t| {
+                if !t.starts_with("tsk_") {
+                    let native = t.len() == 9
+                        && t.starts_with('b')
+                        && t.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+                    let kind = if native { "looks like a native background job ID; " } else { "" };
+                    return Err(ToolError::InvalidInput(format!(
+                        "invalid task id `{t}`: {kind}tasks takes Aether task IDs (tsk_...) from delegate.task_id. Native background job completion notifications arrive automatically; wait without tasks or poll with the native tool (e.g. TaskOutput)."
+                    )));
+                }
+                parse_id(t, "task id")
+            })
             .collect::<Result<_, _>>()?;
         if let Some(n) = at_least {
             if ids.is_empty() {
