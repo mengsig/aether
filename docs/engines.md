@@ -1096,14 +1096,15 @@ outcome and replays the transcript into a fresh session on the next wake.
 The replay pairs parallel tool calls and results by ID and sends the newest
 records that fit after reserving room for the new input, adapter additions
 and output. Codex records that replay is pending when it clears the lost
-session. Opening the replacement thread leaves the obligation pending. Aether
-tries Codex first while a replay is unsent, even if Codex is a fallback. If
-the chain moves to a link that cannot deliver the unsent replay, Aether
-records `engine.replay_abandoned` and sends the ordinary turn on that link.
-After an interrupted submission, the app-server checks the replacement's
-saved user input before continuing. If it cannot confirm delivery, the agent
-waits for inspection with new messages queued. A per-agent operator resume
-clears that replay and starts a fresh session with the queued messages.
+session. Opening a Codex replacement thread leaves the obligation pending.
+An unsent replay goes to whichever native link the chain selects, together
+with the new input. API links build their ordinary request from the durable
+transcript and record `engine.replay_abandoned` for the native replay.
+After an interrupted Codex submission, the app-server checks the replacement's
+saved user input before continuing. Other native links record possible
+submission before launch and clear it on a successful receipt. When delivery
+cannot be confirmed, the agent waits for inspection with later messages queued.
+A per-agent operator resume clears the replay and starts a fresh session.
 
 Aether exposes `inspect_state`, `list_models`, and `wait_for(wake_at=...)` to
 engines as well as API models. Absolute wake times include a timezone, must be

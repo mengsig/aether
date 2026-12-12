@@ -25,24 +25,19 @@ pub(crate) async fn execute(
     let Some(kind) = engine_kind(resolved.provider.protocol) else {
         return Err(RuntimeError::Internal("not an engine provider".into()));
     };
-    let mut pending_replay = if kind == EngineKind::CODEX {
-        lost_session::read_replay(runtime, ctx.agent.id)?
-    } else {
-        None
-    };
+    let mut pending_replay = lost_session::read_replay(runtime, ctx.agent.id)?;
     if let Some(detail) = lost_session::missing_submission_thread(ctx, pending_replay.as_ref()) {
         return Ok(EngineLink::Done(Next::NeedsInspection(detail)));
     }
     let verifying_replay = pending_replay
         .as_ref()
         .is_some_and(|p| p.submission.is_some());
-    let preflight_failed = |reason: String| match &pending_replay {
-        Some(_) if verifying_replay => EngineLink::Done(Next::NeedsInspection(format!(
-            "{} {reason}",
-            lost_session::REPLAY_UNCERTAIN
-        ))),
-        Some(_) => EngineLink::ReplayUnavailable(reason),
-        None => EngineLink::Done(Next::Failed(reason)),
+    let preflight_failed = |reason: String| {
+        EngineLink::Done(if verifying_replay {
+            Next::NeedsInspection(format!("{} {reason}", lost_session::REPLAY_UNCERTAIN))
+        } else {
+            Next::Failed(reason)
+        })
     };
     // An engine found unusable is probed again, and waited for, here.
     let engine = match super::availability::wait_for_engine(
@@ -70,9 +65,6 @@ pub(crate) async fn execute(
             "engine bridge is not configured on this daemon".into(),
         ));
     };
-    if kind != EngineKind::CODEX {
-        lost_session::abandon_unsent_replay(runtime, ctx)?;
-    }
     if pending_replay.is_some() && !verifying_replay {
         ctx.agent.engine_session = None;
         ctx.agent.engine_sent = None;
@@ -183,7 +175,8 @@ pub(crate) async fn execute(
     let ablation = runtime.parity_ablation;
     let status = aether_context::render::engine_runtime_state(&context_inputs);
     let resume_notes = crate::tool_interruption::resume_notes(runtime, ctx.agent.id)?;
-    let assembled = if kind == EngineKind::CODEX {
+    let codex_history = kind == EngineKind::CODEX || pending_replay.is_some();
+    let assembled = if codex_history {
         runtime.context.assemble_for_codex(context_inputs)
     } else {
         runtime.context.assemble_for_engine(context_inputs)
@@ -257,7 +250,7 @@ pub(crate) async fn execute(
             nonce: &nonce,
         },
     );
-    let mut replay = if kind == EngineKind::CODEX {
+    let mut replay = if codex_history {
         replay.with_tool_ids()
     } else {
         replay
@@ -432,7 +425,9 @@ pub(crate) async fn execute(
         turn.temp_dir = crate::turn::agent_temp_dir(runtime, ctx.agent.id)?;
         turn.build_env = crate::build_cache::prepare(runtime, &ctx.agent)?;
         turn.session_recorder = Some(match &pending_replay {
-            Some(pending) => lost_session::recorder(runtime, ctx, pending.clone()),
+            Some(pending) => {
+                lost_session::recorder(runtime, ctx, pending.clone(), kind, &turn.prompt)?
+            }
             None => super::session_recorder(runtime, ctx.agent.id),
         });
         let (req_tx, mut req_rx) = mpsc::channel(16);

@@ -77,6 +77,17 @@ fn ensure_initial_user(out: &mut Vec<Message>) {
     }
 }
 
+pub(crate) fn append_current_user(messages: &mut Vec<Message>, current: &Message) {
+    debug_assert_eq!(current.role, MessageRole::User);
+    debug_assert!(!current.content.is_empty());
+    match messages.last_mut() {
+        Some(last) if last.role == MessageRole::User => {
+            last.content.extend(current.content.clone())
+        }
+        _ => messages.push(current.clone()),
+    }
+}
+
 /// Signed summaries replace the history they summarize, including older summaries.
 pub fn retain_signed_compaction(messages: &mut Vec<Message>) -> bool {
     let Some((message, block)) = messages.iter().enumerate().rev().find_map(|(i, message)| {

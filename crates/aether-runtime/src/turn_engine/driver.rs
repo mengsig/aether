@@ -849,8 +849,7 @@ pub(super) async fn drive(
             Some(()) = stop_fired_rx.recv(), if reap_grace.is_none() => {
                 reap_grace = Some(ReapGrace::start(engine.kind()));
             }
-            // The stopped process did not report in. Its result is a floor,
-            // not a sum, and the next turn may resume the session anyway.
+            // A stopped Codex process without a receipt may still own its thread.
             () = async {
                 match reap_grace.as_mut() {
                     Some(grace) => grace.spent().await,
@@ -858,7 +857,10 @@ pub(super) async fn drive(
                 }
             } => {
                 tracing::warn!(agent = %ctx.agent.id, "stopped engine did not exit within the reap grace");
-                break settled.take().unwrap_or_default();
+                break settled.take().unwrap_or_else(|| EngineOutcome {
+                    teardown_unconfirmed: engine.kind() == super::EngineKind::CODEX,
+                    ..Default::default()
+                });
             }
             // What the engine owed was not answered in time.
             () = tokio::time::sleep_until(settle_deadline.unwrap_or_else(tokio::time::Instant::now)), if settle_deadline.is_some() && released.is_none() => {

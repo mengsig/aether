@@ -4,6 +4,7 @@ use super::*;
 
 const ORIGINAL: &str = "original-thread";
 const REPLACEMENT: &str = "replacement-thread";
+const RESTART_MESSAGE: &str = "include this new request after restoring the ledger";
 const RESTART_WAIT: Duration = Duration::from_secs(4);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,6 +16,7 @@ enum Cut {
     FallbackReplayUnsent,
     FallbackReplayRemoved,
     FallbackReplaySubmitting,
+    FallbackTransferSubmitting,
 }
 
 impl Cut {
@@ -24,6 +26,7 @@ impl Cut {
             Self::FallbackReplayUnsent
                 | Self::FallbackReplayRemoved
                 | Self::FallbackReplaySubmitting
+                | Self::FallbackTransferSubmitting
         )
     }
 
@@ -78,19 +81,11 @@ impl Engine for RestartEngine {
             Mode::Crash(cut) => {
                 reach_crash_cut(cut, call - usize::from(cut.uses_fallback()), &turn, &tx)
             }
+            Mode::Restart(Cut::FallbackTransferSubmitting) => true,
             Mode::Restart(cut) => {
                 if cut.verifies_replay() && turn.session.as_deref() == Some(REPLACEMENT) {
                     tx.try_send(refusal()).unwrap();
                 } else {
-                    if cut == Cut::FallbackReplayUnsent
-                        && turn.model.as_deref() == Some("gpt-6.1-sol")
-                    {
-                        turn.session_recorder
-                            .as_ref()
-                            .unwrap()
-                            .before_codex_prompt(Some("after-restart"), &turn.prompt)
-                            .unwrap();
-                    }
                     for event in history_with_receipt("after-restart".into(), false) {
                         tx.try_send(event).unwrap();
                     }
@@ -248,8 +243,13 @@ async fn restart_at(
     mpsc::UnboundedReceiver<EngineTurn>,
     Harness,
 ) {
-    let (before, mut launches) =
-        restart_harness(Arc::new(SqliteStore::open(path).unwrap()), Mode::Crash(cut)).await;
+    let attachments = path.with_file_name("attachments");
+    let (before, mut launches) = restart_harness_with(
+        Arc::new(SqliteStore::open(path).unwrap()),
+        Mode::Crash(cut),
+        |config| config.attachment_dir = Some(attachments.clone()),
+    )
+    .await;
     let id = if cut.uses_fallback() {
         let id = start_recovery_agent(
             &before,
@@ -293,7 +293,10 @@ async fn restart_at(
     let (after, resumed) = restart_harness_with(
         Arc::new(SqliteStore::open(crashed).unwrap()),
         Mode::Restart(cut),
-        configure,
+        |config| {
+            config.attachment_dir = Some(attachments);
+            configure(config);
+        },
     )
     .await;
     (after, id, resumed, before)
@@ -310,7 +313,9 @@ async fn await_persisted_cut(before: &Harness, id: AgentId, cut: Cut) {
     )
     .await
     .expect("the persisted row reaches the crash cut");
-    if cut.verifies_replay() || cut == Cut::LegacySubmittingWithoutThread {
+    if cut.uses_fallback() && !cut.verifies_replay() {
+        crate::attachments::send_screenshot(before, id, RESTART_MESSAGE);
+    } else if cut.verifies_replay() || cut == Cut::LegacySubmittingWithoutThread {
         before
             .runtime
             .send_message(
@@ -394,19 +399,29 @@ async fn restart_verifies_the_codex_fallback_before_an_available_primary() {
 }
 
 #[tokio::test]
-async fn restart_delivers_unsent_codex_fallback_replay_before_an_available_primary() {
+async fn restart_transfers_unsent_replay_and_new_input_to_an_available_primary() {
+    assert_replay_transfers_to_claude(Cut::FallbackReplayUnsent).await;
+}
+
+#[tokio::test]
+async fn restart_transfers_unsent_replay_even_after_codex_is_removed() {
+    assert_replay_transfers_to_claude(Cut::FallbackReplayRemoved).await;
+}
+
+async fn assert_replay_transfers_to_claude(cut: Cut) {
     let database = tempfile::tempdir().unwrap();
-    let (after, id, mut resumed, _before) = restart_at(
-        &database.path().join("recovery.db"),
-        Cut::FallbackReplayUnsent,
-        |_| {},
-    )
-    .await;
+    let (after, id, mut resumed, _before) =
+        restart_at(&database.path().join("recovery.db"), cut, |_| {}).await;
     let turn = launch(&mut resumed, "unsent fallback replay").await;
-    assert_eq!(turn.model.as_deref(), Some("gpt-6.1-sol"));
+    assert_eq!(turn.model.as_deref(), Some("claude-haiku-5-5"));
     assert!(turn.session.is_none());
     assert!(turn.prompt.contains(PRIOR_COMMAND));
     assert!(turn.prompt.contains(PRIOR_OUTPUT));
+    assert_eq!(turn.prompt.matches(RESTART_MESSAGE).count(), 1);
+    crate::attachments::assert_is_the_screenshot(
+        &turn.images,
+        &database.path().join("attachments"),
+    );
     let settled = tokio::time::timeout(
         RESTART_WAIT,
         wait_for(after.store.as_ref(), id, |row| {
@@ -425,37 +440,48 @@ async fn restart_delivers_unsent_codex_fallback_replay_before_an_available_prima
 }
 
 #[tokio::test]
-async fn restart_with_codex_removed_records_why_the_unsent_replay_was_abandoned() {
+async fn restart_fences_a_transferred_replay_without_a_delivery_receipt() {
     let database = tempfile::tempdir().unwrap();
     let (after, id, mut resumed, _before) = restart_at(
         &database.path().join("recovery.db"),
-        Cut::FallbackReplayRemoved,
+        Cut::FallbackTransferSubmitting,
         |_| {},
     )
     .await;
-    let turn = launch(&mut resumed, "the remaining Claude link").await;
-    assert_eq!(turn.model.as_deref(), Some("claude-haiku-5-5"));
-    assert!(turn.session.is_none());
-    assert!(!turn.prompt.contains(PRIOR_OUTPUT));
-    assert_eq!(
-        after.store.meta(&format!("engine.replay.{id}")).unwrap(),
-        None
-    );
-    let abandoned = after
-        .store
-        .latest_agent_custom_event(id, "engine.replay_abandoned")
-        .unwrap()
-        .expect("the switch records the abandoned replay");
-    assert!(matches!(abandoned.kind, EventKind::Custom { payload, .. }
-        if payload["session"] == ORIGINAL));
-    assert!(
-        after
-            .store
-            .latest_agent_custom_event(id, "engine.session_lost")
-            .unwrap()
-            .is_some()
-    );
+    let transfer = launch(&mut resumed, "Claude transfer without a receipt").await;
+    assert_eq!(transfer.model.as_deref(), Some("claude-haiku-5-5"));
+    assert!(transfer.prompt.contains(PRIOR_OUTPUT));
+    let key = format!("engine.replay.{id}");
+    let saved = after.store.meta(&key).unwrap().unwrap();
+    let pending: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    assert_eq!(pending["submission"]["transferred_to"], "claude-code");
+    after
+        .runtime
+        .send_message(
+            id,
+            vec![ContentBlock::text("keep this unread until verified")],
+            Actor::user(),
+        )
+        .unwrap();
+    let cut = database.path().join("transferred.db");
+    copy_crash_state(&database.path().join("crashed.db"), &cut);
     after.runtime.shutdown().await;
+
+    let (recovered, mut attempts) = restart_harness(
+        Arc::new(SqliteStore::open(cut).unwrap()),
+        Mode::Restart(Cut::FallbackReplayUnsent),
+    )
+    .await;
+    assert_waits_for_inspection(&recovered, id).await;
+    assert!(
+        attempts.try_recv().is_err(),
+        "a crash must not resend an ambiguous Claude replay"
+    );
+    assert_eq!(
+        recovered.store.meta(&key).unwrap().as_deref(),
+        Some(saved.as_str())
+    );
+    recovered.runtime.shutdown().await;
 }
 
 #[tokio::test]

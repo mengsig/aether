@@ -181,7 +181,7 @@ impl ContextManager {
         let (mut layers, memory_ids) = self.prompt_layers(&inputs, &budget, native);
         let tool_tokens = self.estimator.tools(&inputs.tools);
         let fixed = layers.iter().map(|layer| layer.tokens).sum::<u32>() + tool_tokens;
-        let tail = self.fit_transcript(&inputs, &mut budget, fixed, overlapping_calls);
+        let tail = self.fit_transcript(&inputs, &mut budget, fixed, native, overlapping_calls);
         let evidence_tokens = add_checkpoint_evidence(
             &mut layers,
             inputs.checkpoint,
@@ -318,6 +318,7 @@ impl ContextManager {
         inputs: &ContextInputs<'_>,
         budget: &mut ContextBudget,
         fixed_tokens: u32,
+        native: bool,
         overlapping_calls: bool,
     ) -> FittedTail {
         let mut messages: Vec<_> = inputs
@@ -327,7 +328,7 @@ impl ContextManager {
             .collect();
         let (mut new_user_message, consumed_inbox, consumed_up_to) =
             render::inbox_message(inputs.pending_inbox, inputs.attachment_dir);
-        if let Some(message) = &new_user_message {
+        if !native && let Some(message) = &new_user_message {
             messages.push(message.clone());
         }
         let signed = inputs.capabilities.compacts_on_server()
@@ -336,6 +337,10 @@ impl ContextManager {
             budget.server_compaction = false;
         }
         let mut messages = transcript::sanitize_with_overlap(messages, overlapping_calls);
+        if native && let Some(message) = &new_user_message {
+            // History repairs belong before the new input so native replay can strip it.
+            transcript::append_current_user(&mut messages, message);
+        }
         let objective = inputs.task.map(|task| task.objective.as_str());
         let synthesized_task_message = new_user_message.is_none()
             && messages.is_empty()

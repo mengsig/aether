@@ -171,6 +171,62 @@ async fn stdout_eof_reaps_the_server_even_while_stderr_stays_open() {
 }
 
 #[tokio::test]
+async fn cancellation_releases_the_writer_lock_during_a_blocked_prompt_write() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let executable = dir.path().join("codex");
+    crate::test_script::write(
+        &executable,
+        r#"#!/bin/sh
+here="$(dirname "$0")"
+exec 9>"$here/lock"
+flock 9
+read -r init
+echo '{"jsonrpc":"2.0","id":1,"result":{}}'
+read -r start
+echo '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"t1"}}}'
+dd bs=1 count=1 of="$here/input-started" status=none
+while [ -d "$here" ]; do sleep 0.05; done
+"#,
+    );
+    let engine = CodexAppEngine::new(executable.to_string_lossy(), "test");
+    let mut t = turn(None, false);
+    t.cwd = dir.path().to_path_buf();
+    t.extra_dirs.clear();
+    t.mcp = None;
+    t.prompt = "replay ".repeat(80_000);
+    let cancel = CancellationToken::new();
+    let mut run = engine.run(t, cancel.clone()).await.expect("spawns");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !std::fs::metadata(dir.path().join("input-started")).is_ok_and(|m| m.len() == 1) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the server read the first byte of turn/start");
+    let lock = std::fs::File::open(dir.path().join("lock")).unwrap();
+    assert!(lock.try_lock().is_err(), "the writer is still active");
+    cancel.cancel();
+    let receipt = tokio::time::timeout(crate::codex_app::REAP_GRACE, async {
+        while let Some(event) = run.events.recv().await {
+            if let EngineEvent::Done(outcome) = event {
+                return outcome;
+            }
+        }
+        panic!("the adapter closed without a receipt");
+    })
+    .await
+    .expect("cancelling a pipe write must reach teardown inside the runtime reap budget");
+    assert!(receipt.is_error && receipt.forced);
+    assert!(
+        !receipt.prompt_not_submitted,
+        "a partial write is ambiguous"
+    );
+    assert!(!receipt.teardown_unconfirmed);
+    lock.try_lock()
+        .expect("Done must release the active writer");
+}
+
+#[tokio::test]
 async fn indeterminate_group_exit_preserves_one_flagged_done_inside_the_reap_budget() {
     let dir = tempfile::tempdir().expect("tempdir");
     codex(dir.path(), Ending::Completed, false);

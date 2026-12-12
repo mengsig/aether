@@ -646,6 +646,82 @@ fn assert_fitted_claude_replay(h: &Harness, id: AgentId, fresh: &str, wake: &str
     assert!(fresh.ends_with(wake));
 }
 
+#[tokio::test]
+async fn claude_replay_keeps_the_current_request_outside_history_after_an_interrupted_tool() {
+    const WAKE: &str = "deliver the updated ledger request";
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let engine = LostSessionEngine::new(
+        EngineKind::CLAUDE_CODE,
+        SessionFailure::ResumeRefused {
+            reason: "No conversation found",
+            follow_up: WAKE,
+            teardown_unconfirmed: false,
+        },
+        prompts.clone(),
+    );
+    let h = harness_with_engine(Arc::new(engine), prompts.clone(), Arc::default()).await;
+    let id = start_recovery_agent(&h, ModelRef::new("claude-code", "haiku"), vec![]);
+    let waiting = |turns| {
+        let store = h.store.as_ref();
+        async move {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                wait_for(store, id, |row| {
+                    row.stats.turns >= turns && row.status.kind() == AgentStatusKind::Waiting
+                }),
+            )
+            .await
+            .unwrap();
+        }
+    };
+    waiting(2).await;
+    h.store
+        .commit(
+            aether_store::Commit::new().event(
+                aether_core::event::EventDraft::new(
+                    Actor::agent(id),
+                    EventKind::AgentMessage {
+                        role: MessageRole::Assistant,
+                        content: vec![ContentBlock::ToolUse {
+                            id: "unfinished".into(),
+                            name: "shell".into(),
+                            input: serde_json::json!({}),
+                        }],
+                        invocation: None,
+                    },
+                )
+                .agent(id),
+            ),
+        )
+        .unwrap();
+    h.runtime
+        .send_message(
+            id,
+            vec![ContentBlock::text(format!(
+                "{}{WAKE}",
+                "old ".repeat(475_000)
+            ))],
+            Actor::user(),
+        )
+        .unwrap();
+    waiting(3).await;
+
+    let sent = prompts.lock().unwrap().clone();
+    assert_eq!(sent.len(), 4);
+    let replacement = &sent[3];
+    assert_eq!(
+        replacement.matches(WAKE).count(),
+        1,
+        "current input was replayed as history"
+    );
+    assert!(
+        replacement.contains(PRIOR_OUTPUT),
+        "duplicate input displaced the earlier result"
+    );
+    assert!(replacement.ends_with(WAKE));
+    h.runtime.shutdown().await;
+}
+
 fn add_large_user_history(store: &dyn Store, id: AgentId, notes: usize) {
     use aether_core::event::EventDraft;
     use aether_store::Commit;

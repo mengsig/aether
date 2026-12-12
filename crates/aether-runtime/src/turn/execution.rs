@@ -44,8 +44,17 @@ pub(super) async fn execute_inner(
     compose_tool_results(runtime, ctx)?;
 
     let replay = crate::turn_engine::replay_dispatch(runtime, ctx.agent.id)?;
-    if replay == Some(ReplayDispatch::Verify) {
-        return verify_codex_replay(runtime, ctx, &tool_ctx, cancel).await;
+    match replay {
+        Some(ReplayDispatch::VerifyCodex) => {
+            return verify_codex_replay(runtime, ctx, &tool_ctx, cancel).await;
+        }
+        Some(ReplayDispatch::InspectTransfer) => {
+            return Ok(Next::NeedsInspection(format!(
+                "{} The replacement engine cannot verify replay delivery.",
+                crate::turn_engine::REPLAY_UNCERTAIN
+            )));
+        }
+        Some(ReplayDispatch::Unsent) | None => {}
     }
     if replay.is_none()
         && let Some(next) = manual_compaction(runtime, ctx, &cancel).await?
@@ -55,13 +64,7 @@ pub(super) async fn execute_inner(
 
     // ---- 2b. walk the model chain (VISION §4.5) ------------------------------
     let chain = ctx.agent.chain();
-    let mut links: Vec<ModelRef> = chain.links().cloned().collect();
-    if replay == Some(ReplayDispatch::Unsent) && runtime.client_override.is_none() {
-        // A restart can make the primary available before Codex sends its replay.
-        links.sort_by_key(|model| {
-            runtime.engine_of(model) != Some(aether_engine::EngineKind::CODEX)
-        });
-    }
+    let links: Vec<ModelRef> = chain.links().cloned().collect();
     for (position, model) in links.iter().enumerate() {
         let rest = &links[position + 1..];
         // A link the scheduler would not have admitted - backed off, or at its
@@ -366,9 +369,6 @@ pub(super) async fn run_link(
                     None => Next::Failed(error),
                 })),
             },
-            EngineLink::ReplayUnavailable(reason) => {
-                unusable_link(runtime, ctx, model, rest, reason)
-            }
             EngineLink::Done(next) => Ok(LinkOutcome::Done(next)),
         };
     }

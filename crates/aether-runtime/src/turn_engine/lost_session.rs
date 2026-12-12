@@ -31,11 +31,15 @@ pub(super) struct PendingReplay {
 pub(super) struct ReplaySubmission {
     session: Option<String>,
     digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transferred_to: Option<String>,
 }
 
 impl ReplaySubmission {
     fn matches_thread(&self, session: Option<&str>) -> bool {
-        session.is_some() && self.session.as_deref().is_none_or(|id| Some(id) == session)
+        self.transferred_to.is_none()
+            && session.is_some()
+            && self.session.as_deref().is_none_or(|id| Some(id) == session)
     }
 }
 
@@ -70,16 +74,19 @@ pub(super) fn read_replay(runtime: &Runtime, agent: AgentId) -> Result<Option<Pe
     Ok(Some(pending))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReplayDispatch {
     Unsent,
-    Verify,
+    VerifyCodex,
+    InspectTransfer,
 }
 
 pub(crate) fn replay_dispatch(runtime: &Runtime, agent: AgentId) -> Result<Option<ReplayDispatch>> {
     Ok(
         read_replay(runtime, agent)?.map(|replay| match replay.submission {
-            Some(_) => ReplayDispatch::Verify,
+            Some(submission) if submission.transferred_to.is_some() => {
+                ReplayDispatch::InspectTransfer
+            }
+            Some(_) => ReplayDispatch::VerifyCodex,
             None => ReplayDispatch::Unsent,
         }),
     )
@@ -98,7 +105,7 @@ pub(crate) fn clear_replay_inspection(
         return Ok(None);
     };
     if !detail.starts_with(REPLAY_UNCERTAIN)
-        || replay_dispatch(runtime, agent.id)? != Some(ReplayDispatch::Verify)
+        || !read_replay(runtime, agent.id)?.is_some_and(|replay| replay.submission.is_some())
     {
         return Ok(None);
     }
@@ -108,7 +115,7 @@ pub(crate) fn clear_replay_inspection(
     Ok(Some(delete_replay(agent.id)))
 }
 
-/// A different link may proceed when the chain cannot send a known-unsent replay.
+/// API links rebuild from the durable transcript in their ordinary request.
 pub(crate) fn abandon_unsent_replay(runtime: &Runtime, ctx: &TurnCtx) -> Result<()> {
     if runtime.store.meta(&replay_key(ctx.agent.id))?.is_none() {
         return Ok(());
@@ -135,7 +142,7 @@ pub(crate) fn abandon_unsent_replay(runtime: &Runtime, ctx: &TurnCtx) -> Result<
         name: "engine.replay_abandoned".into(),
         payload: json!({
             "session": pending.lost_session,
-            "reason": "the model chain moved to a link that cannot deliver the Codex replay",
+            "reason": "the selected API link rebuilds from the durable transcript",
         }),
     }));
     runtime.apply_held(hold, commit)?;
@@ -314,13 +321,17 @@ pub(super) fn after_run(
         )?;
         return Ok(Some(before.clone()));
     }
-    if pending.is_some()
+    if let Some(replay) = &pending
         && run.receipt_seen
         && !run.outcome.is_error
         && !run.outcome.interrupted
         && !run.outcome.forced
         && !run.outcome.prompt_not_submitted
-        && ctx.agent.engine_session.is_some()
+        && (ctx.agent.engine_session.is_some()
+            || replay
+                .submission
+                .as_ref()
+                .is_some_and(|s| s.transferred_to.is_some()))
     {
         // A replacement with uncertain teardown also needs fencing. Let
         // that transaction replace the obligation rather than clearing it here.
@@ -358,8 +369,10 @@ pub(super) fn recorder(
     runtime: &Arc<Runtime>,
     ctx: &TurnCtx,
     pending: PendingReplay,
-) -> Arc<dyn SessionRecorder> {
-    Arc::new(ReplayRecorder {
+    engine: EngineKind,
+    prompt: &str,
+) -> Result<Arc<dyn SessionRecorder>> {
+    let recorder = ReplayRecorder {
         owner: super::session_recorder(runtime, ctx.agent.id),
         runtime: runtime.clone(),
         agent: ctx.agent.id,
@@ -367,7 +380,12 @@ pub(super) fn recorder(
         fallbacks: ctx.agent.fallbacks.clone(),
         generation: ctx.agent.generation,
         pending,
-    })
+    };
+    if engine != EngineKind::CODEX {
+        // These adapters have no replay verification hook. Fence before launch.
+        recorder.record_submission(engine, None, prompt)?;
+    }
+    Ok(Arc::new(recorder))
 }
 
 /// The app-server can accept a prompt before the runtime reads its queued
@@ -412,13 +430,19 @@ impl SessionRecorder for ReplayRecorder {
         session: Option<&str>,
         prompt: &str,
     ) -> std::result::Result<(), String> {
-        self.record_submission(session, prompt)
+        self.record_submission(EngineKind::CODEX, session, prompt)
             .map_err(|error| error.to_string())
     }
 }
 
 impl ReplayRecorder {
-    fn record_submission(&self, session: Option<&str>, prompt: &str) -> Result<()> {
+    fn record_submission(
+        &self,
+        engine: EngineKind,
+        session: Option<&str>,
+        prompt: &str,
+    ) -> Result<()> {
+        debug_assert!(engine == EngineKind::CODEX || session.is_none());
         let agent = self.agent;
         let hold = self.runtime.hold();
         let mut row = self
@@ -439,7 +463,10 @@ impl ReplayRecorder {
         }
         let mut commit = Commit::new();
         if let Some(submission) = &self.pending.submission {
-            if !submission.matches_thread(session) || row.engine_session.as_deref() != session {
+            if engine != EngineKind::CODEX
+                || !submission.matches_thread(session)
+                || row.engine_session.as_deref() != session
+            {
                 return Err(RuntimeError::Internal("the replay thread changed".into()));
             }
             commit.push_mutation(delete_replay(agent));
@@ -450,6 +477,7 @@ impl ReplayRecorder {
             pending.submission = Some(ReplaySubmission {
                 session: row.engine_session.clone(),
                 digest: EngineSentLayers::digest(prompt),
+                transferred_to: (engine != EngineKind::CODEX).then(|| engine.as_str().to_owned()),
             });
             commit.push_mutation(Mutation::UpsertAgent(row));
             commit.push_mutation(save_replay(agent, &pending)?);

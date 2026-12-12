@@ -188,9 +188,21 @@ impl Driver {
     ) {
         let pid = child.id();
         self.hold_done = true;
-        let stdout_closed = self
-            .converse(stdout, input_rx, decision_rx, stop_rx, cancel, sandbox_exit)
-            .await;
+        let stdout_closed = tokio::select! {
+            biased;
+            closed = self.converse(stdout, input_rx, decision_rx, stop_rx, cancel.clone(), sandbox_exit) => closed,
+            () = async {
+                cancel.cancelled().await;
+                tokio::time::sleep(INTERRUPT_GRACE).await;
+            } => {
+                // A stalled pipe write can hold the conversation past its own cancel branch.
+                self.forced = true;
+                if self.held_done.is_none() {
+                    self.held_done = Some(self.error_outcome("cancelled while communicating with codex app-server".into()));
+                }
+                false
+            }
+        };
         let confirmed = match pid {
             Some(pid) => self.stop_server(&mut child, pid).await,
             None => false,
@@ -733,12 +745,17 @@ impl Driver {
         use tokio::io::AsyncWriteExt as _;
         let mut line = msg.to_string();
         line.push('\n');
-        if self.stdin.write_all(line.as_bytes()).await.is_err() {
-            self.finish_error("codex app-server closed its input".into())
+        let result = async {
+            self.stdin.write_all(line.as_bytes()).await?;
+            self.stdin.flush().await
+        }
+        .await;
+        if let Err(error) = result {
+            self.finish_error(format!("could not write to codex app-server: {error}"))
                 .await;
             return false;
         }
-        self.stdin.flush().await.is_ok()
+        true
     }
 
     async fn emit_session(&mut self, thread_id: &str, tools: Vec<String>) -> bool {
@@ -781,17 +798,23 @@ impl Driver {
                 .await;
         }
         let _ = self
-            .emit(EngineEvent::Done(EngineOutcome {
-                usage: self.state.usage_total,
-                is_error: true,
-                error: Some(error),
-                session: self.state.thread_id.clone(),
-                text: self.state.final_text.clone(),
-                forced: self.forced,
-                prompt_not_submitted: !self.turn_submitted,
-                ..Default::default()
-            }))
+            .emit(EngineEvent::Done(self.error_outcome(error)))
             .await;
+    }
+
+    fn error_outcome(&self, error: String) -> EngineOutcome {
+        debug_assert!(!error.is_empty());
+        debug_assert!(!self.turn_submitted || self.state.thread_id.is_some());
+        EngineOutcome {
+            usage: self.state.usage_total,
+            is_error: true,
+            error: Some(error),
+            session: self.state.thread_id.clone(),
+            text: self.state.final_text.clone(),
+            forced: self.forced,
+            prompt_not_submitted: !self.turn_submitted,
+            ..Default::default()
+        }
     }
 }
 

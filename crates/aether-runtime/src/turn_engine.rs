@@ -126,8 +126,6 @@ pub(crate) enum EngineLink {
         class: ModelErrorClass,
         error: String,
     },
-    /// This Codex link could not start an unsent replay. Other links can proceed.
-    ReplayUnavailable(String),
     /// Any other ending, including ordinary failures: final for this link.
     Done(Next),
 }
