@@ -25,11 +25,7 @@ fn blank_claude_receipt(dollars: Option<f64>) -> Vec<EngineEvent> {
 async fn a_blank_claude_receipt_records_an_unanswered_prompt() {
     for dollars in [Some(0.0), None] {
         let h = harness_with_engine(
-            QueuedEngine::new(vec![
-                blank_claude_receipt(dollars),
-                answered("Built."),
-                answered("Built."),
-            ]),
+            QueuedEngine::new(vec![blank_claude_receipt(dollars), answered("Built.")]),
             Arc::default(),
             Arc::default(),
         )
@@ -57,13 +53,12 @@ async fn the_retry_after_a_blank_claude_receipt_resends_the_task() {
             first,
             blank_claude_receipt(dollars),
             answered("Built."),
-            answered("Built."),
         ]);
         let h = harness_with_engine(engine.clone(), Arc::default(), Arc::default()).await;
         let (agent, _) = engine_worker(&h, "watch the build");
         wait_for(h.store.as_ref(), agent, |a| a.status.is_terminal()).await;
         let prompts = engine.prompts.lock().unwrap().clone();
-        assert_eq!(prompts.len(), 4, "{prompts:?}");
+        assert_eq!(prompts.len(), 3, "{prompts:?}");
         assert_eq!(prompts[0].matches("watch the build").count(), 1);
         assert!(!prompts[1].contains("watch the build"));
         assert_eq!(prompts[2].matches("watch the build").count(), 1);
@@ -93,11 +88,7 @@ async fn blank_claude_receipts_count_toward_the_unanswered_limit() {
 #[tokio::test]
 async fn an_engine_turn_that_never_ran_the_model_does_not_complete_the_task() {
     let h = harness_with_engine(
-        QueuedEngine::new(vec![
-            never_invoked(),
-            answered("The build is green."),
-            answered("The build passed."),
-        ]),
+        QueuedEngine::new(vec![never_invoked(), answered("The build is green.")]),
         Arc::new(Mutex::new(Vec::new())),
         Arc::new(Mutex::new(Vec::new())),
     )
@@ -107,13 +98,13 @@ async fn an_engine_turn_that_never_ran_the_model_does_not_complete_the_task() {
     assert_eq!(
         agent.status,
         AgentStatus::Completed {
-            summary: Some("The build passed.".into())
+            summary: Some("The build is green.".into())
         }
     );
     let task = h.store.task(task).expect("task").expect("exists");
     assert_eq!(
         task.result().map(|r| r.summary.as_str()),
-        Some("The build passed.")
+        Some("The build is green.")
     );
     let failures = failed_invocation_errors(h.store.as_ref(), agent.id);
     assert_eq!(failures.len(), 1, "{failures:?}");
@@ -168,7 +159,6 @@ async fn the_retry_after_an_unanswered_prompt_resends_the_task() {
         first,
         never_invoked(),
         answered("The build is green."),
-        answered("The build passed."),
     ]);
     let h = harness_with_engine(
         engine.clone(),
@@ -179,7 +169,7 @@ async fn the_retry_after_an_unanswered_prompt_resends_the_task() {
     let (agent, _) = engine_worker(&h, "watch the build");
     wait_for(h.store.as_ref(), agent, |a| a.status.is_terminal()).await;
     let prompts = engine.prompts.lock().unwrap().clone();
-    assert_eq!(prompts.len(), 4, "{prompts:?}");
+    assert_eq!(prompts.len(), 3, "{prompts:?}");
     let objective = "watch the build";
     assert_eq!(prompts[0].matches(objective).count(), 1, "{}", prompts[0]);
     assert!(
@@ -443,14 +433,7 @@ async fn a_resumed_turn_answers_its_prompt_past_an_orphaned_shell_notice() {
     resumed.extend(replayed_answer("The build is green."));
     let h = harness_with_engine(
         Arc::new(ResumeReplayEngine {
-            runs: Mutex::new(
-                vec![
-                    replayed_answer(""),
-                    resumed,
-                    replayed_answer("The build passed."),
-                ]
-                .into(),
-            ),
+            runs: Mutex::new(vec![replayed_answer(""), resumed].into()),
         }),
         Arc::new(Mutex::new(Vec::new())),
         Arc::new(Mutex::new(Vec::new())),
@@ -461,19 +444,19 @@ async fn a_resumed_turn_answers_its_prompt_past_an_orphaned_shell_notice() {
     assert_eq!(
         agent.status,
         AgentStatus::Completed {
-            summary: Some("The build passed.".into())
+            summary: Some("The build is green.".into())
         }
     );
     let task = h.store.task(task).expect("task").expect("exists");
     assert_eq!(
         task.result().map(|r| r.summary.as_str()),
-        Some("The build passed.")
+        Some("The build is green.")
     );
     assert_eq!(
         failed_invocation_errors(h.store.as_ref(), agent.id),
         Vec::<String>::new(),
         "the notice's result never ended the turn"
     );
-    // The blank turn, the resumed answer, and the answer after its nudge.
-    assert_eq!(count(h.store.as_ref(), agent.id, "invocation.completed"), 3);
+    // The blank turn and the resumed answer.
+    assert_eq!(count(h.store.as_ref(), agent.id, "invocation.completed"), 2);
 }

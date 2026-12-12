@@ -60,7 +60,7 @@ async fn parked_agent(h: &Harness) -> AgentId {
             Actor::user(),
         )
         .expect("create");
-    h.wait_for("the first turn", || h.client.requests().len() == 1)
+    h.wait_for("the reminder turn", || h.client.requests().len() == 2)
         .await;
     h.wait_until(agent.id, |s| s.kind() == AgentStatusKind::Waiting)
         .await;
@@ -71,6 +71,7 @@ async fn parked_agent(h: &Harness) -> AgentId {
 async fn a_note_starts_no_turn_and_a_digest_note_reaches_only_the_next_one() {
     let h = harness(vec![
         ScriptedClient::text("watching"),
+        ScriptedClient::text("still watching"),
         ScriptedClient::text("noted"),
         ScriptedClient::text("still watching"),
     ])
@@ -113,7 +114,11 @@ async fn a_note_starts_no_turn_and_a_digest_note_reaches_only_the_next_one() {
 
 #[tokio::test]
 async fn an_oversized_note_is_refused_with_the_limit_and_writes_nothing() {
-    let h = harness(vec![ScriptedClient::text("watching")]).await;
+    let h = harness(vec![
+        ScriptedClient::text("watching"),
+        ScriptedClient::text("still watching"),
+    ])
+    .await;
     let agent = parked_agent(&h).await;
     let before = types(h.store.as_ref(), agent);
 

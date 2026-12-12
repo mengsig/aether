@@ -252,7 +252,8 @@ async fn a_resumed_turn_carries_only_what_changed() {
         "an unchanged assignment is already in the retained session: {resumed}"
     );
     assert!(
-        resumed.contains("Turn 2.") && resumed.contains("carry on"),
+        resumed.contains(&format!("Turn {}.", started.stats.turns + 1))
+            && resumed.contains("carry on"),
         "runtime status and the new message still go every turn: {resumed}"
     );
     assert!(
@@ -382,6 +383,7 @@ async fn asking_guidance_follows_the_parents_ability_to_answer() {
     h.store
         .commit(Commit::new().mutate(Mutation::UpsertAgent(finished)))
         .expect("finish the parent");
+    let turns_before = h.store.agent(under_live.id).unwrap().unwrap().stats.turns;
     let before = h.prompts.lock().unwrap().len();
     h.runtime
         .send_message(
@@ -390,7 +392,10 @@ async fn asking_guidance_follows_the_parents_ability_to_answer() {
             Actor::user(),
         )
         .expect("send");
-    wait_for(h.store.as_ref(), under_live.id, |a| a.stats.turns >= 2).await;
+    wait_for(h.store.as_ref(), under_live.id, |a| {
+        a.stats.turns > turns_before && a.status.kind() == AgentStatusKind::Waiting
+    })
+    .await;
     let resumed = h.prompts.lock().unwrap()[before..]
         .iter()
         .find(|p| p.contains("anyone there?"))

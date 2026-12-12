@@ -54,7 +54,7 @@ async fn a_childs_question_wakes_its_waiting_parent_and_the_answer_comes_back() 
     let parent_turn = h.client.hold_next_response();
     let (parent, _) = h
         .runtime
-        .create_agent(spec("build the app"), Actor::user())
+        .create_agent(interactive(spec("build the app")), Actor::user())
         .expect("create");
     let mut asks: Vec<(&str, serde_json::Value)> = (1..=QUESTIONS)
         .map(|n| {
@@ -138,7 +138,7 @@ async fn a_childs_report_wakes_its_parent_and_the_wait_resumes() {
     let parent_turn = h.client.hold_next_response();
     let (parent, _) = h
         .runtime
-        .create_agent(spec("build the app"), Actor::user())
+        .create_agent(interactive(spec("build the app")), Actor::user())
         .expect("create");
     h.client.push(ScriptedClient::tool_calls(
         &[
@@ -226,7 +226,7 @@ async fn an_open_opener_gets_options_and_a_question_and_no_writes() {
         .count();
     let (agent, _) = h
         .runtime
-        .create_agent(idle_spec(), Actor::user())
+        .create_agent(interactive(idle_spec()), Actor::user())
         .expect("create");
     h.runtime
         .send_message(agent.id, vec![ContentBlock::text(OPENER)], Actor::user())
@@ -272,7 +272,7 @@ async fn a_fully_specified_request_still_acts() {
     .await;
     let (agent, _) = h
         .runtime
-        .create_agent(idle_spec(), Actor::user())
+        .create_agent(interactive(idle_spec()), Actor::user())
         .expect("create");
     let request = "Create hello.zig in the workspace root with an empty main function.";
     h.runtime
@@ -297,7 +297,7 @@ async fn a_delegated_child_is_told_how_to_ask_its_parent() {
     let h = harness(vec![]).await;
     let (root, _) = h
         .runtime
-        .create_agent(idle_spec(), Actor::user())
+        .create_agent(interactive(idle_spec()), Actor::user())
         .expect("root");
     let mut child_spec = idle_spec();
     child_spec.parent = Some(root.id);

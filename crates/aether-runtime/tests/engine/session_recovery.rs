@@ -1,6 +1,6 @@
 //! Lost sessions and context-collapse recovery.
 use super::*;
-/// Reports a session, then refuses to resume it once. The runtime retries
+/// Reports a session, then refuses to resume it on the follow-up. The runtime retries
 /// that turn on a fresh session - which retains nothing, so the layers the
 /// gate left out have to go in after all.
 struct LostSessionEngine {
@@ -25,7 +25,7 @@ impl Engine for LostSessionEngine {
     ) -> Result<EngineRun, EngineError> {
         self.prompts.lock().unwrap().push(turn.prompt.clone());
         let mut refusals = self.refusals.lock().unwrap();
-        let refuse = turn.session.is_some() && *refusals == 0;
+        let refuse = turn.session.is_some() && turn.prompt.contains("carry on") && *refusals == 0;
         if refuse {
             *refusals += 1;
         }
@@ -114,18 +114,19 @@ async fn a_refused_session_is_re_sent_everything_the_gate_left_out() {
     let sent = prompts.lock().unwrap().clone();
     assert_eq!(
         sent.len(),
-        3,
-        "one fresh turn, one refused resume, one retry"
+        4,
+        "one fresh turn, one reminder, one refused resume, one retry"
     );
+    assert!(sent[1].contains("you have not completed it"));
     assert!(
-        !sent[1].contains("migrate the ledger sentinel"),
+        !sent[2].contains("migrate the ledger sentinel"),
         "the gate trimmed the resumed turn: {}",
-        sent[1]
+        sent[2]
     );
     assert!(
-        sent[2].contains("migrate the ledger sentinel") && sent[2].contains("Scope:"),
+        sent[3].contains("migrate the ledger sentinel") && sent[3].contains("Scope:"),
         "the retry runs on a session that retains nothing: {}",
-        sent[2]
+        sent[3]
     );
     // A fresh turn hoists the role/task assignment, which
     // carries authority - it must be fenced, with the shortened markers.
@@ -290,8 +291,8 @@ async fn a_sharp_context_drop_forces_the_next_turn_to_resend_everything() {
     let prompts = Arc::new(Mutex::new(Vec::new()));
     let engine: Arc<dyn Engine> = Arc::new(ContextCollapseEngine {
         prompts: prompts.clone(),
-        // Turn 2 reports under half of turn 1's figure - the drop.
-        reported_context: vec![20_000, 8_000, 8_000],
+        // The first requested follow-up drops below half of the reminder turn's context.
+        reported_context: vec![20_000, 20_000, 8_000, 8_000],
         call: Arc::new(Mutex::new(0)),
     });
     let h = harness_with_engine(engine, prompts.clone(), Arc::default()).await;
@@ -315,32 +316,32 @@ async fn a_sharp_context_drop_forces_the_next_turn_to_resend_everything() {
         )
         .expect("create");
     let id = agent.id;
-    let turn1 = wait_for(h.store.as_ref(), id, |a| {
+    let reminded = wait_for(h.store.as_ref(), id, |a| {
         a.stats.turns >= 1 && a.status.kind() == AgentStatusKind::Waiting
     })
     .await;
 
     h.runtime
         .send_message(id, vec![ContentBlock::text("keep going")], Actor::user())
-        .expect("send turn 2");
-    let turn2 = wait_for(h.store.as_ref(), id, |a| {
-        a.stats.turns > turn1.stats.turns && a.status.kind() == AgentStatusKind::Waiting
+        .expect("send first follow-up");
+    let collapsed = wait_for(h.store.as_ref(), id, |a| {
+        a.stats.turns > reminded.stats.turns && a.status.kind() == AgentStatusKind::Waiting
     })
     .await;
 
     h.runtime
         .send_message(id, vec![ContentBlock::text("still going")], Actor::user())
-        .expect("send turn 3");
+        .expect("send second follow-up");
     wait_for(h.store.as_ref(), id, |a| {
-        a.stats.turns > turn2.stats.turns && a.status.kind() == AgentStatusKind::Waiting
+        a.stats.turns > collapsed.stats.turns && a.status.kind() == AgentStatusKind::Waiting
     })
     .await;
 
     let sent = prompts.lock().unwrap().clone();
     assert_eq!(
         sent.len(),
-        3,
-        "one fresh turn, one ordinary turn, one retry"
+        4,
+        "the fresh turn, reminder, first follow-up, and resend"
     );
     assert!(
         sent[0].contains("reconcile the audit ledger"),
@@ -348,16 +349,16 @@ async fn a_sharp_context_drop_forces_the_next_turn_to_resend_everything() {
         sent[0]
     );
     assert!(
-        !sent[1].contains("reconcile the audit ledger"),
-        "turn 2's task text is unchanged and the session holds it, so the gate \
+        !sent[2].contains("reconcile the audit ledger"),
+        "the first follow-up's task text is unchanged and the session holds it, so the gate \
          must leave it out: {}",
-        sent[1]
+        sent[2]
     );
     assert!(
-        sent[2].contains("reconcile the audit ledger"),
-        "turn 2 reported a context collapse, so turn 3 must resend everything \
+        sent[3].contains("reconcile the audit ledger"),
+        "the first follow-up reported a context collapse, so the next turn must resend everything \
          rather than trust a session that may have compacted it away: {}",
-        sent[2]
+        sent[3]
     );
     h.runtime.shutdown().await;
 }

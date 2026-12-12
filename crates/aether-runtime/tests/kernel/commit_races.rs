@@ -443,6 +443,7 @@ async fn task_boundary_request_does_not_hide_a_racing_model_handoff() {
     let h = harness_full(
         vec![
             ScriptedClient::text("started"),
+            ScriptedClient::text("still working"),
             ScriptedClient::text("halfway"),
             ScriptedClient::text("nearly there"),
             ScriptedClient::tool_call("complete_task", json!({"summary": "done"})),

@@ -20,10 +20,10 @@ async fn a_reply_that_arrives_under_a_held_lock_is_kept_once_it_clears() {
     )
     .await;
     let release = h.client.hold_next_response();
-    // Long-lived, so the one reply ends in a wait instead of another turn.
-    let mut chat = spec("reply LOCKTEST");
-    chat.config.as_mut().expect("config").long_lived = true;
-    let (agent, _) = h.runtime.create_agent(chat, Actor::user()).expect("agent");
+    let (agent, _) = h
+        .runtime
+        .create_agent(spec("reply LOCKTEST"), Actor::user())
+        .expect("agent");
     h.wait_for("the model to be asked", || h.client.requests().len() == 1)
         .await;
 
@@ -42,8 +42,13 @@ async fn a_reply_that_arrives_under_a_held_lock_is_kept_once_it_clears() {
     );
     holder.execute_batch("COMMIT;").expect("release the lock");
 
-    h.wait_until(agent.id, |s| s.kind() == AgentStatusKind::Waiting)
-        .await;
+    let status = h.wait_until(agent.id, |s| s.is_terminal()).await;
+    assert_eq!(
+        status,
+        AgentStatus::Completed {
+            summary: Some("LOCKTEST".into())
+        }
+    );
     let replies: Vec<String> = h
         .store
         .events(0, 10_000, &EventFilter::for_agent(agent.id))
