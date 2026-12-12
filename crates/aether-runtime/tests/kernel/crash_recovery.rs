@@ -31,20 +31,27 @@ async fn a_kill_mid_steer_loses_neither_the_turn_nor_the_message() {
         "committed against a turn that never read it"
     );
 
-    let h2 = second_daemon_over(&h, vec![ScriptedClient::text("On it.")]).await;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    let transcript = loop {
-        let t = h2.store.transcript(agent.id, 0).expect("transcript");
-        if t.iter().any(|e| e.message.text() == "On it.") {
-            break t;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the message a person sent before the restart was never answered: {:?}",
-            types(h2.store.as_ref(), agent.id)
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
+    let h2 = second_daemon_over(
+        &h,
+        vec![
+            ScriptedClient::text("On it."),
+            ScriptedClient::text("Still watching."),
+        ],
+    )
+    .await;
+    wait_until_events(h2.store.as_ref(), agent.id, |events| {
+        events.iter().any(
+            |event| matches!(&event.kind, EventKind::Custom { name, .. } if name == "task.completion_reminder"),
+        )
+    })
+    .await;
+    h2.wait_until(agent.id, |status| status.kind() == AgentStatusKind::Waiting)
+        .await;
+    let transcript = h2.store.transcript(agent.id, 0).expect("transcript");
+    assert!(
+        transcript.iter().any(|e| e.message.text() == "On it."),
+        "the message a person sent before the restart was answered"
+    );
     assert!(
         transcript
             .iter()
