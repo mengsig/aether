@@ -12,7 +12,7 @@ use super::{
     ServerReply, TurnState, command_hidden_env, loopback_note_in_effect, thread_params, turn_params,
 };
 use crate::detect::EngineVersion;
-use crate::{EngineEvent, EngineOutcome, EngineTurn, PermissionDecision, kill_group};
+use crate::{EngineEvent, EngineOutcome, EngineTurn, PermissionDecision};
 
 /// How long the server may take to answer `initialize`, start the thread
 /// and start the turn before the turn is given up.
@@ -21,11 +21,8 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 /// before the process is killed.
 const INTERRUPT_GRACE: Duration = Duration::from_secs(3);
 /// How long the server's group may take to exit on SIGTERM before it is
-/// killed, and on SIGKILL before it is left to the group sweep. The
-/// turn's outcome waits for that exit: see [`Driver::stop_server`].
+/// killed. The turn's outcome waits for that exit: see [`Driver::stop_server`].
 const SERVER_EXIT_GRACE: Duration = Duration::from_secs(2);
-/// How often teardown checks whether the server's process group is empty.
-const GROUP_EXIT_POLL: Duration = Duration::from_millis(5);
 // Nested shell filters and preserved model auth verified against codex-cli 0.162.0.
 const COMMAND_FILTER_MIN_VERSION: EngineVersion = EngineVersion::new(0, 162, 0);
 
@@ -72,6 +69,8 @@ pub(super) struct Driver {
     /// is kept in `held_done` until that process has exited.
     hold_done: bool,
     held_done: Option<EngineEvent>,
+    /// The server group's lifeline watchdog, which outlives the server by design.
+    pub(super) watchdog: Option<u32>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -159,6 +158,7 @@ impl Driver {
             pending_session_model: None,
             hold_done: false,
             held_done: None,
+            watchdog: None,
         }
     }
 
@@ -188,13 +188,11 @@ impl Driver {
             sandbox_exit,
         )
         .await;
-        let settled = self.state.completed || self.forced;
-        let stopped = Self::stop_server(&mut child, pid, settled).await;
+        if let Some(pid) = pid {
+            self.stop_server(&mut child, pid).await;
+        }
         if let Some(done) = self.held_done.take() {
             let _ = self.events.send(done).await;
-        }
-        if !stopped {
-            kill_group(pid).await;
         }
         let _ = child.kill().await;
     }
@@ -203,48 +201,18 @@ impl Driver {
     /// the server holds its thread's writer lock until it exits, and Codex
     /// refuses the next turn's `thread/resume` while it does ("thread …
     /// already has an active writer"). The npm launcher runs the native
-    /// server as its child, so reaping `child` alone does not prove the lock
-    /// free. Codex's own shutdown waits about 2s on its MCP servers, so a
-    /// `settled` server (turn completed and saved, or past its interrupt
-    /// grace) is killed at once; any other gets SIGTERM and a bounded wait.
-    /// False when the group outlived even SIGKILL's grace.
-    async fn stop_server(
-        child: &mut tokio::process::Child,
-        pid: Option<u32>,
-        settled: bool,
-    ) -> bool {
-        let Some(pid) = pid else {
-            return true;
-        };
-        debug_assert!(pid > 1, "not an engine child pid: {pid}");
-        if !settled && crate::signal_group(pid, nix::sys::signal::Signal::SIGTERM) {
-            let exited = tokio::time::timeout(SERVER_EXIT_GRACE, Self::group_exit(child, pid));
-            if exited.await.is_ok() {
-                return true;
-            }
-            tracing::debug!(pid, "codex app-server outlived SIGTERM; killing it");
-        }
-        crate::signal_group(pid, nix::sys::signal::Signal::SIGKILL);
-        // A child spawned outside its own group (tests) is reached only directly.
-        if let Err(error) = child.start_kill() {
-            tracing::debug!(pid, %error, "codex app-server already exited");
-        }
-        let exited = tokio::time::timeout(SERVER_EXIT_GRACE, Self::group_exit(child, pid));
-        if exited.await.is_err() {
-            tracing::warn!(pid, "codex app-server group outlived SIGKILL");
-            return false;
-        }
-        true
-    }
-
-    /// Reap the launched process, then wait until no other process in its
-    /// group still runs - a native server under the npm launcher included.
-    async fn group_exit(child: &mut tokio::process::Child, pid: u32) {
-        if let Err(error) = child.wait().await {
-            tracing::warn!(pid, %error, "could not reap the codex app-server");
-        }
-        while crate::group_has_running_stranger(pid) {
-            tokio::time::sleep(GROUP_EXIT_POLL).await;
+    /// server as its child, so the launched process exiting proves nothing.
+    /// Codex's own shutdown waits about 2s on its MCP servers, so a settled
+    /// server (turn completed and saved, or past its interrupt grace) is
+    /// killed at once; any other gets SIGTERM and a bounded wait first.
+    async fn stop_server(&self, child: &mut tokio::process::Child, pid: u32) {
+        let settled = self.state.completed || self.forced;
+        let term_grace = (!settled).then_some(SERVER_EXIT_GRACE);
+        let group = crate::group_stop::Group::new(pid, self.watchdog);
+        if !crate::group_stop::stop(group, child, term_grace).await {
+            // SIGKILL is pending on every member; one stuck in the kernel this
+            // long must not hold the turn forever. A refused resume replays.
+            tracing::warn!(pid, "codex app-server group still runs after SIGKILL");
         }
     }
 

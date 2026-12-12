@@ -537,7 +537,6 @@ impl CodexAppEngine {
         let version = EngineVersion::parse(&self.version);
         tokio::spawn(async move {
             let _engine_record = engine_record;
-            let _group_watch = group_watch;
             let mut sandbox = sandbox;
             let sandbox_exit = async {
                 match sandbox.as_mut() {
@@ -546,6 +545,7 @@ impl CodexAppEngine {
                 }
             };
             let mut driver = Driver::new(stdin, events_tx, turn, environment, version);
+            driver.watchdog = group_watch.watchdog();
             driver
                 .drive(
                     child,

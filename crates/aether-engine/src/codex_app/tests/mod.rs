@@ -17,6 +17,7 @@ mod live;
 mod permissions;
 #[cfg(target_os = "linux")]
 mod sandbox;
+#[cfg(target_os = "linux")]
 mod server_exit;
 mod usage;
 

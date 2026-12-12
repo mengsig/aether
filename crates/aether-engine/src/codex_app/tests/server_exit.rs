@@ -97,7 +97,13 @@ async fn run_turn(dir: &Path) -> Ended {
         .parse()
         .expect("a pid");
     assert!(pid > 1, "not a server pid: {pid}");
-    let server_alive = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok();
+    // An exited server may linger as a zombie of whoever adopted it.
+    let server_alive = std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        !stat
+            .rsplit(')')
+            .next()
+            .is_some_and(|f| f.trim_start().starts_with('Z'))
+    });
     Ended {
         outcome,
         server_alive,
