@@ -1094,8 +1094,8 @@ the turn outcome while its app-server's process group exits and releases the
 thread's writer lock. If the teardown deadline expires, Aether keeps the
 outcome and replays the transcript into a fresh session on the next wake.
 Both engines pair parallel tool calls and results by ID before fitting the
-newest replay records. The replay reserves room for the new input, adapter additions
-and output. Codex records that replay is pending when it clears the lost
+newest replay records. The replay reserves room for the new input, adapter
+additions and output. Codex records that replay is pending when it clears the lost
 session. Opening a Codex replacement thread leaves the obligation pending.
 An unsent replay goes to whichever native link the chain selects, together
 with the new input. The inbox stays unread until the engine acknowledges the
@@ -1104,10 +1104,11 @@ its attachments available. An API link builds its ordinary request from the dura
 transcript and clears the native replay with `engine.replay_abandoned` when it
 records a response, including text kept after an operator interrupt. An API
 attempt rejected before delivery leaves the replay and inbox for the fallback.
-If the daemon restarts after a possible Codex submission, the app-server checks
-the thread's saved input before continuing. This covers replacement replay and
-staged input on a retained thread. Other native links record possible
-submission before launch and clear it on a successful receipt. When delivery
+The app-server checks the thread's saved input before continuing after a daemon
+restart or a live disconnect with staged input. A provider refusal before model
+activity leaves the staged request available to the configured fallback.
+Other native links record possible submission of a transferred replay before
+launch and clear it on a successful receipt. When delivery
 cannot be confirmed, the agent waits for inspection with later messages queued.
 A per-agent operator resume clears the replay and starts a fresh session.
 

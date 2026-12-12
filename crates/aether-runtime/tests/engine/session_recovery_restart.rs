@@ -2,6 +2,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
 
+#[path = "session_delivery.rs"]
+mod live_delivery;
+
 const ORIGINAL: &str = "original-thread";
 const REPLACEMENT: &str = "replacement-thread";
 const RESTART_MESSAGE: &str = "include this new request after restoring the ledger";
@@ -77,6 +80,7 @@ enum Mode {
     ConfirmReplay,
     EditDuringResume(Arc<tokio::sync::Notify>),
     EditBeforeDispatch(Arc<tokio::sync::Notify>),
+    RefuseRetained(live_delivery::Refusal),
 }
 
 struct RestartEngine {
@@ -139,6 +143,10 @@ impl Engine for RestartEngine {
                 edit_before_dispatch(call, &turn, &tx, release.clone());
                 false
             }
+            Mode::RefuseRetained(refusal) => {
+                live_delivery::events(refusal, call, &turn, &tx);
+                false
+            }
         };
         self.started.send(turn).expect("the probe is listening");
         if stopped_at_cut {
@@ -165,7 +173,7 @@ fn restart_events(
     match cut {
         Cut::FallbackTransferSubmitting => return true,
         Cut::FallbackSyntheticRefusal if call == 0 => {
-            send_synthetic_refusal(tx);
+            send_synthetic_refusal(tx, "API Error: request rejected before inference");
             return false;
         }
         Cut::RestartBeforeReplayDispatch | Cut::RestartAfterReplayDispatch => {
@@ -213,13 +221,13 @@ fn restart_events(
     false
 }
 
-fn send_synthetic_refusal(events: &mpsc::Sender<EngineEvent>) {
+fn send_synthetic_refusal(events: &mpsc::Sender<EngineEvent>, message: &str) {
     let mut parser = aether_engine::claude_code::ParseState::default();
     for line in [
-        r#"{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"API Error: request rejected before inference"}]}}"#,
-        r#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"API Error: request rejected before inference"}"#,
+        serde_json::json!({"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":message}]}}),
+        serde_json::json!({"type":"result","subtype":"error_during_execution","is_error":true,"result":message}),
     ] {
-        for event in aether_engine::claude_code::parse_line(line, &mut parser) {
+        for event in aether_engine::claude_code::parse_line(&line.to_string(), &mut parser) {
             events.try_send(event).unwrap();
         }
     }
@@ -393,6 +401,7 @@ async fn restart_harness_with(
         Mode::Restart(_) => "after-restart",
         Mode::ConfirmReplay => "confirm-replay",
         Mode::EditDuringResume(_) | Mode::EditBeforeDispatch(_) => "editing-chain",
+        Mode::RefuseRetained(_) => "live-refusal",
     };
     let providers = matches!(
         mode,

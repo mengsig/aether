@@ -185,7 +185,8 @@ pub(crate) async fn execute(
     status.push_str(&resume_notes);
     let mut initial_input = lost_session::submitted_inbox(runtime, ctx, pending_replay.as_ref())?;
     let stage_inbox = pending_replay.is_some()
-        || (kind == EngineKind::CODEX && ctx.agent.engine_session.is_some());
+        || (matches!(kind, EngineKind::CODEX | EngineKind::CLAUDE_CODE)
+            && ctx.agent.engine_session.is_some());
     if stage_inbox && !verifying_replay {
         debug_assert!(initial_input.is_none());
         initial_input = PendingInbox::from_assembled(&assembled, pending_inbox);
@@ -457,7 +458,11 @@ pub(crate) async fn execute(
             ctx.agent.id,
             EngineTurnHandle { token, tx: req_tx },
         );
-        let tracking_input = pending_replay.is_some() || initial_input.is_some();
+        let tracking_input =
+            pending_replay.is_some() || (kind == EngineKind::CODEX && initial_input.is_some());
+        let checking_submission = pending_replay
+            .as_ref()
+            .is_some_and(|p| p.submission.is_some());
         let mut run = drive(
             runtime,
             ctx,
@@ -470,20 +475,12 @@ pub(crate) async fn execute(
             resolved,
             &cancel,
             &mut initial_input,
-            tracking_input
-                && pending_replay
-                    .as_ref()
-                    .is_none_or(|p| p.submission.is_none()),
+            tracking_input && !checking_submission,
         )
         .await?;
         let pending_request = !req_rx.is_empty();
         drop(registered);
         drop(req_rx);
-        if tracking_input {
-            pending_replay = lost_session::after_run(runtime, ctx, &run, pending_replay.as_ref())?;
-        }
-        replay_inspection =
-            lost_session::inspect_uncertain_submission(runtime, &run, pending_replay.as_ref());
         // The provider answered, so whatever failed earlier is over: the stall
         // count bounds consecutive stalls, the window one outage (MAX_RECOVERIES).
         if run.progressed {
@@ -503,6 +500,17 @@ pub(crate) async fn execute(
                 run.outcome.error.as_deref().unwrap_or("unknown error"),
             ),
         };
+        if tracking_input {
+            pending_replay =
+                lost_session::after_run(runtime, ctx, &run, pending_replay.as_ref(), class)?;
+        }
+        replay_inspection =
+            lost_session::inspect_uncertain_submission(runtime, &run, pending_replay.as_ref());
+        let verify_after_retry = !checking_submission
+            && pending_replay
+                .as_ref()
+                .is_some_and(|p| p.lost_session.is_none())
+            && crate::exhaustion::native_transient(class);
         // A crossed grant is not a lost session: retrying would spend past a
         // budget that is already gone. Nor is a transient failure to reopen
         // it: that session still holds its context and is waited out below.
@@ -574,7 +582,7 @@ pub(crate) async fn execute(
             );
             return Ok(EngineLink::Done(Next::Ready));
         }
-        if replay_inspection.is_some() {
+        if replay_inspection.is_some() && !verify_after_retry {
             break run;
         }
         if run.stalled.is_none() {
@@ -707,6 +715,10 @@ pub(crate) async fn execute(
         if let Some(crossed) = budget_crossed(runtime, ctx, &mut subtree)? {
             run.budget_stop = Some(crossed);
             break run;
+        }
+        if verify_after_retry {
+            // Re-enter through the saved-prompt verifier with the original input still staged.
+            return Ok(EngineLink::Done(Next::Ready));
         }
         earlier_tools |= run.ran_tools;
         folded_this_turn |= run.compacted;

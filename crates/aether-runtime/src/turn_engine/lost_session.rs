@@ -402,12 +402,14 @@ pub(super) fn after_run(
     ctx: &TurnCtx,
     run: &DriveResult,
     before: Option<&PendingReplay>,
+    class: super::ModelErrorClass,
 ) -> Result<Option<PendingReplay>> {
     let hold = runtime.hold();
     let pending = read_replay(runtime, ctx.agent.id)?;
     // Exec records dispatch before spawn, including attempts to reopen a missing thread.
-    let refused =
-        run.outcome.prompt_not_submitted || (before.is_none() && run.outcome.session_lost);
+    let refused = run.outcome.prompt_not_submitted
+        || (before.is_none()
+            && (run.outcome.session_lost || crate::exhaustion::native_suspends(class)));
     if before.is_none_or(|p| p.submission.is_none())
         && pending.as_ref().is_some_and(|p| p.submission.is_some())
         && refused
@@ -450,7 +452,7 @@ pub(super) fn recorder(
     input: Option<&PendingInbox>,
 ) -> std::result::Result<Arc<dyn SessionRecorder>, EngineError> {
     let owner = super::session_recorder(runtime, ctx.agent.id);
-    if pending.is_none() && input.is_none() {
+    if pending.is_none() && (input.is_none() || engine != EngineKind::CODEX) {
         return Ok(owner);
     }
     debug_assert!(pending.is_some() || engine == EngineKind::CODEX);
