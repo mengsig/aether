@@ -9,7 +9,7 @@ and writes inputs.md: argv, appended instructions, first user message, tools,
 settings, env names and cwd per arm. The task's own text is never copied: it
 shows as its size. `ablation` merges the runs' results and writes
 ablation.md: per arm pass rate, cost and time, paired-by-task differences
-against each native arm and against the shipped candidate, and the failures split into
+against each native arm and the candidate Aether and Archon arms, and the failures split into
 timeouts, wrong answers and other failures with the 1-minute load at start.
 """
 import argparse
@@ -18,7 +18,7 @@ import statistics
 import sys
 from pathlib import Path
 
-from release_bench_arms import NATIVE_NO_BUDGET
+from release_bench_arms import MODELS, NATIVE_NO_BUDGET
 from release_bench_outcomes import DIGEST_CATEGORIES, PARITY_CONFIDENCE, failure_category
 from release_bench_report import arm_summary
 from release_bench_stats import compare, counted, mean
@@ -272,23 +272,23 @@ def _diff_cell(records, reference, arm):
 def ablation_lines(records, model):
     present = {item["arm"] for item in records if item["model"] == model}
     # Runs recorded with the budget-free native arm lead with it; the native arm is now that arm.
-    leading = [f"{model}/{name}" for name in (NATIVE_NO_BUDGET, "native", "new")]
+    leading = [f"{model}/{name}" for name in (NATIVE_NO_BUDGET, "native", "new", "archon-new")]
     arms = [arm for arm in leading if arm in present] + sorted(present - set(leading))
     references = [arm for arm in leading if arm in present]
     lines = [f"## {model}", "", f"Cells: arm - reference, 95% interval, one-sided {PARITY_CONFIDENCE:.0%} lower bound "
              "(LB), reference-only/arm-only of paired trials, McNemar p.", "",
-             "| Arm | Counted / trials | Pass rate [95% CI] | " + " | ".join(f"vs {ref}" for ref in references)
-             + " | Cost / trial | Median s | Mean s |", "|---|---:|---|" + "---|" * len(references) + "---:|---:|---:|"]
+             "| Arm | Counted / trials | Pass rate [95% CI] | " + "".join(f"vs {ref} | " for ref in references)
+             + "Cost / trial | Median s | Mean s |", "|---|---:|---|" + "---|" * len(references) + "---:|---:|---:|"]
     for arm in arms:
         row = arm_summary(records, arm)
         seconds = [item["seconds"] for item in counted(records) if item["arm"] == arm and item["seconds"]]
-        cells = " | ".join(_diff_cell(records, ref, arm) for ref in references)
+        cells = "".join(f"{_diff_cell(records, ref, arm)} | " for ref in references)
         rate = "–" if row["pass"] is None else f"{row['pass'][0]:.0%} [{row['pass'][1]:.0%}, {row['pass'][2]:.0%}]"
         median = f"{statistics.median(seconds):.0f}" if seconds else "–"
         cost = "–" if row["cost_mean"] is None else f"${row['cost_mean']:.4f}"
         average = "–" if not seconds else f"{mean(seconds):.0f}"
-        lines.append(f"| {arm} | {row['trials'] - row['infra']} / {row['trials']} | {rate} | {cells} "
-                     f"| {cost} | {median} | {average} |")
+        lines.append(f"| {arm} | {row['trials'] - row['infra']} / {row['trials']} | {rate} | {cells}"
+                     f"{cost} | {median} | {average} |")
     return lines + [""] + failure_lines(records, arms)
 
 
@@ -316,7 +316,7 @@ def command_ablation(out_dir, run_dirs):
              f"Runs: {', '.join(Path(run).name for run in run_dirs)}. Differences are arm minus reference, "
              "averaged per task over the repeats both arms counted, with a 95% bootstrap interval over "
              "tasks; the McNemar counts are (task, repeat) pairs.", ""]
-    for model in ("haiku", "luna"):
+    for model in MODELS:
         if any(item["model"] == model for item in records):
             lines += ablation_lines(records, model)
     Path(out_dir).mkdir(parents=True, exist_ok=True)

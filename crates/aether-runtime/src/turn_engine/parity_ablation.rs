@@ -1,5 +1,5 @@
 //! Opt-in switches for the parity bench (`evals/release_bench.py`): each
-//! removes one thing Aether adds to a native CLI turn. Unset, nothing changes.
+//! changes one part of a native CLI turn. Unset, nothing changes.
 
 use aether_engine::EngineTurn;
 
@@ -21,7 +21,14 @@ pub(crate) struct Ablation {
 }
 
 /// Adapter switches. `native_tools` is accepted for existing bench arms and keeps the deny list.
-const ENGINE_SWITCHES: [&str; 4] = ["approval", "native_tools", "settings", "engine_env"];
+const ENGINE_SWITCHES: [&str; 6] = [
+    "approval",
+    "native_tools",
+    "settings",
+    "engine_env",
+    "vendor_prompt",
+    "bash_only",
+];
 
 impl Ablation {
     const NAMES: [&'static str; 4] = ["system_prompt", "envelope", "mcp", "compaction"];
@@ -84,7 +91,8 @@ mod tests {
     fn parses_every_switch_and_nothing_by_default() {
         assert_eq!(Ablation::parse("").unwrap(), Ablation::default());
         assert_eq!(
-            Ablation::parse("approval,native_tools,settings,engine_env").unwrap(),
+            Ablation::parse("approval,native_tools,settings,engine_env,vendor_prompt,bash_only")
+                .unwrap(),
             Ablation::default()
         );
         let all = Ablation::parse("system_prompt, envelope,mcp,compaction,approval").unwrap();

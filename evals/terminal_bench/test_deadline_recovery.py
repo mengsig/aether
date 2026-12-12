@@ -4,6 +4,7 @@ import subprocess
 import pytest
 
 from . import archon_files, deadline_recovery, inside
+from .treatment import ASTRA, OPUS
 
 
 def set_state(root, monkeypatch, arm):
@@ -19,9 +20,93 @@ def set_state(root, monkeypatch, arm):
     inside.control_dir().mkdir()
     inside.write_control(
         inside.control_dir() / "active.json",
-        {"workspace": str(workspace), "state": str(state), "arm": arm},
+        {
+            "workspace": str(workspace),
+            "state": str(state),
+            "arm": arm,
+            "model": inside.HAIKU.model,
+        },
     )
     return workspace, state, logs
+
+
+def test_deadline_accepts_native_receipt_of_the_trial_treatment(tmp_path, monkeypatch):
+    workspace, state, logs = set_state(tmp_path, monkeypatch, "native")
+    inside.child_environment(state, {})
+    inside.write_control(
+        inside.control_dir() / "active.json",
+        {
+            "workspace": str(workspace),
+            "state": str(state),
+            "arm": "native",
+            "model": OPUS.model,
+        },
+    )
+    usage = {
+        OPUS.model: {
+            "inputTokens": 10,
+            "outputTokens": 5,
+            "cacheReadInputTokens": 30,
+            "cacheCreationInputTokens": 2,
+        }
+    }
+    (logs / "trajectory.jsonl").write_text(
+        json.dumps({"type": "result", "modelUsage": usage}) + "\n"
+    )
+    result = deadline_recovery.recover("native", OPUS)
+    assert result["tokens"] == 47
+    assert result["token_breakdown"] == {
+        "input": 10,
+        "output": 5,
+        "cache_read": 30,
+        "cache_write": 2,
+    }
+
+
+def test_deadline_recovers_codex_usage_without_a_completed_turn(tmp_path, monkeypatch):
+    workspace, state, _ = set_state(tmp_path, monkeypatch, "native")
+    home = tmp_path / "tb-codex-fixture"
+    sessions = home / "sessions"
+    sessions.mkdir(parents=True)
+    monkeypatch.setattr(inside, "CODEX_STATE_DIR", tmp_path)
+    monkeypatch.setattr(inside, "read_trial_auth", lambda *_: None)
+    inside.write_control(
+        inside.control_dir() / "active.json",
+        {
+            "workspace": str(workspace),
+            "state": str(state),
+            "arm": "native",
+            "model": ASTRA.model,
+            "codex_home": str(home),
+        },
+    )
+    usage = {"input_tokens": 10, "cached_input_tokens": 7, "output_tokens": 2}
+    events = [
+        {
+            "type": "event_msg",
+            "payload": {"type": "token_count", "info": {"total_token_usage": usage}},
+        },
+        {
+            "type": "response_item",
+            "payload": {"type": "function_call", "call_id": "one"},
+        },
+    ]
+    (sessions / "rollout-fixture.jsonl").write_text(
+        "".join(json.dumps(event) + "\n" for event in events)
+    )
+    result = deadline_recovery.recover("native", ASTRA)
+    assert (
+        result["timed_out"],
+        result["tokens"],
+        result["model_turns"],
+        result["tool_calls"],
+    ) == (True, 12, 1, 1)
+    assert result["token_breakdown"] == {
+        "input": 3,
+        "output": 2,
+        "cache_read": 7,
+        "cache_write": 0,
+    }
 
 
 def fixture_git(cwd, *args, env=None):
@@ -83,7 +168,7 @@ def test_deadline_checks_partial_native_model_evidence(tmp_path, monkeypatch):
             {
                 "type": "system",
                 "subtype": "init",
-                "model": inside.MODEL,
+                "model": inside.HAIKU.model,
             }
         )
         + "\n"
@@ -111,7 +196,7 @@ def test_deadline_checks_partial_aether_model_evidence(tmp_path, monkeypatch):
                     {
                         "id": "agent",
                         "role": "assistant",
-                        "model": {"provider": "claude-code", "model": inside.MODEL},
+                        "model": inside.HAIKU.model_ref(),
                         "config": {"effort": "low"},
                     }
                 ),

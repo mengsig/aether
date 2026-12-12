@@ -161,7 +161,7 @@ fn a_sandboxed_claude_may_write_its_worktrees_git_directory() {
     let engine = ClaudeCodeEngine::new("claude", "2.1.265");
     let git_dir = Path::new("/srv/repo/.git");
     let settings = |t: &EngineTurn| -> Value {
-        let args = engine.args_with_git_dir(t, Some(git_dir), false);
+        let args = engine.args_with_git_dir(t, Some(git_dir), LaunchAblations::default());
         serde_json::from_str(&args[args.iter().position(|a| a == "--settings").unwrap() + 1])
             .unwrap()
     };
@@ -676,6 +676,77 @@ fn args_for_fresh_session_route_permissions_through_aether() {
 }
 
 #[test]
+fn vendor_prompt_replaces_native_prompt_and_keeps_explicit_mcp_on_resume() {
+    let engine = ClaudeCodeEngine::new("claude", "2.1.339");
+    let mut t = turn();
+    t.session = Some("existing".into());
+    for prompt in ["contract", "", " \n"] {
+        t.system_prompt = prompt.into();
+        let args = engine.args_with_git_dir(
+            &t,
+            None,
+            LaunchAblations {
+                vendor_prompt: true,
+                ..Default::default()
+            },
+        );
+        let expected_prompt = if prompt.trim().is_empty() {
+            crate::USER_TURN_INSTRUCTIONS
+        } else {
+            prompt
+        };
+        assert!(
+            args.windows(2)
+                .any(|p| p == ["--system-prompt", expected_prompt])
+        );
+        assert_eq!(occurrences(&args, "--append-system-prompt"), 0);
+        assert!(
+            args.windows(2)
+                .any(|p| p == ["--system-prompt-snapshot", "off"])
+        );
+        assert!(args.windows(2).any(|p| p == ["--setting-sources", ""]));
+        assert_eq!(occurrences(&args, "--strict-mcp-config"), 1);
+        assert_eq!(occurrences(&args, "--mcp-config"), 1);
+        assert_eq!(occurrences(&args, "--tools"), 0);
+    }
+}
+
+#[test]
+fn bash_only_sets_both_timeouts_and_leaves_special_turns_toolless() {
+    let engine = ClaudeCodeEngine::new("claude", "2.1.339");
+    let ablations = LaunchAblations {
+        vendor_prompt: true,
+        bash_timeout: Some(Duration::from_secs(1800)),
+        ..Default::default()
+    };
+    for (summary, compact, tools) in [(false, false, "Bash"), (true, false, ""), (false, true, "")]
+    {
+        let mut t = turn();
+        t.summary_only = summary;
+        t.compact_session = compact;
+        if summary || compact {
+            t.mcp = None;
+        }
+        let args = engine.args_with_git_dir(&t, None, ablations);
+        assert_eq!(occurrences(&args, "--tools"), 1);
+        assert!(args.windows(2).any(|p| p == ["--tools", tools]));
+        assert_eq!(
+            occurrences(&args, "--mcp-config"),
+            usize::from(!tools.is_empty())
+        );
+        let settings = engine.settings(&t, None, ablations);
+        assert_eq!(settings["autoMemoryEnabled"], false);
+        assert_eq!(settings["claudeMdExcludes"], json!(["**"]));
+        for key in ["BASH_DEFAULT_TIMEOUT_MS", "BASH_MAX_TIMEOUT_MS"] {
+            assert_eq!(
+                settings["env"].get(key),
+                (!tools.is_empty()).then_some(&json!("1800000"))
+            );
+        }
+    }
+}
+
+#[test]
 fn args_for_resume_and_bypass() {
     let engine = ClaudeCodeEngine::new("claude", "x");
     let mut t = turn();
@@ -934,15 +1005,29 @@ fn parity_settings_keep_sandbox_and_permission_flags() {
         t.summary_only = summary;
         t.compact_session = compact;
         assert_eq!(
-            engine.args_with_git_dir(&t, None, true),
-            engine.args_with_git_dir(&t, None, false)
+            engine.args_with_git_dir(
+                &t,
+                None,
+                LaunchAblations {
+                    settings: true,
+                    ..Default::default()
+                }
+            ),
+            engine.args_with_git_dir(&t, None, LaunchAblations::default())
         );
         assert!(!can_ablate_launch_tuning(&t));
     }
 
     t.compact_session = false;
-    let mut shipped = engine.args_with_git_dir(&t, None, false);
-    let ablated = engine.args_with_git_dir(&t, None, true);
+    let mut shipped = engine.args_with_git_dir(&t, None, LaunchAblations::default());
+    let ablated = engine.args_with_git_dir(
+        &t,
+        None,
+        LaunchAblations {
+            settings: true,
+            ..Default::default()
+        },
+    );
     let at = shipped.iter().position(|arg| arg == "--settings").unwrap() + 1;
     let mut settings: Value = serde_json::from_str(&shipped[at]).unwrap();
     assert_eq!(

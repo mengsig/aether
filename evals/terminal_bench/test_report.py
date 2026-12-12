@@ -18,7 +18,7 @@ def row(task, passed, *, error=None, seconds=10):
     return {
         "task": task,
         "passed": passed,
-        "reward": None,
+        "reward": None if passed is None else int(passed),
         "seconds": seconds,
         "tokens": None,
         "cost": None,
@@ -43,7 +43,7 @@ def write_run(tmp_path, tasks, results, excluded=None):
     return manifest
 
 
-def test_partial_run_excludes_infra_globally_and_shows_missing(tmp_path):
+def test_partial_run_uses_one_scored_set_and_lists_exclusions(tmp_path):
     tasks = ["win", "infra", "missing", "harness", "excluded"]
     manifest = write_run(
         tmp_path,
@@ -72,15 +72,20 @@ def test_partial_run_excludes_infra_globally_and_shows_missing(tmp_path):
     )
     rows = {arm: load_results(tmp_path, arm, set(tasks)) for arm in ARMS}
     report = render_report(manifest, rows)
-    assert "5 of 89 tasks, 1 excluded: excluded" in report
-    assert "native | 3 / 3 | 10" in report
+    assert "5 of 89 tasks selected, 1 scored in every arm" in report
+    assert "native | 1 / 1 | 4" in report
     assert "aether | 0 / 1 | 10" in report
+    assert "archon | 1 / 1 | 8" in report
     assert "missing | pass | missing | incomplete" in report
     assert "harness | pass | harness | fail" in report
     assert "excluded | pass | missing | missing | not supported" in report
     assert "native vs aether: 1–0 wins, 0 ties, p=1" in report
-    assert "native vs archon: 1–0 wins, 1 ties, p=1" in report
-    assert "Infra tasks: infra" in report
+    assert "native vs archon: 0–0 wins, 1 ties, p=1" in report
+    assert "- dataset: not supported: excluded" in report
+    assert "- infra: infra" in report
+    assert "- harness: harness" in report
+    assert "- incomplete: missing" in report
+    assert "- missing: missing" in report
 
 
 def test_sign_test_mixed_pairs_and_ties(tmp_path):
@@ -111,9 +116,23 @@ def test_missing_files_and_cli(tmp_path):
         capture_output=True,
         check=True,
     )
-    assert "1 of 89 tasks, 0 excluded: none" in result.stdout
+    assert "1 of 89 tasks selected, 0 scored in every arm" in result.stdout
     assert "pending | missing | missing | missing" in result.stdout
     assert "native | 0 / 0 | n/a" in result.stdout
+
+
+def test_report_requires_the_frozen_model_in_each_luna_row(tmp_path):
+    luna = "gpt-6-luna"
+    manifest = write_run(
+        tmp_path, ["a"], {"native": [dict(row("a", True), model=luna)]}
+    )
+    manifest.update(model=luna, model_option="luna")
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest))
+    assert load_manifest(tmp_path)["model"] == luna
+    rows = {arm: load_results(tmp_path, arm, {"a"}, luna) for arm in ARMS}
+    assert f"Model: {luna}" in render_report(manifest, rows)
+    with pytest.raises(ValueError, match="expected model claude-haiku-5-5"):
+        load_results(tmp_path, "native", {"a"}, "claude-haiku-5-5")
 
 
 def test_duplicate_rows_and_bad_input_are_rejected(tmp_path):

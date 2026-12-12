@@ -7,9 +7,11 @@
 //! message as consumed.
 
 use std::borrow::Cow;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::detect::{self, DetectError, EngineVersion};
@@ -43,6 +45,39 @@ pub const MIN_VERSION: EngineVersion = EngineVersion::new(2, 1, 219);
 /// `BASH_MAX_TIMEOUT_MS` (Claude Code's own default), so the runtime's bound
 /// on an outstanding tool call never falls inside a command the CLI allows.
 pub const BASH_MAX_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// The enclosing benchmark's agent timeout, used only with `bash_only`.
+pub fn parity_bash_timeout() -> Result<Option<Duration>, String> {
+    const ENV: &str = "AETHER_PARITY_BASH_TIMEOUT_MS";
+    if !crate::parity_ablated("bash_only") {
+        return Ok(None);
+    }
+    match std::env::var(ENV) {
+        Ok(value) => value
+            .parse::<NonZeroU32>()
+            .map(|millis| Some(Duration::from_millis(u64::from(millis.get()))))
+            .map_err(|_| format!("{ENV} must be a positive 32-bit integer in milliseconds")),
+        Err(std::env::VarError::NotPresent) => Ok(Some(BASH_MAX_TIMEOUT)),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!("{ENV} must be valid UTF-8")),
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct LaunchAblations {
+    settings: bool,
+    vendor_prompt: bool,
+    bash_timeout: Option<Duration>,
+}
+
+impl LaunchAblations {
+    fn from_env() -> Result<Self, EngineError> {
+        Ok(Self {
+            settings: crate::parity_ablated("settings"),
+            vendor_prompt: crate::parity_ablated("vendor_prompt"),
+            bash_timeout: parity_bash_timeout().map_err(EngineError::Unsupported)?,
+        })
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ClaudeCodeEngine {
@@ -126,8 +161,13 @@ impl ClaudeCodeEngine {
         Ok(())
     }
 
+    /// Base argv with the existing settings toggle. Prompt and shell ablations apply at launch.
     pub fn args(&self, turn: &EngineTurn) -> Vec<String> {
-        self.args_with_git_dir(turn, None, crate::parity_ablated("settings"))
+        let ablations = LaunchAblations {
+            settings: crate::parity_ablated("settings"),
+            ..Default::default()
+        };
+        self.args_with_git_dir(turn, None, ablations)
     }
 
     /// `args`, with `git_dir` (the repository's shared Git directory outside
@@ -137,7 +177,7 @@ impl ClaudeCodeEngine {
         &self,
         turn: &EngineTurn,
         git_dir: Option<&Path>,
-        ablate_settings: bool,
+        ablations: LaunchAblations,
     ) -> Vec<String> {
         debug_assert!(
             git_dir.is_none_or(|dir| dir.is_absolute() && sandboxed(turn)),
@@ -159,22 +199,36 @@ impl ClaudeCodeEngine {
                 format!("{NATIVE_COORDINATION_TOOLS},WebSearch,WebFetch")
             },
         ];
-        if turn.summary_only || turn.compact_session {
-            args.extend(["--tools".into(), "".into(), "--strict-mcp-config".into()]);
+        append_context_args(&mut args, turn, ablations);
+        let settings = self.settings(turn, git_dir, ablations);
+        args.extend(["--settings".into(), settings.to_string()]);
+        if ablations.vendor_prompt || !turn.system_prompt.trim().is_empty() {
+            args.push(if turn.summary_only || ablations.vendor_prompt {
+                "--system-prompt".into()
+            } else {
+                "--append-system-prompt".into()
+            });
+            // Claude rejects an empty or whitespace-only system block.
+            args.push(
+                if ablations.vendor_prompt && turn.system_prompt.trim().is_empty() {
+                    crate::USER_TURN_INSTRUCTIONS.into()
+                } else {
+                    turn.system_prompt.clone()
+                },
+            );
         }
-        // `/compact` is itself a slash command.
-        if turn.summary_only {
-            args.push("--disable-slash-commands".into());
-        }
-        // Summary turns already pass both flags, offline turns the MCP one.
-        if turn.lean_host_context && !turn.summary_only && !turn.compact_session {
-            args.push("--disable-slash-commands".into());
-            if turn.network_access {
-                args.push("--strict-mcp-config".into());
-            }
-        }
+        append_session_args(&mut args, turn);
+        args
+    }
+
+    fn settings(
+        &self,
+        turn: &EngineTurn,
+        git_dir: Option<&Path>,
+        ablations: LaunchAblations,
+    ) -> Value {
         let toolless = turn.summary_only || turn.compact_session;
-        let drop_tuning = ablate_settings && can_ablate_launch_tuning(turn);
+        let drop_tuning = ablations.settings && can_ablate_launch_tuning(turn);
         let mut settings = json!({});
         if !drop_tuning {
             settings["env"] = json!({});
@@ -186,20 +240,25 @@ impl ClaudeCodeEngine {
             }
         }
         if !toolless {
-            settings["env"]["BASH_MAX_TIMEOUT_MS"] =
-                json!(BASH_MAX_TIMEOUT.as_millis().to_string());
+            let timeout = ablations.bash_timeout.unwrap_or(BASH_MAX_TIMEOUT);
+            debug_assert!(!timeout.is_zero());
+            let millis = timeout.as_millis().to_string();
+            settings["env"]["BASH_MAX_TIMEOUT_MS"] = json!(millis);
+            if ablations.bash_timeout.is_some() {
+                settings["env"]["BASH_DEFAULT_TIMEOUT_MS"] = json!(millis);
+                settings["env"]["ENABLE_TOOL_SEARCH"] = json!("false");
+            }
         }
         // Hooks can perform their own I/O outside the requested sandbox.
-        if toolless || !turn.network_access {
+        if toolless || !turn.network_access || ablations.vendor_prompt {
             settings["disableAllHooks"] = json!(true);
         }
+        if ablations.vendor_prompt {
+            settings["autoMemoryEnabled"] = json!(false);
+            settings["claudeMdExcludes"] = json!(["**"]);
+            settings["attribution"] = json!({"commit": "", "pr": ""});
+        }
         if sandboxed(turn) {
-            // Inherited exclusions and MCP servers can escape the sandbox.
-            args.extend([
-                "--setting-sources".into(),
-                "".into(),
-                "--strict-mcp-config".into(),
-            ]);
             settings["sandbox"] = json!({
                 "enabled": true,
                 "failIfUnavailable": true,
@@ -227,66 +286,89 @@ impl ClaudeCodeEngine {
                 .collect();
             settings["sandbox"] = json!({"filesystem": {"allowWrite": writable}});
         }
-        args.extend(["--settings".into(), settings.to_string()]);
-        if !turn.system_prompt.trim().is_empty() {
-            args.push(if turn.summary_only {
-                "--system-prompt".into()
-            } else {
-                "--append-system-prompt".into()
-            });
-            args.push(turn.system_prompt.clone());
+        settings
+    }
+}
+
+fn append_context_args(args: &mut Vec<String>, turn: &EngineTurn, ablations: LaunchAblations) {
+    let toolless = turn.summary_only || turn.compact_session;
+    let bash_only = ablations.bash_timeout.is_some();
+    if toolless {
+        args.extend(["--tools".into(), "".into(), "--strict-mcp-config".into()]);
+    } else if bash_only {
+        args.extend(["--tools".into(), "Bash".into()]);
+    }
+    // `/compact` is itself a slash command.
+    if turn.summary_only {
+        args.push("--disable-slash-commands".into());
+    }
+    if !toolless && (turn.lean_host_context || ablations.vendor_prompt) {
+        args.push("--disable-slash-commands".into());
+    }
+    let skip_settings = sandboxed(turn) || ablations.vendor_prompt;
+    if skip_settings {
+        // Inherited exclusions and MCP servers can escape the sandbox.
+        args.extend(["--setting-sources".into(), "".into()]);
+    }
+    if !toolless && (skip_settings || bash_only || turn.lean_host_context && turn.network_access) {
+        args.push("--strict-mcp-config".into());
+    }
+    if ablations.vendor_prompt {
+        // A resumed session may already have a snapshot of the vendor prompt.
+        args.extend(["--system-prompt-snapshot".into(), "off".into()]);
+    }
+}
+
+fn append_session_args(args: &mut Vec<String>, turn: &EngineTurn) {
+    match &turn.session {
+        Some(id) => {
+            args.push("--resume".into());
+            args.push(id.clone());
         }
-        match &turn.session {
-            Some(id) => {
-                args.push("--resume".into());
-                args.push(id.clone());
-            }
-            None => {
-                args.push("--session-id".into());
-                args.push(turn.new_session_id.clone());
-            }
+        None => {
+            args.push("--session-id".into());
+            args.push(turn.new_session_id.clone());
         }
-        if let Some(model) = turn.model.as_deref().filter(|m| *m != "default") {
-            args.push("--model".into());
-            args.push(model.to_owned());
+    }
+    if let Some(model) = turn.model.as_deref().filter(|m| *m != "default") {
+        args.push("--model".into());
+        args.push(model.to_owned());
+    }
+    if let Some(effort) = turn.effort {
+        args.push("--effort".into());
+        args.push(effort.as_str().into());
+    }
+    if turn.bypass_permissions {
+        args.push("--permission-mode".into());
+        args.push("bypassPermissions".into());
+    } else {
+        args.push("--permission-mode".into());
+        args.push("default".into());
+        if turn.mcp.is_some() {
+            args.push("--permission-prompt-tool".into());
+            args.push("mcp__aether__permission".into());
+            args.push("--permission-prompts".into());
+            args.push("host".into());
         }
-        if let Some(effort) = turn.effort {
-            args.push("--effort".into());
-            args.push(effort.as_str().into());
-        }
-        if turn.bypass_permissions {
-            args.push("--permission-mode".into());
-            args.push("bypassPermissions".into());
-        } else {
-            args.push("--permission-mode".into());
-            args.push("default".into());
-            if turn.mcp.is_some() {
-                args.push("--permission-prompt-tool".into());
-                args.push("mcp__aether__permission".into());
-                args.push("--permission-prompts".into());
-                args.push("host".into());
-            }
-        }
-        if let Some(mcp) = &turn.mcp {
-            // Coordination must be available when the first prompt is built.
-            // Other native MCP servers keep their own tool-search settings.
-            let config = json!({
-                "mcpServers": {
-                    "aether": {
-                        "command": mcp.command.to_string_lossy(),
-                        "args": mcp.args,
-                        "alwaysLoad": true
-                    }
+    }
+    if let Some(mcp) = &turn.mcp {
+        // Coordination must be available when the first prompt is built.
+        // Other native MCP servers keep their own tool-search settings.
+        let config = json!({
+            "mcpServers": {
+                "aether": {
+                    "command": mcp.command.to_string_lossy(),
+                    "args": mcp.args,
+                    "alwaysLoad": true
                 }
-            });
-            args.push("--mcp-config".into());
-            args.push(config.to_string());
-        }
-        for dir in &turn.extra_dirs {
-            args.push("--add-dir".into());
-            args.push(dir.to_string_lossy().into_owned());
-        }
-        args
+            }
+        });
+        args.push("--mcp-config".into());
+        args.push(config.to_string());
+    }
+    for dir in &turn.extra_dirs {
+        args.push("--add-dir".into());
+        args.push(dir.to_string_lossy().into_owned());
     }
 }
 
@@ -325,7 +407,7 @@ fn auto_compact_window(threshold: u32) -> u32 {
 /// A user message in Claude Code's stream-json input format: its text, then
 /// one image block per image. Without images it is the line it always was.
 pub fn user_message_line(text: &str, images: &[EngineImage]) -> String {
-    format!("{}\n", user_message(text, images))
+    format!("{}\n", user_message(text, images, ""))
 }
 
 /// A steered message's line, under the `uuid` the CLI echoes it back with.
@@ -333,14 +415,21 @@ pub fn user_message_line(text: &str, images: &[EngineImage]) -> String {
 /// member of that batch only by the uuid it came with.
 pub fn steered_message_line(uuid: &str, text: &str, images: &[EngineImage]) -> String {
     assert!(!uuid.is_empty(), "a steered message is echoed by its uuid");
-    let mut message = user_message(text, images);
+    let mut message = user_message(text, images, "");
     message["uuid"] = serde_json::Value::from(uuid);
     format!("{message}\n")
 }
 
-fn user_message(text: &str, images: &[EngineImage]) -> serde_json::Value {
+fn user_message(text: &str, images: &[EngineImage], instructions: &str) -> serde_json::Value {
     let mut content = vec![serde_json::json!({"type": "text", "text": text})];
     content.extend(images.iter().filter_map(image_block));
+    if !instructions.is_empty() {
+        // Claude expands @file mentions in user text, so carry instruction files in a document block.
+        content.push(json!({
+            "type": "document",
+            "source": {"type": "text", "media_type": "text/plain", "data": instructions},
+        }));
+    }
     serde_json::json!({
         "type": "user",
         "message": {"role": "user", "content": content}
@@ -425,12 +514,23 @@ impl ClaudeCodeEngine {
             self.validate_network_policy(turn.network_access)?;
         }
         let git_dir = sandbox_git_dir(&turn).await;
-        let args =
-            self.args_with_git_dir(&turn, git_dir.as_deref(), crate::parity_ablated("settings"));
+        let ablations = LaunchAblations::from_env()?;
+        let args = self.args_with_git_dir(&turn, git_dir.as_deref(), ablations);
         let build_env = if can_ablate_launch_tuning(&turn) && crate::parity_ablated("engine_env") {
             &[][..]
         } else {
             &turn.build_env
+        };
+        // Native /compact needs the exact slash command.
+        let instructions = if ablations.vendor_prompt && !turn.compact_session {
+            crate::instruction_files::read(
+                &turn,
+                crate::instruction_files::Profile::Claude,
+                build_env,
+            )
+            .await?
+        } else {
+            String::new()
         };
         let cwd: PathBuf = turn.cwd.clone();
         let mut state = ParseState::for_turn(&turn);
@@ -459,7 +559,10 @@ impl ClaudeCodeEngine {
             &environment,
             context.as_ref(),
             &redactor,
-            user_message_line(&turn.prompt, &turn.images),
+            format!(
+                "{}\n",
+                user_message(&turn.prompt, &turn.images, &instructions)
+            ),
             true,
             Some(input::interrupt_line()),
             cancel.clone(),

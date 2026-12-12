@@ -29,7 +29,10 @@ DIRECT_API_PROVIDERS = {"haiku": "anthropic", "luna": "openai-responses", "sol":
 # Records of earlier runs name a second native arm this way: it ran without --max-budget-usd, which makes
 # Claude Code tell the model its spend. The native arm now omits the flag too, so this is an alias.
 NATIVE_NO_BUDGET = "native-nobudget"
-ARCHON_HARNESSES = ("archon-old", "archon-new")
+# Switch sets that each get an opt-in arm on both candidates: `new-<name>` and `archon-new-<name>`.
+CANDIDATE_SWITCHES = {"freehand": ("vendor_prompt", "bash_only"), "noprompt": ("vendor_prompt",)}
+ARCHON_ABLATIONS = {f"archon-new-{name}": switches for name, switches in CANDIDATE_SWITCHES.items()}
+ARCHON_HARNESSES = ("archon-old", "archon-new", *ARCHON_ABLATIONS)
 # Runs recorded before Archon had two sides name the candidate side `archon`.
 LEGACY_ARCHON = "archon"
 # Condition keys that would hand the harness under test a budget or limit of its own; no arm may carry one.
@@ -37,14 +40,15 @@ HARNESS_BUDGET_KEYS = ("budget", "budget_usd", "max_budget_usd", "max_turns", "d
 CONDITION_KEYS = {model: (f"native-{model}-{effort}", f"aether-single-{model}-{effort}")
                   for model, effort in TIER_EFFORT.items()}
 RELEASE_LABEL = re.compile(r"v\d+\.\d+\.\d+")
-# The candidate with Aether's own additions switched off (AETHER_PARITY_ABLATE), for the native-parity ablation.
+# Explicit opt-in treatments on the candidate Aether daemon.
 ABLATION_ENV = "AETHER_PARITY_ABLATE"
 ABLATIONS = {"new-no-sysprompt": ("system_prompt",), "new-no-envelope": ("envelope",), "new-no-mcp": ("mcp",),
              "new-no-compact": ("compaction",), "new-approval-never": ("approval",),
              "new-bare": ("system_prompt", "envelope", "mcp", "compaction", "approval"),
              # Claude launch tuning, with the native tool restrictions and containment retained.
              "new-launch-off": ("native_tools", "settings", "engine_env"),
-             "new-all-off": ("native_tools", "settings", "engine_env", "system_prompt", "envelope", "mcp")}
+             "new-all-off": ("native_tools", "settings", "engine_env", "system_prompt", "envelope", "mcp"),
+             **{f"new-{name}": switches for name, switches in CANDIDATE_SWITCHES.items()}, **ARCHON_ABLATIONS}
 ARCHON_REVIEWS = ("none", "standard", "strict")
 # Archon runs its own reviewers on the arm's model, under the same guards as every other arm of the tier.
 # `adaptive` by default: `direct` escalates risky work (migrations, concurrency) rather than doing it.
@@ -60,19 +64,19 @@ def is_release_label(harness):
 
 
 def is_ablation(harness):
-    """Whether `harness` runs the candidate binary with some of Aether's additions switched off."""
+    """Whether `harness` runs the candidate with parity ablation switches."""
     return harness in ABLATIONS
 
 
 def is_archon(harness):
-    """Whether `harness` runs the task through Archon (either side, or a legacy record's `archon`)."""
+    """Whether `harness` runs the task through Archon."""
     return harness in ARCHON_HARNESSES or harness == LEGACY_ARCHON
 
 
 def archon_side(harness):
     """"old" or "new": the side whose Archon and Aether binaries an Archon arm runs."""
     assert is_archon(harness), f"{harness!r} is not an Archon arm"
-    return "new" if harness == LEGACY_ARCHON else harness.split("-", 1)[1]
+    return "old" if harness == "archon-old" else "new"
 
 
 def is_native(harness):
@@ -158,6 +162,9 @@ def build_arm(model, harness, allow_delegation=False, archon_options=None, runaw
     allowance = guard_allowance_usd(model, runaway_factor)
     arm = (_archon_arm(key, model, harness, allow_delegation, archon_options, allowance) if is_archon(harness)
            else _harness_arm(key, model, harness, allow_delegation, allowance))
+    if is_ablation(harness):
+        assert arm["binary_role"] == "new", "ablations run on the candidate Aether"
+        arm["condition"]["ablate"] = list(ABLATIONS[harness])
     assert not set(arm["condition"]) & set(HARNESS_BUDGET_KEYS), f"{key} hands its harness a budget"
     assert arm["allowance_usd"] == allowance, "every arm of a tier runs under the same runaway guard"
     return arm
@@ -169,7 +176,6 @@ def _harness_arm(key, model, harness, allow_delegation, allowance):
     assert condition["effort"] == TIER_EFFORT[model], "every arm of a tier runs at the tier's effort"
     binary_role = None if is_native(harness) else harness
     if is_ablation(harness):
-        condition["ablate"] = list(ABLATIONS[harness])
         binary_role = "new"
     if harness == DIRECT_API:
         engine, model_name = condition["model"].split("/", 1)

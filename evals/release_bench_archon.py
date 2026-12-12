@@ -23,6 +23,7 @@ from pathlib import Path
 
 from harness_bench import isolated_socket_path, remove_socket_dir
 from harness_bench_config import scheduler_config_toml, strip_live_routing_env
+from release_bench_arms import ABLATION_ENV
 from release_bench_spend import MARKER, AetherStoreProbe, marked_pids, stop_marked
 
 # The stages each supported pipeline runs; the model plan pins every one to the arm's model.
@@ -92,7 +93,8 @@ def archon_env(layout, extra_env):
     env.update(ARCHON_CONFIG_DIR=str(layout["config"]), ARCHON_DATA_DIR=str(layout["data"]),
                ARCHON_SOCKET=str(layout["socket"]), AETHER_CONFIG_DIR=str(layout["operator"]),
                PATH=f"{layout['bin']}{os.pathsep}{env.get('PATH', '')}")
-    allowed = {"AETHER_CONFIG_DIR", "AETHER_ENGINE_SCOPE"}
+    # Setup and archond both pass the trial's environment to the dedicated aetherd.
+    allowed = {"AETHER_CONFIG_DIR", "AETHER_ENGINE_SCOPE", ABLATION_ENV}
     assert all(key in allowed for key in env if key.startswith("AETHER_")), \
         "the trial's Archon finds its Aether only through its own directories"
     assert env.get("AETHER_ENGINE_SCOPE", "0") == "0", "a trial's engine scope override only disables relocation"

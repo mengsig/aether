@@ -22,7 +22,7 @@ async-trait = { workspace = true }
 base64 = { workspace = true }
 futures = { workspace = true }
 hex = { workspace = true }
-nix = { workspace = true }
+nix = { workspace = true, features = ["fs"] }
 rand = { workspace = true }
 rustix = { version = "1.1.4", features = ["process"] }
 serde = { workspace = true }

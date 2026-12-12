@@ -4,12 +4,15 @@ import os
 import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
 from evals.terminal_bench import inside
+from evals.terminal_bench.archon_files import WorkspaceConflict
+from evals.terminal_bench.secrets import OAuth
 
 TOKEN = "sk-ant-oat01-SYNTHETIC1234567890000000"
 PROMPT = b"  Fix this thing.\n\n"
@@ -35,7 +38,12 @@ class InsideTest(unittest.TestCase):
         out = io.StringIO()
         with redirect_stdout(out):
             inside.main(
-                [arm, str(self.instruction), timeout],
+                [
+                    arm,
+                    str(self.instruction),
+                    str(time.monotonic() + float(timeout)),
+                    inside.HAIKU.model,
+                ],
                 io.BytesIO((token + "\n").encode()),
             )
         self.assertEqual(len(out.getvalue().splitlines()), 1)
@@ -53,7 +61,13 @@ class InsideTest(unittest.TestCase):
         state.mkdir()
         env = inside.child_environment(state, os.environ)
         return inside.Trial(
-            self.workspace, self.instruction, 3, state, self.logs, env, TOKEN
+            self.workspace,
+            self.instruction,
+            time.monotonic() + 3,
+            state,
+            self.logs,
+            env,
+            OAuth(TOKEN, (TOKEN,)),
         )
 
     def test_native_gets_exact_prompt_isolated_env_and_reports_usage(self):
@@ -89,7 +103,22 @@ print(json.dumps({{"type": "result", "subtype": "success", "result": secret, "to
         ):
             self.assertEqual(
                 self.launcher(),
-                {"tokens": 6, "cost": 0.15, "error_class": None, "detail": None},
+                {
+                    "model": inside.HAIKU.model,
+                    "timed_out": False,
+                    "tokens": 6,
+                    "token_breakdown": {
+                        "input": 1,
+                        "cache_read": 3,
+                        "cache_write": 0,
+                        "output": 2,
+                    },
+                    "model_turns": None,
+                    "tool_calls": None,
+                    "cost": 0.15,
+                    "error_class": None,
+                    "detail": None,
+                },
             )
         self.assertEqual(
             {path.name for path in self.logs.iterdir()}, {"trajectory.jsonl", "cli.log"}
@@ -97,15 +126,15 @@ print(json.dumps({{"type": "result", "subtype": "success", "result": secret, "to
         for path in self.logs.iterdir():
             text = path.read_text()
             self.assertNotIn(TOKEN, text)
-            self.assertIn("[REDACTED]", text)
+            self.assertIn("[redacted]", text)
 
     def test_mixed_native_model_usage_invalidates_treatment(self):
         models = {
-            inside.MODEL: {"inputTokens": 1},
+            inside.HAIKU.model: {"inputTokens": 1},
             "claude-sonnet-5-5": {"outputTokens": 1},
         }
         with self.assertRaisesRegex(inside.TrialError, "outside the pilot treatment"):
-            inside.native_tokens({"modelUsage": models})
+            inside.claude_breakdown({"modelUsage": models}, inside.HAIKU, [])
 
     def test_bad_token_and_timeout_return_classified_results(self):
         result = self.launcher(token="sk-ant-api03-not-an-oauth-token")
@@ -117,15 +146,20 @@ print(json.dumps({{"type": "result", "subtype": "success", "result": secret, "to
         self.fake(
             "claude",
             """
-import os, time
+import json, os, time
 from pathlib import Path
 Path("pid").write_text(str(os.getpid()))
+print(json.dumps({"type": "assistant", "message": {
+    "id": "partial", "model": "claude-haiku-5-5", "usage": {"input_tokens": 4, "output_tokens": 0}
+}}), flush=True)
 time.sleep(30)
 """,
         )
         result = self.launcher(timeout="0.5")
         self.assertEqual(result["error_class"], "agent")
         self.assertEqual(result["detail"], "Claude timed out")
+        self.assertEqual(result["tokens"], 4)
+        self.assertTrue(result["timed_out"])
         with self.assertRaises(ProcessLookupError):
             os.kill(int((self.workspace / "pid").read_text()), 0)
 
@@ -197,7 +231,7 @@ else:
                                 "role": role,
                                 "model": {
                                     "provider": "claude-code",
-                                    "model": inside.MODEL,
+                                    "model": inside.HAIKU.model,
                                 },
                                 "config": {"effort": inside.EFFORT},
                             }
@@ -216,6 +250,7 @@ else:
                         "input_tokens": 10,
                         "output_tokens": 1,
                         "cache_read_tokens": 3,
+                        "cache_write_tokens": 5,
                         "cost_usd": 0.5,
                     },
                 ),
@@ -227,7 +262,12 @@ else:
                     (agent, "agent.usage_updated", json.dumps(event)),
                 )
         inside.store_usage(trial, database)
-        self.assertEqual((trial.tokens, trial.cost), (19, 0.75))
+        result = inside.outcome(trial)
+        self.assertEqual((result["tokens"], result["cost"]), (27, 0.75))
+        self.assertEqual(
+            result["token_breakdown"],
+            {"input": 17, "output": 2, "cache_read": 3, "cache_write": 5},
+        )
         trajectory = (self.logs / "trajectory.jsonl").read_text()
         self.assertEqual(len(trajectory.splitlines()), 3)
         self.assertNotIn(TOKEN, trajectory)
@@ -262,9 +302,46 @@ else:
             inside.materialize_run(
                 trial, {"runs": [{"branch": "archon/run"}]}, baseline
             )
-        self.assertEqual(caught.exception.category, "agent")
+        self.assertEqual(caught.exception.category, "harness")
+        self.assertIn(inside.APPLY_BACK, str(caught.exception))
         self.assertEqual(shared.read_text(), "absolute path edit\n")
         self.assertFalse(inside.dirty_repo(trial))
+
+    def test_archon_fast_forward_failure_is_a_harness_error(self):
+        trial = self.trial()
+        # Git names the file in its error, which must not read as a provider outage.
+        name = "authentication failed"
+        (self.workspace / ".gitignore").write_text(f"{name}\n")
+        inside.prepare_repo(trial)
+        baseline = inside.git(trial, "rev-parse", "HEAD").stdout.strip()
+        worktree = trial.state / "worktree"
+        inside.git(trial, "worktree", "add", "-b", "archon/run", str(worktree))
+        (worktree / name).write_text("run\n")
+        inside.git(trial, "-C", str(worktree), "add", "-f", name)
+        inside.git(trial, "-C", str(worktree), "commit", "-m", "Force add")
+        ref = inside.git(trial, "rev-parse", "archon/run").stdout.strip()
+        (self.workspace / name).write_text("absolute\n")
+        with self.assertRaises(inside.TrialError) as caught:
+            inside.apply_run(trial, ref, baseline)
+        self.assertEqual(caught.exception.category, "harness")
+        self.assertTrue(str(caught.exception).startswith(inside.APPLY_BACK))
+        self.assertEqual((self.workspace / name).read_text(), "absolute\n")
+
+    def test_archon_file_conflict_is_a_harness_error(self):
+        trial, _, baseline, _ = self.archon_branch(conflicting=False)
+
+        class Files:
+            def apply(self, branch, apply_commits):
+                raise WorkspaceConflict(f"conflict on {branch}")
+
+        with self.assertRaises(inside.TrialError) as caught:
+            inside.materialize_run(
+                trial, {"runs": [{"branch": "archon/run"}]}, baseline, Files()
+            )
+        self.assertEqual(caught.exception.category, "harness")
+        self.assertEqual(
+            str(caught.exception), f"{inside.APPLY_BACK}: conflict on archon/run"
+        )
 
     def test_programming_error_escapes_without_json_result(self):
         def unexpected(_trial):

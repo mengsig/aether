@@ -349,9 +349,9 @@ per-tier gates, the parity results and the native parity (`native_parity`).
 
 ### Native-parity ablation
 
-To find which of Aether's additions costs accuracy against the plain CLI, a
-run can add arms that run the candidate with some of them switched off, by
-the opt-in daemon variable `AETHER_PARITY_ABLATE` (unset, nothing changes):
+A run can select extra arms that use the candidate with specific harness
+features switched off. The runner sets `AETHER_PARITY_ABLATE` in each
+ablation trial's private daemon environment.
 
 | Arm | Switched off |
 | --- | --- |
@@ -363,6 +363,66 @@ the opt-in daemon variable `AETHER_PARITY_ABLATE` (unset, nothing changes):
 | `<model>/new-bare` | all five above |
 | `<model>/new-launch-off` | Claude Code only: cache and compaction tuning (`settings`) and build-cache environment variables (`engine_env`) on regular turns with network and no approval gate |
 | `<model>/new-all-off` | the `new-launch-off`, `new-no-sysprompt`, `new-no-envelope` and `new-no-mcp` switches together |
+| `<model>/new-freehand` | the vendor's default system prompt and built-in tools other than the shell, on the candidate Aether |
+| `<model>/archon-new-freehand` | the same switches for all agents on the Archon candidate's dedicated Aether daemon |
+| `<model>/new-noprompt` | the vendor's default system prompt only (`vendor_prompt`); the engines keep their native tools, on the candidate Aether |
+| `<model>/archon-new-noprompt` | the same switch for all agents on the Archon candidate's dedicated Aether daemon |
+
+The Freehand-style arms reuse the Terminal-Bench adapter switches
+(`vendor_prompt,bash_only`). Aether's instructions and MCP bridge remain
+available for Archon to coordinate workers and reviewers. See the
+[Freehand paper](https://arxiv.org/abs/2612.02442) for the approach that
+inspired these arms. The noprompt arms set `vendor_prompt` alone, so the
+engines keep their native tools.
+
+- `vendor_prompt` uses Aether's turn contract as Claude Code's
+  `--system-prompt` and Codex's `baseInstructions`. When Aether has no base
+  instruction text, Claude and the Codex exec fallback use a brief pointer to
+  the user turn to satisfy their nonblank requirement. Claude skips personal
+  and project settings, native instruction file discovery, and auto-memory.
+  The CLI still supplies its Agent SDK identity and runtime context. Codex
+  skips project instruction discovery and optional developer instruction
+  blocks. Aether supplies labeled user and workspace instruction files in
+  their native order, up to 16 KiB per file. Claude receives them in a
+  plain-text document so file references stay literal. Codex can also load
+  its user file through native global discovery. Both retain Aether's MCP
+  bridge and native sandbox policy.
+- `bash_only` selects Claude's `Bash` tool and disables its tool search.
+  Codex disables web search and optional built-ins such as planning, image
+  viewing, apps and plugins. It uses the installed CLI's bundled model
+  catalog with direct shell tools and no `apply_patch` or experimental tool
+  entries. Codex still exposes its MCP resource tools when a bridge is
+  configured.
+  `AETHER_PARITY_BASH_TIMEOUT_MS` sets Claude's default and maximum Bash
+  timeouts and Codex's maximum `write_stdin` polling window. The default is
+  600,000 ms when the switch is selected without an explicit value.
+  Terminal-Bench sets this to the agent cap and enforces the deadline separately.
+
+Run the two ablations alongside their controls on hard set v3 with Haiku
+at low effort and Sol at medium effort. Use the existing Claude Code and
+Codex subscription logins. Archon 1.7.1 passes the switch through to its
+dedicated Aether daemon. `BUDGET` caps API-equivalent spend and must cover the
+largest trial reservation.
+
+```sh
+make bench-release SET=v3 OLD=path/to/last-release NEW=path/to/candidate \
+  ARCHON_NEW=path/to/archon-candidate JOBS=1 BUDGET=100 \
+  ARMS=haiku/new,haiku/new-freehand,haiku/archon-new,haiku/archon-new-freehand,sol/new,sol/new-freehand,sol/archon-new,sol/archon-new-freehand
+```
+
+The noprompt comparison runs on [set v3.1](#set-v31) at the same efforts and
+adds the native reference.
+
+```sh
+make bench-release SET=v3.1 OLD=path/to/last-release NEW=path/to/candidate \
+  ARCHON_NEW=path/to/archon-candidate JOBS=1 BUDGET=100 \
+  ARMS=haiku/native,haiku/new,haiku/new-noprompt,haiku/archon-new,haiku/archon-new-noprompt,sol/native,sol/new,sol/new-noprompt,sol/archon-new,sol/archon-new-noprompt
+```
+
+The report and `verdict.json` include pass rate, cost and time for each
+ablation. The paired comparisons use the tasks and repeats both arms
+counted, with `new` as the Aether control and `archon-new` as the Archon
+control. This comparison run exits with status 1 after writing the reports.
 
 The native reference is the plain CLI without `--max-budget-usd`. That flag
 adds a spend note to Claude requests that Aether does not receive; the external
@@ -382,8 +442,8 @@ through a shim that records each `claude` and `codex` launch (argv, cwd,
 variable names but never values, the first stdin lines, Claude's `init`
 event; bridge tokens redacted). `python3 evals/release_bench_parity.py inputs
 <run dir> <task> <out dir>` turns the records into a side-by-side input diff,
-and `... ablation <out dir> <run dir>...` tabulates every arm against both
-native arms and `new`, paired by task, and splits each arm's failures into
+and `... ablation <out dir> <run dir>...` tabulates every arm against the
+available native and candidate arms, paired by task, and splits each arm's failures into
 hang-guard stops, wrong answers and other failures beside the 1-minute load its
 trials started under. `python3 evals/release_bench_wire.py <out dir>
 <run dir>...` reads every Haiku trial's Claude Code session file and reports

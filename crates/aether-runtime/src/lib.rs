@@ -470,7 +470,7 @@ impl Runtime {
     }
 
     async fn start_with_engines_inner(
-        config: RuntimeConfig,
+        mut config: RuntimeConfig,
         store: Arc<dyn Store>,
         models: Arc<Models>,
         tools: Arc<ToolRegistry>,
@@ -478,6 +478,13 @@ impl Runtime {
         engines: engine_access::EngineCatalog,
     ) -> Result<Arc<Self>> {
         let parity_ablation = turn_engine::parity_ablation::Ablation::from_env()?;
+        if let Some(timeout) =
+            aether_engine::claude_code::parity_bash_timeout().map_err(RuntimeError::Invalid)?
+        {
+            config.tool_call_bound = config
+                .tool_call_bound
+                .max(timeout.saturating_add(crate::config::TOOL_CALL_GRACE));
+        }
         attachments::check_attachment_dir(config.attachment_dir.as_deref())?;
         // One gate for the whole daemon: memory curation is a read-modify-write
         // against the same store a turn commits to, so both take this.

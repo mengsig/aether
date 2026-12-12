@@ -15,10 +15,18 @@ else:
 
 
 INSTRUCTION = Path("/tmp/tb-instruction.md")
+RECOVERY_ARMS = (
+    "native",
+    "aether",
+    "aether-noprompt",
+    "aether-noprompt-bash",
+    "archon",
+    "archon-noprompt",
+)
 
 
 def recover_archon(trial):
-    assert trial.token is None
+    assert trial.auth is None or trial.auth.access is None
     assert trial.workspace.is_absolute() and trial.state.is_dir()
     snapshot = trial.state / "archon-workspace.json"
     if (
@@ -49,7 +57,7 @@ def recover_archon(trial):
 
 def archon_stage_started(trial):
     database = trial.state / "archon-data" / "aether" / "aether.db"
-    assert database.is_absolute() and trial.token is None
+    assert database.is_absolute() and (trial.auth is None or trial.auth.access is None)
     if not database.is_file():
         return False
     with closing(
@@ -62,25 +70,58 @@ def archon_stage_started(trial):
 
 
 def recover_engine(trial, arm):
-    assert trial.token is None
-    assert arm in ("native", "aether", "archon")
+    assert trial.auth is None or trial.auth.access is None
+    assert arm in RECOVERY_ARMS
     if arm == "native":
         if (trial.logs / "trajectory.jsonl").is_file():
-            receipt = inside.native_receipt(trial)
-            trial.tokens = inside.native_tokens(receipt)
-            trial.cost = inside.usage_cost(receipt.get("total_cost_usd"))
-    elif arm == "aether":
+            if trial.treatment.cli == "codex":
+                inside.codex_receipt(trial)
+            else:
+                receipt = inside.native_receipt(trial)
+                trial.cost = inside.usage_cost(receipt.get("total_cost_usd"))
+    elif arm in ("aether", "aether-noprompt", "aether-noprompt-bash"):
         inside.store_usage(trial, trial.state / "aether-data" / "aether.db")
     else:
         inside.store_usage(trial, trial.state / "archon-data" / "aether" / "aether.db")
         recover_archon(trial)
 
 
-def recover(arm):
+def recover_receipts(trial, active):
+    assert trial.treatment in inside.MODELS.values()
+    assert trial.token_guard is None
+    if trial.treatment.cli == "codex":
+        home = active.get("codex_home")
+        if home is None:
+            return
+        path = Path(home).resolve(strict=True)
+        if (
+            path.parent != inside.CODEX_STATE_DIR.resolve()
+            or not path.name.startswith("tb-codex-")
+            or not path.is_dir()
+        ):
+            raise inside.TrialError("harness", "Unexpected Codex receipt directory")
+        trial.env["CODEX_HOME"] = str(path)
+    trial.token_guard = inside.TokenGuard(
+        trial.treatment.cli, trial.env, inside.TOKEN_LIMIT
+    )
+    trial.poll_receipts()
+
+
+def recover(arm, treatment=inside.HAIKU, stdin=None):
+    assert arm in RECOVERY_ARMS
+    assert treatment in inside.MODELS.values()
+    auth = (
+        inside.read_trial_auth(treatment, stdin) if treatment.cli == "codex" else None
+    )
     control = inside.control_dir()
     finished = control / "complete.json"
     if finished.exists():
-        return json.loads(finished.read_text())
+        result = json.loads(finished.read_text())
+        if result.get("model") != treatment.model:
+            raise inside.TreatmentMismatch(
+                "Stopped launcher did not confirm the pinned model"
+            )
+        return result
     marker = control / "active.json"
     if not marker.exists():
         if any(
@@ -90,12 +131,18 @@ def recover(arm):
                 "harness", "Deadline recovery state is missing for an active engine"
             )
         # The launcher publishes active state before it can use credentials.
-        return inside.outcome(category="agent", detail="Agent deadline before launch")
+        return inside.outcome(
+            category="agent",
+            detail="Agent deadline before launch",
+            treatment=treatment,
+            timed_out=True,
+        )
     active = json.loads(marker.read_text())
     workspace = Path.cwd()
     state = Path(active["state"]).resolve(strict=True)
     if (
         active["arm"] != arm
+        or active.get("model") != treatment.model
         or Path(active["workspace"]) != workspace
         or state.parent != inside.STATE_DIR.resolve()
         or not state.name.startswith("tb-")
@@ -108,16 +155,21 @@ def recover(arm):
         state,
         inside.LOG_DIR,
         inside.child_environment(state, os.environ, create=False),
-        None,
+        auth,
+        treatment,
+        timed_out=True,
     )
     recover_engine(trial, arm)
+    recover_receipts(trial, active)
     return inside.outcome(trial, category="agent", detail="Agent deadline expired")
 
 
-def main(arm):
-    assert arm in ("native", "aether", "archon")
+def main(arm, model):
+    assert arm in RECOVERY_ARMS
+    assert model in inside.MODELS
+    treatment = inside.MODELS[model]
     try:
-        result = recover(arm)
+        result = recover(arm, treatment, sys.stdin.buffer)
     except (
         inside.TrialError,
         archon_files.WorkspaceError,
@@ -127,11 +179,14 @@ def main(arm):
         sqlite3.Error,
     ) as error:
         result = inside.outcome(
-            category="harness", detail=f"Could not recover at deadline: {error}"
+            category="harness",
+            detail=f"Could not recover at deadline: {error}",
+            treatment=treatment,
+            timed_out=True,
         )
     print(json.dumps(result, allow_nan=False))
 
 
 if __name__ == "__main__":
-    assert len(sys.argv) == 2
-    main(sys.argv[1])
+    assert len(sys.argv) == 3
+    main(*sys.argv[1:])

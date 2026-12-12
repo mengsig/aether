@@ -15,6 +15,7 @@ pub mod codex_app;
 pub mod contract;
 pub mod detect;
 mod git_dir;
+mod instruction_files;
 mod lifeline;
 mod offline;
 pub mod orphans;
@@ -98,6 +99,11 @@ pub enum EngineError {
     NotInstalled { program: String },
     #[error("workspace missing: {}", path.display())]
     WorkspaceMissing { path: PathBuf },
+    #[error("could not read instructions at {}: {source}", path.display())]
+    Instructions {
+        path: PathBuf,
+        source: std::io::Error,
+    },
     #[error("could not start {program}: {source}")]
     Spawn {
         program: String,
@@ -114,6 +120,7 @@ impl EngineError {
             Self::Unsupported(_)
             | Self::NotInstalled { .. }
             | Self::WorkspaceMissing { .. }
+            | Self::Instructions { .. }
             | Self::Spawn { .. } => true,
             Self::Exited(_) | Self::SessionOwnership(_) => false,
         }
@@ -471,6 +478,8 @@ pub trait Engine: Send + Sync {
         true
     }
 }
+
+pub(crate) const USER_TURN_INSTRUCTIONS: &str = "Follow the instructions in the user turn.";
 
 /// Whether the parity bench's opt-in `AETHER_PARITY_ABLATE` names `switch`.
 pub(crate) fn parity_ablated(switch: &str) -> bool {

@@ -2,7 +2,7 @@
 import statistics
 from collections import defaultdict
 
-from release_bench_arms import DIRECT_API
+from release_bench_arms import DIRECT_API, is_ablation, is_archon
 from release_bench_outcomes import (
     digest_lines,
     failure_digest,
@@ -170,18 +170,18 @@ def combined_verdict(products):
     return "PASS" if judged and set(judged.values()) == {"PASS"} else "INCONCLUSIVE"
 
 
-def _per_model_table(records, models, arms, seed):
+def _per_model_table(models, summaries):
     """Pass rate, cost per trial and median wall of every planned arm, one row per model tier."""
-    harnesses = list(dict.fromkeys(arm.split("/")[1] for arm in arms))
+    harnesses = list(dict.fromkeys(arm.split("/")[1] for arm in summaries))
     lines = ["| Model | " + " | ".join(harnesses) + " |", "|---|" + "---|" * len(harnesses)]
     for model in models:
         cells = []
         for harness in harnesses:
             arm = f"{model}/{harness}"
-            if arm not in arms:
+            if arm not in summaries:
                 cells.append("–")
                 continue
-            row = arm_summary(records, arm, seed)
+            row = summaries[arm]
             rate = None if row["pass"] is None else row["pass"][0]
             wall = "–" if row["median_seconds"] is None else f"{row['median_seconds']:.0f}s"
             cells.append(f"{_pct(rate)} · {_usd(row['cost_mean'])} · {wall}")
@@ -263,9 +263,7 @@ def _archon_sections(records, models, settings, expected, seed, gaps, on_target=
 
 def render(records, header, models, settings, expected, seed=0, load_control=None, on_target=True,
            native_reference="plain-cli-no-budget-flag", guards=GUARDS_NOTE):
-    """The full report as {"text", "overall", "products", "verdicts", "archon_verdicts", "parity", "gaps",
-    "digest", "guard_trips"}; `header` is a list of "- key: value" provenance lines, `expected` the planned
-    matrix, `guards` a line naming the guards' values. On an off-target set no product and so no run can PASS."""
+    """Build the report and verdict data from the recorded trials and planned matrix."""
     assert records, "a report needs at least one trial"
     reference_note = (NATIVE_REFERENCE_NOTE if native_reference == "plain-cli-no-budget-flag" else
                       "Historical native reference: Claude Code used --max-budget-usd and received a spend note; "
@@ -283,12 +281,14 @@ def render(records, header, models, settings, expected, seed=0, load_control=Non
     overall, aether = combined_verdict(products), products["aether"]
     title_note = OFF_TARGET_NOTE if products != gated and overall == "INCONCLUSIVE" else ""
     digest, trips = failure_digest(records, arms), guard_trips(records, arms)
+    summaries = {arm: arm_summary(records, arm, seed) for arm in arms}
+    ablations = _ablation_results(records, summaries, seed)
     lines = [f"# Release bench: {overall}{title_note}", "",
              *[f"- {name.capitalize()} release: **{verdict}**" for name, verdict in products.items() if verdict],
              *header, "", "## Arms", "",
-             *_arm_table([arm_summary(records, arm, seed) for arm in arms], planned), "",
+             *_arm_table(summaries.values(), planned), "",
              "## Guard trips", "", *guard_lines(trips, guards), "",
-             "## Per model", "", *_per_model_table(records, models, arms, seed), ""]
+             "## Per model", "", *_per_model_table(models, summaries), ""]
     if gaps:
         lines += ["The planned matrix lacks counted results, so the run cannot pass:", "",
                   *[f"- {gap}" for gap in gaps], ""]
@@ -309,6 +309,7 @@ def render(records, header, models, settings, expected, seed=0, load_control=Non
         ["- no tier ran both native and new"]
     lines += [""]
     lines += archon_lines
+    lines += _ablation_comparison_lines(ablations)
     lines += _drift_lines(records, models, arms, seed, reference_note)
     lines += _direct_api_lines(records, models, arms, seed)
     lines += ["## Failure digest", "", "Why trials did not pass, by category; it names no task, so it can go "
@@ -321,7 +322,34 @@ def render(records, header, models, settings, expected, seed=0, load_control=Non
                       "", *_per_task_table(records, model, arms), ""]
     return {"text": "\n".join(lines), "overall": overall, "products": products, "verdicts": verdicts,
             "archon_verdicts": archon_gates, "parity": parities, "native_parity": native_parities, "gaps": gaps,
-            "digest": digest, "guard_trips": trips}
+            "digest": digest, "guard_trips": trips, "ablations": ablations}
+
+
+def _ablation_results(records, summaries, seed):
+    """Each ablation's arm summary and its paired comparison with the same candidate harness."""
+    results = {}
+    for arm, summary in summaries.items():
+        model, harness = arm.split("/")
+        if not is_ablation(harness):
+            continue
+        reference = f"{model}/archon-new" if is_archon(harness) else f"{model}/new"
+        comparison = compare(records, reference, arm, seed=seed) if reference in summaries else None
+        assert summary["arm"] == arm, "the summary measures the ablation"
+        assert comparison is None or comparison["new"] == arm, "differences are ablation minus reference"
+        results[arm] = {"summary": summary, "reference": reference, "comparison": comparison}
+    return results
+
+
+def _ablation_comparison_lines(ablations):
+    if not ablations:
+        return []
+    lines = ["## Ablation comparisons", ""]
+    for arm, result in ablations.items():
+        if result["comparison"] is None:
+            lines.append(f"- **{arm}**: {result['reference']} was absent from the run plan")
+        else:
+            lines += _comparison_lines(arm, result["comparison"])
+    return lines + [""]
 
 
 def _drift_lines(records, models, arms, seed, reference_note):

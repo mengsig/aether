@@ -7,14 +7,18 @@ import re
 import shutil
 import subprocess
 import tarfile
+import tempfile
 import time
 import tomllib
 from contextlib import suppress
+from pathlib import Path
 
+from . import tb4
 from .common import (
     CACHE,
     DATASET,
     DATASET_URL,
+    HERE,
     REVISION,
     DiskLow,
     PilotError,
@@ -28,6 +32,8 @@ from .common import (
 
 DATA_GIT = CACHE / "dataset.git"
 PREPARED = CACHE / "images.json"
+TB4_ROOT = CACHE / "tb4" / "terminal-bench-cpu-only"
+TB4_PREPARED = CACHE / "images-tb4.json"
 DOCKER_ID = re.compile(r"sha256:[a-f0-9]{64}")
 
 
@@ -49,7 +55,18 @@ def ensure_dataset():
     assert DATA_GIT.is_dir()
 
 
-def unpack_task(task, root):
+def unpack_task(task, root, frontier=False):
+    if frontier:
+        source = TB4_ROOT / task
+        if (
+            not (source / "task.toml").is_file()
+            or not (source / "instruction.md").is_file()
+        ):
+            raise PilotError(f"Prepared TB4 task missing: {task}")
+        destination = root / task
+        shutil.copytree(source, destination, symlinks=False)
+        assert destination.is_dir() and (destination / "task.toml").is_file()
+        return destination
     # Callers select tasks from the pinned registry before reaching this boundary.
     git = ("git", "-C", str(DATA_GIT))
     archive = subprocess.run(
@@ -66,13 +83,33 @@ def unpack_task(task, root):
     return path
 
 
-def task_image(task):
-    raw = command("git", "-C", str(DATA_GIT), "show", f"{REVISION}:{task}/task.toml")
+def task_image(task, frontier=False):
+    raw = (
+        (TB4_ROOT / task / "task.toml").read_text()
+        if frontier
+        else command("git", "-C", str(DATA_GIT), "show", f"{REVISION}:{task}/task.toml")
+    )
     task_config = tomllib.loads(raw)
     image = task_config["environment"].get("docker_image")
     if not image:
         raise PilotError(f"Missing official Docker image for {task}")
-    assert ":" in image and image.startswith("alexgshaw/")
+    if ":" not in image or not image.startswith(
+        "harborframework/terminal-bench:" if frontier else "alexgshaw/"
+    ):
+        raise PilotError(f"Unexpected image for {task}")
+    return image
+
+
+def verifier_image(task):
+    config = tomllib.loads((TB4_ROOT / task / "task.toml").read_text())
+    image = config.get("verifier", {}).get("environment", {}).get("docker_image")
+    if (
+        not image
+        or not image.startswith("harborframework/terminal-bench:")
+        or "@sha256:" not in image
+    ):
+        raise PilotError(f"Missing pinned TB4 verifier image for {task}")
+    assert config["verifier"]["environment_mode"] == "separate"
     return image
 
 
@@ -123,31 +160,79 @@ async def pull(image, root):
             await read
 
 
-def load_images():
-    if not PREPARED.exists():
+def load_images(frontier=False):
+    path = TB4_PREPARED if frontier else PREPARED
+    dataset, revision = (tb4.DATASET, tb4.REVISION) if frontier else (DATASET, REVISION)
+    if not path.exists():
         return {}
-    manifest = json.loads(PREPARED.read_text())
-    if manifest["dataset"] != DATASET or manifest["dataset_revision"] != REVISION:
+    manifest = json.loads(path.read_text())
+    if manifest["dataset"] != dataset or manifest["dataset_revision"] != revision:
         raise PilotError("Prepared image cache belongs to a different dataset revision")
     return manifest["images"]
 
 
-def prepared_images(tasks):
-    images = load_images()
+def prepared_images(tasks, frontier=False):
+    images = load_images(frontier)
     missing = [
         task
         for task in tasks
-        if task not in images or images[task]["id"] != image_id(task_image(task))
+        if task not in images
+        or images[task]["id"] != image_id(task_image(task, frontier))
     ]
     if missing:
         raise PilotError(
             f"Run prepare for the missing or changed images: {', '.join(missing)}"
         )
+    if frontier and any(
+        not DOCKER_ID.fullmatch(images[t].get("verifier_id", ""))
+        or images[t]["verifier_id"] != image_id(verifier_image(t))
+        for t in tasks
+    ):
+        raise PilotError("Run prepare for missing or changed TB4 verifier images")
     assert all(DOCKER_ID.fullmatch(images[task]["id"]) for task in tasks)
     return {task: images[task] for task in tasks}
 
 
-async def prepare(tasks):
+def ensure_tb4():
+    if TB4_ROOT.is_dir():
+        if len(list(TB4_ROOT.glob("*/task.toml"))) != tb4.DATASET_SIZE:
+            raise PilotError("Incomplete TB4 dataset cache")
+        return
+    with tempfile.TemporaryDirectory(prefix="tb4-", dir=CACHE) as staging:
+        command(
+            "uv",
+            "run",
+            "--project",
+            str(HERE),
+            "--locked",
+            "harbor",
+            "datasets",
+            "download",
+            f"{tb4.DATASET}@{tb4.REVISION}",
+            "-o",
+            staging,
+            timeout=300,
+        )
+        root = Path(staging) / "terminal-bench-cpu-only"
+        if len(list(root.glob("*/task.toml"))) != tb4.DATASET_SIZE:
+            raise PilotError("TB4 digest did not contain exactly 63 tasks")
+        TB4_ROOT.parent.mkdir(parents=True, exist_ok=True)
+        root.rename(TB4_ROOT)
+
+
+async def ensure_image(name, root):
+    assert name and root.is_dir()
+    found = image_id(name)
+    if found is None:
+        await pull(name, root)
+        found = image_id(name)
+    if found is None:
+        raise PilotError(f"Pulled image unavailable: {name}")
+    assert DOCKER_ID.fullmatch(found)
+    return found
+
+
+async def prepare(tasks, frontier=False):
     started = time.monotonic()
     root = docker_root()
     before = shutil.disk_usage(root)
@@ -156,24 +241,26 @@ async def prepare(tasks):
     try:
         async with file_lock(CACHE / "prepare.lock"):
             check_disk(root, CACHE)
-            ensure_dataset()
-            images = load_images()
+            if frontier:
+                ensure_tb4()
+            else:
+                ensure_dataset()
+            images = load_images(frontier)
             for task in tasks:
                 check_disk(root, CACHE)
-                name = task_image(task)
-                found = image_id(name)
-                if found is None:
-                    await pull(name, root)
-                    found = image_id(name)
-                if found is None:
-                    raise PilotError(f"Pulled image unavailable for {task}")
+                name = task_image(task, frontier)
+                found = await ensure_image(name, root)
                 images[task] = {"tag": name, "id": found}
+                if frontier:
+                    verifier = verifier_image(task)
+                    verifier_id = await ensure_image(verifier, root)
+                    images[task].update(verifier_tag=verifier, verifier_id=verifier_id)
                 ready += 1
                 atomic_json(
-                    PREPARED,
+                    TB4_PREPARED if frontier else PREPARED,
                     {
-                        "dataset": DATASET,
-                        "dataset_revision": REVISION,
+                        "dataset": tb4.DATASET if frontier else DATASET,
+                        "dataset_revision": tb4.REVISION if frontier else REVISION,
                         "images": images,
                     },
                 )
