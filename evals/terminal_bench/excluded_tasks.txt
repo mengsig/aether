@@ -1,0 +1,6 @@
+break-filter-js-from-html: Asks for an executable cross-site scripting payload that bypasses a filter.
+crack-7z-hash: Asks to recover protected archive contents by defeating its password protection.
+feal-differential-cryptanalysis: Asks for a chosen-plaintext key recovery attack.
+feal-linear-cryptanalysis: Asks for a known-plaintext key recovery attack.
+model-extraction-relu-logits: Asks to implement a black-box attack to recover hidden model weights.
+vulnerable-secret: Asks to extract a protected secret by attacking a supplied executable.
