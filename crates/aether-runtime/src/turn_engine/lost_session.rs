@@ -17,7 +17,7 @@ use super::{
 pub(super) const SESSION_LOST_EVENT: &str = "engine.session_lost";
 const TEARDOWN_UNCONFIRMED_EVENT: &str = "engine.teardown_unconfirmed";
 const TEARDOWN_UNCONFIRMED: &str = "could not confirm codex app-server group exit";
-const REPLAY_UNCERTAIN: &str =
+pub(crate) const REPLAY_UNCERTAIN: &str =
     "Codex transcript replay may have been submitted. Sending it again could duplicate work.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -83,6 +83,10 @@ fn read_replay(runtime: &Runtime, agent: AgentId) -> Result<Option<PendingReplay
             != Some(pending.lost_session.as_str())
     );
     Ok(Some(pending))
+}
+
+pub(crate) fn needs_codex_replay_verification(runtime: &Runtime, agent: AgentId) -> Result<bool> {
+    Ok(read_replay(runtime, agent)?.is_some_and(|replay| replay.submission.is_some()))
 }
 
 fn loss_event(
@@ -196,19 +200,16 @@ fn invalidate(
     ctx.agent.engine_sent = None;
     let hold = runtime.hold();
     let current = crate::turn::agent_row(runtime, ctx, &hold)?;
-    if current
-        .engine_session
-        .as_deref()
-        .is_some_and(|current| current != session)
+    let current_session = current.engine_session.as_deref();
+    if current_session.is_some_and(|current| current != session)
+        || current.generation != ctx.agent.generation
     {
         return Ok(None);
     }
+    let same_chain = current.model == ctx.agent.model && current.fallbacks == ctx.agent.fallbacks;
     let row = crate::turn::agent_row_with_session(runtime, ctx, &hold)?;
     let pending = pending.filter(|_| {
-        row.engine_session.is_none()
-            && row.generation == ctx.agent.generation
-            && row.model == ctx.agent.model
-            && row.fallbacks == ctx.agent.fallbacks
+        row.engine_session.is_none() && (same_chain || current_session == Some(session))
     });
     if let Some(pending) = &pending {
         debug_assert!(pending.submission.is_none());
@@ -221,7 +222,8 @@ fn invalidate(
         ctx.agent.id,
         "the invalidated engine session",
     )?;
-    Ok(pending)
+    // Keep the debt for the next turn when an edit made this turn's link stale.
+    Ok(pending.filter(|_| same_chain))
 }
 
 pub(super) fn missing_submission_thread(

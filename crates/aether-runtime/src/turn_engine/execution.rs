@@ -83,10 +83,10 @@ pub(crate) async fn execute(
         .collect();
     let queued_inbox = runtime.store.inbox(ctx.agent.id, ctx.agent.inbox_cursor)?;
     // Until a replay check succeeds, steering keeps new messages queued and ack-gated.
-    let pending_inbox = if pending_replay
+    let verifying_replay = pending_replay
         .as_ref()
-        .is_some_and(|p| p.submission.is_some())
-    {
+        .is_some_and(|p| p.submission.is_some());
+    let pending_inbox = if verifying_replay {
         &[]
     } else {
         aether_context::render::deliverable_prefix(&queued_inbox)
@@ -101,7 +101,8 @@ pub(crate) async fn execute(
     // A handoff onto this engine owes a checkpoint: the previous model's
     // context is folded here, before the engine is told anything.
     let mut checkpoint = runtime.store.latest_checkpoint(ctx.agent.id)?;
-    if let Some(trigger) = crate::turn::compaction_pending_for_turn(runtime, ctx)?
+    if !verifying_replay
+        && let Some(trigger) = crate::turn::compaction_pending_for_turn(runtime, ctx)?
         && let Some(fresh) = crate::turn::compact(
             runtime,
             ctx,
@@ -464,6 +465,12 @@ pub(crate) async fn execute(
             recovered_session = true;
             pending_replay =
                 lost_session::replace(runtime, ctx, kind, session, &run.outcome, &replay)?;
+            if kind == EngineKind::CODEX && pending_replay.is_none() {
+                run.outcome.interrupted = true;
+                run.outcome.error =
+                    Some("Codex replay deferred because the model chain or session changed".into());
+                break run;
+            }
             turn.session = None;
             turn.session_usage = Usage::default();
             turn.session_model_usage = None;

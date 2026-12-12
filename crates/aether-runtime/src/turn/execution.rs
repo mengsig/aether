@@ -42,13 +42,16 @@ pub(super) async fn execute_inner(
     // A stop may land after tool outcomes but before their transcript message.
     compose_tool_results(runtime, ctx)?;
 
+    if crate::turn_engine::needs_codex_replay_verification(runtime, ctx.agent.id)? {
+        return verify_codex_replay(runtime, ctx, &tool_ctx, cancel).await;
+    }
     if let Some(next) = manual_compaction(runtime, ctx, &cancel).await? {
         return Ok(next);
     }
 
     // ---- 2b. walk the model chain (VISION §4.5) ------------------------------
     let chain = ctx.agent.chain();
-    let links: Vec<aether_core::model::ModelRef> = chain.links().cloned().collect();
+    let links: Vec<ModelRef> = chain.links().cloned().collect();
     for (position, model) in links.iter().enumerate() {
         let rest = &links[position + 1..];
         // A link the scheduler would not have admitted - backed off, or at its
@@ -70,7 +73,7 @@ pub(super) async fn execute_inner(
                 }
             }
         }
-        match run_link(runtime, ctx, &tool_ctx, model, rest, cancel.clone()).await? {
+        match run_link(runtime, ctx, &tool_ctx, model, rest, cancel.clone(), false).await? {
             LinkOutcome::Done(next) => return Ok(next),
             LinkOutcome::FellBack => continue,
         }
@@ -80,6 +83,36 @@ pub(super) async fn execute_inner(
     Err(RuntimeError::Internal(format!(
         "model chain `{chain}` ended without a verdict"
     )))
+}
+
+async fn verify_codex_replay(
+    runtime: &Arc<Runtime>,
+    ctx: &mut TurnCtx,
+    tool_ctx: &Arc<ToolContext>,
+    cancel: CancellationToken,
+) -> Result<Next> {
+    let codex = ctx
+        .agent
+        .chain()
+        .links()
+        .find(|model| runtime.engine_of(model) == Some(aether_engine::EngineKind::CODEX))
+        .cloned();
+    let Some(codex) = codex else {
+        return Ok(Next::NeedsInspection(format!(
+            "{} The model chain has no Codex link to verify the replay.",
+            crate::turn_engine::REPLAY_UNCERTAIN
+        )));
+    };
+    if let Err(reason) = crate::scheduler::claim_link(runtime, ctx.agent.id, &codex.provider) {
+        return Ok(Next::NeedsInspection(format!(
+            "{} {reason}",
+            crate::turn_engine::REPLAY_UNCERTAIN
+        )));
+    }
+    match run_link(runtime, ctx, tool_ctx, &codex, &[], cancel, true).await? {
+        LinkOutcome::Done(next) => Ok(next),
+        LinkOutcome::FellBack => unreachable!("replay verification cannot fall back"),
+    }
 }
 
 async fn manual_compaction(
@@ -272,6 +305,7 @@ pub(super) async fn run_link(
     model: &aether_core::model::ModelRef,
     rest: &[aether_core::model::ModelRef],
     cancel: CancellationToken,
+    verifying_replay: bool,
 ) -> Result<LinkOutcome> {
     // ---- 3. assemble context and freeze the snapshot -------------------------
     // A link that cannot even be built was never usable: an unknown or
@@ -279,9 +313,26 @@ pub(super) async fn run_link(
     // reason to try the next link, not to spend the turn's verdict here.
     let resolved = match runtime.resolve_for_agent(&ctx.agent, model) {
         Ok(r) => r,
+        Err(e) if verifying_replay => {
+            return Ok(LinkOutcome::Done(Next::NeedsInspection(format!(
+                "{} {}",
+                crate::turn_engine::REPLAY_UNCERTAIN,
+                aether_model::http::safe_provider_text(&e.to_string(), 500),
+            ))));
+        }
         Err(e) => return unusable_link(runtime, ctx, model, rest, e.to_string()),
     };
-    if runtime.client_override.is_none() {
+    if verifying_replay
+        && (runtime.client_override.is_some()
+            || crate::turn_engine::engine_kind(resolved.provider.protocol)
+                != Some(aether_engine::EngineKind::CODEX))
+    {
+        return Ok(LinkOutcome::Done(Next::NeedsInspection(format!(
+            "{} The selected link cannot verify a Codex thread.",
+            crate::turn_engine::REPLAY_UNCERTAIN
+        ))));
+    }
+    if runtime.client_override.is_none() && !verifying_replay {
         prepare_fallback_session(runtime, ctx, model)?;
     }
     if runtime.client_override.is_none() && resolved.provider.protocol.is_engine() {

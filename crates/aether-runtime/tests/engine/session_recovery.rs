@@ -309,13 +309,18 @@ async fn a_refused_session_is_re_sent_everything_the_gate_left_out() {
 }
 
 fn start_codex_recovery_agent(h: &Harness) -> AgentId {
+    start_recovery_agent(h, ModelRef::new("codex", "gpt-6.1-sol"), Vec::new())
+}
+
+fn start_recovery_agent(h: &Harness, model: ModelRef, fallbacks: Vec<ModelRef>) -> AgentId {
     let (agent, _) = h
         .runtime
         .create_agent(
             CreateAgentSpec {
                 role: "assistant".into(),
                 objective: Some("count the ledger sentinels".into()),
-                model: Some(ModelRef::new("codex", "gpt-6.1-sol")),
+                model: Some(model),
+                fallbacks,
                 start: true,
                 config: Some(AgentConfig {
                     long_lived: true,

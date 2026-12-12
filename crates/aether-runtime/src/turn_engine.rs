@@ -153,6 +153,7 @@ mod auth_retry;
 mod availability;
 mod driver;
 mod lost_session;
+pub(crate) use lost_session::{REPLAY_UNCERTAIN, needs_codex_replay_verification};
 mod native_wait;
 mod overdue;
 mod stall;
