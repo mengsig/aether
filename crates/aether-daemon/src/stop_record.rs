@@ -22,8 +22,11 @@ const STALE_AFTER: Duration = Duration::from_secs(2 * 3600);
 pub struct StopRecord {
     /// The daemon process that stopped.
     pub pid: u32,
-    /// Every shutdown phase finished and no agent process survived.
+    /// All required shutdown work finished and no agent process survived.
     pub clean: bool,
+    /// The final checkpoint could not confirm that all WAL frames were copied.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checkpoint_deferred: bool,
     /// What was not clean; empty for a clean stop.
     pub problems: Vec<String>,
 }
@@ -44,10 +47,15 @@ fn prefix(socket: &Path) -> String {
 }
 
 /// Record this process's stop beside `socket`.
-pub(crate) fn write(socket: &Path, problems: Vec<String>) -> std::io::Result<()> {
+pub(crate) fn write(
+    socket: &Path,
+    problems: Vec<String>,
+    checkpoint_deferred: bool,
+) -> std::io::Result<()> {
     let record = StopRecord {
         pid: std::process::id(),
         clean: problems.is_empty(),
+        checkpoint_deferred,
         problems,
     };
     assert!(record.pid > 0, "a daemon has a process id");
@@ -186,7 +194,9 @@ mod tests {
         let mut bytes = format!(r#"{{"pid":{pid},"clean":true,"problems":[]}}"#).into_bytes();
         bytes.resize(MAX_RECORD_BYTES as usize, b' ');
         std::fs::write(&path, &bytes).unwrap();
-        assert!(read(&socket, pid).unwrap().unwrap().clean);
+        let record = read(&socket, pid).unwrap().unwrap();
+        assert!(record.clean);
+        assert!(!record.checkpoint_deferred, "old records omit the field");
 
         bytes.push(b' ');
         std::fs::write(&path, &bytes).unwrap();
@@ -200,7 +210,7 @@ mod tests {
         let socket = dir.path().join("aetherd.sock");
         let pid = std::process::id();
         assert_eq!(read(&socket, pid).unwrap(), None);
-        write(&socket, vec!["runtime and agent processes".into()]).unwrap();
+        write(&socket, vec!["runtime and agent processes".into()], false).unwrap();
         assert_eq!(
             path_for(&socket, pid),
             dir.path().join(format!("aetherd.sock.stop.{pid}.json"))
@@ -213,8 +223,9 @@ mod tests {
             None,
             "another pid's record"
         );
-        write(&socket, Vec::new()).unwrap();
-        assert!(read(&socket, pid).unwrap().unwrap().clean);
+        write(&socket, Vec::new(), true).unwrap();
+        let record = read(&socket, pid).unwrap().unwrap();
+        assert!(record.clean && record.checkpoint_deferred, "{record:?}");
         remove(&socket, pid).unwrap();
         remove(&socket, pid).unwrap();
         assert_eq!(
@@ -239,7 +250,7 @@ mod tests {
         let old = std::time::SystemTime::now() - STALE_AFTER - Duration::from_secs(60);
         let file = std::fs::File::options().write(true).open(&alias).unwrap();
         file.set_modified(old).unwrap();
-        write(&socket, Vec::new()).unwrap();
+        write(&socket, Vec::new(), false).unwrap();
         clear_stale(&socket).unwrap();
         assert_eq!(read(&socket, std::process::id()).unwrap(), None);
         assert!(alias.exists(), "a stale alias is not a record");

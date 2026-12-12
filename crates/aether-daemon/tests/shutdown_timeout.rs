@@ -55,12 +55,18 @@ async fn a_reader_delaying_final_sync_does_not_hold_up_shutdown_or_lose_commits(
         create_agent(&mut connection).await,
     ];
     drop(connection);
+    let socket = daemon.socket.clone();
     let dir = daemon.stop_serving().await;
     let log = String::from_utf8(output.lock().unwrap().clone()).unwrap();
     assert!(
         log.contains("final store sync") && log.contains("exceeded its deadline"),
         "{log}"
     );
+    let record = aether_daemon::stop_record::read(&socket, std::process::id())
+        .unwrap()
+        .unwrap();
+    assert!(record.clean && record.checkpoint_deferred, "{record:?}");
+    assert!(record.problems.is_empty(), "{record:?}");
     assert_visible(&path, &ids);
     reader.execute_batch("ROLLBACK").unwrap();
     drop(reader);

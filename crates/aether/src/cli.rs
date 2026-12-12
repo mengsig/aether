@@ -482,11 +482,15 @@ pub(crate) fn error_json(error: &anyhow::Error, socket: &Path) -> serde_json::Va
     } else {
         serde_json::json!("internal")
     };
-    serde_json::json!({"error": {
+    let mut report = serde_json::json!({"error": {
         "code": code,
         "message": joined_causes(error),
         "socket": socket.to_string_lossy(),
-    }})
+    }});
+    if error.downcast_ref::<lifecycle::StopFailed>().is_some() {
+        report["outcome"] = serde_json::json!(lifecycle::StopOutcome::InfrastructureError);
+    }
+    report
 }
 
 /// A failed HTTP request, such as `aether update` finding no network.
