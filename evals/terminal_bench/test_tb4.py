@@ -107,6 +107,12 @@ def test_ablation_is_scoped_to_daemon_environment(monkeypatch, tmp_path):
     inside.configure_ablation(trial, "aether-noprompt-bash")
     assert trial.env["AETHER_PARITY_ABLATE"] == "vendor_prompt,bash_only"
     assert trial.env["AETHER_PARITY_BASH_TIMEOUT_MS"] == "5400000"
+    for arm in ("aether-noprompt", "archon-noprompt"):
+        prompt_only = inside.Trial(
+            tmp_path, tmp_path, 1, tmp_path, tmp_path, {}, object(), OPUS
+        )
+        inside.configure_ablation(prompt_only, arm)
+        assert prompt_only.env == {"AETHER_PARITY_ABLATE": "vendor_prompt"}
     native = inside.Trial(tmp_path, tmp_path, 1, tmp_path, tmp_path, {}, object(), OPUS)
     inside.configure_ablation(native, "native")
     assert "AETHER_PARITY_ABLATE" not in native.env

@@ -23,12 +23,14 @@ class Treatment:
 
 
 HAIKU = Treatment("claude", "claude-code", "claude-haiku-5-5")
+SONNET = Treatment("claude", "claude-code", "claude-sonnet-5-5")
 LUNA = Treatment("codex", "codex", "gpt-6-luna")
 OPUS = Treatment("claude", "claude-code", "claude-opus-5-5", "high")
 ASTRA = Treatment("codex", "codex", "gpt-6-astra", "high")
 ASTRA_62 = Treatment("codex", "codex", "gpt-6.2-astra", "high")
 TREATMENTS = {
     "haiku": HAIKU,
+    "sonnet": SONNET,
     "luna": LUNA,
     "opus": OPUS,
     "astra": ASTRA,

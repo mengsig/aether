@@ -18,6 +18,7 @@ from harbor.environments.base import ExecResult
 from harbor.environments.docker.docker import DockerEnvironment
 
 from .common import (
+    ALL_ARMS,
     CACHE,
     LOAD_MAX,
     MEM_MIN,
@@ -369,11 +370,7 @@ class InstalledArm(BaseAgent):
         treatment,
         capture_wire=False,
     ):
-        assert (
-            arm
-            in ("native", "aether", "archon", "aether-noprompt", "aether-noprompt-bash")
-            and timeout > 0
-        )
+        assert arm in ALL_ARMS and timeout > 0
         assert output.parent.is_dir()
         assert (treatment.cli == "codex") == (oauth.codex_source is not None)
         assert (treatment.cli == "codex") == (oauth.codex_mount_source is not None)
@@ -397,6 +394,7 @@ class InstalledArm(BaseAgent):
                 "native": self.treatment.cli,
                 "aether-noprompt": "aether",
                 "aether-noprompt-bash": "aether",
+                "archon-noprompt": "archon",
             }.get(self.arm, self.arm)
         ]
 
@@ -546,13 +544,7 @@ fi
         await self.recover_deadline(context, cwd, user)
 
     async def recover_deadline(self, context, cwd, user):
-        assert self.arm in (
-            "native",
-            "aether",
-            "archon",
-            "aether-noprompt",
-            "aether-noprompt-bash",
-        )
+        assert self.arm in ALL_ARMS
         assert (self.oauth.codex_sha256 is not None) == (self.treatment.cli == "codex")
         args = [PYTHON, f"{MOUNT}/deadline_recovery.py", self.arm, self.treatment.model]
         fingerprint = self.oauth.codex_sha256

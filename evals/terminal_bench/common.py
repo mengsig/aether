@@ -11,6 +11,11 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+if __package__:
+    from .treatment import SONNET
+else:
+    from treatment import SONNET
+
 HERE = Path(__file__).resolve().parent
 CACHE = HERE.parents[1] / "target" / "terminal-bench"
 DATASET = "terminal-bench@2.0"
@@ -20,12 +25,15 @@ DATASET_URL = "https://github.com/laude-institute/terminal-bench-2.git"
 HARBOR = "0.28.0"
 ARMS = ("native", "aether", "archon")
 FRONTIER_ARMS = ("aether", "aether-noprompt", "aether-noprompt-bash")
-ALL_ARMS = tuple(dict.fromkeys((*ARMS, *FRONTIER_ARMS)))
+SONNET_ABLATIONS = ("aether-noprompt", "archon-noprompt")
+ALL_ARMS = tuple(dict.fromkeys((*ARMS, *FRONTIER_ARMS, *SONNET_ABLATIONS)))
 
 
 def arms_for(treatment):
     assert treatment.effort in {"low", "high"}
     assert treatment.cli in {"claude", "codex"}
+    if treatment == SONNET:
+        return (*ARMS, *SONNET_ABLATIONS)
     return FRONTIER_ARMS if treatment.effort == "high" else ARMS
 
 

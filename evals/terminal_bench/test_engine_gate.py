@@ -2,8 +2,24 @@ import json
 
 import pytest
 
+from . import engine_gate
 from .engine_gate import ModelRefused, check_codex_config_args, check_request
-from .treatment import ASTRA, LUNA
+from .treatment import ASTRA, HAIKU, LUNA, TREATMENTS
+
+
+def test_sonnet_cli_gate_accepts_only_the_pinned_model(monkeypatch):
+    treatment = TREATMENTS["sonnet"]
+    assert (treatment.ref, treatment.effort) == ("claude-code/claude-sonnet-5-5", "low")
+    monkeypatch.setenv("TB_MODEL", treatment.model)
+    executed = []
+    monkeypatch.setattr(engine_gate.os, "execv", lambda *call: executed.append(call))
+    args = ["-p", "--model", treatment.model]
+    engine_gate.main(["claude", *args])
+    binary = engine_gate.ENGINES / "claude"
+    assert executed == [(binary, [str(binary), *args])]
+    assert engine_gate.main(["claude", "-p", "--model", HAIKU.model]) == 2
+    assert engine_gate.main(["claude", *args, "--fallback-model", HAIKU.model]) == 2
+    assert len(executed) == 1
 
 
 def test_frontier_gate_keeps_rpc_model_pinned():

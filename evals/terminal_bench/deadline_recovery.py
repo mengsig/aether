@@ -21,6 +21,7 @@ RECOVERY_ARMS = (
     "aether-noprompt",
     "aether-noprompt-bash",
     "archon",
+    "archon-noprompt",
 )
 
 

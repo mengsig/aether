@@ -1112,6 +1112,7 @@ ARMS = {
     "aether-noprompt": aether,
     "aether-noprompt-bash": aether,
     "archon": archon,
+    "archon-noprompt": archon,
 }
 
 
@@ -1245,7 +1246,7 @@ def main(args, stdin):
 def configure_ablation(trial, name):
     assert name in ARMS and trial.auth is not None
     assert "AETHER_PARITY_ABLATE" not in trial.env
-    if name in ("aether-noprompt", "aether-noprompt-bash"):
+    if name in ("aether-noprompt", "aether-noprompt-bash", "archon-noprompt"):
         trial.env["AETHER_PARITY_ABLATE"] = (
             "vendor_prompt,bash_only" if name.endswith("-bash") else "vendor_prompt"
         )
@@ -1318,8 +1319,9 @@ def launch_trial(name, arm, instruction, deadline, treatment, stdin):
             auth,
             treatment,
         )
+        trial.env["TB_MODEL"] = treatment.model
         if treatment.effort == "high":
-            trial.env.update(TB_MODEL=treatment.model, TB_TRIAL_STATE=str(state))
+            trial.env["TB_TRIAL_STATE"] = str(state)
             trial.instruction = frontier_instruction(instruction, state)
         configure_ablation(trial, name)
         codex_home = None
