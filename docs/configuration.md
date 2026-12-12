@@ -686,8 +686,10 @@ afterwards, so the group id cannot be reused meanwhile. The job's shell, or
 what it `exec`s, is the job and is stopped with it even if marked. Stopping a turn, the
 end of a foreground command, and recovery after a crash still signal the
 whole process group, so a kept process must also leave it, for example
-`AETHER_KEEP_PROCESS=1 setsid -f ./server`. Nothing stops a kept process
-afterwards; that is up to whoever started it.
+`AETHER_KEEP_PROCESS=1 setsid -w sh -c './server </dev/null >server.log 2>&1 & echo $!'`.
+This starts the service from a new session and prints its PID before the
+launch command exits. Agents get this command in their assignment. Whoever
+starts the service is responsible for stopping it when it is no longer needed.
 
 A daemon shutdown ends no agent. It stops each running engine's process
 group, as for any interrupted turn. On Linux it then stops what those engines left outside

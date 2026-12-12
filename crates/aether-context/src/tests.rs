@@ -880,7 +880,7 @@ fn recording_memory_ids_leaves_the_prompt_bytes_unchanged() {
     let system = system.join("\n\n");
     let request = serde_json::to_string(&assembled.request).expect("request");
     assert_eq!(system, FIXED_SYSTEM_PROMPT);
-    assert_eq!(request.len(), 2_027, "{request}");
+    assert_eq!(request.len(), 2_169, "{request}");
     let mut bare = assembled.snapshot.clone();
     for layer in &mut bare.layers {
         layer.memories.clear();
@@ -1061,6 +1061,7 @@ Model: mock/m
 Task: none assigned.
 
 Scope: workspace /repo; network denied
+On Linux, to leave a required service running, use `AETHER_KEEP_PROCESS=1 setsid -w sh -c './server </dev/null >server.log 2>&1 & echo $!'`.
 
 Asking: when a message opens a conversation or ends in a check-in (\"Ok?\", \"sound good?\", \
 \"what do you think?\") and its central choice (what to build, which direction) is still open and \
