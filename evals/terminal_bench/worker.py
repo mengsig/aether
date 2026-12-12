@@ -295,6 +295,8 @@ def summarize(
         "admission_wait_seconds": round(wait_seconds, 3),
         "tokens": meta.get("tokens"),
         "token_breakdown": meta.get("token_breakdown"),
+        "model_turns": meta.get("model_turns"),
+        "tool_calls": meta.get("tool_calls"),
         "cost": meta.get("cost"),
         "timed_out": timed_out,
         **(
@@ -434,6 +436,8 @@ async def run_admitted(trial, gate):
         return await trial.run()
     finally:
         trial_admission.reset(token)
+        if gate.held:
+            await gate.release()
         await gate.release()
 
 

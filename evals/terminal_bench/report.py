@@ -9,7 +9,8 @@ from collections import defaultdict
 from pathlib import Path
 
 from . import tb4
-from .treatment import HAIKU, TREATMENTS
+from .token_guard import TOKEN_FIELDS
+from .treatment import HAIKU, MODELS, TREATMENTS
 
 ARMS = ("native", "aether", "archon")
 DATASET = "terminal-bench@2.0"
@@ -99,11 +100,12 @@ def validate_row(row, path, line, tasks):
             raise ValueError(f"{context}: {key} must be a finite number or null")
         if key in ("seconds", "cost") and value is not None and value < 0:
             raise ValueError(f"{context}: {key} cannot be negative")
-    tokens = row.get("tokens")
-    if "tokens" not in row or (
-        tokens is not None and (type(tokens) is not int or tokens < 0)
-    ):
-        raise ValueError(f"{context}: tokens must be a non-negative integer or null")
+    if "tokens" not in row:
+        raise ValueError(f"{context}: missing tokens")
+    for key in ("tokens", "model_turns", "tool_calls"):
+        value = row.get(key)
+        if value is not None and (type(value) is not int or value < 0):
+            raise ValueError(f"{context}: {key} must be a non-negative integer or null")
     assert row["task"] in tasks
     assert row["seconds"] >= 0
 
@@ -191,28 +193,35 @@ def paired_tasks(states, excluded):
 def notional_cost(model, breakdown):
     if breakdown is None:
         return None
-    if set(breakdown) != {"input", "cache_read", "cache_write", "output"}:
+    if not isinstance(breakdown, dict) or set(breakdown) != set(TOKEN_FIELDS):
         raise ValueError("invalid token breakdown")
     if any(type(value) is not int or value < 0 for value in breakdown.values()):
         raise ValueError("invalid token counter")
+    if model is None:
+        return None
     rates = (4, 0.2, 5, 20) if model == "claude-opus-5-5" else (10, 1, 10, 50)
     return (
         sum(
-            breakdown[key] * rate
-            for key, rate in zip(
-                ("input", "cache_read", "cache_write", "output"), rates, strict=True
-            )
+            breakdown[key] * rate for key, rate in zip(TOKEN_FIELDS, rates, strict=True)
         )
         / 1_000_000
     )
 
 
 def token_lines(tasks, arms, rows, model):
+    assert rows.keys() == set(arms)
+    assert model is None or MODELS[model].effort == "high"
+    columns = (
+        "Task | Arm | Uncached input | Cache read | Cache write | Output | "
+        "I/O tokens | Cache-inclusive tokens | Model turns | Tool calls"
+    )
+    if model:
+        columns += " | Notional USD"
     lines = [
         "",
-        "Per-task token counts and paper notional cost (USD; no subscription charge):",
-        "Task | Arm | Uncached input | Cache read | Cache write | Output | Notional USD",
-        "--- | --- | --- | --- | --- | --- | ---",
+        "Per-task usage" + (" and paper notional cost (USD)" if model else ""),
+        columns,
+        " | ".join("---" for _ in columns.split(" | ")),
     ]
     for task in tasks:
         for arm in arms:
@@ -220,18 +229,23 @@ def token_lines(tasks, arms, rows, model):
             usage = row.get("token_breakdown")
             cost = notional_cost(model, usage)
             counts = (
-                [
-                    str(usage[key])
-                    for key in ("input", "cache_read", "cache_write", "output")
+                [None] * 6
+                if usage is None
+                else [
+                    *(usage[key] for key in TOKEN_FIELDS),
+                    usage["input"] + usage["output"],
+                    sum(usage.values()),
                 ]
-                if usage is not None
-                else ["n/a"] * 4
             )
-            lines.append(
-                " | ".join(
-                    (task, arm, *counts, f"{cost:.4f}" if cost is not None else "n/a")
-                )
-            )
+            counts += [row.get("model_turns"), row.get("tool_calls")]
+            cells = [
+                task,
+                arm,
+                *(str(count) if count is not None else "n/a" for count in counts),
+            ]
+            if model:
+                cells.append(f"{cost:.4f}" if cost is not None else "n/a")
+            lines.append(" | ".join(cells))
     assert len(lines) == 4 + len(tasks) * len(arms)
     return lines
 
@@ -290,8 +304,10 @@ def render_report(manifest, rows):
     )
     if not reasons:
         lines.append("- none")
-    if manifest["dataset"] == tb4.DATASET:
-        lines.extend(token_lines(tasks, arms, rows, manifest["model"]))
+    lines.extend(
+        token_lines(tasks, arms, rows, manifest["model"] if frontier else None)
+    )
+    if frontier:
         lines.extend(PAPER_ROWS)
     assert len(paired) <= len(tasks)
     return "\n".join(lines)

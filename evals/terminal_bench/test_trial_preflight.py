@@ -13,7 +13,7 @@ from harbor.trial.single_step import SingleStepTrial
 from evals.terminal_bench import adapter, worker
 from evals.terminal_bench.common import arms_for
 from evals.terminal_bench.secrets import OAuth
-from evals.terminal_bench.treatment import HAIKU, OPUS
+from evals.terminal_bench.treatment import ASTRA, HAIKU, OPUS
 
 TOKEN = "sk-ant-oat01-synthetic-admission-probe"
 BUILD_TIMEOUT = 0.15
@@ -51,7 +51,7 @@ def local_trial(tmp_path, monkeypatch, task_config, model="haiku", arm="native")
     "model,arm",
     [
         (model, arm)
-        for model, treatment in (("haiku", HAIKU), ("opus", OPUS))
+        for model, treatment in (("haiku", HAIKU), ("opus", OPUS), ("astra", ASTRA))
         for arm in arms_for(treatment)
     ],
 )
@@ -194,3 +194,20 @@ def test_separate_verifier_wait_is_outside_start_timeout(
         assert "graded" not in events
     else:
         assert events[-1] == "graded"
+
+
+def test_failed_verifier_creation_releases_admission(tmp_path, monkeypatch):
+    events = []
+    fake_container_start(monkeypatch, events, start_delay=0)
+    fake_agent_and_verifier(monkeypatch, events)
+
+    async def fail_before_start(self, **kwargs):
+        assert adapter.trial_admission.get().held
+        raise adapter.ContainerUnavailable("Synthetic verifier creation failure")
+
+    monkeypatch.setattr(SingleStepTrial, "_run_separate_verifier", fail_before_start)
+    row = local_trial(
+        tmp_path, monkeypatch, '[verifier]\nenvironment_mode = "separate"\n'
+    )
+    assert row["error_class"] == "infra" and row["reward"] is None
+    assert events[-3:] == ["waiting", "admitted", "released"]

@@ -32,6 +32,7 @@ from .common import (
     tool_versions,
 )
 from .secrets import LOG_LIMIT, CredentialUnavailable, checked_codex_bytes, redact
+from .token_guard import TOKEN_FIELDS
 from .treatment import CODEX_AUTH_MOUNT
 
 MOUNT = "/opt/tb"
@@ -629,7 +630,7 @@ def launcher_result(text, model):
     breakdown = data.get("token_breakdown")
     if breakdown is not None and (
         not isinstance(breakdown, dict)
-        or set(breakdown) != {"input", "cache_read", "cache_write", "output"}
+        or set(breakdown) != set(TOKEN_FIELDS)
         or any(type(v) is not int or v < 0 for v in breakdown.values())
     ):
         raise SetupFailed("Invalid launcher token breakdown")
@@ -640,14 +641,19 @@ def launcher_result(text, model):
         and not isinstance(detail, str)
     ):
         raise SetupFailed("Invalid launcher error metadata")
-    if tokens is not None and (type(tokens) is not int or tokens < 0):
-        raise SetupFailed("Invalid launcher token counter")
+    counters = {field: data.get(field) for field in ("model_turns", "tool_calls")}
+    counters["tokens"] = tokens
+    for field, value in counters.items():
+        if value is not None and (type(value) is not int or value < 0):
+            raise SetupFailed(f"Invalid launcher {field} counter")
+    if breakdown is not None and tokens != sum(breakdown.values()):
+        raise SetupFailed("Launcher token total disagrees with its breakdown")
     if cost is not None and (
         type(cost) not in (float, int) or not math.isfinite(cost) or cost < 0
     ):
         raise SetupFailed("Invalid launcher cost counter")
     return {
-        "tokens": tokens,
+        **counters,
         "token_breakdown": breakdown,
         "cost": cost,
         "error_class": error,

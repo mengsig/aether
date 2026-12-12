@@ -69,7 +69,7 @@ def test_frontier_arms_and_notional_prices():
 
 
 def test_frontier_report_renders_paired_results_and_tokens():
-    arms = arms_for(OPUS)
+    arms = ("native", "aether", "archon", "aether-noprompt", "aether-noprompt-bash")
     manifest = {
         "dataset": tb4.DATASET,
         "dataset_size": 63,
@@ -86,11 +86,18 @@ def test_frontier_report_renders_paired_results_and_tokens():
         "error_class": None,
         "seconds": 60,
         "token_breakdown": usage,
+        "model_turns": 3,
+        "tool_calls": 5,
         "timed_out": False,
     }
     report = render_report(manifest, {arm: {"music-harmony": row} for arm in arms})
     assert "aether | 1 / 1 | 1 | 0" in report
-    assert "29.2000" in report
+    assert "I/O tokens | Cache-inclusive tokens | Model turns | Tool calls" in report
+    for arm in arms:
+        assert (
+            f"music-harmony | {arm} | 1000000 | 1000000 | 1000000 | 1000000 | 2000000 | 4000000 | 3 | 5 | 29.2000"
+            in report
+        )
     assert "direction-only" in report
 
 

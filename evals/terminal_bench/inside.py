@@ -30,7 +30,16 @@ if __package__:
         open_codex_auth,
         redact,
     )
-    from .token_guard import ReceiptError, TokenGuard
+    from .token_guard import (
+        AETHER_FIELDS,
+        CLAUDE_FIELDS,
+        CLAUDE_MODEL_FIELDS,
+        CODEX_FIELDS,
+        TOKEN_FIELDS,
+        ReceiptError,
+        TokenGuard,
+        receipt_counts,
+    )
     from .treatment import (
         CODEX_AUTH_MOUNT,
         EFFORT,  # noqa: F401
@@ -51,7 +60,16 @@ else:
         open_codex_auth,
         redact,
     )
-    from token_guard import ReceiptError, TokenGuard
+    from token_guard import (
+        AETHER_FIELDS,
+        CLAUDE_FIELDS,
+        CLAUDE_MODEL_FIELDS,
+        CODEX_FIELDS,
+        TOKEN_FIELDS,
+        ReceiptError,
+        TokenGuard,
+        receipt_counts,
+    )
     from treatment import (
         CODEX_AUTH_MOUNT,
         HAIKU,
@@ -101,7 +119,6 @@ class Trial:
     env: dict
     auth: OAuth | None
     treatment: Treatment = HAIKU
-    tokens: int | None = None
     cost: float | None = None
     timed_out: bool = False
     token_breakdown: dict | None = None
@@ -110,17 +127,21 @@ class Trial:
 
     def check_token_limit(self):
         guard = self.token_guard
-        if guard is None:
+        if guard is None or self.treatment.effort != "high":
             return
-        try:
-            hit = guard.poll()
-        except ReceiptError as error:
-            raise TrialError("harness", str(error)) from error
-        if hit:
+        if self.poll_receipts():
             self.token_cap_hit = True
             raise TrialError(
                 "agent", f"Trial hit the {guard.limit:,}-token cap at {guard.total:,}"
             )
+
+    def poll_receipts(self):
+        assert self.token_guard is not None
+        assert self.token_guard.cli == self.treatment.cli
+        try:
+            return self.token_guard.poll()
+        except ReceiptError as error:
+            raise TrialError("harness", str(error)) from error
 
     def remaining(self):
         assert math.isfinite(self.deadline) and self.deadline > 0
@@ -425,13 +446,6 @@ def daemon(trial, tool, address):
                 trial.log(f"{tool} daemon shutdown failed ({type(error).__name__})\n")
 
 
-def usage_tokens(usage, fields):
-    counts = [usage[key] for key in fields if usage.get(key) is not None]
-    if any(type(count) is not int or count < 0 for count in counts):
-        raise TrialError("harness", "Invalid reported token count")
-    return sum(counts) if counts else None
-
-
 def usage_cost(*amounts):
     known = [amount for amount in amounts if amount is not None]
     if any(
@@ -442,26 +456,22 @@ def usage_cost(*amounts):
     return sum(known) if known else None
 
 
-def token_breakdown(records, fields, *, inclusive=False):
-    assert len(fields) == 4 and len(set(fields)) == 4
-    assert all(isinstance(record, dict) for record in records)
-    if not records or any(
-        any(field not in record for field in fields) for record in records
-    ):
+def token_breakdown(records, fields):
+    assert fields in (AETHER_FIELDS, CLAUDE_FIELDS, CLAUDE_MODEL_FIELDS, CODEX_FIELDS)
+    if not records:
         return None
-    values = [usage_tokens(record, (field,)) for record in records for field in fields]
-    totals = [sum(values[index::4]) for index in range(4)]
-    if inclusive:
-        totals[0] -= totals[1] + totals[2]
-        if totals[0] < 0:
-            raise TrialError("harness", "Cached tokens exceed input tokens")
-    assert all(value >= 0 for value in totals)
-    return dict(
-        zip(("input", "cache_read", "cache_write", "output"), totals, strict=True)
-    )
+    try:
+        counts = [receipt_counts(record, fields) for record in records]
+    except ReceiptError as error:
+        raise TrialError("harness", str(error)) from error
+    totals = dict(zip(TOKEN_FIELDS, map(sum, zip(*counts, strict=True)), strict=True))
+    assert all(value >= 0 for value in totals.values())
+    return totals
 
 
 def store_usage(trial, database):
+    assert database.is_absolute() and database.name == "aether.db"
+    assert trial.logs.is_dir()
     if not database.exists():
         return
     totals, sessions = {}, {}
@@ -490,25 +500,13 @@ def store_usage(trial, database):
                     )
                 totals[agent] = total
         audit_agent_treatments(trial, db, totals.keys() | sessions.keys(), sessions)
-    counts = [
-        usage_tokens(total, ("input_tokens", "output_tokens"))
-        for total in totals.values()
-    ]
-    trial.tokens = (
-        sum(count for count in counts if count is not None)
-        if any(count is not None for count in counts)
-        else None
-    )
     trial.cost = usage_cost(
         *(
             usage_cost(total.get("cost_usd"), total.get("estimated_cost_usd"))
             for total in totals.values()
         )
     )
-    trial.token_breakdown = token_breakdown(
-        list(totals.values()),
-        ("input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens"),
-    )
+    trial.token_breakdown = token_breakdown(totals.values(), AETHER_FIELDS)
 
 
 def audit_agent_treatments(trial, db, active_agents, sessions):
@@ -592,11 +590,12 @@ def wait_native_process(trial, process):
         if remaining <= 0:
             trial.timed_out = True
             return
-        timeout = remaining if trial.token_guard is None else min(remaining, 1)
+        capped = trial.treatment.effort == "high"
+        timeout = min(remaining, 1) if capped else remaining
         try:
             process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            if trial.token_guard is None:
+            if not capped:
                 trial.timed_out = True
                 return
         else:
@@ -627,29 +626,6 @@ def native(trial):
     ]
     code = run_native_cli(trial, args)
     receipt = native_receipt(trial)
-    if receipt:
-        trial.tokens = native_tokens(receipt, trial.treatment)
-        models = receipt.get("modelUsage")
-        if isinstance(models, dict) and models:
-            trial.token_breakdown = token_breakdown(
-                list(models.values()),
-                (
-                    "inputTokens",
-                    "cacheReadInputTokens",
-                    "cacheCreationInputTokens",
-                    "outputTokens",
-                ),
-            )
-        elif isinstance(receipt.get("usage"), dict):
-            trial.token_breakdown = token_breakdown(
-                [receipt["usage"]],
-                (
-                    "input_tokens",
-                    "cache_read_input_tokens",
-                    "cache_creation_input_tokens",
-                    "output_tokens",
-                ),
-            )
     trial.cost = usage_cost(receipt.get("total_cost_usd"))
     if trial.timed_out:
         raise engine_failure(trial, "Claude timed out")
@@ -672,42 +648,20 @@ def treated_model(model, treatment=HAIKU):
     )
 
 
-def native_tokens(receipt, treatment=HAIKU):
+def claude_breakdown(receipt, treatment, partial):
+    assert treatment.cli == "claude" and treatment in TREATMENTS.values()
+    assert isinstance(receipt, dict)
     models = receipt.get("modelUsage")
     if models:
-        if not isinstance(models, dict) or any(
-            not isinstance(total, dict) for total in models.values()
-        ):
+        if not isinstance(models, dict):
             raise TrialError("harness", "Claude returned malformed model usage")
         if not all(treated_model(model, treatment) for model in models):
             raise TrialError(
                 "harness", "Claude reported a model outside the pilot treatment"
             )
-        counts = [
-            usage_tokens(
-                total,
-                (
-                    "inputTokens",
-                    "outputTokens",
-                    "cacheReadInputTokens",
-                    "cacheCreationInputTokens",
-                ),
-            )
-            for total in models.values()
-        ]
-        return sum(counts) if all(count is not None for count in counts) else None
-    usage = receipt.get("usage", {})
-    if not isinstance(usage, dict):
-        raise TrialError("harness", "Claude returned malformed usage")
-    return usage_tokens(
-        usage,
-        (
-            "input_tokens",
-            "output_tokens",
-            "cache_read_input_tokens",
-            "cache_creation_input_tokens",
-        ),
-    )
+        return token_breakdown(models.values(), CLAUDE_MODEL_FIELDS)
+    usage = receipt.get("usage")
+    return token_breakdown([usage] if usage is not None else partial, CLAUDE_FIELDS)
 
 
 def native_receipt(trial):
@@ -731,13 +685,7 @@ def native_receipt(trial):
             )
         if event.get("type") == "result":
             receipt = event
-    if not receipt:
-        counts = [native_tokens({"usage": usage}) for usage in partial.values()]
-        trial.tokens = (
-            sum(count for count in counts if count is not None)
-            if any(count is not None for count in counts)
-            else None
-        )
+    trial.token_breakdown = claude_breakdown(receipt, trial.treatment, partial.values())
     return receipt
 
 
@@ -757,8 +705,7 @@ def native_events(trial):
 
 def codex_receipt(trial):
     assert trial.treatment.cli == "codex"
-    counts = []
-    complete = False
+    assert trial.logs.is_absolute()
     failed = False
     usage_records = []
     for event in native_events(trial):
@@ -770,29 +717,9 @@ def codex_receipt(trial):
             failed = True
             trial.log(json.dumps(event) + "\n")
         if event.get("type") == "turn.completed":
-            complete = True
-            usage = event.get("usage")
-            if not isinstance(usage, dict):
-                raise TrialError("harness", "Codex returned malformed turn usage")
-            count = usage_tokens(usage, ("input_tokens", "output_tokens"))
-            if count is not None:
-                counts.append(count)
-            if "cache_write_input_tokens" not in usage:
-                usage = dict(usage, cache_write_input_tokens=0)
-            usage_records.append(usage)
-    assert complete or not counts
-    trial.tokens = sum(counts) if counts else None
-    trial.token_breakdown = token_breakdown(
-        usage_records,
-        (
-            "input_tokens",
-            "cached_input_tokens",
-            "cache_write_input_tokens",
-            "output_tokens",
-        ),
-        inclusive=True,
-    )
-    return complete, failed
+            usage_records.append(event.get("usage"))
+    trial.token_breakdown = token_breakdown(usage_records, CODEX_FIELDS)
+    return bool(usage_records), failed
 
 
 def native_codex(trial):
@@ -809,8 +736,6 @@ def native_codex(trial):
         f'model_reasoning_effort="{trial.treatment.effort}"',
         "-",
     ]
-    if trial.treatment.effort != "high":
-        args.insert(3, "--ephemeral")
     code = run_native_cli(trial, args)
     complete, failed = codex_receipt(trial)
     if trial.timed_out:
@@ -1225,19 +1150,16 @@ def write_control(path, value):
 def outcome(trial=None, *, category=None, detail=None, treatment=None, timed_out=False):
     selected = trial.treatment if trial else treatment
     usage = outcome_usage(trial)
+    guard = trial.token_guard if trial else None
+    activity = guard.activity() if guard else {"model_turns": None, "tool_calls": None}
     return {
         "model": selected.model if selected else None,
         "timed_out": trial.timed_out if trial else timed_out,
-        "tokens": sum(usage.values())
-        if usage is not None
-        else trial.tokens
-        if trial
-        else None,
+        "tokens": sum(usage.values()) if usage is not None else None,
+        "token_breakdown": usage,
+        **activity,
         **(
-            {
-                "token_breakdown": usage,
-                "token_cap_hit": trial.token_cap_hit if trial else False,
-            }
+            {"token_cap_hit": trial.token_cap_hit if trial else False}
             if selected and selected.effort == "high"
             else {}
         ),
@@ -1248,14 +1170,31 @@ def outcome(trial=None, *, category=None, detail=None, treatment=None, timed_out
 
 
 def outcome_usage(trial):
-    if trial is None or trial.treatment.effort != "high":
+    if trial is None:
         return None
-    if (
-        trial.token_guard is not None
-        and (usage := trial.token_guard.breakdown()) is not None
-    ):
-        return usage
-    return trial.token_breakdown
+    observed = trial.token_guard.breakdown() if trial.token_guard else None
+    if trial.treatment.effort == "high" and observed is not None:
+        return observed
+    return trial.token_breakdown if trial.token_breakdown is not None else observed
+
+
+def run_trial_arm(arm, trial):
+    assert arm in ARMS.values() and trial.token_guard is None
+    assert trial.treatment.cli != "codex" or "CODEX_HOME" in trial.env
+    trial.token_guard = TokenGuard(trial.treatment.cli, trial.env, TOKEN_LIMIT)
+    try:
+        arm(trial)
+    finally:
+        primary = sys.exception()
+        try:
+            if trial.treatment.effort == "high" and primary is None:
+                trial.check_token_limit()
+            else:
+                trial.poll_receipts()
+        except (OSError, TrialError) as error:
+            if primary is None:
+                raise
+            trial.log(f"Session receipt collection failed ({type(error).__name__})\n")
 
 
 def evaluate(arm, trial, codex_home):
@@ -1267,10 +1206,7 @@ def evaluate(arm, trial, codex_home):
                 codex_home,
                 native_frontier=arm is native and trial.treatment.effort == "high",
             )
-        if trial.treatment.effort == "high":
-            trial.token_guard = TokenGuard(trial.treatment.cli, trial.env, TOKEN_LIMIT)
-        arm(trial)
-        trial.check_token_limit()
+        run_trial_arm(arm, trial)
         return outcome(trial)
     except TrialError as error:
         return outcome(trial, category=error.category, detail=str(error))
@@ -1386,15 +1322,6 @@ def launch_trial(name, arm, instruction, deadline, treatment, stdin):
             trial.env.update(TB_MODEL=treatment.model, TB_TRIAL_STATE=str(state))
             trial.instruction = frontier_instruction(instruction, state)
         configure_ablation(trial, name)
-        write_control(
-            control_dir() / "active.json",
-            {
-                "arm": name,
-                "model": treatment.model,
-                "state": str(state.resolve()),
-                "workspace": str(trial.workspace),
-            },
-        )
         codex_home = None
         if treatment.cli == "codex":
             codex_home = Path(
@@ -1402,6 +1329,16 @@ def launch_trial(name, arm, instruction, deadline, treatment, stdin):
                     tempfile.TemporaryDirectory(prefix="tb-codex-", dir=CODEX_STATE_DIR)
                 )
             )
+        write_control(
+            control_dir() / "active.json",
+            {
+                "arm": name,
+                "model": treatment.model,
+                "state": str(state.resolve()),
+                "workspace": str(trial.workspace),
+                "codex_home": str(codex_home) if codex_home else None,
+            },
+        )
         result = evaluate_with_wire(arm, trial, codex_home)
         if result["detail"] is not None:
             result["detail"] = trial.redact(result["detail"])

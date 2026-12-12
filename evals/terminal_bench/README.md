@@ -89,6 +89,12 @@ under `target/terminal-bench/runs` after redacting tokens and Codex account
 IDs, and scans the run before it reports success. Pass counts, median
 times and sign tests use the tasks with valid grades in all three arms.
 The report lists excluded tasks by reason.
+Each arm records uncached input, output, cache-read and cache-write tokens.
+The result's `tokens` field includes all four counters. The report shows
+uncached input plus output alongside the cache-inclusive total. Model turns
+count responses with usage evidence, and tool calls count distinct calls
+observed in the trial's private CLI session logs. Missing evidence appears
+as `n/a`, including in older result rows with only an aggregate token count.
 Reported dollar costs are CLI estimates, when available. The run uses
 subscription OAuth.
 

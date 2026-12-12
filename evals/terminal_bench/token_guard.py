@@ -9,30 +9,56 @@ CLAUDE_FIELDS = (
     "cache_creation_input_tokens",
     "output_tokens",
 )
-CODEX_FIELDS = ("input_tokens", "cached_input_tokens", None, "output_tokens")
+CLAUDE_MODEL_FIELDS = (
+    "inputTokens",
+    "cacheReadInputTokens",
+    "cacheCreationInputTokens",
+    "outputTokens",
+)
+CODEX_FIELDS = (
+    "input_tokens",
+    "cached_input_tokens",
+    "cache_write_input_tokens",
+    "output_tokens",
+)
+AETHER_FIELDS = (
+    "input_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "output_tokens",
+)
 TOKEN_FIELDS = ("input", "cache_read", "cache_write", "output")
+CODEX_TOOL_TYPES = {
+    "custom_tool_call",
+    "function_call",
+    "image_generation_call",
+    "local_shell_call",
+    "tool_search_call",
+    "web_search_call",
+}
 
 
 class ReceiptError(ValueError):
     """A native session log did not contain valid token evidence."""
 
 
-def receipt_counts(usage, fields, *, inclusive=False):
+def receipt_counts(usage, fields):
     if not isinstance(usage, dict):
         raise ReceiptError("Expected a token usage object")
     assert len(fields) == len(TOKEN_FIELDS)
     counts = []
-    for field in fields:
+    assert len(set(fields)) == len(fields)
+    for field, key in zip(fields, TOKEN_FIELDS, strict=True):
         amount = (
             usage.get(field, 0)
-            if field not in {"input_tokens", "output_tokens"}
+            if key in {"cache_read", "cache_write"}
             else usage.get(field)
         )
         if type(amount) is not int or amount < 0:
             raise ReceiptError(f"Invalid {field} in token receipt")
         counts.append(amount)
-    if inclusive:
-        counts[0] -= counts[1] + counts[2]
+    if fields == CODEX_FIELDS:
+        counts[0] -= counts[1]
         if counts[0] < 0:
             raise ReceiptError("Cached tokens exceed input tokens")
     return tuple(counts)
@@ -56,9 +82,17 @@ class TokenGuard:
         self.counts = {}
         self.total = 0
         self.buckets = dict.fromkeys(TOKEN_FIELDS, 0)
+        self.calls = set()
+        self.turns = 0
 
     def breakdown(self):
         return self.buckets.copy() if self.counts else None
+
+    def activity(self):
+        return {
+            "model_turns": self.turns if self.counts else None,
+            "tool_calls": len(self.calls) if self.counts or self.calls else None,
+        }
 
     def poll(self):
         for path in self.sessions.rglob(self.pattern):
@@ -98,28 +132,49 @@ class TokenGuard:
         if not isinstance(message, dict):
             raise ReceiptError("Invalid Claude assistant event")
         usage = message.get("usage")
-        if usage is None:
+        if usage is None or message.get("model") == "<synthetic>":
             return
         message_id = message.get("id")
         if not isinstance(message_id, str) or not message_id:
             raise ReceiptError("Claude token receipt has no message ID")
         self.record(message_id, receipt_counts(usage, CLAUDE_FIELDS))
+        self.turns = len(self.counts)
+        for block in message.get("content", []):
+            if isinstance(block, dict) and block.get("type") in {
+                "tool_use",
+                "server_tool_use",
+            }:
+                self.record_call(block.get("id"))
+
+    def record_call(self, call_id):
+        if not isinstance(call_id, str) or not call_id:
+            raise ReceiptError("Native tool call has no ID")
+        self.calls.add(call_id)
 
     def codex_event(self, path, event):
+        payload = event.get("payload")
+        if not isinstance(payload, dict):
+            return
+        if (
+            event.get("type") == "response_item"
+            and payload.get("type") in CODEX_TOOL_TYPES
+        ):
+            self.record_call(payload.get("call_id") or payload.get("id"))
+            return
         if event.get("type") != "event_msg":
             return
-        payload = event.get("payload")
-        if not isinstance(payload, dict) or payload.get("type") != "token_count":
+        if payload.get("type") != "token_count":
             return
         info = payload.get("info")
         if info is None:
             return
         if not isinstance(info, dict):
             raise ReceiptError("Invalid Codex token count")
-        counts = receipt_counts(
-            info.get("total_token_usage"), CODEX_FIELDS, inclusive=True
-        )
+        counts = receipt_counts(info.get("total_token_usage"), CODEX_FIELDS)
+        before = self.total
         self.record(path, counts)
+        if self.total > before:
+            self.turns += 1
 
     def record(self, key, counts):
         assert key

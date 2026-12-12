@@ -86,6 +86,12 @@ assert not set(os.environ) & {{"ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "AETHE
 assert sys.argv[sys.argv.index("--model") + 1] == "claude-haiku-5-5"
 assert sys.argv[sys.argv.index("--effort") + 1] == "low"
 print(secret, file=sys.stderr)
+sessions = Path(os.environ["HOME"]) / ".claude" / "projects"
+sessions.mkdir(parents=True)
+event = {{"type": "assistant", "message": {{"id": "message", "usage": {{
+    "input_tokens": 1, "output_tokens": 2, "cache_read_input_tokens": 3
+}}, "content": [{{"type": "tool_use", "id": "call"}}]}}}}
+(sessions / "trial.jsonl").write_text(json.dumps(event) + "\\n")
 print(json.dumps({{"type": "result", "subtype": "success", "result": secret, "total_cost_usd": 0.15,
                    "usage": {{"input_tokens": 1}},
                    "modelUsage": {{"claude-haiku-5-5": {{"inputTokens": 1, "outputTokens": 2, "cacheReadInputTokens": 3}}}}}}))
@@ -107,6 +113,14 @@ print(json.dumps({{"type": "result", "subtype": "success", "result": secret, "to
                     "model": inside.HAIKU.model,
                     "timed_out": False,
                     "tokens": 6,
+                    "token_breakdown": {
+                        "input": 1,
+                        "cache_read": 3,
+                        "cache_write": 0,
+                        "output": 2,
+                    },
+                    "model_turns": 1,
+                    "tool_calls": 1,
                     "cost": 0.15,
                     "error_class": None,
                     "detail": None,
@@ -126,7 +140,7 @@ print(json.dumps({{"type": "result", "subtype": "success", "result": secret, "to
             "claude-sonnet-5-5": {"outputTokens": 1},
         }
         with self.assertRaisesRegex(inside.TrialError, "outside the pilot treatment"):
-            inside.native_tokens({"modelUsage": models})
+            inside.claude_breakdown({"modelUsage": models}, inside.HAIKU, [])
 
     def test_bad_token_and_timeout_return_classified_results(self):
         result = self.launcher(token="sk-ant-api03-not-an-oauth-token")
@@ -142,7 +156,7 @@ import json, os, time
 from pathlib import Path
 Path("pid").write_text(str(os.getpid()))
 print(json.dumps({"type": "assistant", "message": {
-    "id": "partial", "model": "claude-haiku-5-5", "usage": {"input_tokens": 4}
+    "id": "partial", "model": "claude-haiku-5-5", "usage": {"input_tokens": 4, "output_tokens": 0}
 }}), flush=True)
 time.sleep(30)
 """,
@@ -242,6 +256,7 @@ else:
                         "input_tokens": 10,
                         "output_tokens": 1,
                         "cache_read_tokens": 3,
+                        "cache_write_tokens": 5,
                         "cost_usd": 0.5,
                     },
                 ),
@@ -253,7 +268,12 @@ else:
                     (agent, "agent.usage_updated", json.dumps(event)),
                 )
         inside.store_usage(trial, database)
-        self.assertEqual((trial.tokens, trial.cost), (19, 0.75))
+        result = inside.outcome(trial)
+        self.assertEqual((result["tokens"], result["cost"]), (27, 0.75))
+        self.assertEqual(
+            result["token_breakdown"],
+            {"input": 17, "output": 2, "cache_read": 3, "cache_write": 5},
+        )
         trajectory = (self.logs / "trajectory.jsonl").read_text()
         self.assertEqual(len(trajectory.splitlines()), 3)
         self.assertNotIn(TOKEN, trajectory)

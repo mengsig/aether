@@ -202,6 +202,7 @@ def test_codex_auth_is_only_a_read_only_runtime_mount(
             "bind": {"create_host_path": False},
         }
         assert stat.S_IMODE(copy.parent.stat().st_mode) == 0o700
+        assert stat.S_IMODE(copy.stat().st_mode) == 0o444
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
         assert copy.read_bytes() == path.read_bytes() and not copy.samefile(path)
         private = (*auth["tokens"].values(), str(path), oauth.codex_sha256)
@@ -360,7 +361,7 @@ if sys.argv[1:] == ['debug', 'models', '--bundled']:
     print(json.dumps({{'models': {models!r}}}))
     sys.exit(0)
 
-assert sys.argv[1] == 'exec' and '--json' in sys.argv and '--ephemeral' in sys.argv
+assert sys.argv[1] == 'exec' and '--json' in sys.argv and '--ephemeral' not in sys.argv
 assert sys.argv[sys.argv.index('--model') + 1] == {LUNA.model!r}
 assert 'model_reasoning_effort="low"' in sys.argv
 assert sys.stdin.buffer.read() == b'Synthetic task'
@@ -382,7 +383,15 @@ if (home / 'auth.json').readlink() == Path({str(CODEX_AUTH_MOUNT)!r}):
 auth = json.loads((home / 'auth.json').read_text())
 print(auth['tokens']['refresh_token'], file=sys.stderr)
 print(json.dumps({{'type': 'thread.started', 'model': {reported_model!r}, 'account': auth['tokens']['account_id']}}))
-print(json.dumps({{'type': 'turn.completed', 'usage': {{'input_tokens': 8, 'cached_input_tokens': 3, 'output_tokens': 2}}}}))
+usage = {{'input_tokens': 8, 'cached_input_tokens': 3, 'cache_write_input_tokens': 4, 'output_tokens': 2}}
+print(json.dumps({{'type': 'turn.completed', 'usage': usage}}))
+sessions = home / 'sessions'
+sessions.mkdir()
+records = [
+    {{'type': 'event_msg', 'payload': {{'type': 'token_count', 'info': {{'total_token_usage': usage}}}}}},
+    {{'type': 'response_item', 'payload': {{'type': 'function_call', 'call_id': 'one'}}}},
+]
+(sessions / 'rollout-fake.jsonl').write_text(''.join(json.dumps(record) + '\\n' for record in records))
 Path('fake-agent-ran').touch()
 if {stall!r}:
     time.sleep(30)
@@ -434,7 +443,14 @@ def test_native_uses_only_pinned_codex_model(
     if error:
         assert result["error_class"] == "harness" and error in result["detail"]
     else:
-        assert result["error_class"] is None and result["tokens"] == 10
+        assert result["error_class"] is None and result["tokens"] == 14
+        assert result["token_breakdown"] == {
+            "input": 5,
+            "output": 2,
+            "cache_read": 3,
+            "cache_write": 4,
+        }
+        assert (result["model_turns"], result["tool_calls"]) == (1, 1)
         for log in logs.iterdir():
             content = log.read_text()
             assert all(secret not in content for secret in auth["tokens"].values())
@@ -723,7 +739,8 @@ def test_docker_luna_uses_read_only_host_login(
                 scan_directory(retained, current)
             else:
                 assert row["error_class"] is None, row["detail"]
-                assert row["tokens"] == 10 and row["passed"] is True
+                assert row["tokens"] == 14 and row["passed"] is True
+                assert (row["model_turns"], row["tool_calls"]) == (1, 1)
                 assert json.loads(path.read_text()) == auth
             scan_directory(retained, worker.runtime_oauth(oauth, tmp_path))
             assert not (tmp_path / "codex-login").exists()

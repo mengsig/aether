@@ -76,14 +76,33 @@ def recover_engine(trial, arm):
                 inside.codex_receipt(trial)
             else:
                 receipt = inside.native_receipt(trial)
-                if receipt:
-                    trial.tokens = inside.native_tokens(receipt, trial.treatment)
                 trial.cost = inside.usage_cost(receipt.get("total_cost_usd"))
     elif arm in ("aether", "aether-noprompt", "aether-noprompt-bash"):
         inside.store_usage(trial, trial.state / "aether-data" / "aether.db")
     else:
         inside.store_usage(trial, trial.state / "archon-data" / "aether" / "aether.db")
         recover_archon(trial)
+
+
+def recover_receipts(trial, active):
+    assert trial.treatment in inside.MODELS.values()
+    assert trial.token_guard is None
+    if trial.treatment.cli == "codex":
+        home = active.get("codex_home")
+        if home is None:
+            return
+        path = Path(home).resolve(strict=True)
+        if (
+            path.parent != inside.CODEX_STATE_DIR.resolve()
+            or not path.name.startswith("tb-codex-")
+            or not path.is_dir()
+        ):
+            raise inside.TrialError("harness", "Unexpected Codex receipt directory")
+        trial.env["CODEX_HOME"] = str(path)
+    trial.token_guard = inside.TokenGuard(
+        trial.treatment.cli, trial.env, inside.TOKEN_LIMIT
+    )
+    trial.poll_receipts()
 
 
 def recover(arm, treatment=inside.HAIKU, stdin=None):
@@ -145,6 +164,7 @@ def recover(arm, treatment=inside.HAIKU, stdin=None):
         timed_out=True,
     )
     recover_engine(trial, arm)
+    recover_receipts(trial, active)
     return inside.outcome(trial, category="agent", detail="Agent deadline expired")
 
 
