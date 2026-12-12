@@ -379,10 +379,14 @@ engines keep their native tools.
   `--system-prompt` and Codex's `baseInstructions`. When Aether has no base
   instruction text, Claude and the Codex exec fallback use a brief pointer to
   the user turn to satisfy their nonblank requirement. Claude skips personal
-  and project settings, CLAUDE.md, and auto-memory. The CLI still supplies its Agent SDK identity and
-  runtime context. Codex skips project instruction discovery and its optional
-  developer instruction blocks. Both retain Aether's MCP bridge and native
-  sandbox policy.
+  and project settings, native instruction file discovery, and auto-memory.
+  The CLI still supplies its Agent SDK identity and runtime context. Codex
+  skips project instruction discovery and optional developer instruction
+  blocks. Aether supplies labeled user and workspace instruction files in
+  their native order, up to 16 KiB per file. Claude receives them in a
+  plain-text document so file references stay literal. Codex can also load
+  its user file through native global discovery. Both retain Aether's MCP
+  bridge and native sandbox policy.
 - `bash_only` selects Claude's `Bash` tool and disables its tool search.
   Codex disables web search and optional built-ins such as planning, image
   viewing, apps and plugins. It uses the installed CLI's bundled model

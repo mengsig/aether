@@ -407,7 +407,7 @@ fn auto_compact_window(threshold: u32) -> u32 {
 /// A user message in Claude Code's stream-json input format: its text, then
 /// one image block per image. Without images it is the line it always was.
 pub fn user_message_line(text: &str, images: &[EngineImage]) -> String {
-    format!("{}\n", user_message(text, images))
+    format!("{}\n", user_message(text, images, ""))
 }
 
 /// A steered message's line, under the `uuid` the CLI echoes it back with.
@@ -415,14 +415,21 @@ pub fn user_message_line(text: &str, images: &[EngineImage]) -> String {
 /// member of that batch only by the uuid it came with.
 pub fn steered_message_line(uuid: &str, text: &str, images: &[EngineImage]) -> String {
     assert!(!uuid.is_empty(), "a steered message is echoed by its uuid");
-    let mut message = user_message(text, images);
+    let mut message = user_message(text, images, "");
     message["uuid"] = serde_json::Value::from(uuid);
     format!("{message}\n")
 }
 
-fn user_message(text: &str, images: &[EngineImage]) -> serde_json::Value {
+fn user_message(text: &str, images: &[EngineImage], instructions: &str) -> serde_json::Value {
     let mut content = vec![serde_json::json!({"type": "text", "text": text})];
     content.extend(images.iter().filter_map(image_block));
+    if !instructions.is_empty() {
+        // Claude expands @file mentions in user text, so carry instruction files in a document block.
+        content.push(json!({
+            "type": "document",
+            "source": {"type": "text", "media_type": "text/plain", "data": instructions},
+        }));
+    }
     serde_json::json!({
         "type": "user",
         "message": {"role": "user", "content": content}
@@ -515,15 +522,16 @@ impl ClaudeCodeEngine {
             &turn.build_env
         };
         // Native /compact needs the exact slash command.
-        if ablations.vendor_prompt && !turn.compact_session {
-            let files = crate::instruction_files::read(
+        let instructions = if ablations.vendor_prompt && !turn.compact_session {
+            crate::instruction_files::read(
                 &turn,
                 crate::instruction_files::Profile::Claude,
                 build_env,
             )
-            .await?;
-            turn.prompt.push_str(&files);
-        }
+            .await?
+        } else {
+            String::new()
+        };
         let cwd: PathBuf = turn.cwd.clone();
         let mut state = ParseState::for_turn(&turn);
         let outstanding = state.outstanding.clone();
@@ -551,7 +559,10 @@ impl ClaudeCodeEngine {
             &environment,
             context.as_ref(),
             &redactor,
-            user_message_line(&turn.prompt, &turn.images),
+            format!(
+                "{}\n",
+                user_message(&turn.prompt, &turn.images, &instructions)
+            ),
             true,
             Some(input::interrupt_line()),
             cancel.clone(),

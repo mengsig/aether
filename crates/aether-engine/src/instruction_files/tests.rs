@@ -10,6 +10,7 @@ use crate::{ClaudeCodeEngine, CodexAppEngine, CodexEngine, Engine};
 
 const PROBE_DIR: &str = "AETHER_INSTRUCTION_FILES_TEST_DIR";
 const ORIGINAL: &str = "Original user turn.";
+const CLAUDE_REPOSITORY: &str = "Claude repository mentions @sample.txt";
 const PROBE_SCRIPT: &str = r#"#!/bin/sh
 set -eu
 case "$1" in
@@ -93,7 +94,7 @@ fn write_instruction_fixtures(root: &Path) {
         ("home/.codex/AGENTS.md", "default Codex home"),
         ("repo/claude-profile/CLAUDE.md", "override Claude home"),
         ("repo/codex-profile/AGENTS.md", "override Codex home"),
-        ("repo/CLAUDE.md", "Claude repository"),
+        ("repo/CLAUDE.md", CLAUDE_REPOSITORY),
         ("repo/.claude/CLAUDE.md", "Claude hidden directory"),
         ("repo/.claude/local-content.md", "Claude local"),
         ("repo/AGENTS.md", "Codex repository"),
@@ -169,10 +170,17 @@ fn read_launch(repo: &Path, engine: &str) -> Launch {
         "claude" => {
             let message: Value = serde_json::from_str(&input).unwrap();
             assert_eq!(message["message"]["role"], "user");
-            message["message"]["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .to_owned()
+            let content = message["message"]["content"].as_array().unwrap();
+            assert!((1..=2).contains(&content.len()));
+            assert_eq!(content[0]["text"], ORIGINAL);
+            let mut text = ORIGINAL.to_owned();
+            if let Some(document) = content.get(1) {
+                assert_eq!(document["type"], "document");
+                assert_eq!(document["source"]["type"], "text");
+                assert_eq!(document["source"]["media_type"], "text/plain");
+                text.push_str(document["source"]["data"].as_str().unwrap());
+            }
+            text
         }
         "app" => {
             let params: Value = serde_json::from_str(&input).unwrap();
@@ -194,7 +202,7 @@ fn assert_claude_launch(launch: &Launch, user: &str) {
         &launch.input,
         &[
             ("User", "CLAUDE.md", user),
-            ("Repository", "CLAUDE.md", "Claude repository"),
+            ("Repository", "CLAUDE.md", CLAUDE_REPOSITORY),
             ("Repository", ".claude/CLAUDE.md", "Claude hidden directory"),
             ("Repository", "CLAUDE.local.md", "Claude local"),
         ],
