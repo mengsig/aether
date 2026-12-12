@@ -1,7 +1,10 @@
 //! Lost sessions and context-collapse recovery.
 use super::*;
 enum SessionFailure {
-    ResumeRefused(&'static str),
+    ResumeRefused {
+        reason: &'static str,
+        follow_up: &'static str,
+    },
     TeardownUnconfirmed,
 }
 
@@ -40,19 +43,24 @@ impl Engine for LostSessionEngine {
         turn: EngineTurn,
         _cancel: CancellationToken,
     ) -> Result<EngineRun, EngineError> {
-        let launches = {
+        let (first_launch, refusal) = {
             let mut prompts = self.prompts.lock().unwrap();
+            let first_launch = prompts.is_empty();
+            let refusal = match self.failure {
+                SessionFailure::ResumeRefused { reason, follow_up }
+                    if turn.session.is_some()
+                        && turn.prompt.contains(follow_up)
+                        && !prompts.iter().any(|prompt| prompt.contains(follow_up)) =>
+                {
+                    Some(reason)
+                }
+                _ => None,
+            };
             prompts.push(turn.prompt);
-            prompts.len()
-        };
-        let refusal = match self.failure {
-            SessionFailure::ResumeRefused(reason) if launches == 2 && turn.session.is_some() => {
-                Some(reason)
-            }
-            _ => None,
+            (first_launch, refusal)
         };
         let teardown_unconfirmed =
-            matches!(self.failure, SessionFailure::TeardownUnconfirmed) && launches == 1;
+            matches!(self.failure, SessionFailure::TeardownUnconfirmed) && first_launch;
         let (events, rx) = mpsc::channel(4);
         if let Some(refusal) = refusal {
             events
@@ -122,7 +130,10 @@ async fn a_refused_session_is_re_sent_everything_the_gate_left_out() {
     let prompts = Arc::new(Mutex::new(Vec::new()));
     let engine: Arc<dyn Engine> = Arc::new(LostSessionEngine::new(
         EngineKind::CLAUDE_CODE,
-        SessionFailure::ResumeRefused("No conversation found with session ID: s1"),
+        SessionFailure::ResumeRefused {
+            reason: "No conversation found with session ID: s1",
+            follow_up: "carry on",
+        },
         prompts.clone(),
     ));
     let h = harness_with_engine(engine, prompts.clone(), Arc::default()).await;
@@ -163,18 +174,19 @@ async fn a_refused_session_is_re_sent_everything_the_gate_left_out() {
     let sent = prompts.lock().unwrap().clone();
     assert_eq!(
         sent.len(),
-        3,
-        "one fresh turn, one refused resume, one retry"
+        4,
+        "one fresh turn, one reminder, one refused resume, one retry"
     );
+    assert!(sent[1].contains("you have not completed it"));
     assert!(
-        !sent[1].contains("migrate the ledger sentinel"),
+        !sent[2].contains("migrate the ledger sentinel"),
         "the gate trimmed the resumed turn: {}",
-        sent[1]
+        sent[2]
     );
     assert!(
-        sent[2].contains("migrate the ledger sentinel") && sent[2].contains("Scope:"),
+        sent[3].contains("migrate the ledger sentinel") && sent[3].contains("Scope:"),
         "the retry runs on a session that retains nothing: {}",
-        sent[2]
+        sent[3]
     );
     // A fresh turn hoists the role/task assignment, which
     // carries authority - it must be fenced, with the shortened markers.
@@ -287,7 +299,10 @@ async fn a_lost_codex_thread_is_recorded_and_its_transcript_replayed() {
     let prompts = Arc::new(Mutex::new(Vec::new()));
     let engine: Arc<dyn Engine> = Arc::new(LostSessionEngine::new(
         EngineKind::CODEX,
-        SessionFailure::ResumeRefused(REFUSAL),
+        SessionFailure::ResumeRefused {
+            reason: REFUSAL,
+            follow_up: "now report it",
+        },
         prompts.clone(),
     ));
     let h = harness_with_engine(engine, prompts.clone(), Arc::default()).await;
@@ -312,15 +327,16 @@ async fn a_lost_codex_thread_is_recorded_and_its_transcript_replayed() {
     let sent = prompts.lock().unwrap().clone();
     assert_eq!(
         sent.len(),
-        3,
-        "one fresh turn, one refused resume, one retry"
+        4,
+        "one fresh turn, one reminder, one refused resume, one retry"
     );
+    assert!(sent[1].contains("you have not completed it"));
     assert!(
-        !sent[1].contains(PRIOR_OUTPUT),
+        !sent[2].contains(PRIOR_OUTPUT),
         "the resumed thread holds the transcript, so it is not repeated: {}",
-        sent[1]
+        sent[2]
     );
-    let fresh = &sent[2];
+    let fresh = &sent[3];
     for prior in [PRIOR_COMMAND, PRIOR_OUTPUT, "count the ledger sentinels"] {
         assert!(
             fresh.contains(prior),
@@ -362,38 +378,35 @@ async fn unconfirmed_codex_teardown_fences_the_thread_and_replays_on_wake() {
     ));
     let h = harness_with_engine(engine, prompts.clone(), Arc::default()).await;
     let id = start_codex_recovery_agent(&h);
-    let parked = wait_for(h.store.as_ref(), id, |a| {
-        a.stats.turns == 1 && a.status.kind() == AgentStatusKind::Waiting
+    let reminded = wait_for(h.store.as_ref(), id, |a| {
+        a.stats.turns == 2 && a.status.kind() == AgentStatusKind::Waiting
     })
     .await;
-    assert!(
-        parked.engine_session.is_none(),
-        "the old session can still be resumed"
-    );
     let fence = recovery_event(&h, id, "engine.teardown_unconfirmed");
-    for wake in 1..=2 {
-        h.runtime
-            .send_message(
-                id,
-                vec![ContentBlock::text(format!("wake {wake}"))],
-                Actor::user(),
-            )
-            .expect("send");
-        let parked = wait_for(h.store.as_ref(), id, |a| {
-            a.stats.turns == wake + 1 && a.status.kind() == AgentStatusKind::Waiting
-        })
-        .await;
-        assert!(
-            parked.engine_session.is_some(),
-            "the replacement must remain resumable"
-        );
-    }
+    let replacement = reminded
+        .engine_session
+        .expect("the reminder opened a replacement");
+    assert_ne!(Some(replacement.as_str()), fence["session"].as_str());
+    h.runtime
+        .send_message(
+            id,
+            vec![ContentBlock::text("check the new thread")],
+            Actor::user(),
+        )
+        .expect("send");
+    let parked = wait_for(h.store.as_ref(), id, |a| {
+        a.stats.turns == 3 && a.status.kind() == AgentStatusKind::Waiting
+    })
+    .await;
+    assert_eq!(parked.engine_session.as_deref(), Some(replacement.as_str()));
     let sent = prompts.lock().unwrap().clone();
     assert_eq!(sent.len(), 3, "one launch per turn");
     let replay = sent[1]
         .find(PRIOR_OUTPUT)
         .expect("tool output was replayed");
-    let wake = sent[1].find("wake 1").expect("wake message was sent");
+    let wake = sent[1]
+        .find("you have not completed it")
+        .expect("completion reminder was sent");
     assert!(replay < wake);
     assert!(
         !sent[2].contains(PRIOR_OUTPUT),
@@ -510,8 +523,8 @@ async fn a_sharp_context_drop_forces_the_next_turn_to_resend_everything() {
     let prompts = Arc::new(Mutex::new(Vec::new()));
     let engine: Arc<dyn Engine> = Arc::new(ContextCollapseEngine {
         prompts: prompts.clone(),
-        // Turn 2 reports under half of turn 1's figure - the drop.
-        reported_context: vec![20_000, 8_000, 8_000],
+        // The first requested follow-up drops below half of the reminder turn's context.
+        reported_context: vec![20_000, 20_000, 8_000, 8_000],
         call: Arc::new(Mutex::new(0)),
     });
     let h = harness_with_engine(engine, prompts.clone(), Arc::default()).await;
@@ -535,32 +548,32 @@ async fn a_sharp_context_drop_forces_the_next_turn_to_resend_everything() {
         )
         .expect("create");
     let id = agent.id;
-    let turn1 = wait_for(h.store.as_ref(), id, |a| {
+    let reminded = wait_for(h.store.as_ref(), id, |a| {
         a.stats.turns >= 1 && a.status.kind() == AgentStatusKind::Waiting
     })
     .await;
 
     h.runtime
         .send_message(id, vec![ContentBlock::text("keep going")], Actor::user())
-        .expect("send turn 2");
-    let turn2 = wait_for(h.store.as_ref(), id, |a| {
-        a.stats.turns > turn1.stats.turns && a.status.kind() == AgentStatusKind::Waiting
+        .expect("send first follow-up");
+    let collapsed = wait_for(h.store.as_ref(), id, |a| {
+        a.stats.turns > reminded.stats.turns && a.status.kind() == AgentStatusKind::Waiting
     })
     .await;
 
     h.runtime
         .send_message(id, vec![ContentBlock::text("still going")], Actor::user())
-        .expect("send turn 3");
+        .expect("send second follow-up");
     wait_for(h.store.as_ref(), id, |a| {
-        a.stats.turns > turn2.stats.turns && a.status.kind() == AgentStatusKind::Waiting
+        a.stats.turns > collapsed.stats.turns && a.status.kind() == AgentStatusKind::Waiting
     })
     .await;
 
     let sent = prompts.lock().unwrap().clone();
     assert_eq!(
         sent.len(),
-        3,
-        "one fresh turn, one ordinary turn, one retry"
+        4,
+        "the fresh turn, reminder, first follow-up, and resend"
     );
     assert!(
         sent[0].contains("reconcile the audit ledger"),
@@ -568,16 +581,16 @@ async fn a_sharp_context_drop_forces_the_next_turn_to_resend_everything() {
         sent[0]
     );
     assert!(
-        !sent[1].contains("reconcile the audit ledger"),
-        "turn 2's task text is unchanged and the session holds it, so the gate \
+        !sent[2].contains("reconcile the audit ledger"),
+        "the first follow-up's task text is unchanged and the session holds it, so the gate \
          must leave it out: {}",
-        sent[1]
+        sent[2]
     );
     assert!(
-        sent[2].contains("reconcile the audit ledger"),
-        "turn 2 reported a context collapse, so turn 3 must resend everything \
+        sent[3].contains("reconcile the audit ledger"),
+        "the first follow-up reported a context collapse, so the next turn must resend everything \
          rather than trust a session that may have compacted it away: {}",
-        sent[2]
+        sent[3]
     );
     h.runtime.shutdown().await;
 }

@@ -226,8 +226,9 @@ items or deadlines, and uses only tasks in the remaining condition to classify
 urgent messages. An unreadable wait elsewhere never fails the check. A scheduler
 pass that cannot read a wait reports the problem, leaves that wait out as if
 its agent could act, and still ends every cycle that does not run through it. No
-count caps questions; only an exhausted budget or a cancel stops an agent from
-asking. Each `ask_user` is its own question under its own sequence, never
+count caps questions. In a headless tree, `ask_user` returns an error asking
+the agent to decide and state its assumption. In a watched tree, each
+`ask_user` is its own question under its own sequence, never
 refused for being a second: one asked while an engine holds a native wait for
 live background jobs is recorded and the held wait is kept. A question beside
 a call awaiting approval is recorded too, and its answer is read once the

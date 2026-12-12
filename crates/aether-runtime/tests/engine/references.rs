@@ -156,6 +156,7 @@ async fn reference_images_go_with_every_turn_that_sends_the_assignment() {
     let engine = SteppedEngine::new([
         Step::Answer,
         Step::Answer,
+        Step::Answer,
         Step::Compact,
         Step::Answer,
         Step::LoseSession,
@@ -178,23 +179,28 @@ async fn reference_images_go_with_every_turn_that_sends_the_assignment() {
     let images = engine.images();
     assert_eq!(
         images.len(),
-        6,
-        "five turns, one of them retried: {images:?}"
+        7,
+        "six turns, one of them retried: {images:?}"
     );
     assert_is_the_mockup(&images[0], attachments.path(), "the first turn");
     assert!(
         images[1].is_empty(),
-        "the session holds it: {:?}",
+        "the completion reminder needs no picture: {:?}",
         images[1]
     );
     assert!(
         images[2].is_empty(),
-        "still held before the fold: {:?}",
+        "the session holds it: {:?}",
         images[2]
     );
-    assert_is_the_mockup(&images[3], attachments.path(), "after the fold");
-    assert!(images[4].is_empty(), "the resume it lost: {:?}", images[4]);
-    assert_is_the_mockup(&images[5], attachments.path(), "the fresh session");
+    assert!(
+        images[3].is_empty(),
+        "still held before the fold: {:?}",
+        images[3]
+    );
+    assert_is_the_mockup(&images[4], attachments.path(), "after the fold");
+    assert!(images[5].is_empty(), "the resume it lost: {:?}", images[5]);
+    assert_is_the_mockup(&images[6], attachments.path(), "the fresh session");
     let first = engine.turns.lock().unwrap()[0].prompt.clone();
     assert!(first.contains("[image] approved mockup: "), "{first}");
 }

@@ -1,5 +1,5 @@
-//! A worker gets one completion reminder. Its first prose-only answer after
-//! delivery completes the task implicitly.
+//! A worker with live children gets one completion reminder. Its first
+//! prose-only answer after delivery completes the task implicitly.
 use super::prose_structured::{consume_batch, end_in_prose, worker_turn};
 use super::*;
 use aether_context::render::inbox_message;
@@ -7,6 +7,26 @@ use aether_core::attachment::{AttachmentId, AttachmentRef, MAX_IMAGES_PER_MESSAG
 use aether_core::id::MessageId;
 
 const NUDGE: &str = "you have not completed it";
+
+fn add_live_child(runtime: &Runtime, ctx: &TurnCtx) -> AgentId {
+    let (child, task) = runtime
+        .create_agent(
+            CreateAgentSpec {
+                parent: Some(ctx.agent.id),
+                start: true,
+                config: Some(aether_core::agent::AgentConfig {
+                    effort: Some(aether_core::model::Effort::Low),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            Actor::agent(ctx.agent.id),
+        )
+        .expect("create live child");
+    assert!(!child.status.is_terminal());
+    assert!(task.is_none());
+    child.id
+}
 
 fn nudges(runtime: &Runtime, agent: AgentId) -> usize {
     runtime
@@ -37,6 +57,7 @@ fn creator_prompt(runtime: &Runtime, creator: AgentId) -> String {
 #[tokio::test]
 async fn a_prose_only_end_gets_one_nudge_and_the_turn_continues() {
     let (runtime, ctx, _creator, _dir) = worker_turn().await;
+    add_live_child(&runtime, &ctx);
     // Even prose that claims to be finished is nudged: no text is read.
     let next = end_in_prose(&runtime, &ctx, "All done, everything passes.");
     assert!(matches!(next, Next::Ready), "{next:?}");
@@ -57,8 +78,29 @@ async fn a_prose_only_end_gets_one_nudge_and_the_turn_continues() {
 }
 
 #[tokio::test]
+async fn a_terminal_child_does_not_trigger_a_completion_reminder() {
+    let (runtime, ctx, _creator, _dir) = worker_turn().await;
+    let child = add_live_child(&runtime, &ctx);
+    runtime.cancel_agent(child, None, Actor::user()).unwrap();
+    assert!(
+        runtime
+            .store
+            .agent(child)
+            .unwrap()
+            .unwrap()
+            .status
+            .is_terminal()
+    );
+
+    let next = end_in_prose(&runtime, &ctx, "The work is done.");
+    assert!(matches!(next, Next::ImplicitlyCompleted { .. }), "{next:?}");
+    assert_eq!(nudges(&runtime, ctx.agent.id), 0);
+}
+
+#[tokio::test]
 async fn a_second_prose_only_end_completes_the_task_marked_implicit() {
     let (runtime, mut ctx, creator, _dir) = worker_turn().await;
+    add_live_child(&runtime, &ctx);
     let first = end_in_prose(&runtime, &ctx, "I can't finish yet, continuing next.");
     assert!(matches!(first, Next::Ready), "{first:?}");
     assert!(consume_batch(&runtime, &mut ctx).contains(NUDGE));
@@ -167,6 +209,7 @@ async fn an_explicit_complete_task_is_never_nudged() {
 #[tokio::test]
 async fn completion_nudge_waits_for_the_inbox_batch_that_contains_it() {
     let (runtime, mut ctx, creator, _dir) = worker_turn().await;
+    add_live_child(&runtime, &ctx);
     let hold = runtime.hold();
     let mut commit = Commit::new();
     let image = ContentBlock::ImageRef(AttachmentRef {
@@ -233,6 +276,7 @@ async fn completion_nudge_recognizes_a_pre_marker_reminder() {
 /// the task's one reminder: the answer after it completes the task.
 async fn a_legacy_reminder_is_recognized(wording: &str) {
     let (runtime, mut ctx, _creator, _dir) = worker_turn().await;
+    add_live_child(&runtime, &ctx);
     let task = stored_task(&runtime, &ctx);
     let reason = wording.replace("<task>", &task.id.to_string());
     assert!(reason.contains(&task.id.to_string()), "{reason}");

@@ -9,7 +9,7 @@ use aether_core::inbox::InboxKind;
 use aether_core::model::ModelResponse;
 use aether_core::task::{Task, TaskResult, TaskStatus, TaskStatusKind};
 use aether_core::time::Timestamp;
-use aether_store::Commit;
+use aether_store::{AgentFilter, Commit};
 
 use super::{Next, TurnCtx};
 use crate::{Result, Runtime, RuntimeError};
@@ -37,7 +37,7 @@ pub(crate) enum AnswerJobs {
 const MAX_JOB_WAKES: usize = 2;
 const COMPLETION_REMINDER: &str = "task.completion_reminder";
 
-/// Settle a worker's prose after one reminder when another turn is available.
+/// Settle a one-shot worker's prose, with a reminder for agents still coordinating children.
 /// `ran_tools` says whether this turn called tools before the final reply.
 pub(crate) fn prose_only_next(
     runtime: &Runtime,
@@ -58,22 +58,29 @@ pub(crate) fn prose_only_next(
     let Some(task) = ctx.task.as_ref().filter(|t| !t.status.is_terminal()) else {
         return Ok(Next::Waiting(WaitCondition::Inbox));
     };
-    if ctx.agent.config.long_lived {
-        return Ok(Next::Waiting(WaitCondition::Inbox));
-    }
     let summary = response.text();
     // Nothing said is no answer: never a result, and never the nudged reply.
     if summary.trim().is_empty() {
+        if ctx.agent.config.long_lived {
+            return Ok(Next::Waiting(WaitCondition::Inbox));
+        }
         return silent_turn(runtime, ctx, task, ran_tools);
     }
     if let CompletionSource::NativeTurn(jobs) = source
         && jobs != AnswerJobs::Idle
-        && let Some(next) = wake_for_jobs(runtime, ctx, task, jobs)?
     {
-        return Ok(next);
+        if ctx.agent.config.long_lived {
+            return Ok(Next::Waiting(WaitCondition::Inbox));
+        }
+        if let Some(next) = wake_for_jobs(runtime, ctx, task, jobs)? {
+            return Ok(next);
+        }
     }
     if remind_before_completing(runtime, ctx, task)? {
         return Ok(Next::Ready);
+    }
+    if ctx.agent.config.long_lived {
+        return Ok(Next::Waiting(WaitCondition::Inbox));
     }
     Ok(complete_from_prose(task, summary))
 }
@@ -82,10 +89,6 @@ pub(crate) fn prose_only_next(
 fn remind_before_completing(runtime: &Runtime, ctx: &TurnCtx, task: &Task) -> Result<bool> {
     debug_assert_eq!(task.owner, Some(ctx.agent.id));
     debug_assert!(!task.status.is_terminal());
-    if let Some(seq) = completion_reminder_seq(runtime, ctx, task)? {
-        return Ok(seq > ctx.agent.inbox_cursor);
-    }
-
     let hold = runtime.hold();
     if stored_task_is_terminal(runtime, task)? {
         return Ok(false);
@@ -97,6 +100,13 @@ fn remind_before_completing(runtime: &Runtime, ctx: &TurnCtx, task: &Task) -> Re
     if agent.config.max_turns.is_some_and(|max| ctx.turn >= max) {
         return Ok(false);
     }
+    let long_lived = ctx.agent.config.long_lived;
+    if !long_lived && !has_live_children(runtime, agent.id)? {
+        return Ok(false);
+    }
+    if let Some(seq) = completion_reminder_seq(runtime, ctx, task)? {
+        return Ok(seq > ctx.agent.inbox_cursor);
+    }
 
     let mut commit = Commit::new();
     let item = runtime.push_inbox(
@@ -104,7 +114,7 @@ fn remind_before_completing(runtime: &Runtime, ctx: &TurnCtx, task: &Task) -> Re
         &mut commit,
         &agent,
         InboxKind::Wake {
-            reason: completion_nudge(task),
+            reason: completion_nudge(task, long_lived),
         },
         Actor::System,
     )?;
@@ -118,6 +128,22 @@ fn remind_before_completing(runtime: &Runtime, ctx: &TurnCtx, task: &Task) -> Re
     commit.push_event(marker);
     runtime.apply_held(hold, commit)?;
     Ok(true)
+}
+
+fn has_live_children(runtime: &Runtime, parent: AgentId) -> Result<bool> {
+    let filter = AgentFilter {
+        parent: Some(parent),
+        live_only: true,
+        ..Default::default()
+    };
+    let page = runtime.store.agents_page(&filter, None, 1)?;
+    debug_assert!(page.agents.len() <= 1);
+    debug_assert!(
+        page.agents
+            .iter()
+            .all(|child| child.parent == Some(parent) && !child.status.is_terminal())
+    );
+    Ok(page.next_after.is_some() || !page.agents.is_empty())
 }
 
 fn completion_reminder_seq(runtime: &Runtime, ctx: &TurnCtx, task: &Task) -> Result<Option<u64>> {
@@ -169,13 +195,18 @@ fn legacy_completion_nudges(task: &Task) -> [String; 2] {
 
 /// Names its task, so a nudge sent while working on an earlier one never
 /// counts as this task's.
-fn completion_nudge(task: &Task) -> String {
-    format!(
+fn completion_nudge(task: &Task, long_lived: bool) -> String {
+    let mut notice = format!(
         "Your task {} is still active: you have not completed it. Finish the work and call \
-         `complete_task` with a summary, or `fail_task` if you are blocked. Ending another turn \
-         without either records your final answer as the result.",
+         `complete_task` with a summary, or `fail_task` if you are blocked.",
         task.id
-    )
+    );
+    if !long_lived {
+        notice.push_str(
+            " Ending another turn without either records your final answer as the result.",
+        );
+    }
+    notice
 }
 
 /// The stored copy settled while the turn ran (a cancel, a budget stop):

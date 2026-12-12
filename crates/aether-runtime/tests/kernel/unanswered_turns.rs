@@ -22,6 +22,33 @@ fn last_request_mentions(h: &Harness, needle: &str) -> bool {
         .is_some_and(|r| r.messages.iter().any(|m| m.text().contains(needle)))
 }
 
+fn coordinating_worker(h: &Harness, objective: &str) -> (Agent, TaskId) {
+    let reply = h.client.hold_next_response();
+    let (agent, task) = h
+        .runtime
+        .create_agent(spec(objective), Actor::user())
+        .expect("worker");
+    let (child, child_task) = h
+        .runtime
+        .create_agent(
+            CreateAgentSpec {
+                parent: Some(agent.id),
+                config: Some(AgentConfig {
+                    effort: Some(aether_core::model::Effort::Low),
+                    ..Default::default()
+                }),
+                start: true,
+                ..Default::default()
+            },
+            Actor::user(),
+        )
+        .expect("live idle child");
+    assert!(!child.status.is_terminal());
+    assert!(child_task.is_none());
+    reply.cancel();
+    (agent, task.expect("assigned task").id)
+}
+
 #[tokio::test]
 async fn an_api_prose_answer_completes_on_the_last_allowed_turn() {
     let h = harness(vec![ScriptedClient::text("Here is the result.")]).await;
@@ -54,11 +81,7 @@ async fn an_empty_reply_after_the_nudge_does_not_complete_the_task() {
         ScriptedClient::tool_call("complete_task", json!({"summary": "the real summary"})),
     ])
     .await;
-    let (agent, task) = h
-        .runtime
-        .create_agent(spec("investigate the flake"), Actor::user())
-        .expect("create");
-    let task = task.expect("task");
+    let (agent, task) = coordinating_worker(&h, "investigate the flake");
     let status = h.wait_until(agent.id, |s| s.is_terminal()).await;
     assert_eq!(
         status,
@@ -66,7 +89,7 @@ async fn an_empty_reply_after_the_nudge_does_not_complete_the_task() {
             summary: Some("the real summary".into())
         }
     );
-    let task = h.store.task(task.id).expect("task").expect("exists");
+    let task = h.store.task(task).expect("task").expect("exists");
     assert_eq!(
         task.result().map(|r| r.summary.as_str()),
         Some("the real summary"),
@@ -96,18 +119,14 @@ async fn silent_turns_in_a_row_fail_the_task_instead_of_completing_it() {
         |c| c.max_consecutive_failures = 3,
     )
     .await;
-    let (agent, task) = h
-        .runtime
-        .create_agent(spec("investigate the flake"), Actor::user())
-        .expect("create");
-    let task = task.expect("task");
+    let (agent, task) = coordinating_worker(&h, "investigate the flake");
     let status = h.wait_until(agent.id, |s| s.is_terminal()).await;
     let AgentStatus::Failed { error: reason } = &status else {
         panic!("a run of silent turns fails the agent: {status:?}");
     };
     assert!(reason.contains("3 turns in a row"), "{reason}");
     assert!(reason.contains("without an answer"), "{reason}");
-    let task = h.store.task(task.id).expect("task").expect("exists");
+    let task = h.store.task(task).expect("task").expect("exists");
     assert_eq!(task.status.kind(), TaskStatusKind::Failed);
     assert_eq!(
         h.client.remaining(),
@@ -127,16 +146,12 @@ async fn a_nudge_sent_before_a_wake_does_not_count_for_the_task_it_opens() {
         ScriptedClient::tool_call("complete_task", json!({"summary": "second task done"})),
     ])
     .await;
-    let (agent, first) = h
-        .runtime
-        .create_agent(spec("index the repository"), Actor::user())
-        .expect("create");
-    let first = first.expect("task");
+    let (agent, first) = coordinating_worker(&h, "index the repository");
     h.wait_until(agent.id, |s| s.kind() == AgentStatusKind::Failed)
         .await;
     assert!(last_request_mentions(
         &h,
-        &format!("Your task {} is still active", first.id)
+        &format!("Your task {first} is still active")
     ));
 
     let woken = h
@@ -165,7 +180,7 @@ async fn a_nudge_sent_before_a_wake_does_not_count_for_the_task_it_opens() {
         &h,
         &format!("Your task {} is still active", second.id)
     ));
-    let first = h.store.task(first.id).expect("task").expect("exists");
+    let first = h.store.task(first).expect("task").expect("exists");
     assert_eq!(first.status.kind(), TaskStatusKind::Failed);
     assert_ne!(first.id, second.id);
 }
@@ -181,11 +196,7 @@ async fn a_nudge_sent_for_an_earlier_task_does_not_count_for_the_next() {
         ScriptedClient::tool_call("complete_task", json!({"summary": "second task done"})),
     ])
     .await;
-    let (agent, first) = h
-        .runtime
-        .create_agent(spec("index the repository"), Actor::user())
-        .expect("create");
-    let first = first.expect("task");
+    let (agent, first) = coordinating_worker(&h, "index the repository");
     h.wait_until(agent.id, |s| s.kind() == AgentStatusKind::Failed)
         .await;
     h.runtime.wake_agent(agent.id, Actor::user()).expect("wake");
@@ -233,5 +244,5 @@ async fn a_nudge_sent_for_an_earlier_task_does_not_count_for_the_next() {
         &h,
         &format!("Your task {} is still active", second.id)
     ));
-    assert_ne!(first.id, second.id);
+    assert_ne!(first, second.id);
 }
