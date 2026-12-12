@@ -9,14 +9,14 @@ release is also the text of its GitHub release.
 Released 2026-12-11. Event reads are faster on large stores, old finished runs
 expire again, and retention preview works without copying the database into
 memory. The workspace and Python and TypeScript clients are 1.5.5. The wire
-protocol is version 26 and the store schema is version 34.
+protocol is version 26 and the store schema is version 35.
 
 ### Before updating
 
-- **First start runs a one-way upgrade to schema 34.** The daemon takes a
+- **First start runs a one-way upgrade to schema 35.** The daemon takes a
   compressed backup in `migration-backups/` beside the database before
-  building three indexes. On a copy of an 8.7 GB store, this took about four
-  minutes and the backup used 1.7 GB.
+  building the read indexes. On a copy of an 8.7 GB store, the backup used
+  1.7 GB.
 - `archon update` and `aether update --yes` confirm this migration automatically.
   A plain `aether update` asks first. In Archon 1.7.1 and earlier, the chat
   command `/upgrade aether` stops at that question. Run `archon update` in a
@@ -26,7 +26,7 @@ protocol is version 26 and the store schema is version 34.
   SQLite's incremental vacuum as described in
   [Reclaiming an existing store](docs/log-retention.md#reclaiming-an-existing-store).
 - **Downgrading to 1.5.4 requires restoring the pre-upgrade backup.** The 1.5.4
-  daemon refuses to open a schema 34 store. Stop the daemon and
+  daemon refuses to open a schema 35 store. Stop the daemon and
   [restore the backup](docs/migration-backups.md#restoring-a-backup)
   before starting 1.5.4. The restored store contains data up to the backup.
 
@@ -44,9 +44,9 @@ protocol is version 26 and the store schema is version 34.
 - **A snapshot body that is not JSON no longer stops the schema 34 upgrade
   (#552).** The snapshot task index skips such a body; before, one such row
   failed the migration and the daemon refused to start.
-- **Retention checks no longer scan the snapshot and invocation tables per
-  run.** A sweep spent about 10 s judging each run on an 8 GiB store, four
-  hours per sweep; with indexes on those references it takes about 0.4 s.
+- **Retention checks use indexes for snapshots and invocations.** A separate
+  index lets retention check damaged snapshots for task references without
+  reading valid taskless snapshots for every run.
 - **`aether retention preview` works on a store of any size.** It judged runs
   on an in-memory copy of the store and failed past 256 MiB; it now judges
   each run as the store stands. A run freed only by another run's expiry shows

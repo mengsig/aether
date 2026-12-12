@@ -168,9 +168,9 @@ runs messaged each other never expired anything (#549).
 A store from 1.5.4 or earlier may hold months of history that inbox
 references kept. After upgrading:
 
-1. Restart the daemon. It backs the store up, then builds three indexes
-   (schema 34). On a copy of an 8.7 GB store this took about four minutes,
-   and the compressed backup took 1.7 GB of disk.
+1. Restart the daemon. It backs the store up, then builds the new indexes
+   (schema 35). On a copy of an 8.7 GB store the compressed backup took
+   1.7 GB of disk.
 2. At the next history check (hourly, `storage.gc_interval_seconds`) the sweep
    expires every run past its window, then returns the free pages in the
    passes above. It runs while the daemon serves requests; no pass holds the

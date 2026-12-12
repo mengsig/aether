@@ -1,11 +1,13 @@
 use super::*;
 use crate::{EngineSessionOwnership, ExpiredEngineSessionOwner, RunExpiry, WriteGate};
 use aether_core::agent::AgentStatusKind;
+use aether_core::id::{SnapshotId, TaskId};
 use aether_core::task::TaskStatus;
 
 mod provenance;
 mod recheck;
 mod v34_upgrade;
+mod v35_upgrade;
 
 #[test]
 fn engine_session_ownership_survives_history_expiry_and_reopen() {
@@ -355,19 +357,16 @@ impl Fixture {
         }
     }
 
-    /// A snapshot of the fixture's task taken by an agent of another run.
-    fn snapshot_from_another_run(&self) {
-        use aether_core::{
-            id::SnapshotId,
-            snapshot::{InvocationParams, InvocationSnapshot},
-        };
+    fn snapshot_from_another_run(&self, task_id: Option<TaskId>) -> SnapshotId {
+        use aether_core::snapshot::{InvocationParams, InvocationSnapshot};
         let observer = agent();
         assert_ne!(observer.run, self.agent.run);
+        let id = SnapshotId::new();
         self.mutate(Mutation::UpsertAgent(observer.clone()));
         self.mutate(Mutation::PutSnapshot(InvocationSnapshot {
-            id: SnapshotId::new(),
+            id,
             agent_id: observer.id,
-            task_id: Some(self.task.id),
+            task_id,
             turn: 1,
             model: observer.model,
             adapter: None,
@@ -381,6 +380,7 @@ impl Fixture {
             created_at: self.agent.created_at,
             memory_retrieval: None,
         }));
+        id
     }
 
     fn assert_preserved(&self) {
@@ -399,7 +399,7 @@ impl Fixture {
 #[test]
 fn external_snapshot_preserves_its_task_reference() {
     let f = Fixture::new();
-    f.snapshot_from_another_run();
+    f.snapshot_from_another_run(Some(f.task.id));
     assert_eq!(
         f.expire().unwrap(),
         RunExpiry::Protected("external snapshot task reference")
@@ -411,7 +411,23 @@ fn external_snapshot_preserves_its_task_reference() {
 fn malformed_snapshot_preserves_its_task_reference() {
     for same_run in [false, true] {
         let f = Fixture::new();
-        f.snapshot_from_another_run();
+        let taskless = f.snapshot_from_another_run(None);
+        let changed = f
+            .store
+            .conn
+            .lock()
+            .execute(
+                "UPDATE snapshots SET body=json_set(body,'$.note',?1) WHERE id=?2",
+                params![f.task.id.to_string(), taskless.to_string()],
+            )
+            .expect("add a task mention to a valid taskless snapshot");
+        assert_eq!(changed, 1);
+        assert_eq!(
+            f.store.recheck_screened(&f.early).unwrap(),
+            None,
+            "a task mentioned in valid JSON without a task_id does not pin its run"
+        );
+        let snapshot = f.snapshot_from_another_run(Some(f.task.id));
         let damaged = format!(r#"{{"task_id":"{}","#, f.task.id);
         let owner = same_run.then(|| f.agent.id.to_string());
         let changed = f
@@ -419,8 +435,8 @@ fn malformed_snapshot_preserves_its_task_reference() {
             .conn
             .lock()
             .execute(
-                "UPDATE snapshots SET body=?1, agent_id=COALESCE(?2,agent_id)",
-                params![damaged, owner],
+                "UPDATE snapshots SET body=?1, agent_id=COALESCE(?2,agent_id) WHERE id=?3",
+                params![damaged, owner, snapshot.to_string()],
             )
             .expect("damage the snapshot");
         assert_eq!(changed, 1);

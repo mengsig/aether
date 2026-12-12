@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension};
 
 use crate::{Result, StoreError};
 
-pub const SCHEMA_VERSION: u32 = 34;
+pub const SCHEMA_VERSION: u32 = 35;
 
 const V1: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
@@ -855,9 +855,15 @@ CREATE INDEX IF NOT EXISTS snapshots_task
     ON snapshots(CASE WHEN json_valid(body) THEN json_extract(body, '$.task_id') END);
 "#;
 
+// Keep the damage guard off the task index's shared NULL key.
+const V35: &str = r#"
+CREATE INDEX IF NOT EXISTS snapshots_malformed
+    ON snapshots(json_valid(body)) WHERE json_valid(body)=0;
+"#;
+
 const MIGRATIONS: [&str; SCHEMA_VERSION as usize] = [
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
-    V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34,
+    V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35,
 ];
 
 /// Rewrites that SQL cannot express, run in the same transaction as the

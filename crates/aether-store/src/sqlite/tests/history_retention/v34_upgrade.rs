@@ -5,13 +5,14 @@ use rusqlite::Connection;
 
 const BROKEN: &str = "{broken";
 
-/// Rewind a fresh store to V33 (V34 only adds three indexes) and write one
+/// Rewind a fresh store to V33 and write one
 /// snapshot whose body is not JSON, which no V33 statement rejected.
 fn a_v33_store_with_a_malformed_snapshot(path: &std::path::Path) {
     drop(SqliteStore::open(path).expect("a fresh store"));
     let conn = Connection::open(path).expect("raw connection");
     conn.execute_batch(
-        "DROP INDEX events_parent_type;
+        "DROP INDEX snapshots_malformed;
+         DROP INDEX events_parent_type;
          DROP INDEX invocations_snapshot;
          DROP INDEX snapshots_task;
          UPDATE meta SET value = '33' WHERE key = 'schema_version';",
@@ -62,7 +63,7 @@ fn a_malformed_snapshot_neither_bricks_the_v34_upgrade_nor_its_task_reads() {
         (crate::schema::SCHEMA_VERSION.to_string(), true)
     );
     let f = Fixture::on(store);
-    f.snapshot_from_another_run();
+    f.snapshot_from_another_run(Some(f.task.id));
     assert_eq!(
         f.expire().unwrap(),
         RunExpiry::Protected("external snapshot task reference"),

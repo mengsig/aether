@@ -80,10 +80,8 @@ pub(in crate::sqlite) const GUARDS: &[Guard] = &[
         reads_owner: false,
         reason: MALFORMED_SNAPSHOT_REFERENCE,
         table: "snapshots",
-        // The indexed NULL key limits which bodies need checking.
-        sql: "SELECT EXISTS(SELECT 1 FROM snapshots AS src WHERE {rows}
-            AND CASE WHEN json_valid(body) THEN json_extract(body,'$.task_id') END IS NULL
-            AND NOT json_valid(body)
+        sql: "SELECT EXISTS(SELECT 1 FROM snapshots AS src INDEXED BY snapshots_malformed
+            WHERE {rows} AND json_valid(body)=0
             AND EXISTS(SELECT 1 FROM tasks AS t WHERE t.run=?1 AND instr(src.body,t.id)>0))",
     },
     Guard {

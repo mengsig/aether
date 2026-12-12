@@ -828,26 +828,58 @@ fn the_active_tasks_and_pending_approvals_are_counted_by_index() {
     );
 }
 
-/// The snapshot guards seek the run's tasks or NULL keys in `snapshots_task`.
+fn snapshot_guard_steps(store: &SqliteStore, sql: &str, run: &str) -> i32 {
+    let conn = store.conn.lock();
+    let mut statement = conn.prepare(sql).expect("prepare snapshot guard");
+    let found: bool = statement.query_row([run], |row| row.get(0)).expect("guard");
+    assert!(!found, "no snapshot should pin the run");
+    let steps = statement.get_status(StatementStatus::VmStep);
+    assert!(steps > 0, "the guard ran");
+    steps
+}
+
 #[test]
-fn the_snapshot_guard_seeks_the_task_index_instead_of_reading_every_body() {
+fn snapshot_guards_do_not_scan_valid_taskless_bodies() {
     use crate::sqlite::history_retention::guards::{GUARDS, whole};
     let store = SqliteStore::open_in_memory().expect("open");
+    let run = RunId::new().to_string();
+    let task = TaskId::new().to_string();
+    store.conn.lock().execute(
+        "INSERT INTO tasks(id,status,run,created_at,updated_at,body) VALUES (?1,'completed',?2,'','','{}')",
+        params![task, run],
+    ).expect("give the guard a task to look for");
     let guards: Vec<_> = GUARDS
         .iter()
         .filter(|guard| guard.table == "snapshots")
+        .map(whole)
+        .map(|sql| {
+            let steps = snapshot_guard_steps(&store, &sql, &run);
+            (sql, steps)
+        })
         .collect();
-    assert_eq!(guards.len(), 2, "check both valid and malformed bodies");
-    for guard in guards {
-        let steps = plan(
-            &store,
-            &whole(guard),
-            &boxed(vec![RunId::new().to_string()]),
+    assert_eq!(guards.len(), 2, "check both snapshot guards");
+    let inserted = store
+        .conn
+        .lock()
+        .execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<512)
+             INSERT INTO snapshots(id,agent_id,turn,created_at,body)
+             SELECT 'snapshot-' || i, 'external', i, '', json_object('note',?1) FROM n",
+            [task],
+        )
+        .expect("seed valid taskless snapshots");
+    assert_eq!(inserted, 512);
+    for ((sql, before), index) in guards.iter().zip(["snapshots_task", "snapshots_malformed"]) {
+        let after = snapshot_guard_steps(&store, sql, &run);
+        assert!(
+            after < before * 2,
+            "{index}: taskless snapshots cost {after} VM steps, against {before} with none"
         );
+        let steps = plan(&store, sql, &boxed(vec![run.clone()]));
         assert!(
             steps
                 .iter()
-                .any(|s| s.2 == "SEARCH src USING INDEX snapshots_task (<expr>=?)"),
+                .any(|s| s.2 == format!("SEARCH src USING INDEX {index} (<expr>=?)")),
             "{steps:?}"
         );
         assert!(
