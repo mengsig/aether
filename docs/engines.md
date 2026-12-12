@@ -1088,20 +1088,22 @@ When an engine cannot reopen the agent's session (Codex refuses
 once more on a fresh session. An `engine.session_lost` event records the
 engine, the lost session, the engine's redacted error and how many transcript
 messages the fresh session is sent. That session gets every hoisted layer,
-then the transcript since the checkpoint, tool calls and results included,
-as data whose record and end markers carry the turn's nonce, then the
-message. The agent continues instead of starting the task over. Codex holds
+then the transcript since the checkpoint, then the message. Each replayed
+block carries its role, type and the turn's nonce. Codex holds
 the turn outcome while its app-server's process group exits and releases the
 thread's writer lock. If the teardown deadline expires, Aether keeps the
 outcome and replays the transcript into a fresh session on the next wake.
 The replay pairs parallel tool calls and results by ID and sends the newest
-records that fit after reserving room for the new input and output. Codex records
-that replay is pending when it clears the lost session. Opening the replacement
-thread leaves the obligation pending. After an interrupted submission,
-Aether uses the app-server to check the replacement's saved user input
-before continuing, even when Codex is a fallback. If it cannot confirm
-delivery, it keeps the replay obligation and blocks the agent for
-inspection, leaving new messages queued.
+records that fit after reserving room for the new input, adapter additions
+and output. Codex records that replay is pending when it clears the lost
+session. Opening the replacement thread leaves the obligation pending. Aether
+tries Codex first while a replay is unsent, even if Codex is a fallback. If
+the chain moves to a link that cannot deliver the unsent replay, Aether
+records `engine.replay_abandoned` and sends the ordinary turn on that link.
+After an interrupted submission, the app-server checks the replacement's
+saved user input before continuing. If it cannot confirm delivery, the agent
+waits for inspection with new messages queued. A per-agent operator resume
+clears that replay and starts a fresh session with the queued messages.
 
 Aether exposes `inspect_state`, `list_models`, and `wait_for(wake_at=...)` to
 engines as well as API models. Absolute wake times include a timezone, must be

@@ -90,7 +90,8 @@ fn retained_state_is_not_repeated_but_session_loss_restores_it() {
     );
     assert!(system_prompt(&resumed).is_empty());
     assert_eq!(resumed.layers[0].placement, LayerPlacement::Retained);
-    let restored = resend_everything(&mut resumed, &prepared, &Replay::default())
+    let prompt = prepared.replacement_prompt(&mut Replay::default(), usize::MAX);
+    let restored = resend_everything(&mut resumed, &prepared, prompt)
         .expect("the held layer goes in after all");
     assert!(restored.contains("saved progress"));
     assert!(restored.ends_with("next"));
@@ -144,8 +145,9 @@ fn no_state_sends_the_original_message_without_a_wrapper() {
     );
     assert_eq!(prepared.prompt, "exact request");
     assert!(prepared.full_head.is_empty());
+    let prompt = prepared.replacement_prompt(&mut Replay::default(), usize::MAX);
     assert_eq!(
-        resend_everything(&mut snapshot, &prepared, &Replay::default()),
+        resend_everything(&mut snapshot, &prepared, prompt),
         None,
         "a fresh session needs nothing the turn did not already carry"
     );
@@ -174,7 +176,7 @@ fn session_loss_replays_the_transcript_after_the_fence_and_before_the_message() 
         Message::assistant_text("drafted plan.sql and validated it"),
         current.clone(),
     ];
-    let replay = Replay::from_tail(tail, None, Some(&current));
+    let mut replay = Replay::from_tail(tail, None, Some(&current));
     let prepared = prepare_user_prompt(
         &mut resumed,
         "reminder: finish the task",
@@ -184,7 +186,8 @@ fn session_loss_replays_the_transcript_after_the_fence_and_before_the_message() 
         },
     );
     assert!(!prepared.prompt.contains("drafted plan.sql"));
-    let restored = resend_everything(&mut resumed, &prepared, &replay).expect("a replay");
+    let prompt = prepared.replacement_prompt(&mut replay, usize::MAX);
+    let restored = resend_everything(&mut resumed, &prepared, prompt).expect("a replay");
     let fence_end = restored.find("--- end Aether [").expect("fenced");
     let history = restored.find("drafted plan.sql").expect("replayed");
     assert!(fence_end < history, "{restored}");

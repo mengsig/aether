@@ -2,7 +2,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use aether_core::agent::{AgentStatus, EngineSentLayers};
+use aether_core::agent::{Agent, AgentStatus, BlockReason, EngineSentLayers};
 use aether_core::event::EventDraft;
 use aether_core::id::AgentId;
 use aether_core::model::ModelRef;
@@ -70,8 +70,82 @@ pub(super) fn read_replay(runtime: &Runtime, agent: AgentId) -> Result<Option<Pe
     Ok(Some(pending))
 }
 
-pub(crate) fn needs_codex_replay_verification(runtime: &Runtime, agent: AgentId) -> Result<bool> {
-    Ok(read_replay(runtime, agent)?.is_some_and(|replay| replay.submission.is_some()))
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplayDispatch {
+    Unsent,
+    Verify,
+}
+
+pub(crate) fn replay_dispatch(runtime: &Runtime, agent: AgentId) -> Result<Option<ReplayDispatch>> {
+    Ok(
+        read_replay(runtime, agent)?.map(|replay| match replay.submission {
+            Some(_) => ReplayDispatch::Verify,
+            None => ReplayDispatch::Unsent,
+        }),
+    )
+}
+
+/// The resume commit authorizes a fresh start without resubmitting the replay.
+pub(crate) fn clear_replay_inspection(
+    runtime: &Runtime,
+    agent: &mut Agent,
+    _hold: &crate::CommitHold<'_>,
+) -> Result<Option<Mutation>> {
+    let AgentStatus::Blocked {
+        reason: BlockReason::Inspection { detail },
+    } = &agent.status
+    else {
+        return Ok(None);
+    };
+    if !detail.starts_with(REPLAY_UNCERTAIN)
+        || replay_dispatch(runtime, agent.id)? != Some(ReplayDispatch::Verify)
+    {
+        return Ok(None);
+    }
+    debug_assert!(!agent.paused);
+    agent.engine_session = None;
+    agent.engine_sent = None;
+    Ok(Some(delete_replay(agent.id)))
+}
+
+/// A different link may proceed when the chain cannot send a known-unsent replay.
+pub(crate) fn abandon_unsent_replay(runtime: &Runtime, ctx: &TurnCtx) -> Result<()> {
+    if runtime.store.meta(&replay_key(ctx.agent.id))?.is_none() {
+        return Ok(());
+    }
+    let hold = runtime.hold();
+    let Some(pending) = read_replay(runtime, ctx.agent.id)? else {
+        return Ok(());
+    };
+    if pending.submission.is_some() {
+        return Err(RuntimeError::Internal(REPLAY_UNCERTAIN.into()));
+    }
+    let mut commit = Commit::new().mutate(delete_replay(ctx.agent.id));
+    if pending.report_teardown {
+        commit.push_event(loss_event(
+            runtime,
+            ctx,
+            EngineKind::CODEX,
+            &pending.lost_session,
+            TEARDOWN_UNCONFIRMED,
+            &Replay::default(),
+        ));
+    }
+    commit.push_event(ctx.draft(EventKind::Custom {
+        name: "engine.replay_abandoned".into(),
+        payload: json!({
+            "session": pending.lost_session,
+            "reason": "the model chain moved to a link that cannot deliver the Codex replay",
+        }),
+    }));
+    runtime.apply_held(hold, commit)?;
+    Ok(())
+}
+
+fn delete_replay(agent: AgentId) -> Mutation {
+    Mutation::DeleteMeta {
+        key: replay_key(agent),
+    }
 }
 
 fn loss_event(
@@ -87,7 +161,7 @@ fn loss_event(
     let error = runtime.tool_runtime.redactor().redact(reason);
     tracing::warn!(
         agent = %ctx.agent.id, engine = engine.as_str(), session, error = %error,
-        replayed_messages = replay.len(), "replacing engine session and replaying the transcript"
+        replayed_messages = replay.len(), "engine session could not be reused"
     );
     ctx.draft(EventKind::Custom {
         name: SESSION_LOST_EVENT.into(),
@@ -251,12 +325,7 @@ pub(super) fn after_run(
         // A replacement with uncertain teardown also needs fencing. Let
         // that transaction replace the obligation rather than clearing it here.
         if !run.outcome.teardown_unconfirmed {
-            runtime.apply_held(
-                hold,
-                Commit::new().mutate(Mutation::DeleteMeta {
-                    key: replay_key(ctx.agent.id),
-                }),
-            )?;
+            runtime.apply_held(hold, Commit::new().mutate(delete_replay(ctx.agent.id)))?;
         }
         return Ok(None);
     }
@@ -373,9 +442,7 @@ impl ReplayRecorder {
             if !submission.matches_thread(session) || row.engine_session.as_deref() != session {
                 return Err(RuntimeError::Internal("the replay thread changed".into()));
             }
-            commit.push_mutation(Mutation::DeleteMeta {
-                key: replay_key(agent),
-            });
+            commit.push_mutation(delete_replay(agent));
         } else {
             debug_assert_ne!(Some(self.pending.lost_session.as_str()), session);
             let mut pending = self.pending.clone();

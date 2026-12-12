@@ -36,12 +36,13 @@ pub(crate) async fn execute(
     let verifying_replay = pending_replay
         .as_ref()
         .is_some_and(|p| p.submission.is_some());
-    let preflight_failed = |reason: String| {
-        EngineLink::Done(if verifying_replay {
-            Next::NeedsInspection(format!("{} {reason}", lost_session::REPLAY_UNCERTAIN))
-        } else {
-            Next::Failed(reason)
-        })
+    let preflight_failed = |reason: String| match &pending_replay {
+        Some(_) if verifying_replay => EngineLink::Done(Next::NeedsInspection(format!(
+            "{} {reason}",
+            lost_session::REPLAY_UNCERTAIN
+        ))),
+        Some(_) => EngineLink::ReplayUnavailable(reason),
+        None => EngineLink::Done(Next::Failed(reason)),
     };
     // An engine found unusable is probed again, and waited for, here.
     let engine = match super::availability::wait_for_engine(
@@ -69,6 +70,9 @@ pub(crate) async fn execute(
             "engine bridge is not configured on this daemon".into(),
         ));
     };
+    if kind != EngineKind::CODEX {
+        lost_session::abandon_unsent_replay(runtime, ctx)?;
+    }
     if pending_replay.is_some() && !verifying_replay {
         ctx.agent.engine_session = None;
         ctx.agent.engine_sent = None;
@@ -112,7 +116,7 @@ pub(crate) async fn execute(
     // A handoff onto this engine owes a checkpoint: the previous model's
     // context is folded here, before the engine is told anything.
     let mut checkpoint = runtime.store.latest_checkpoint(ctx.agent.id)?;
-    if !verifying_replay
+    if pending_replay.is_none()
         && let Some(trigger) = crate::turn::compaction_pending_for_turn(runtime, ctx)?
         && let Some(fresh) = crate::turn::compact(
             runtime,
@@ -260,23 +264,23 @@ pub(crate) async fn execute(
     };
     let network_access = ctx.agent.scope.network == aether_core::agent::NetworkPolicy::Allowed;
     let bypass_permissions = ctx.agent.config.approval.require_for.is_empty();
-    let replay_limit = (kind == EngineKind::CODEX).then(|| {
-        replay_byte_budget(
-            &snapshot,
-            &prepared,
-            resolved.model.capabilities.context_window,
-            replay_image_count,
-            aether_engine::codex_app::fresh_turn_network_note(network_access, bypass_permissions),
-        )
-    });
+    let network_note = if kind == EngineKind::CODEX {
+        aether_engine::codex_app::fresh_turn_network_note(network_access, bypass_permissions)
+    } else {
+        None
+    };
+    let replay_limit = replay_prompt_byte_limit(
+        &snapshot,
+        resolved.model.capabilities.context_window,
+        replay_image_count,
+        network_note,
+    );
     let prompt = if let Some(pending) = pending_replay.as_ref().filter(|p| p.submission.is_none()) {
-        if let Some(max_bytes) = replay_limit {
-            replay.fit(&prepared.nonce, max_bytes);
-        }
+        let replacement = prepared.replacement_prompt(&mut replay, replay_limit);
         if pending.report_teardown {
             lost_session::report_teardown_replay(runtime, ctx, &pending.lost_session, &replay)?;
         }
-        contract::resend_everything(&mut snapshot, &prepared, &replay)
+        contract::resend_everything(&mut snapshot, &prepared, replacement)
             .unwrap_or_else(|| prepared.prompt.clone())
     } else {
         prepared.prompt.clone()
@@ -499,9 +503,7 @@ pub(crate) async fn execute(
             && let Some(session) = turn.session.as_deref()
         {
             recovered_session = true;
-            if let Some(max_bytes) = replay_limit {
-                replay.fit(&prepared.nonce, max_bytes);
-            }
+            let replacement = prepared.replacement_prompt(&mut replay, replay_limit);
             pending_replay =
                 lost_session::replace(runtime, ctx, kind, session, &run.outcome, &replay)?;
             if kind == EngineKind::CODEX && pending_replay.is_none() {
@@ -519,7 +521,8 @@ pub(crate) async fn execute(
             // token_estimate recomputed over the rewritten messages, and the
             // `SnapshotCreated` re-announced so a store rebuilt from events
             // matches the stored row instead of the trimmed turn's record.
-            if let Some(prompt) = contract::resend_everything(&mut snapshot, &prepared, &replay) {
+            if let Some(prompt) = contract::resend_everything(&mut snapshot, &prepared, replacement)
+            {
                 turn.prompt = prompt;
                 let message_images = std::mem::take(&mut turn.images);
                 turn.images =
@@ -1333,9 +1336,8 @@ pub(super) fn test_run() -> DriveResult {
     }
 }
 
-fn replay_byte_budget(
+fn replay_prompt_byte_limit(
     snapshot: &aether_core::snapshot::InvocationSnapshot,
-    prepared: &contract::Prepared,
     context_window: u32,
     image_count: usize,
     network_note: Option<&str>,
@@ -1348,21 +1350,17 @@ fn replay_byte_budget(
         .iter()
         .filter(|layer| layer.kind != LayerKind::RecentTail)
         .fold(0_u32, |total, layer| total.saturating_add(layer.tokens));
-    debug_assert!(prepared.prompt.ends_with(&prepared.message));
-    debug_assert!(!prepared.nonce.is_empty());
+    debug_assert!(snapshot.layers.iter().all(|layer| layer.text.is_none()));
+    debug_assert!(snapshot.params.max_output_tokens.is_some());
+    // Only the Codex app-server adds a separate text item to the fresh prompt.
     let network_tokens = network_note.map_or(0, |note| TokenEstimator.text(note) + 4);
-    // A fresh thread receives even the layers omitted from a resumed prompt.
     let text_tokens = context_window
         .saturating_sub(snapshot.params.max_output_tokens.unwrap_or_default())
         .saturating_sub(fixed_tokens)
         .saturating_sub(network_tokens)
         .saturating_sub(TokenEstimator.stored_image_tokens(image_count))
         .saturating_sub(4);
-    TokenEstimator
-        .text_byte_budget(text_tokens)
-        .saturating_sub(prepared.full_head.len())
-        .saturating_sub(prepared.message.len())
-        .saturating_sub(2)
+    TokenEstimator.text_byte_budget(text_tokens)
 }
 
 /// Prepend the task's reference images when sending its assignment. A session

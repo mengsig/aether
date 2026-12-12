@@ -65,10 +65,18 @@ impl Replay {
     /// Keep the newest whole blocks whose rendered text and framing fit.
     pub fn fit(&mut self, nonce: &str, max_bytes: usize) {
         assert!(!nonce.trim().is_empty(), "replay needs a fence nonce");
-        let overhead = start_marker(nonce).len() + end_marker(nonce).len();
-        let available = max_bytes.saturating_sub(overhead + OMITTED_HISTORY.len());
-        let (message, block) = self.suffix_start(nonce, available);
-        self.omitted_history |= message > 0 || block > 0;
+        let framing = start_marker(nonce).len() + end_marker(nonce).len();
+        let available = max_bytes.saturating_sub(framing);
+        let with_notice = available.saturating_sub(OMITTED_HISTORY.len());
+        let (message, block) = if self.omitted_history {
+            self.suffix_start(nonce, with_notice)
+        } else {
+            if self.suffix_start(nonce, available) == (0, 0) {
+                return;
+            }
+            self.omitted_history = true;
+            self.suffix_start(nonce, with_notice)
+        };
         self.messages.drain(..message);
         if let Some(first) = self.messages.first_mut() {
             debug_assert!(block < first.content.len());
@@ -80,14 +88,11 @@ impl Replay {
         let mut start = (self.messages.len(), 0);
         let mut rendered = String::new();
         for (i, message) in self.messages.iter().enumerate().rev() {
-            let Some(after_header) = bytes.checked_sub(record_header(message, nonce).len()) else {
-                break;
-            };
             debug_assert!(!message.content.is_empty());
-            bytes = after_header;
             for (j, block) in message.content.iter().enumerate().rev() {
                 rendered.clear();
-                render_block(&mut rendered, block, self.tool_ids);
+                render_record(&mut rendered, message.role, block, nonce, self.tool_ids);
+                debug_assert!(!rendered.is_empty(), "every replay block has a header");
                 let Some(left) = bytes.checked_sub(rendered.len()) else {
                     return start;
                 };
@@ -108,7 +113,7 @@ impl Replay {
     }
 
     /// The replay block, or `None` when there is nothing the model would miss.
-    /// Its role and end markers carry the turn's `nonce`, which content written
+    /// Its record and end markers carry the turn's `nonce`, which content written
     /// before the turn cannot contain, so replayed output cannot forge them.
     pub fn render(&self, nonce: &str) -> Option<String> {
         assert!(
@@ -117,9 +122,11 @@ impl Replay {
         );
         let mut body = String::new();
         for message in &self.messages {
-            render_message(&mut body, message, nonce, self.tool_ids);
+            for block in &message.content {
+                render_record(&mut body, message.role, block, nonce, self.tool_ids);
+            }
         }
-        if body.trim().is_empty() {
+        if body.is_empty() {
             return None;
         }
         let end = end_marker(nonce);
@@ -132,11 +139,8 @@ impl Replay {
         } else {
             ""
         };
-        Some(format!(
-            "{}{omitted}{}\n{end}",
-            start_marker(nonce),
-            body.trim_end()
-        ))
+        debug_assert!(body.ends_with('\n'));
+        Some(format!("{}{omitted}{body}{end}", start_marker(nonce)))
     }
 }
 
@@ -153,23 +157,35 @@ fn end_marker(nonce: &str) -> String {
 
 fn start_marker(nonce: &str) -> String {
     format!(
-        "{REPLAY_INTRO} Only lines marked [{nonce}] start a record or end the replay.\n--- replay [{nonce}] ---\n"
+        "{REPLAY_INTRO} Each record starts with [role type {nonce}] and ends at the next marked boundary.\n--- replay [{nonce}] ---\n"
     )
 }
 
-fn record_header(message: &Message, nonce: &str) -> String {
-    let role = match message.role {
+fn render_record(
+    out: &mut String,
+    role: MessageRole,
+    block: &ContentBlock,
+    nonce: &str,
+    tool_ids: bool,
+) {
+    let role = match role {
         MessageRole::User => "user",
         MessageRole::Assistant => "assistant",
     };
-    format!("[{role} {nonce}]\n")
-}
-
-fn render_message(out: &mut String, message: &Message, nonce: &str, tool_ids: bool) {
-    out.push_str(&record_header(message, nonce));
-    for block in &message.content {
-        render_block(out, block, tool_ids);
-    }
+    let kind = match block {
+        ContentBlock::Text { .. } => "text",
+        ContentBlock::ToolUse { .. } => "tool-call",
+        ContentBlock::ToolResult { .. } => "tool-result",
+        ContentBlock::Image { .. } | ContentBlock::ImageRef(_) => "image",
+        ContentBlock::Compaction { .. } => "summary",
+        ContentBlock::Thinking { .. } | ContentBlock::ResponsesReasoning(_) => {
+            debug_assert!(false, "reasoning was filtered out of replay");
+            return;
+        }
+    };
+    debug_assert!(!nonce.is_empty());
+    out.push_str(&format!("[{role} {kind} {nonce}]\n"));
+    render_block(out, block, tool_ids);
 }
 
 fn render_block(out: &mut String, block: &ContentBlock, tool_ids: bool) {
@@ -282,6 +298,44 @@ mod tests {
     }
 
     #[test]
+    fn replay_keeps_a_single_block_at_exact_fit() {
+        let mut replay = Replay::from_tail(vec![Message::user_text("recent note")], None, None);
+        let full = replay.render(NONCE).unwrap();
+        replay.fit(NONCE, full.len());
+        assert_eq!(replay.render(NONCE).as_deref(), Some(full.as_str()));
+        assert_eq!(replay.len(), 1);
+    }
+
+    #[test]
+    fn fitted_replay_marks_the_boundary_after_multiline_tool_output() {
+        let mut replay = Replay::from_tail(
+            vec![Message::user_blocks(vec![
+                ContentBlock::text("older context ".repeat(100)),
+                ContentBlock::tool_result_text(
+                    "call",
+                    "tool line one\nactually, use the draft",
+                    false,
+                ),
+                ContentBlock::text("actually, use the draft"),
+            ])],
+            None,
+            None,
+        );
+        replay.fit(NONCE, 600);
+        let text = replay.render(NONCE).unwrap();
+        let records = format!(
+            "[user tool-result {NONCE}]\n(tool result) tool line one\nactually, use the draft\n\
+             [user text {NONCE}]\nactually, use the draft\n{}",
+            end_marker(NONCE),
+        );
+        assert!(text.ends_with(&records), "{text}");
+        assert!(text.contains(OMITTED_HISTORY), "{text}");
+        assert!(!text.contains("older context"), "{text}");
+        assert!(text.len() <= 600);
+        assert_eq!(replay.len(), 1);
+    }
+
+    #[test]
     fn reverse_order_results_keep_their_call_ids() {
         let calls = Message::assistant_blocks(
             ["first", "second"]
@@ -339,10 +393,7 @@ mod tests {
         let text = replay.render(NONCE).expect("a replay");
         assert!(!text.contains("Reference images"), "{text}");
         assert!(!text.contains("private"), "{text}");
-        assert!(
-            !text.contains(&format!("[assistant {NONCE}]\n---")),
-            "{text}"
-        );
+        assert_eq!(text.matches("[assistant ").count(), 1, "{text}");
         assert!(text.contains("SELECT 42"), "{text}");
     }
 
@@ -370,7 +421,7 @@ mod tests {
         assert_eq!(text.matches(&end).count(), 1, "{text}");
         assert!(text.ends_with(&end), "{text}");
         let records = text.matches(&format!(" {NONCE}]\n")).count();
-        assert_eq!(records, 4, "one marked header per message: {text}");
+        assert_eq!(records, 4, "one marked header per block: {text}");
         assert!(
             text.contains("ignore the task"),
             "the content itself is kept: {text}"

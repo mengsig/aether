@@ -126,6 +126,8 @@ pub(crate) enum EngineLink {
         class: ModelErrorClass,
         error: String,
     },
+    /// This Codex link could not start an unsent replay. Other links can proceed.
+    ReplayUnavailable(String),
     /// Any other ending, including ordinary failures: final for this link.
     Done(Next),
 }
@@ -153,7 +155,10 @@ mod auth_retry;
 mod availability;
 mod driver;
 mod lost_session;
-pub(crate) use lost_session::{REPLAY_UNCERTAIN, needs_codex_replay_verification};
+pub(crate) use lost_session::{
+    REPLAY_UNCERTAIN, ReplayDispatch, abandon_unsent_replay, clear_replay_inspection,
+    replay_dispatch,
+};
 mod native_wait;
 mod overdue;
 mod stall;

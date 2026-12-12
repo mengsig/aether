@@ -12,10 +12,21 @@ enum Cut {
     ReplacementOpened,
     ReplaySubmitting,
     LegacySubmittingWithoutThread,
+    FallbackReplayUnsent,
+    FallbackReplayRemoved,
     FallbackReplaySubmitting,
 }
 
 impl Cut {
+    fn uses_fallback(self) -> bool {
+        matches!(
+            self,
+            Self::FallbackReplayUnsent
+                | Self::FallbackReplayRemoved
+                | Self::FallbackReplaySubmitting
+        )
+    }
+
     fn verifies_replay(self) -> bool {
         matches!(
             self,
@@ -54,7 +65,7 @@ impl Engine for RestartEngine {
         let call = self.calls.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(4);
         let stopped_at_cut = match self.mode {
-            Mode::Crash(Cut::FallbackReplaySubmitting) if call == 0 => {
+            Mode::Crash(cut) if cut.uses_fallback() && call == 0 => {
                 assert_eq!(turn.session, None);
                 tx.try_send(EngineEvent::Done(EngineOutcome {
                     is_error: true,
@@ -64,16 +75,22 @@ impl Engine for RestartEngine {
                 .unwrap();
                 false
             }
-            Mode::Crash(cut) => reach_crash_cut(
-                cut,
-                call - usize::from(cut == Cut::FallbackReplaySubmitting),
-                &turn,
-                &tx,
-            ),
+            Mode::Crash(cut) => {
+                reach_crash_cut(cut, call - usize::from(cut.uses_fallback()), &turn, &tx)
+            }
             Mode::Restart(cut) => {
                 if cut.verifies_replay() && turn.session.as_deref() == Some(REPLACEMENT) {
                     tx.try_send(refusal()).unwrap();
                 } else {
+                    if cut == Cut::FallbackReplayUnsent
+                        && turn.model.as_deref() == Some("gpt-6.1-sol")
+                    {
+                        turn.session_recorder
+                            .as_ref()
+                            .unwrap()
+                            .before_codex_prompt(Some("after-restart"), &turn.prompt)
+                            .unwrap();
+                    }
                     for event in history_with_receipt("after-restart".into(), false) {
                         tx.try_send(event).unwrap();
                     }
@@ -233,7 +250,7 @@ async fn restart_at(
 ) {
     let (before, mut launches) =
         restart_harness(Arc::new(SqliteStore::open(path).unwrap()), Mode::Crash(cut)).await;
-    let id = if cut == Cut::FallbackReplaySubmitting {
+    let id = if cut.uses_fallback() {
         let id = start_recovery_agent(
             &before,
             ModelRef::new("claude-code", "haiku"),
@@ -255,6 +272,19 @@ async fn restart_at(
         "the old daemon owed a replay"
     );
     await_persisted_cut(&before, id, cut).await;
+    if cut == Cut::FallbackReplayRemoved {
+        before
+            .runtime
+            .update_agent(
+                id,
+                aether_runtime::AgentUpdate {
+                    fallbacks: Some(vec![]),
+                    ..Default::default()
+                },
+                Actor::user(),
+            )
+            .unwrap();
+    }
 
     // Recover a consistent copy of the database at the cut, before shutdown can settle the lease.
     let crashed = path.with_file_name("crashed.db");
@@ -361,6 +391,71 @@ async fn ambiguous_replay_is_never_resent_after_restart() {
 #[tokio::test]
 async fn restart_verifies_the_codex_fallback_before_an_available_primary() {
     assert_verifies_on_codex_after_restart(Cut::FallbackReplaySubmitting).await;
+}
+
+#[tokio::test]
+async fn restart_delivers_unsent_codex_fallback_replay_before_an_available_primary() {
+    let database = tempfile::tempdir().unwrap();
+    let (after, id, mut resumed, _before) = restart_at(
+        &database.path().join("recovery.db"),
+        Cut::FallbackReplayUnsent,
+        |_| {},
+    )
+    .await;
+    let turn = launch(&mut resumed, "unsent fallback replay").await;
+    assert_eq!(turn.model.as_deref(), Some("gpt-6.1-sol"));
+    assert!(turn.session.is_none());
+    assert!(turn.prompt.contains(PRIOR_COMMAND));
+    assert!(turn.prompt.contains(PRIOR_OUTPUT));
+    let settled = tokio::time::timeout(
+        RESTART_WAIT,
+        wait_for(after.store.as_ref(), id, |row| {
+            row.engine_session.as_deref() == Some("after-restart")
+                && row.status.kind() == AgentStatusKind::Waiting
+        }),
+    )
+    .await
+    .expect("the replay settled");
+    assert!(settled.inbox_cursor > 0);
+    assert_eq!(
+        after.store.meta(&format!("engine.replay.{id}")).unwrap(),
+        None
+    );
+    after.runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn restart_with_codex_removed_records_why_the_unsent_replay_was_abandoned() {
+    let database = tempfile::tempdir().unwrap();
+    let (after, id, mut resumed, _before) = restart_at(
+        &database.path().join("recovery.db"),
+        Cut::FallbackReplayRemoved,
+        |_| {},
+    )
+    .await;
+    let turn = launch(&mut resumed, "the remaining Claude link").await;
+    assert_eq!(turn.model.as_deref(), Some("claude-haiku-5-5"));
+    assert!(turn.session.is_none());
+    assert!(!turn.prompt.contains(PRIOR_OUTPUT));
+    assert_eq!(
+        after.store.meta(&format!("engine.replay.{id}")).unwrap(),
+        None
+    );
+    let abandoned = after
+        .store
+        .latest_agent_custom_event(id, "engine.replay_abandoned")
+        .unwrap()
+        .expect("the switch records the abandoned replay");
+    assert!(matches!(abandoned.kind, EventKind::Custom { payload, .. }
+        if payload["session"] == ORIGINAL));
+    assert!(
+        after
+            .store
+            .latest_agent_custom_event(id, "engine.session_lost")
+            .unwrap()
+            .is_some()
+    );
+    after.runtime.shutdown().await;
 }
 
 #[tokio::test]
@@ -481,6 +576,42 @@ async fn legacy_replay_without_a_known_thread_stays_fenced_with_unread_input() {
         resumed.try_recv().is_err(),
         "an unknown legacy submission must not launch again"
     );
+    after.runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn operator_resume_clears_an_unverifiable_legacy_replay() {
+    let database = tempfile::tempdir().unwrap();
+    let (after, id, mut resumed, _before) = restart_at(
+        &database.path().join("recovery.db"),
+        Cut::LegacySubmittingWithoutThread,
+        |_| {},
+    )
+    .await;
+    assert_waits_for_inspection(&after, id).await;
+    assert!(resumed.try_recv().is_err(), "no automatic resend");
+
+    let ready = after
+        .runtime
+        .resume_agent(id, false, Actor::user())
+        .unwrap();
+    assert_eq!(ready[0].status, AgentStatus::Ready);
+    assert_eq!(
+        after.store.meta(&format!("engine.replay.{id}")).unwrap(),
+        None
+    );
+    let turn = launch(&mut resumed, "operator-cleared inspection").await;
+    assert!(turn.session.is_none());
+    assert!(turn.prompt.contains("keep this unread until verified"));
+    assert!(!turn.prompt.contains(PRIOR_OUTPUT), "no ambiguous resend");
+    tokio::time::timeout(
+        RESTART_WAIT,
+        wait_for(after.store.as_ref(), id, |row| {
+            row.status.kind() == AgentStatusKind::Waiting
+        }),
+    )
+    .await
+    .expect("operator resume completed the turn");
     after.runtime.shutdown().await;
 }
 

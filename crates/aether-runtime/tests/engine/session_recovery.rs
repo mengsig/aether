@@ -53,8 +53,15 @@ impl Engine for LostSessionEngine {
         if turn.session.is_none()
             && let Some(input) = &self.fresh_wire_input
         {
-            *input.lock().unwrap() =
-                aether_engine::codex_app::turn_params(&turn, "fresh", false)["input"].take();
+            *input.lock().unwrap() = if self.kind == EngineKind::CODEX {
+                aether_engine::codex_app::turn_params(&turn, "fresh", false)["input"].take()
+            } else {
+                serde_json::from_str(&aether_engine::claude_code::user_message_line(
+                    &turn.prompt,
+                    &turn.images,
+                ))
+                .unwrap()
+            };
         }
         let (first_launch, refusal) = {
             let mut prompts = self.prompts.lock().unwrap();
@@ -497,7 +504,7 @@ async fn codex_replay_fits_a_merged_run_of_historical_user_messages() {
             Actor::user(),
         )
         .unwrap();
-    add_large_user_history(h.store.as_ref(), id);
+    add_large_user_history(h.store.as_ref(), id, 64);
     h.runtime
         .send_message(id, vec![ContentBlock::text(WAKE)], Actor::user())
         .unwrap();
@@ -529,20 +536,7 @@ fn assert_fitted_codex_replay(
         "a reminder, a refused resume, and one replacement"
     );
     let fresh = &sent[3];
-    let events = h
-        .store
-        .latest_events(
-            1,
-            &EventFilter {
-                types: vec!["snapshot.created".into()],
-                ..EventFilter::own_events(id)
-            },
-        )
-        .unwrap();
-    let EventKind::SnapshotCreated { snapshot, .. } = events[0].kind else {
-        panic!("expected the replacement snapshot");
-    };
-    let snapshot = h.store.snapshot(snapshot).unwrap().unwrap();
+    let snapshot = replacement_snapshot(h, id);
     assert_eq!(snapshot.messages[0].text(), *fresh);
     let window = snapshot.capabilities.unwrap().context_window;
     let [note, user] = wire_input.as_array().unwrap().as_slice() else {
@@ -562,13 +556,103 @@ fn assert_fitted_codex_replay(
     assert!(fresh.ends_with(wake));
 }
 
-fn add_large_user_history(store: &dyn Store, id: AgentId) {
+fn replacement_snapshot(h: &Harness, id: AgentId) -> aether_core::snapshot::InvocationSnapshot {
+    let events = h
+        .store
+        .latest_events(
+            1,
+            &EventFilter {
+                types: vec!["snapshot.created".into()],
+                ..EventFilter::own_events(id)
+            },
+        )
+        .unwrap();
+    let EventKind::SnapshotCreated { snapshot, .. } = events[0].kind else {
+        panic!("expected the replacement snapshot");
+    };
+    let snapshot = h.store.snapshot(snapshot).unwrap().unwrap();
+    assert_eq!(snapshot.agent_id, id);
+    assert_eq!(snapshot.messages.len(), 1);
+    snapshot
+}
+
+#[tokio::test]
+async fn claude_replay_fits_a_merged_run_of_historical_user_messages() {
+    const WAKE: &str = "report the recent Claude notes";
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let wire_input = Arc::new(Mutex::new(serde_json::Value::Null));
+    let mut engine = LostSessionEngine::new(
+        EngineKind::CLAUDE_CODE,
+        SessionFailure::ResumeRefused {
+            reason: "No conversation found",
+            follow_up: WAKE,
+            teardown_unconfirmed: false,
+        },
+        prompts.clone(),
+    );
+    engine.fresh_wire_input = Some(wire_input.clone());
+    let h = harness_with_engine(Arc::new(engine), prompts.clone(), Arc::default()).await;
+    let id = start_recovery_agent(&h, ModelRef::new("claude-code", "haiku"), vec![]);
+    for turns in 2..=3 {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for(h.store.as_ref(), id, |row| {
+                row.stats.turns >= turns && row.status.kind() == AgentStatusKind::Waiting
+            }),
+        )
+        .await
+        .expect("the Claude turn settled");
+        if turns == 2 {
+            add_large_user_history(h.store.as_ref(), id, 256);
+            h.runtime
+                .send_message(id, vec![ContentBlock::text(WAKE)], Actor::user())
+                .unwrap();
+        }
+    }
+    let sent = prompts.lock().unwrap().clone();
+    assert_eq!(
+        sent.len(),
+        4,
+        "expected one refused resume and one replacement"
+    );
+    let wire = wire_input.lock().unwrap().take();
+    let fresh = wire["message"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(fresh, sent[3]);
+    assert_fitted_claude_replay(&h, id, fresh, WAKE);
+    h.runtime.shutdown().await;
+}
+
+fn assert_fitted_claude_replay(h: &Harness, id: AgentId, fresh: &str, wake: &str) {
+    use aether_context::estimate::TokenEstimator;
+
+    let snapshot = replacement_snapshot(h, id);
+    assert_eq!(snapshot.messages[0].text(), fresh);
+    let window = snapshot.capabilities.unwrap().context_window;
+    let fixed_tokens: u32 = snapshot
+        .layers
+        .iter()
+        .filter(|layer| layer.kind != aether_core::snapshot::LayerKind::RecentTail)
+        .map(|layer| layer.tokens)
+        .sum();
+    let total =
+        fixed_tokens + TokenEstimator.text(fresh) + 4 + snapshot.params.max_output_tokens.unwrap();
+    assert!(
+        total <= window,
+        "Claude received {total} tokens for a {window}-token window"
+    );
+    assert!(fresh.contains("Earlier records were omitted"));
+    assert!(fresh.contains("historical note 255:"));
+    assert!(!fresh.contains("historical note 0:"));
+    assert!(fresh.ends_with(wake));
+}
+
+fn add_large_user_history(store: &dyn Store, id: AgentId, notes: usize) {
     use aether_core::event::EventDraft;
     use aether_store::Commit;
 
     let mut commit = Commit::new();
     let paragraph = ContentBlock::text("details ".repeat(16));
-    for i in 0..64 {
+    for i in 0..notes {
         let mut content = vec![ContentBlock::text(format!("historical note {i}:"))];
         content.extend(std::iter::repeat_n(paragraph.clone(), 128));
         commit.push_event(
@@ -584,7 +668,7 @@ fn add_large_user_history(store: &dyn Store, id: AgentId) {
         );
     }
     let applied = store.commit(commit).unwrap();
-    assert_eq!(applied.len(), 64);
+    assert_eq!(applied.len(), notes);
     let last = applied.last().unwrap();
     assert_eq!(last.agent_id, Some(id));
 }

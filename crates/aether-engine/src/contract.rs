@@ -177,22 +177,36 @@ pub fn prepare_user_prompt(
     }
 }
 
-/// Rebuild the turn for a fresh session, for the one case that invalidates
-/// the gate after the fact: the engine refused to resume the session, so
-/// nothing it was sent earlier survives. The new session gets every
-/// hoistable layer, then `replay` (the conversation the lost session held),
-/// then the message. Returns `None` when that is exactly what was prepared;
-/// otherwise the prompt to send, leaving the snapshot describing it.
+impl Prepared {
+    /// A fresh session gets every hoisted layer, the fitted replay, then the
+    /// new message. If the layers and message alone exceed the limit, keep them.
+    pub fn replacement_prompt(&self, replay: &mut Replay, max_bytes: usize) -> String {
+        debug_assert!(!self.nonce.is_empty());
+        debug_assert!(self.prompt.ends_with(&self.message));
+        let separator = if self.message.is_empty() { "" } else { "\n\n" };
+        let available = max_bytes
+            .saturating_sub(self.full_head.len())
+            .saturating_sub(self.message.len())
+            .saturating_sub(separator.len());
+        replay.fit(&self.nonce, available);
+        if let Some(history) = replay.render(&self.nonce) {
+            let prompt = format!("{}{history}{separator}{}", self.full_head, self.message);
+            if prompt.len() <= max_bytes {
+                return prompt;
+            }
+            *replay = Replay::default();
+        }
+        format!("{}{}", self.full_head, self.message)
+    }
+}
+
+/// Record the fresh session's input on its snapshot. Returns `None` when
+/// nothing was missing from the original prompt.
 pub fn resend_everything(
     snapshot: &mut InvocationSnapshot,
     prepared: &Prepared,
-    replay: &Replay,
+    prompt: String,
 ) -> Option<String> {
-    let prompt = match replay.render(&prepared.nonce) {
-        Some(history) if prepared.message.is_empty() => format!("{}{history}", prepared.full_head),
-        Some(history) => format!("{}{history}\n\n{}", prepared.full_head, prepared.message),
-        None => format!("{}{}", prepared.full_head, prepared.message),
-    };
     if prompt == prepared.prompt {
         return None;
     }
