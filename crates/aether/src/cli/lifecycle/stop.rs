@@ -15,6 +15,26 @@ const STOP_POLL: Duration = Duration::from_millis(50);
 /// How long a stop that does not wait (`--timeout 0`) has to be accepted.
 const ACCEPT_LIMIT: Duration = Duration::from_secs(10);
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::cli) enum StopOutcome {
+    Stopped,
+    CheckpointDeferred,
+    Accepted,
+    NotRunning,
+    TimedOut,
+    InfrastructureError,
+}
+
+#[derive(Debug)]
+pub(in crate::cli) struct StopFailed;
+
+impl std::fmt::Display for StopFailed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("stopping the daemon")
+    }
+}
+
 /// The one limit of a stop, counted from its start, and how far it got.
 pub(crate) struct StopBudget {
     started: Instant,
@@ -155,7 +175,7 @@ pub async fn stop_endpoint(
     };
     let finished = tokio::time::timeout_at(deadline, stop).await;
     match finished {
-        Ok(outcome) => outcome,
+        Ok(outcome) => outcome.context(StopFailed),
         Err(_elapsed) => report_timed_out(json, &budget),
     }
 }
@@ -233,7 +253,7 @@ impl UpdateStop {
             drop(client);
             exit.exited().await?;
             state = UpdateStopState::Exited;
-            stop_was_clean(socket, Some(pid), records)?;
+            read_clean_stop(socket, Some(pid), records)?;
             Ok::<(), anyhow::Error>(())
         })
         .await
@@ -255,7 +275,7 @@ async fn stop_remote(
     acted(
         json,
         "remote daemon stopping",
-        serde_json::json!({"stopping": true}),
+        serde_json::json!({"stopping": true, "outcome": StopOutcome::Accepted}),
     )?;
     Ok(0)
 }
@@ -323,7 +343,9 @@ async fn stop_unreachable(
     acted(
         json,
         "aetherd not running",
-        serde_json::json!({"stopping": false, "running": false}),
+        serde_json::json!({
+            "stopping": false, "running": false, "outcome": StopOutcome::NotRunning
+        }),
     )?;
     Ok(0)
 }
@@ -348,14 +370,28 @@ async fn await_exit(
         } else {
             "aetherd stopping"
         };
+        value["outcome"] = serde_json::json!(StopOutcome::Accepted);
         acted(json, line, value)?;
         return Ok(0);
     }
     exited(socket, stopping.exit.as_ref()).await?;
+    let record = read_clean_stop(socket, stopping.pid, stopping.records)?;
+    let (outcome, line) = if record
+        .as_ref()
+        .is_some_and(|record| record.checkpoint_deferred)
+    {
+        (
+            StopOutcome::CheckpointDeferred,
+            "aetherd stopped. The final checkpoint was deferred and committed data remains in the WAL.",
+        )
+    } else {
+        (StopOutcome::Stopped, "aetherd stopped")
+    };
     value["stopped"] = serde_json::json!(true);
-    value["clean"] = serde_json::json!(stop_was_clean(socket, stopping.pid, stopping.records)?);
+    value["clean"] = serde_json::json!(record.map(|record| record.clean));
+    value["outcome"] = serde_json::json!(outcome);
     value["waited_ms"] = serde_json::json!(budget.waited_ms());
-    acted(json, "aetherd stopped", value)?;
+    acted(json, line, value)?;
     Ok(0)
 }
 
@@ -379,10 +415,13 @@ async fn exited(socket: &Path, exit: Option<&Exit>) -> anyhow::Result<()> {
     }
 }
 
-/// Whether the daemon recorded a clean stop: `None` when it is not known,
-/// an error when it recorded something left over, or promised a record and
-/// left none, as a daemon that crashed or was killed does.
-fn stop_was_clean(socket: &Path, pid: Option<u32>, records: bool) -> anyhow::Result<Option<bool>> {
+/// A stop record, if known. Fail when required shutdown work was left unfinished
+/// or a daemon that promised a record left none.
+fn read_clean_stop(
+    socket: &Path,
+    pid: Option<u32>,
+    records: bool,
+) -> anyhow::Result<Option<aether_daemon::stop_record::StopRecord>> {
     debug_assert!(!records || pid.is_some());
     debug_assert!(!socket.as_os_str().is_empty());
     let Some(pid) = pid else {
@@ -407,7 +446,7 @@ fn stop_was_clean(socket: &Path, pid: Option<u32>, records: bool) -> anyhow::Res
         "aetherd (pid {pid}) exited, but its stop was not clean: {}; run `aether doctor`",
         record.problems.join("; ")
     );
-    Ok(Some(true))
+    Ok(Some(record))
 }
 
 /// Report a stop that ran past its limit on stderr, or as JSON on stdout.
@@ -449,6 +488,7 @@ fn report_timed_out(json: bool, budget: &StopBudget) -> anyhow::Result<i32> {
     };
     value["stopped"] = serde_json::json!(false);
     value["timed_out"] = serde_json::json!(true);
+    value["outcome"] = serde_json::json!(StopOutcome::TimedOut);
     value["waited_ms"] = serde_json::json!(budget.waited_ms());
     if json {
         acted(json, &line, value)?;
@@ -530,7 +570,10 @@ async fn terminate_refusing(
         acted(
             json,
             &format!("aetherd (pid {pid}) sent SIGTERM; it speaks another protocol version"),
-            serde_json::json!({"stopping": true, "pid": pid, "signalled": "SIGTERM"}),
+            serde_json::json!({
+                "stopping": true, "pid": pid, "signalled": "SIGTERM",
+                "outcome": StopOutcome::Accepted
+            }),
         )?;
         return Ok(0);
     }
@@ -542,7 +585,10 @@ async fn terminate_refusing(
     acted(
         json,
         &format!("aetherd (pid {pid}) stopped after SIGTERM; it speaks another protocol version"),
-        serde_json::json!({"stopped": true, "pid": pid, "signalled": "SIGTERM"}),
+        serde_json::json!({
+            "stopped": true, "pid": pid, "signalled": "SIGTERM",
+            "outcome": StopOutcome::Stopped
+        }),
     )?;
     Ok(0)
 }

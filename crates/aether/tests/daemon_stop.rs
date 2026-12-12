@@ -199,17 +199,49 @@ impl Home {
     }
 
     /// A one-shot run of `objective`, which must finish.
-    fn run(&self, objective: &str) {
+    fn run(&self, objective: &str) -> serde_json::Value {
         let workspace = self.workspace();
         let args = [
             "run",
             "--yes",
+            "--json",
             "--workspace",
             workspace.to_str().unwrap(),
             objective,
         ];
         let output = self.call(&args, CALL_LIMIT);
         assert!(output.status.success(), "{}", describe(&output));
+        let report = json_report(&output);
+        assert_eq!(report["outcome"], "completed", "{report}");
+        report
+    }
+
+    fn store_path(&self) -> PathBuf {
+        self.root()
+            .join("data")
+            .join(aether_protocol::paths::STORE_FILE_NAME)
+    }
+
+    fn assert_result_persisted(&self, report: &serde_json::Value) {
+        let observer = rusqlite::Connection::open_with_flags(
+            self.store_path(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let task_id = report["task"].as_str().unwrap();
+        let body: String = observer
+            .query_row("SELECT body FROM tasks WHERE id = ?1", [task_id], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let task: aether_core::task::Task = serde_json::from_str(&body).unwrap();
+        assert_eq!(task.id.to_string(), task_id);
+        assert_eq!(
+            task.result()
+                .expect("the finished result is readable")
+                .summary,
+            "Done."
+        );
     }
 
     /// `aether stop` with `extra` arguments, and how long it took.
@@ -217,14 +249,14 @@ impl Home {
         let mut args = vec!["stop", "--json"];
         args.extend_from_slice(extra);
         let started = Instant::now();
-        let output = self.call(&args, CALL_LIMIT);
+        let output = self.call(&args, QUICK_STOP + Duration::from_secs(6));
         (output, started.elapsed())
     }
 
     /// Wait for the foreground daemon to exit, which a finished stop means.
     fn daemon_exits_within(&mut self, limit: Duration) -> bool {
         let child = self.daemon.take().expect("a daemon was started");
-        finish_within(child, limit).is_some()
+        finish_within(child, limit).is_some_and(|output| output.status.success())
     }
 }
 
@@ -264,7 +296,7 @@ fn describe(output: &Output) -> String {
     )
 }
 
-fn stop_report(output: &Output) -> serde_json::Value {
+fn json_report(output: &Output) -> serde_json::Value {
     serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{}", describe(output)))
 }
 
@@ -291,8 +323,9 @@ fn a_stop_right_after_a_run_waits_for_the_daemon_to_exit_quickly() {
     let (output, took) = home.stop(&[]);
 
     assert!(output.status.success(), "{}", describe(&output));
-    let report = stop_report(&output);
+    let report = json_report(&output);
     assert_eq!(report["stopped"], true, "{report}");
+    assert_eq!(report["outcome"], "stopped", "{report}");
     assert!(took < QUICK_STOP, "the stop took {took:?}: {report}");
     assert!(
         home.daemon_exits_within(Duration::from_secs(2)),
@@ -300,7 +333,7 @@ fn a_stop_right_after_a_run_waits_for_the_daemon_to_exit_quickly() {
     );
     let again = home.call(&["stop", "--json"], CALL_LIMIT);
     assert_eq!(
-        stop_report(&again)["running"],
+        json_report(&again)["running"],
         false,
         "{}",
         describe(&again)
@@ -325,7 +358,7 @@ fn a_hung_process_left_by_a_run_is_killed_after_the_grace() {
     let (output, took) = home.stop(&[]);
 
     assert!(output.status.success(), "{}", describe(&output));
-    assert_eq!(stop_report(&output)["stopped"], true);
+    assert_eq!(json_report(&output)["stopped"], true);
     assert!(took < QUICK_STOP, "the stop took {took:?}");
     assert!(!process_alive(pid), "the stop left the hung process {pid}");
     assert!(home.daemon_exits_within(Duration::from_secs(2)));
@@ -338,19 +371,20 @@ fn a_stop_past_its_limit_exits_124_and_the_daemon_still_cleans_up() {
     let model = MockModel::start(hang_command(&marker));
     let mut home = Home::new(&model);
     home.start_daemon();
-    home.run(HANG);
+    let completed = home.run(HANG);
     let pid: i32 = std::fs::read_to_string(&marker)
         .unwrap()
         .trim()
         .parse()
         .unwrap();
 
-    let (output, _) = home.stop(&["--timeout", "1"]);
+    assert!(
+        process_alive(pid),
+        "the shell job outlives the completed run"
+    );
 
-    assert_eq!(output.status.code(), Some(124), "{}", describe(&output));
-    let report = stop_report(&output);
-    assert_eq!(report["timed_out"], true, "{report}");
-    assert_eq!(report["stopped"], false, "{report}");
+    let (output, took) = home.stop(&["--timeout", "1"]);
+
     assert!(
         home.daemon_exits_within(QUICK_STOP),
         "the daemon finished its stop on its own"
@@ -359,4 +393,35 @@ fn a_stop_past_its_limit_exits_124_and_the_daemon_still_cleans_up() {
         !process_alive(pid),
         "no orphan: the hung process {pid} died"
     );
+    assert!(took < QUICK_STOP, "the stop took {took:?}");
+    assert_eq!(output.status.code(), Some(124), "{}", describe(&output));
+    let report = json_report(&output);
+    assert_eq!(report["outcome"], "timed_out", "{report}");
+    assert_eq!(report["timed_out"], true, "{report}");
+    assert_eq!(report["stopped"], false, "{report}");
+    home.assert_result_persisted(&completed);
+}
+
+#[test]
+fn a_slow_final_checkpoint_reports_deferral_and_preserves_the_result() {
+    let model = MockModel::start(String::new());
+    let mut home = Home::new(&model);
+    home.start_daemon();
+    let reader = rusqlite::Connection::open(home.store_path()).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT count(*) FROM events;")
+        .unwrap();
+    let completed = home.run("say hello");
+
+    let (output, took) = home.stop(&["--timeout", "5"]);
+
+    assert!(took < QUICK_STOP, "the stop took {took:?}");
+    assert!(output.status.success(), "{}", describe(&output));
+    let report = json_report(&output);
+    assert_eq!(report["outcome"], "checkpoint_deferred", "{report}");
+    assert_eq!(report["stopped"], true, "{report}");
+    assert_eq!(report["clean"], true, "{report}");
+    assert!(home.daemon_exits_within(Duration::from_secs(2)));
+    home.assert_result_persisted(&completed);
+    reader.execute_batch("ROLLBACK").unwrap();
 }

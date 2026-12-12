@@ -207,8 +207,10 @@ processes. It waits for a local daemon to exit and returns as soon as a remote
 daemon accepts the request. The command has `--timeout` seconds (10 by
 default) for all steps and exits with code 124 if it reaches that deadline.
 Use `--timeout 0` to allow 10 seconds for acceptance and skip waiting for
-local exit. It exits with code 1 if a local daemon exited but its stop left
-agent processes or unsynced writes behind. Run `aether doctor` in that case.
+local exit. A stop that leaves required shutdown work unfinished exits with
+code 1. Run `aether doctor` in that case. If only the final checkpoint is
+deferred, the stop succeeds and committed data remains in the WAL. See
+[agent processes](configuration.md#agent-processes) for the JSON outcomes.
 The next start retries interrupted turns whose tools are safe to retry. In a
 tree started from the TUI, turns with
 uncertain tool effects wait for inspection and `aether resume AGENT_ID`. A

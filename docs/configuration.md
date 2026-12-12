@@ -715,19 +715,26 @@ finished. Cleanup has another 2 seconds. These waits can add up to more than
 the default 10 seconds that `aether stop` waits for a local daemon. If the
 command times out after acceptance, the daemon continues shutting down.
 The daemon logs phases that exceed their deadlines and skips the final
-checkpoint if an earlier phase is unfinished.
-Committed data stays in the WAL and is recovered on the next open. A timed-out
-phase may finish in the background while the process remains alive; it keeps
-the daemon locks until it does. A reader outside the daemon can still leave
-frames in the WAL, which the daemon also reports.
+checkpoint if an earlier phase is unfinished. Once store readers and writers
+have finished, a slow checkpoint or a reader outside the daemon can defer the
+checkpoint. Committed data remains readable in the WAL and is recovered on the
+next open. A timed-out phase may finish in the background while the process
+remains alive and keeps the daemon locks until it does.
 
 The `stop_record` feature in [`Welcome.features`](protocol.md#optional-features)
 advertises that the daemon records its shutdown result in
 `<socket>.stop.<pid>.json` beside its socket. After confirming local exit,
-`aether stop` reads that record to check whether shutdown was clean. A
-missing record from a daemon that advertised the feature, or a record that
-reports unfinished work, makes the command exit with code 1. A remote stop
-returns on acceptance and has no access to the record.
+`aether stop` reads that record to check whether shutdown was clean. A missing
+record from a daemon that advertised the feature, or a record that reports
+unfinished required work, makes the command exit with code 1. A remote stop
+returns on acceptance.
+
+`aether stop --json` reports `outcome` as `stopped`, `checkpoint_deferred`,
+`accepted`, or `not_running` on exit 0. A stop that reaches its deadline
+reports `timed_out` and exits 124. A shutdown error reports
+`infrastructure_error` with an error message and exits 1. These outcomes
+describe daemon shutdown. The result of a completed agent remains in its run
+and can be read separately.
 
 The tag attributes processes; it is not a security boundary. Any process of
 the same user that sets `AETHER_ENGINE_AGENT` to one of the daemon's agents
