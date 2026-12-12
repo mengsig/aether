@@ -23,6 +23,11 @@ const INTERRUPT_GRACE: Duration = Duration::from_secs(3);
 /// How long the server's group may take to exit on SIGTERM before it is
 /// killed. The turn's outcome waits for that exit: see [`Driver::stop_server`].
 const SERVER_EXIT_GRACE: Duration = Duration::from_secs(2);
+/// Runtime reap budget for a hard stop, including time to deliver the receipt.
+pub const REAP_GRACE: Duration = INTERRUPT_GRACE
+    .saturating_add(SERVER_EXIT_GRACE)
+    .saturating_add(crate::group_stop::KILL_GRACE)
+    .saturating_add(Duration::from_secs(1));
 // Nested shell filters and preserved model auth verified against codex-cli 0.162.0.
 const COMMAND_FILTER_MIN_VERSION: EngineVersion = EngineVersion::new(0, 162, 0);
 
@@ -68,7 +73,7 @@ pub(super) struct Driver {
     /// Set while [`Driver::drive`] owns the server process: the turn's `Done`
     /// is kept in `held_done` until that process has exited.
     hold_done: bool,
-    held_done: Option<EngineEvent>,
+    held_done: Option<EngineOutcome>,
     /// The server group's lifeline watchdog, which outlives the server by design.
     pub(super) watchdog: Option<u32>,
 }
@@ -188,13 +193,18 @@ impl Driver {
             sandbox_exit,
         )
         .await;
-        if let Some(pid) = pid {
-            self.stop_server(&mut child, pid).await;
+        let confirmed = match pid {
+            Some(pid) => self.stop_server(&mut child, pid).await,
+            None => false,
+        };
+        if let Err(error) = child.try_wait() {
+            tracing::warn!(?pid, %error, "could not reap codex app-server");
         }
-        if let Some(done) = self.held_done.take() {
-            let _ = self.events.send(done).await;
+        drop(child);
+        if let Some(mut done) = self.held_done.take() {
+            done.teardown_unconfirmed = !confirmed;
+            let _ = self.events.send(EngineEvent::Done(done)).await;
         }
-        let _ = child.kill().await;
     }
 
     /// End the server's whole process group before the turn is reported over:
@@ -205,15 +215,18 @@ impl Driver {
     /// Codex's own shutdown waits about 2s on its MCP servers, so a settled
     /// server (turn completed and saved, or past its interrupt grace) is
     /// killed at once; any other gets SIGTERM and a bounded wait first.
-    async fn stop_server(&self, child: &mut tokio::process::Child, pid: u32) {
+    async fn stop_server(&self, child: &mut tokio::process::Child, pid: u32) -> bool {
         let settled = self.state.completed || self.forced;
         let term_grace = (!settled).then_some(SERVER_EXIT_GRACE);
         let group = crate::group_stop::Group::new(pid, self.watchdog);
-        if !crate::group_stop::stop(group, child, term_grace).await {
-            // SIGKILL is pending on every member; one stuck in the kernel this
-            // long must not hold the turn forever. A refused resume replays.
-            tracing::warn!(pid, "codex app-server group still runs after SIGKILL");
+        let confirmed = crate::group_stop::stop(group, child, term_grace).await;
+        if !confirmed {
+            tracing::warn!(
+                pid,
+                "could not confirm codex app-server group exit after SIGKILL"
+            );
         }
+        confirmed
     }
 
     /// Run the JSON-RPC conversation until the turn ends or the server goes away.
@@ -291,7 +304,9 @@ impl Driver {
                     let at = tokio::time::Instant::now() + INTERRUPT_GRACE;
                     let at = if self.state.cancelling { at.min(grace.as_ref().deadline()) } else { at };
                     grace.as_mut().reset(at);
-                    self.interrupt().await;
+                    if tokio::time::timeout_at(at, self.interrupt()).await.is_err() {
+                        tracing::debug!("codex app-server did not accept turn/interrupt before the deadline");
+                    }
                 }
                 // A harness tool ended the turn. Codex ignores a closed
                 // stdin, so this is the only stop it hears. It carries the
@@ -717,9 +732,11 @@ impl Driver {
     }
 
     async fn emit(&mut self, event: EngineEvent) -> bool {
-        if self.hold_done && matches!(event, EngineEvent::Done(_)) {
+        if self.hold_done
+            && let EngineEvent::Done(outcome) = event
+        {
             debug_assert!(self.held_done.is_none(), "a turn ends once");
-            self.held_done = Some(event);
+            self.held_done = Some(outcome);
             return true;
         }
         self.events.send(event).await.is_ok()

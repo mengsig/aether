@@ -211,7 +211,20 @@ pub(crate) async fn execute(
             nonce: &nonce,
         },
     );
-    let prompt = prepared.prompt.clone();
+    let prompt = if let Some(session) = super::lost_session::pending_replay(runtime, ctx)? {
+        super::lost_session::record(
+            runtime,
+            ctx,
+            engine.kind(),
+            &session,
+            super::lost_session::TEARDOWN_UNCONFIRMED,
+            &replay,
+        )?;
+        contract::resend_everything(&mut snapshot, &prepared, &replay)
+            .unwrap_or_else(|| prepared.prompt.clone())
+    } else {
+        prepared.prompt.clone()
+    };
     let vision = resolved.model.capabilities.vision;
     let images = with_reference_images(runtime, ctx, &snapshot, vision, message_images);
     recompute_snapshot_accounting(&mut snapshot);
@@ -379,6 +392,10 @@ pub(crate) async fn execute(
         let pending_request = !req_rx.is_empty();
         drop(registered);
         drop(req_rx);
+        if run.outcome.teardown_unconfirmed {
+            super::lost_session::fence(runtime, ctx)?;
+            break run;
+        }
         // The provider answered, so whatever failed earlier is over: the stall
         // count bounds consecutive stalls, the window one outage (MAX_RECOVERIES).
         if run.progressed {
@@ -430,15 +447,15 @@ pub(crate) async fn execute(
             && !pending_request
             && !recovered_session
             && !delivered
-            && turn.session.is_some()
+            && let Some(session) = turn.session.as_deref()
         {
             recovered_session = true;
             super::lost_session::record(
                 runtime,
                 ctx,
                 engine.kind(),
-                &run,
-                turn.session.as_deref(),
+                session,
+                run.outcome.error.as_deref().unwrap_or("no reason given"),
                 &replay,
             )?;
             turn.session = None;

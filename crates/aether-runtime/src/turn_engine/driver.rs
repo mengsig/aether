@@ -446,7 +446,7 @@ pub(super) async fn drive(
                     park_reply.is_some(),
                 );
                 if started.killed() {
-                    reap_grace = Some(ReapGrace::start());
+                    reap_grace = Some(ReapGrace::start(engine.kind()));
                 }
                 park = Some(started);
             }
@@ -508,7 +508,7 @@ pub(super) async fn drive(
             overdue_reason = stopped.error.clone();
             settled = Some(stopped);
             // Reaped like a park: the next turn must not resume a session still being killed.
-            reap_grace = Some(ReapGrace::start());
+            reap_grace = Some(ReapGrace::start(engine.kind()));
             continue;
         }
         // Only the events buffered when it arrived: later ones cannot hold it back.
@@ -604,7 +604,7 @@ pub(super) async fn drive(
                         outcome.error = Some(error);
                         outcome.is_error = true;
                     }
-                    reap_grace.get_or_insert_with(ReapGrace::start);
+                    reap_grace.get_or_insert_with(|| ReapGrace::start(engine.kind()));
                 }
                 Some(EngineEvent::Done(o)) => {
                     answered_over_jobs = !background.is_empty();
@@ -669,7 +669,7 @@ pub(super) async fn drive(
                             && !park.killed()
                         {
                             park.stop_now(&engine_cancel);
-                            reap_grace = Some(ReapGrace::start());
+                            reap_grace = Some(ReapGrace::start(engine.kind()));
                         } else if park.is_none() {
                             // Decided at the loop's top, once buffered events are handled.
                             held_park_due = true;
@@ -847,7 +847,7 @@ pub(super) async fn drive(
             // The park's own timer stopped the process. From here the turn
             // only reaps what the engine measured before it went.
             Some(()) = stop_fired_rx.recv(), if reap_grace.is_none() => {
-                reap_grace = Some(ReapGrace::start());
+                reap_grace = Some(ReapGrace::start(engine.kind()));
             }
             // The stopped process did not report in. Its result is a floor,
             // not a sum, and the next turn may resume the session anyway.
@@ -960,7 +960,7 @@ pub(super) async fn drive(
                                 stop_fired_tx.clone(),
                             )
                         {
-                            reap_grace = Some(ReapGrace::start());
+                            reap_grace = Some(ReapGrace::start(engine.kind()));
                         }
                     } else if stopping(&park) || overdue_reason.is_some() {
                         // The process is being killed. Nothing served now can
@@ -1009,7 +1009,7 @@ pub(super) async fn drive(
                                 park_reply.is_some(),
                             );
                             if started.killed() {
-                                reap_grace = Some(ReapGrace::start());
+                                reap_grace = Some(ReapGrace::start(engine.kind()));
                             }
                             park = Some(started);
                         }
@@ -1075,7 +1075,7 @@ pub(super) async fn drive(
         // Done precedes native process cleanup; replay must wait for stream closure.
         drop(input.take());
         engine_cancel.cancel();
-        let mut cleanup_grace = ReapGrace::start();
+        let mut cleanup_grace = ReapGrace::start(engine.kind());
         loop {
             let accounting_deadline = state.accounting.deadline();
             tokio::select! {
@@ -1389,6 +1389,7 @@ fn merge_reaped_outcome(held: Option<EngineOutcome>, mut receipt: EngineOutcome)
     receipt.is_error |= held.is_error;
     receipt.forced |= held.forced;
     receipt.interrupted |= held.interrupted;
+    receipt.teardown_unconfirmed |= held.teardown_unconfirmed;
     receipt.error = receipt.error.or(held.error.take());
     if receipt.usage.total_tokens() > 0 || held.usage.total_tokens() == 0 {
         return receipt;
@@ -1396,6 +1397,7 @@ fn merge_reaped_outcome(held: Option<EngineOutcome>, mut receipt: EngineOutcome)
     held.is_error = receipt.is_error;
     held.forced = receipt.forced;
     held.interrupted = receipt.interrupted;
+    held.teardown_unconfirmed = receipt.teardown_unconfirmed;
     held.error = receipt.error;
     held
 }
@@ -1429,6 +1431,7 @@ fn merge_cleanup_receipt(outcome: &mut EngineOutcome, receipt: EngineOutcome) {
     }
     outcome.forced |= receipt.forced;
     outcome.interrupted |= receipt.interrupted;
+    outcome.teardown_unconfirmed |= receipt.teardown_unconfirmed;
 }
 
 fn interruption_cause(

@@ -353,6 +353,8 @@ pub struct EngineOutcome {
     pub text: Option<String>,
     /// The engine could not resume the requested session.
     pub session_lost: bool,
+    /// Process exit could not be confirmed. Fence the session from further use.
+    pub teardown_unconfirmed: bool,
     /// The adapter proves the turn prompt was never submitted to the engine.
     /// A missing start acknowledgement alone does not establish this.
     pub prompt_not_submitted: bool,

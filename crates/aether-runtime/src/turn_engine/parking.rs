@@ -13,11 +13,7 @@ pub(super) const BACKGROUND_GRACE: std::time::Duration = std::time::Duration::fr
 /// acknowledgement before the turn ends and the message is kept for the next.
 pub(super) const STEER_GRACE: std::time::Duration = std::time::Duration::from_secs(45);
 
-/// After the runtime stops a parked engine, how long its final result may
-/// take to arrive, in [`REAP_SLICE`]s: 5 s. The turn is not recorded until the
-/// stream closes or this expires, so the next turn cannot resume a session
-/// still being killed.
-const REAP_SLICES: u32 = 50;
+const DEFAULT_REAP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// One step of [`ReapGrace`]: the most of the grace a host stall can spend.
 const REAP_SLICE: std::time::Duration = std::time::Duration::from_millis(100);
@@ -26,14 +22,20 @@ const REAP_SLICE: std::time::Duration = std::time::Duration::from_millis(100);
 /// deadline. A stall (SIGSTOP, a starved host) freezes the engine's own
 /// cleanup too, so it spends one slice at most instead of the whole grace.
 pub(super) struct ReapGrace {
-    slices_left: u32,
+    remaining: std::time::Duration,
     slice_ends: tokio::time::Instant,
 }
 
 impl ReapGrace {
-    pub(super) fn start() -> Self {
+    pub(super) fn start(engine: EngineKind) -> Self {
+        let remaining = if engine == EngineKind::CODEX {
+            aether_engine::codex_app::REAP_GRACE
+        } else {
+            DEFAULT_REAP_GRACE
+        };
+        debug_assert!(remaining >= REAP_SLICE);
         Self {
-            slices_left: REAP_SLICES,
+            remaining,
             slice_ends: tokio::time::Instant::now() + REAP_SLICE,
         }
     }
@@ -41,9 +43,9 @@ impl ReapGrace {
     /// Resolves once every slice has passed. Cancel-safe: a `select!` that
     /// drops it keeps the slices already spent.
     pub(super) async fn spent(&mut self) {
-        while self.slices_left > 0 {
+        while !self.remaining.is_zero() {
             tokio::time::sleep_until(self.slice_ends).await;
-            self.slices_left -= 1;
+            self.remaining = self.remaining.saturating_sub(REAP_SLICE);
             // From when the runtime woke, so a stall ends only this slice.
             self.slice_ends = tokio::time::Instant::now() + REAP_SLICE;
         }
@@ -335,18 +337,31 @@ mod tests {
         }
     }
 
-    const REAP_GRACE: Duration = Duration::from_secs(5);
+    const REAP_GRACE: Duration = DEFAULT_REAP_GRACE;
 
     #[tokio::test(start_paused = true)]
     async fn the_reap_grace_lasts_its_length_when_nothing_stalls() {
         let started = tokio::time::Instant::now();
-        ReapGrace::start().spent().await;
+        ReapGrace::start(EngineKind::CLAUDE_CODE).spent().await;
         assert_eq!(started.elapsed(), REAP_GRACE);
     }
 
     #[tokio::test(start_paused = true)]
+    async fn codex_can_deliver_its_receipt_after_interrupt_and_group_kill() {
+        let mut grace = ReapGrace::start(EngineKind::CODEX);
+        let started = tokio::time::Instant::now();
+        let receipt_delay = Duration::from_secs(8);
+        let received = tokio::select! {
+            () = grace.spent() => false,
+            () = tokio::time::sleep(receipt_delay) => true,
+        };
+        assert!(received, "the reap deadline took the held receipt");
+        assert_eq!(started.elapsed(), receipt_delay);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_host_stall_spends_one_slice_of_the_reap_grace() {
-        let mut grace = ReapGrace::start();
+        let mut grace = ReapGrace::start(EngineKind::CLAUDE_CODE);
         // Past the whole grace while nothing runs.
         tokio::time::advance(REAP_GRACE * 10).await;
         let woke = tokio::time::Instant::now();
@@ -356,7 +371,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_dropped_wait_keeps_the_slices_it_spent() {
-        let mut grace = ReapGrace::start();
+        let mut grace = ReapGrace::start(EngineKind::CLAUDE_CODE);
         let started = tokio::time::Instant::now();
         let early = tokio::time::timeout(REAP_GRACE / 2, grace.spent()).await;
         assert!(early.is_err());

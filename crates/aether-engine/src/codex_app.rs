@@ -22,6 +22,7 @@ use crate::{
 };
 
 mod driver;
+pub use driver::REAP_GRACE;
 mod items;
 mod loopback;
 mod read_usage;

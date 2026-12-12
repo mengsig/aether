@@ -1,23 +1,23 @@
 //! Lost sessions and context-collapse recovery.
 use super::*;
-/// Reports a session after running one tool, then refuses to resume it once.
-/// The runtime retries that turn on a fresh session - which retains nothing,
-/// so the layers the gate left out, and the work so far, have to go in.
+enum SessionFailure {
+    ResumeRefused(&'static str),
+    TeardownUnconfirmed,
+}
+
+/// Reports a session and runs a tool so the next turn has history to replay.
 struct LostSessionEngine {
     kind: EngineKind,
-    /// The engine's own reason for refusing the resume.
-    refusal: &'static str,
+    failure: SessionFailure,
     prompts: Arc<Mutex<Vec<String>>>,
-    refusals: Arc<Mutex<u32>>,
 }
 
 impl LostSessionEngine {
-    fn new(kind: EngineKind, refusal: &'static str, prompts: Arc<Mutex<Vec<String>>>) -> Self {
+    fn new(kind: EngineKind, failure: SessionFailure, prompts: Arc<Mutex<Vec<String>>>) -> Self {
         Self {
             kind,
-            refusal,
+            failure,
             prompts,
-            refusals: Arc::new(Mutex::new(0)),
         }
     }
 }
@@ -40,61 +40,39 @@ impl Engine for LostSessionEngine {
         turn: EngineTurn,
         _cancel: CancellationToken,
     ) -> Result<EngineRun, EngineError> {
-        self.prompts.lock().unwrap().push(turn.prompt.clone());
-        let mut refusals = self.refusals.lock().unwrap();
-        let refuse = turn.session.is_some() && *refusals == 0;
-        if refuse {
-            *refusals += 1;
-        }
-        drop(refusals);
-        let refusal = self.refusal;
-        let (events, rx) = mpsc::channel(8);
-        tokio::spawn(async move {
-            if refuse {
-                let _ = events
-                    .send(EngineEvent::Done(EngineOutcome {
-                        is_error: true,
-                        error: Some(refusal.into()),
-                        session_lost: true,
-                        ..Default::default()
-                    }))
-                    .await;
-                return;
+        let launches = {
+            let mut prompts = self.prompts.lock().unwrap();
+            prompts.push(turn.prompt);
+            prompts.len()
+        };
+        let refusal = match self.failure {
+            SessionFailure::ResumeRefused(reason) if launches == 2 && turn.session.is_some() => {
+                Some(reason)
             }
-            let call = format!("call-{}", ulid::Ulid::generate());
-            let _ = events
-                .send(EngineEvent::Assistant {
-                    content: vec![ContentBlock::ToolUse {
-                        id: call.clone(),
-                        name: "shell".into(),
-                        input: serde_json::json!({"command": PRIOR_COMMAND}),
-                    }],
-                    usage: None,
-                    model: None,
-                })
-                .await;
-            let _ = events
-                .send(EngineEvent::ToolResult {
-                    tool_use_id: call,
-                    content: PRIOR_OUTPUT.into(),
-                    is_error: false,
-                    exit_code: Some(0),
-                })
-                .await;
-            let _ = events
-                .send(EngineEvent::Session {
-                    id: format!("s{}", ulid::Ulid::generate()),
-                    model: None,
-                    tools: vec![],
-                })
-                .await;
-            let _ = events
-                .send(EngineEvent::Done(EngineOutcome {
-                    text: Some("done".into()),
+            _ => None,
+        };
+        let teardown_unconfirmed =
+            matches!(self.failure, SessionFailure::TeardownUnconfirmed) && launches == 1;
+        let (events, rx) = mpsc::channel(4);
+        if let Some(refusal) = refusal {
+            events
+                .try_send(EngineEvent::Done(EngineOutcome {
+                    is_error: true,
+                    error: Some(refusal.into()),
+                    session_lost: true,
                     ..Default::default()
                 }))
-                .await;
-        });
+                .expect("refused resume receipt");
+        } else {
+            let session = turn
+                .session
+                .unwrap_or_else(|| format!("s{}", ulid::Ulid::generate()));
+            for event in history_with_receipt(session, teardown_unconfirmed) {
+                events
+                    .try_send(event)
+                    .expect("one tool, one session, one receipt");
+            }
+        }
         Ok(EngineRun {
             events: rx,
             input: None,
@@ -102,6 +80,38 @@ impl Engine for LostSessionEngine {
             stop: None,
         })
     }
+}
+
+fn history_with_receipt(session: String, teardown_unconfirmed: bool) -> [EngineEvent; 4] {
+    assert!(!session.is_empty());
+    let call = format!("call-{}", ulid::Ulid::generate());
+    [
+        EngineEvent::Assistant {
+            content: vec![ContentBlock::ToolUse {
+                id: call.clone(),
+                name: "shell".into(),
+                input: serde_json::json!({"command": PRIOR_COMMAND}),
+            }],
+            usage: None,
+            model: None,
+        },
+        EngineEvent::ToolResult {
+            tool_use_id: call,
+            content: PRIOR_OUTPUT.into(),
+            is_error: false,
+            exit_code: Some(0),
+        },
+        EngineEvent::Session {
+            id: session,
+            model: None,
+            tools: vec![],
+        },
+        EngineEvent::Done(EngineOutcome {
+            text: Some("done".into()),
+            teardown_unconfirmed,
+            ..Default::default()
+        }),
+    ]
 }
 
 /// The gate leaves a layer out because the session holds it. A session the
@@ -112,7 +122,7 @@ async fn a_refused_session_is_re_sent_everything_the_gate_left_out() {
     let prompts = Arc::new(Mutex::new(Vec::new()));
     let engine: Arc<dyn Engine> = Arc::new(LostSessionEngine::new(
         EngineKind::CLAUDE_CODE,
-        "No conversation found with session ID: s1",
+        SessionFailure::ResumeRefused("No conversation found with session ID: s1"),
         prompts.clone(),
     ));
     let h = harness_with_engine(engine, prompts.clone(), Arc::default()).await;
@@ -246,19 +256,7 @@ async fn a_refused_session_is_re_sent_everything_the_gate_left_out() {
     h.runtime.shutdown().await;
 }
 
-/// Issue #565: Codex refused `thread/resume` and the fresh thread got the task
-/// alone. The refusal must be on record, and the fresh thread must get the
-/// transcript - the tool already run and what it printed - not start over.
-#[tokio::test]
-async fn a_lost_codex_thread_is_recorded_and_its_transcript_replayed() {
-    const REFUSAL: &str = "could not resume thread: thread t1 already has an active writer";
-    let prompts = Arc::new(Mutex::new(Vec::new()));
-    let engine: Arc<dyn Engine> = Arc::new(LostSessionEngine::new(
-        EngineKind::CODEX,
-        REFUSAL,
-        prompts.clone(),
-    ));
-    let h = harness_with_engine(engine, prompts.clone(), Arc::default()).await;
+fn start_codex_recovery_agent(h: &Harness) -> AgentId {
     let (agent, _) = h
         .runtime
         .create_agent(
@@ -277,7 +275,23 @@ async fn a_lost_codex_thread_is_recorded_and_its_transcript_replayed() {
             Actor::user(),
         )
         .expect("create");
-    let id = agent.id;
+    agent.id
+}
+
+/// Issue #565: Codex refused `thread/resume` and the fresh thread got the task
+/// alone. The refusal must be on record, and the fresh thread must get the
+/// transcript - the tool already run and what it printed - not start over.
+#[tokio::test]
+async fn a_lost_codex_thread_is_recorded_and_its_transcript_replayed() {
+    const REFUSAL: &str = "could not resume thread: thread t1 already has an active writer";
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let engine: Arc<dyn Engine> = Arc::new(LostSessionEngine::new(
+        EngineKind::CODEX,
+        SessionFailure::ResumeRefused(REFUSAL),
+        prompts.clone(),
+    ));
+    let h = harness_with_engine(engine, prompts.clone(), Arc::default()).await;
+    let id = start_codex_recovery_agent(&h);
     let started = wait_for(h.store.as_ref(), id, |a| {
         a.stats.turns >= 1 && a.status.kind() == AgentStatusKind::Waiting
     })
@@ -336,6 +350,81 @@ async fn a_lost_codex_thread_is_recorded_and_its_transcript_replayed() {
     assert_eq!(recorded[0]["session"], lost_session.as_str());
     assert!(recorded[0]["replayed_messages"].as_u64() > Some(0));
     h.runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn unconfirmed_codex_teardown_fences_the_thread_and_replays_on_wake() {
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let engine = Arc::new(LostSessionEngine::new(
+        EngineKind::CODEX,
+        SessionFailure::TeardownUnconfirmed,
+        prompts.clone(),
+    ));
+    let h = harness_with_engine(engine, prompts.clone(), Arc::default()).await;
+    let id = start_codex_recovery_agent(&h);
+    let parked = wait_for(h.store.as_ref(), id, |a| {
+        a.stats.turns == 1 && a.status.kind() == AgentStatusKind::Waiting
+    })
+    .await;
+    assert!(
+        parked.engine_session.is_none(),
+        "the old session can still be resumed"
+    );
+    let fence = recovery_event(&h, id, "engine.teardown_unconfirmed");
+    for wake in 1..=2 {
+        h.runtime
+            .send_message(
+                id,
+                vec![ContentBlock::text(format!("wake {wake}"))],
+                Actor::user(),
+            )
+            .expect("send");
+        let parked = wait_for(h.store.as_ref(), id, |a| {
+            a.stats.turns == wake + 1 && a.status.kind() == AgentStatusKind::Waiting
+        })
+        .await;
+        assert!(
+            parked.engine_session.is_some(),
+            "the replacement must remain resumable"
+        );
+    }
+    let sent = prompts.lock().unwrap().clone();
+    assert_eq!(sent.len(), 3, "one launch per turn");
+    let replay = sent[1]
+        .find(PRIOR_OUTPUT)
+        .expect("tool output was replayed");
+    let wake = sent[1].find("wake 1").expect("wake message was sent");
+    assert!(replay < wake);
+    assert!(
+        !sent[2].contains(PRIOR_OUTPUT),
+        "the replacement already holds the replay"
+    );
+    let payload = recovery_event(&h, id, "engine.session_lost");
+    assert_eq!(
+        payload["error"],
+        "could not confirm codex app-server group exit"
+    );
+    assert_eq!(payload["session"], fence["session"]);
+    assert!(payload["replayed_messages"].as_u64() > Some(0));
+    h.runtime.shutdown().await;
+}
+
+fn recovery_event(h: &Harness, id: AgentId, name: &str) -> serde_json::Value {
+    let event = h
+        .store
+        .latest_agent_custom_event(id, name)
+        .expect("events")
+        .expect(name);
+    assert_eq!(event.agent_id, Some(id));
+    let EventKind::Custom {
+        name: recorded,
+        payload,
+    } = event.kind
+    else {
+        panic!("expected a recovery event");
+    };
+    assert_eq!(recorded, name);
+    payload
 }
 
 /// A resumed session, reporting a shrinking context on every ordinary turn.
