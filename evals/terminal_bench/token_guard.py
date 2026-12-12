@@ -83,15 +83,19 @@ class TokenGuard:
         self.total = 0
         self.buckets = dict.fromkeys(TOKEN_FIELDS, 0)
         self.calls = set()
+        self.unidentified_call = False
         self.turns = 0
 
     def breakdown(self):
         return self.buckets.copy() if self.counts else None
 
     def activity(self):
+        calls = None
+        if not self.unidentified_call and (self.counts or self.calls):
+            calls = len(self.calls)
         return {
             "model_turns": self.turns if self.counts else None,
-            "tool_calls": len(self.calls) if self.counts or self.calls else None,
+            "tool_calls": calls,
         }
 
     def poll(self):
@@ -131,25 +135,28 @@ class TokenGuard:
         message = event.get("message")
         if not isinstance(message, dict):
             raise ReceiptError("Invalid Claude assistant event")
-        usage = message.get("usage")
-        if usage is None or message.get("model") == "<synthetic>":
+        if message.get("model") == "<synthetic>":
             return
-        message_id = message.get("id")
-        if not isinstance(message_id, str) or not message_id:
-            raise ReceiptError("Claude token receipt has no message ID")
-        self.record(message_id, receipt_counts(usage, CLAUDE_FIELDS))
-        self.turns = len(self.counts)
         for block in message.get("content", []):
             if isinstance(block, dict) and block.get("type") in {
                 "tool_use",
                 "server_tool_use",
             }:
                 self.record_call(block.get("id"))
+        usage = message.get("usage")
+        if usage is None:
+            return
+        message_id = message.get("id")
+        if not isinstance(message_id, str) or not message_id:
+            raise ReceiptError("Claude token receipt has no message ID")
+        self.record(message_id, receipt_counts(usage, CLAUDE_FIELDS))
+        self.turns = len(self.counts)
 
     def record_call(self, call_id):
         if not isinstance(call_id, str) or not call_id:
-            raise ReceiptError("Native tool call has no ID")
-        self.calls.add(call_id)
+            self.unidentified_call = True
+        else:
+            self.calls.add(call_id)
 
     def codex_event(self, path, event):
         payload = event.get("payload")

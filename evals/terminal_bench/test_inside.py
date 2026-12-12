@@ -86,12 +86,6 @@ assert not set(os.environ) & {{"ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "AETHE
 assert sys.argv[sys.argv.index("--model") + 1] == "claude-haiku-5-5"
 assert sys.argv[sys.argv.index("--effort") + 1] == "low"
 print(secret, file=sys.stderr)
-sessions = Path(os.environ["HOME"]) / ".claude" / "projects"
-sessions.mkdir(parents=True)
-event = {{"type": "assistant", "message": {{"id": "message", "usage": {{
-    "input_tokens": 1, "output_tokens": 2, "cache_read_input_tokens": 3
-}}, "content": [{{"type": "tool_use", "id": "call"}}]}}}}
-(sessions / "trial.jsonl").write_text(json.dumps(event) + "\\n")
 print(json.dumps({{"type": "result", "subtype": "success", "result": secret, "total_cost_usd": 0.15,
                    "usage": {{"input_tokens": 1}},
                    "modelUsage": {{"claude-haiku-5-5": {{"inputTokens": 1, "outputTokens": 2, "cacheReadInputTokens": 3}}}}}}))
@@ -119,8 +113,8 @@ print(json.dumps({{"type": "result", "subtype": "success", "result": secret, "to
                         "cache_write": 0,
                         "output": 2,
                     },
-                    "model_turns": 1,
-                    "tool_calls": 1,
+                    "model_turns": None,
+                    "tool_calls": None,
                     "cost": 0.15,
                     "error_class": None,
                     "detail": None,

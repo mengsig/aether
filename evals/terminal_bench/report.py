@@ -255,12 +255,13 @@ def render_report(manifest, rows):
     excluded = manifest["excluded"]
     arms = tuple(manifest.get("arms", ARMS))
     frontier = manifest["dataset"] == tb4.DATASET
+    model = manifest["model"] if frontier else manifest.get("model", HAIKU.model)
     assert rows.keys() == set(arms)
     states = {t: {arm: outcome(rows[arm].get(t)) for arm in arms} for t in tasks}
     paired, reasons = paired_tasks(states, excluded)
     lines = [
         f"Dataset: {manifest['dataset']} (revision {manifest['dataset_revision']})",
-        f"Model: {manifest.get('model', HAIKU.model)}",
+        f"Model: {model}",
         f"{len(tasks)} of {manifest['dataset_size']} tasks selected, {len(paired)} scored in every arm.",
         "Elapsed time covers trial admission through verification and cleanup.",
         "",
@@ -304,9 +305,7 @@ def render_report(manifest, rows):
     )
     if not reasons:
         lines.append("- none")
-    lines.extend(
-        token_lines(tasks, arms, rows, manifest["model"] if frontier else None)
-    )
+    lines.extend(token_lines(tasks, arms, rows, model if frontier else None))
     if frontier:
         lines.extend(PAPER_ROWS)
     assert len(paired) <= len(tasks)

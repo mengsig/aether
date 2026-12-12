@@ -31,12 +31,17 @@ def test_claude_guard_counts_each_response_once_across_partial_writes(tmp_path):
         stream.write("\n" + first + "\n")
     assert not guard.poll()
     assert guard.total == 13
+    tool_only = {
+        "type": "assistant",
+        "message": {"content": [{"type": "tool_use", "id": "second"}]},
+    }
     event["message"]["id"] = "two"
     with session.open("a") as stream:
         stream.write(json.dumps(event) + "\n")
+        stream.write(json.dumps(tool_only) + "\n")
     assert guard.poll()
     assert guard.total == 26
-    assert guard.activity() == {"model_turns": 2, "tool_calls": 1}
+    assert guard.activity() == {"model_turns": 2, "tool_calls": 2}
 
 
 def test_codex_guard_uses_cumulative_receipts_without_double_counting_cache(tmp_path):
@@ -73,6 +78,11 @@ def test_codex_guard_uses_cumulative_receipts_without_double_counting_cache(tmp_
         "output": 6,
     }
     assert guard.activity() == {"model_turns": 2, "tool_calls": 1}
+    with session.open("a") as stream:
+        anonymous = {"type": "response_item", "payload": {"type": "web_search_call"}}
+        stream.write(json.dumps(anonymous) + "\n")
+    assert guard.poll()
+    assert guard.activity() == {"model_turns": 2, "tool_calls": None}
     usage["input_tokens"] = -1
     with session.open("a") as stream:
         stream.write(json.dumps(event) + "\n")

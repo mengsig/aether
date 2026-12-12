@@ -15,6 +15,13 @@ else:
 
 
 INSTRUCTION = Path("/tmp/tb-instruction.md")
+RECOVERY_ARMS = (
+    "native",
+    "aether",
+    "aether-noprompt",
+    "aether-noprompt-bash",
+    "archon",
+)
 
 
 def recover_archon(trial):
@@ -63,13 +70,7 @@ def archon_stage_started(trial):
 
 def recover_engine(trial, arm):
     assert trial.auth is None or trial.auth.access is None
-    assert arm in (
-        "native",
-        "aether",
-        "aether-noprompt",
-        "aether-noprompt-bash",
-        "archon",
-    )
+    assert arm in RECOVERY_ARMS
     if arm == "native":
         if (trial.logs / "trajectory.jsonl").is_file():
             if trial.treatment.cli == "codex":
@@ -106,13 +107,7 @@ def recover_receipts(trial, active):
 
 
 def recover(arm, treatment=inside.HAIKU, stdin=None):
-    assert arm in (
-        "native",
-        "aether",
-        "aether-noprompt",
-        "aether-noprompt-bash",
-        "archon",
-    )
+    assert arm in RECOVERY_ARMS
     assert treatment in inside.MODELS.values()
     auth = (
         inside.read_trial_auth(treatment, stdin) if treatment.cli == "codex" else None
@@ -169,13 +164,7 @@ def recover(arm, treatment=inside.HAIKU, stdin=None):
 
 
 def main(arm, model):
-    assert arm in (
-        "native",
-        "aether",
-        "aether-noprompt",
-        "aether-noprompt-bash",
-        "archon",
-    )
+    assert arm in RECOVERY_ARMS
     assert model in inside.MODELS
     treatment = inside.MODELS[model]
     try:

@@ -17,7 +17,6 @@ from evals.terminal_bench.treatment import ASTRA, HAIKU, OPUS
 
 TOKEN = "sk-ant-oat01-synthetic-admission-probe"
 BUILD_TIMEOUT = 0.15
-ADMISSION_WAIT = 0.24
 
 
 def local_trial(tmp_path, monkeypatch, task_config, model="haiku", arm="native"):
@@ -85,11 +84,11 @@ def test_no_network_is_refused_before_trial_creation(
     assert "network_mode='no-network'" in row["detail"] and phase in row["detail"]
 
 
-def fake_container_start(monkeypatch, events, *, start_delay):
+def fake_container_start(monkeypatch, events, *, stall_verifier=False):
     @asynccontextmanager
     async def admit():
         events.append("waiting")
-        await asyncio.sleep(ADMISSION_WAIT)
+        await asyncio.sleep(0)
         events.append("admitted")
         try:
             yield
@@ -99,7 +98,8 @@ def fake_container_start(monkeypatch, events, *, start_delay):
     async def start(self, force_build):
         if "__verifier__" in self.session_id:
             events.append("verifier start")
-            await asyncio.sleep(start_delay)
+            if stall_verifier:
+                await asyncio.Event().wait()
         else:
             events.append("agent start")
 
@@ -164,9 +164,15 @@ def test_separate_verifier_wait_is_outside_start_timeout(
     tmp_path, monkeypatch, slow_verifier
 ):
     events = []
-    fake_container_start(
-        monkeypatch, events, start_delay=ADMISSION_WAIT if slow_verifier else 0
-    )
+    timeout = asyncio.timeout
+
+    def observe_timeout(seconds):
+        if seconds == BUILD_TIMEOUT:
+            events.append("verifier timer armed")
+        return timeout(seconds)
+
+    monkeypatch.setattr(asyncio, "timeout", observe_timeout)
+    fake_container_start(monkeypatch, events, stall_verifier=slow_verifier)
     fake_agent_and_verifier(monkeypatch, events)
     row = local_trial(
         tmp_path,
@@ -176,7 +182,7 @@ def test_separate_verifier_wait_is_outside_start_timeout(
     )
     if not slow_verifier:
         assert row["error_class"] is None and row["passed"] is True, row["detail"]
-    assert events[:9] == [
+    assert events[:10] == [
         "waiting",
         "admitted",
         "agent start",
@@ -184,10 +190,10 @@ def test_separate_verifier_wait_is_outside_start_timeout(
         "agent finished",
         "waiting",
         "admitted",
+        "verifier timer armed",
         "verifier start",
         "released",
     ]
-    assert row["admission_wait_seconds"] >= 2 * ADMISSION_WAIT - 0.001
     if slow_verifier:
         assert row["error_class"] == "infra" and row["reward"] is None
         assert "EnvironmentStartTimeoutError" in row["detail"]
@@ -198,7 +204,7 @@ def test_separate_verifier_wait_is_outside_start_timeout(
 
 def test_failed_verifier_creation_releases_admission(tmp_path, monkeypatch):
     events = []
-    fake_container_start(monkeypatch, events, start_delay=0)
+    fake_container_start(monkeypatch, events)
     fake_agent_and_verifier(monkeypatch, events)
 
     async def fail_before_start(self, **kwargs):

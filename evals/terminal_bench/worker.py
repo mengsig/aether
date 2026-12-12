@@ -436,8 +436,6 @@ async def run_admitted(trial, gate):
         return await trial.run()
     finally:
         trial_admission.reset(token)
-        if gate.held:
-            await gate.release()
         await gate.release()
 
 
