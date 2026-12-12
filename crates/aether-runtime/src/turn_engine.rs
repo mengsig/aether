@@ -152,6 +152,10 @@ use outcome::{
 mod auth_retry;
 mod availability;
 mod driver;
+mod lost_session;
+pub(crate) use lost_session::{
+    REPLAY_UNCERTAIN, ReplayDispatch, StagedApiReplay, clear_replay_inspection, replay_dispatch,
+};
 mod native_wait;
 mod overdue;
 mod stall;
@@ -173,6 +177,7 @@ use parking::{
     STEER_GRACE, clamp, names_exhaustion, park_grace, record_park, start_park, stopping,
 };
 mod steering;
+pub(crate) use steering::PendingInbox;
 use steering::{Steering, answer_question, record_consumed, steer};
 mod events;
 use events::{

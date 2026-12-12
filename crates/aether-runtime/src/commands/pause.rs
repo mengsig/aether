@@ -178,6 +178,14 @@ impl Runtime {
                 );
             }
         }
+        let resume_reason = if let Some(discard) =
+            crate::turn_engine::clear_replay_inspection(self, &mut agent, &hold)?
+        {
+            commit.push_mutation(discard);
+            "restarted by operator after an unverifiable native prompt"
+        } else {
+            "resumed by operator"
+        };
         agent.transition(AgentStatus::Ready, at)?;
         if clearing_inspection {
             self.push_inbox(
@@ -190,7 +198,7 @@ impl Runtime {
                 by.clone(),
             )?;
         }
-        commit.push_event(resumed("resumed by operator"));
+        commit.push_event(resumed(resume_reason));
         commit.push_mutation(Mutation::UpsertAgent(agent.clone()));
         self.commit_receipt(hold, commit, submission.as_ref(), &vec![agent.clone()])?;
         if clearing_inspection {

@@ -29,7 +29,8 @@ pub(crate) fn agent_row(runtime: &Runtime, ctx: &TurnCtx, _hold: &CommitHold<'_>
         agent.status_since = ctx.agent.status_since;
     }
     agent.current_task = ctx.agent.current_task;
-    agent.inbox_cursor = ctx.agent.inbox_cursor;
+    // A replay verifier may commit input before the turn sees the receipt.
+    agent.inbox_cursor = agent.inbox_cursor.max(ctx.agent.inbox_cursor);
     agent.checkpoint = ctx.agent.checkpoint;
     agent.stats = ctx.agent.stats.clone();
     agent.resume_wait.clone_from(&ctx.agent.resume_wait);
@@ -179,6 +180,23 @@ pub(super) fn record_end(runtime: &Runtime, ctx: &TurnCtx, next: Next) -> Result
             commit.push_event(ctx.draft(EventKind::AgentWaiting { condition }));
             push_turn_completed(&mut commit, ctx, invocation, AgentStatusKind::Waiting, at);
             // An operator stop stands: an owed fold waits for the next turn.
+            commit.push_mutation(Mutation::UpsertAgent(agent));
+        }
+        Next::NeedsInspection(detail) => {
+            let reason = BlockReason::Inspection { detail };
+            agent.transition(
+                AgentStatus::Blocked {
+                    reason: reason.clone(),
+                },
+                at,
+            )?;
+            commit.push_mutation(Mutation::ClearLease(agent.id));
+            commit.push_event(ctx.draft(EventKind::LeaseReleased));
+            commit.push_event(ctx.draft(EventKind::AgentBlocked {
+                reason: reason.describe(),
+                dependency: None,
+            }));
+            push_turn_completed(&mut commit, ctx, invocation, AgentStatusKind::Blocked, at);
             commit.push_mutation(Mutation::UpsertAgent(agent));
         }
         Next::Suspended(cause) => {

@@ -21,14 +21,23 @@ pub struct HoistPlan<'a> {
     pub nonce: &'a str,
 }
 
+mod replay;
+
+pub use replay::Replay;
+
 /// The user turn built for one engine turn.
 #[derive(Debug)]
 pub struct Prepared {
     /// What the engine is sent, and what the snapshot records.
     pub prompt: String,
-    /// The same turn with every hoistable layer included, for a resumed
-    /// session that turns out to be gone (see [`resend_everything`]).
-    pub full_prompt: String,
+    /// The fenced blocks of every hoistable layer, ending where the message
+    /// starts: what a session that retains nothing needs ahead of the
+    /// message (see [`resend_everything`]).
+    pub full_head: String,
+    /// The turn's own message, after every harness block.
+    pub message: String,
+    /// The turn's fence nonce, shortened as the markers carry it.
+    pub nonce: String,
     /// Digest of every hoistable layer this turn rendered - including one
     /// left out because the session already holds it, which is why the whole
     /// map can be recorded as what the session has been sent.
@@ -153,34 +162,62 @@ pub fn prepare_user_prompt(
         .collect();
     let hoisted_authoritative = blocks.iter().any(|b| !b.held && b.authoritative);
     let prompt = fence(&hoisted, plan.nonce, message, hoisted_authoritative);
-    let full_prompt = match blocks.iter().all(|b| !b.held) {
-        true => prompt.clone(),
-        false => {
-            let everything: Vec<&str> = blocks.iter().map(|b| b.text.as_str()).collect();
-            let everything_authoritative = blocks.iter().any(|b| b.authoritative);
-            fence(&everything, plan.nonce, message, everything_authoritative)
-        }
-    };
+    let everything: Vec<&str> = blocks.iter().map(|b| b.text.as_str()).collect();
+    let everything_authoritative = blocks.iter().any(|b| b.authoritative);
+    // Fencing an empty message leaves exactly what precedes the message.
+    let full_head = fence(&everything, plan.nonce, "", everything_authoritative);
+    debug_assert!(blocks.iter().any(|b| b.held) || prompt == format!("{full_head}{message}"));
     write_user_turn(snapshot, &prompt);
     Prepared {
         prompt,
-        full_prompt,
+        full_head,
+        message: message.to_owned(),
+        nonce: short_nonce(plan.nonce).to_owned(),
         sent,
     }
 }
 
-/// Replace the turn's user message with [`Prepared::full_prompt`], for the
-/// one case that invalidates the gate after the fact: the engine refused to
-/// resume the session, so nothing it was sent earlier survives. Returns the
-/// prompt to send, and leaves the snapshot describing what was really sent.
-pub fn resend_everything(snapshot: &mut InvocationSnapshot, prepared: &Prepared) -> String {
+impl Prepared {
+    /// A fresh session gets every hoisted layer, the fitted replay, then the
+    /// new message. If the layers and message alone exceed the limit, keep them.
+    pub fn replacement_prompt(&self, replay: &mut Replay, max_bytes: usize) -> String {
+        debug_assert!(!self.nonce.is_empty());
+        debug_assert!(self.prompt.ends_with(&self.message));
+        let separator = if self.message.is_empty() { "" } else { "\n\n" };
+        let available = max_bytes
+            .saturating_sub(self.full_head.len())
+            .saturating_sub(self.message.len())
+            .saturating_sub(separator.len());
+        replay.fit(&self.nonce, available);
+        if let Some(history) = replay.render(&self.nonce) {
+            let prompt = format!("{}{history}{separator}{}", self.full_head, self.message);
+            if prompt.len() <= max_bytes {
+                return prompt;
+            }
+            *replay = Replay::default();
+        }
+        format!("{}{}", self.full_head, self.message)
+    }
+}
+
+/// Record the fresh session's input on its snapshot. Returns `None` when
+/// nothing was missing from the original prompt.
+pub fn resend_everything(
+    snapshot: &mut InvocationSnapshot,
+    prepared: &Prepared,
+    prompt: String,
+) -> Option<String> {
+    if prompt == prepared.prompt {
+        return None;
+    }
+    debug_assert!(prompt.starts_with(&prepared.full_head) && prompt.ends_with(&prepared.message));
     for layer in &mut snapshot.layers {
         if layer.placement == LayerPlacement::Retained {
             layer.placement = LayerPlacement::UserTurn;
         }
     }
-    write_user_turn(snapshot, &prepared.full_prompt);
-    prepared.full_prompt.clone()
+    write_user_turn(snapshot, &prompt);
+    Some(prompt)
 }
 
 fn write_user_turn(snapshot: &mut InvocationSnapshot, prompt: &str) {

@@ -123,6 +123,22 @@ pub(crate) struct GroupWatch;
 
 #[cfg(target_os = "linux")]
 impl GroupWatch {
+    /// The watchdog's pid: a member of the engine's group that outlives the
+    /// engine until this watch is dropped.
+    pub(crate) fn watchdog(&self) -> Option<u32> {
+        self.0.as_ref().map(aether_spawn::SessionWatch::id)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl GroupWatch {
+    pub(crate) fn watchdog(&self) -> Option<u32> {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl GroupWatch {
     /// EOF stops the group; ordinary drop kills only the watchdog instead.
     fn end_group(mut self) {
         if let Some(watch) = self.0.take() {

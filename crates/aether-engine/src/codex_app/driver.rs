@@ -12,7 +12,7 @@ use super::{
     ServerReply, TurnState, command_hidden_env, loopback_note_in_effect, thread_params, turn_params,
 };
 use crate::detect::EngineVersion;
-use crate::{EngineEvent, EngineOutcome, EngineTurn, PermissionDecision, kill_group};
+use crate::{EngineEvent, EngineOutcome, EngineTurn, PermissionDecision};
 
 /// How long the server may take to answer `initialize`, start the thread
 /// and start the turn before the turn is given up.
@@ -20,6 +20,15 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 /// After `turn/interrupt`, how long to wait for the server to wind down
 /// before the process is killed.
 const INTERRUPT_GRACE: Duration = Duration::from_secs(3);
+/// How long the server's group may take to exit on SIGTERM before it is
+/// killed. The turn's outcome waits for that exit: see [`Driver::stop_server`].
+const SERVER_EXIT_GRACE: Duration = Duration::from_secs(2);
+/// Runtime reap budget for a hard stop, including time to deliver the receipt.
+pub const REAP_GRACE: Duration = INTERRUPT_GRACE
+    .saturating_add(SERVER_EXIT_GRACE)
+    .saturating_add(crate::group_stop::KILL_GRACE)
+    .saturating_add(Duration::from_secs(1));
+const STDERR_GRACE: Duration = Duration::from_millis(100);
 // Nested shell filters and preserved model auth verified against codex-cli 0.162.0.
 const COMMAND_FILTER_MIN_VERSION: EngineVersion = EngineVersion::new(0, 162, 0);
 
@@ -62,6 +71,14 @@ pub(super) struct Driver {
     mcp_cursors: HashSet<String>,
     /// The model of a thread whose session event waits for the tool list; `None` once emitted.
     pending_session_model: Option<Option<String>>,
+    /// Set while [`Driver::drive`] owns the server process: the turn's `Done`
+    /// is kept in `held_done` until that process has exited.
+    hold_done: bool,
+    held_done: Option<EngineOutcome>,
+    /// The server group's lifeline watchdog, which outlives the server by design.
+    pub(super) watchdog: Option<u32>,
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) group_proc_root: Option<&'static std::path::Path>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -147,6 +164,11 @@ impl Driver {
             mcp_poll: false,
             mcp_cursors: HashSet::new(),
             pending_session_model: None,
+            hold_done: false,
+            held_done: None,
+            watchdog: None,
+            #[cfg(all(test, target_os = "linux"))]
+            group_proc_root: None,
         }
     }
 
@@ -157,21 +179,91 @@ impl Driver {
         &mut self,
         mut child: tokio::process::Child,
         stdout: tokio::process::ChildStdout,
+        input_rx: mpsc::Receiver<crate::EngineInput>,
+        decision_rx: mpsc::Receiver<PermissionDecision>,
+        stop_rx: mpsc::Receiver<Duration>,
+        cancel: CancellationToken,
+        mut stderr_task: tokio::task::JoinHandle<crate::output::StderrCapture>,
+        sandbox_exit: impl std::future::Future<Output = String>,
+    ) {
+        let pid = child.id();
+        self.hold_done = true;
+        let stdout_closed = tokio::select! {
+            biased;
+            closed = self.converse(stdout, input_rx, decision_rx, stop_rx, cancel.clone(), sandbox_exit) => closed,
+            () = async {
+                cancel.cancelled().await;
+                tokio::time::sleep(INTERRUPT_GRACE).await;
+            } => {
+                // A stalled pipe write can hold the conversation past its own cancel branch.
+                self.forced = true;
+                if self.held_done.is_none() {
+                    self.held_done = Some(self.error_outcome("cancelled while communicating with codex app-server".into()));
+                }
+                false
+            }
+        };
+        let confirmed = match pid {
+            Some(pid) => self.stop_server(&mut child, pid).await,
+            None => false,
+        };
+        if let Err(error) = child.try_wait() {
+            tracing::warn!(?pid, %error, "could not reap codex app-server");
+        }
+        drop(child);
+        if stdout_closed {
+            let error = stdout_exit_error(&mut stderr_task).await;
+            self.finish_error(error).await;
+        }
+        stderr_task.abort();
+        if let Some(mut done) = self.held_done.take() {
+            done.teardown_unconfirmed = !confirmed;
+            let _ = self.events.send(EngineEvent::Done(done)).await;
+        }
+    }
+
+    /// End the server's whole process group before the turn is reported over:
+    /// the server holds its thread's writer lock until it exits, and Codex
+    /// refuses the next turn's `thread/resume` while it does ("thread …
+    /// already has an active writer"). The npm launcher runs the native
+    /// server as its child, so the launched process exiting proves nothing.
+    /// Codex's own shutdown waits about 2s on its MCP servers, so a settled
+    /// server (turn completed and saved, or past its interrupt grace) is
+    /// killed at once; any other gets SIGTERM and a bounded wait first.
+    async fn stop_server(&self, child: &mut tokio::process::Child, pid: u32) -> bool {
+        let settled = self.state.completed || self.forced;
+        let term_grace = (!settled).then_some(SERVER_EXIT_GRACE);
+        let group = crate::group_stop::Group::new(pid, self.watchdog);
+        #[cfg(all(test, target_os = "linux"))]
+        let group = group.with_proc_root(self.group_proc_root);
+        let confirmed = crate::group_stop::stop(group, child, term_grace).await;
+        if !confirmed {
+            tracing::warn!(
+                pid,
+                "could not confirm codex app-server group exit after SIGKILL"
+            );
+        }
+        confirmed
+    }
+
+    /// Run the JSON-RPC conversation. Return true if stdout closed without a receipt.
+    #[allow(clippy::too_many_arguments)]
+    async fn converse(
+        &mut self,
+        stdout: tokio::process::ChildStdout,
         mut input_rx: mpsc::Receiver<crate::EngineInput>,
         mut decision_rx: mpsc::Receiver<PermissionDecision>,
         mut stop_rx: mpsc::Receiver<Duration>,
         cancel: CancellationToken,
-        stderr_task: tokio::task::JoinHandle<crate::output::StderrCapture>,
         sandbox_exit: impl std::future::Future<Output = String>,
-    ) {
-        let pid = child.id();
+    ) -> bool {
         tokio::pin!(sandbox_exit);
         let mut lines = crate::output::BoundedLines::new(stdout);
         if !self
             .request(Sent::Initialize, "initialize", init_params())
             .await
         {
-            return;
+            return false;
         }
         let startup = tokio::time::sleep(STARTUP_TIMEOUT);
         tokio::pin!(startup);
@@ -190,13 +282,7 @@ impl Driver {
                             break;
                         }
                     }
-                    Ok(None) => {
-                        let stderr = stderr_task.await.map(|capture| capture.text)
-                            .unwrap_or_else(|error| format!("stderr capture task failed: {error}"));
-                        let tail: String = stderr.lines().rev().take(5).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
-                        self.finish_error(format!("codex app-server exited{}", if tail.is_empty() { String::new() } else { format!(": {tail}") })).await;
-                        break;
-                    }
+                    Ok(None) => return true,
                     Err(e) => {
                         self.finish_error(format!("codex app-server read error: {e}")).await;
                         break;
@@ -228,7 +314,9 @@ impl Driver {
                     let at = tokio::time::Instant::now() + INTERRUPT_GRACE;
                     let at = if self.state.cancelling { at.min(grace.as_ref().deadline()) } else { at };
                     grace.as_mut().reset(at);
-                    self.interrupt().await;
+                    if tokio::time::timeout_at(at, self.interrupt()).await.is_err() {
+                        tracing::debug!("codex app-server did not accept turn/interrupt before the deadline");
+                    }
                 }
                 // A harness tool ended the turn. Codex ignores a closed
                 // stdin, so this is the only stop it hears. It carries the
@@ -262,8 +350,7 @@ impl Driver {
                 }
             }
         }
-        kill_group(pid).await;
-        let _ = child.kill().await;
+        false
     }
 
     /// Ask the app-server to end the current turn. The caller starts the
@@ -373,6 +460,18 @@ impl Driver {
                 Err(reason) => self.start_without_command_filters(reason).await,
             },
             Sent::ThreadStart | Sent::ThreadResume => {
+                if sent == Sent::ThreadResume
+                    && let Some(digest) = self
+                        .state
+                        .turn
+                        .session_recorder
+                        .as_ref()
+                        .and_then(|recorder| recorder.codex_replay_to_confirm())
+                    && !thread_holds_replay(&result["thread"], digest)
+                {
+                    self.finish_error("could not verify that the resumed Codex thread received the transcript replay".into()).await;
+                    return false;
+                }
                 self.environment_confirmed = loopback::confirms(result);
                 self.loopback_note_in_effect =
                     sent == Sent::ThreadResume && loopback_note_in_effect(&result["thread"]);
@@ -619,6 +718,18 @@ impl Driver {
     }
 
     async fn request(&mut self, sent: Sent, method: &str, params: Value) -> bool {
+        if sent == Sent::TurnStart
+            && let Some(recorder) = self.state.turn.session_recorder.as_ref()
+            && let Err(error) = recorder
+                .before_codex_prompt(self.state.thread_id.as_deref(), &self.state.turn.prompt)
+        {
+            let mut outcome =
+                self.error_outcome(format!("could not record Codex replay delivery: {error}"));
+            outcome.stale_replay_selection =
+                matches!(error, crate::EngineError::StaleReplaySelection);
+            self.finish_with_error(outcome).await;
+            return false;
+        }
         let id = self.next_id;
         self.next_id += 1;
         self.pending.insert(id, sent);
@@ -637,12 +748,17 @@ impl Driver {
         use tokio::io::AsyncWriteExt as _;
         let mut line = msg.to_string();
         line.push('\n');
-        if self.stdin.write_all(line.as_bytes()).await.is_err() {
-            self.finish_error("codex app-server closed its input".into())
+        let result = async {
+            self.stdin.write_all(line.as_bytes()).await?;
+            self.stdin.flush().await
+        }
+        .await;
+        if let Err(error) = result {
+            self.finish_error(format!("could not write to codex app-server: {error}"))
                 .await;
             return false;
         }
-        self.stdin.flush().await.is_ok()
+        true
     }
 
     async fn emit_session(&mut self, thread_id: &str, tools: Vec<String>) -> bool {
@@ -656,10 +772,23 @@ impl Driver {
     }
 
     async fn emit(&mut self, event: EngineEvent) -> bool {
+        if self.hold_done
+            && let EngineEvent::Done(outcome) = event
+        {
+            debug_assert!(self.held_done.is_none(), "a turn ends once");
+            self.held_done = Some(outcome);
+            return true;
+        }
         self.events.send(event).await.is_ok()
     }
 
     async fn finish_error(&mut self, error: String) {
+        self.finish_with_error(self.error_outcome(error)).await;
+    }
+
+    async fn finish_with_error(&mut self, outcome: EngineOutcome) {
+        debug_assert!(outcome.is_error);
+        debug_assert!(outcome.error.is_some());
         if self.state.done {
             return;
         }
@@ -677,21 +806,58 @@ impl Driver {
                 })
                 .await;
         }
-        let _ = self
-            .events
-            .send(EngineEvent::Done(EngineOutcome {
-                usage: self.state.usage_total,
-                is_error: true,
-                error: Some(error),
-                session: self.state.thread_id.clone(),
-                text: self.state.final_text.clone(),
-                forced: self.forced,
-                prompt_not_submitted: !self.turn_submitted,
-                ..Default::default()
-            }))
-            .await;
+        let _ = self.emit(EngineEvent::Done(outcome)).await;
+    }
+
+    fn error_outcome(&self, error: String) -> EngineOutcome {
+        debug_assert!(!error.is_empty());
+        EngineOutcome {
+            usage: self.state.usage_total,
+            is_error: true,
+            error: Some(error),
+            session: self.state.thread_id.clone(),
+            text: self.state.final_text.clone(),
+            forced: self.forced,
+            prompt_not_submitted: !self.turn_submitted,
+            ..Default::default()
+        }
     }
 }
+
+async fn stdout_exit_error(
+    stderr: &mut tokio::task::JoinHandle<crate::output::StderrCapture>,
+) -> String {
+    let mut error = "codex app-server exited".to_owned();
+    match tokio::time::timeout(STDERR_GRACE, stderr).await {
+        Ok(Ok(capture)) => {
+            let mut tail: Vec<_> = capture.text.lines().rev().take(5).collect();
+            if !tail.is_empty() {
+                tail.reverse();
+                error.push_str(": ");
+                error.push_str(&tail.join("\n"));
+            }
+        }
+        Ok(Err(join)) => error.push_str(&format!(": stderr capture task failed: {join}")),
+        Err(_) => error.push_str(": stderr stayed open after process cleanup"),
+    }
+    error
+}
+
+fn thread_holds_replay(thread: &Value, digest: &str) -> bool {
+    debug_assert_eq!(digest.len(), 32);
+    thread["turns"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|turn| turn["items"].as_array())
+        .flatten()
+        .filter(|item| item["type"] == "userMessage")
+        .filter_map(|item| item["content"].as_array())
+        .flatten()
+        .filter_map(|input| input["text"].as_str())
+        .any(|text| aether_core::agent::EngineSentLayers::digest(text) == digest)
+}
+
 pub(super) fn init_params() -> Value {
     json!({
         "clientInfo": {

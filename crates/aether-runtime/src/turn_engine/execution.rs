@@ -1,8 +1,10 @@
 //! Native engine execution.
+use super::lost_session;
 use super::outcome::{engine_failure_text, record_engine_incident};
+use super::steering::PendingInbox;
 use super::{
     Actor, AgentFilter, ApprovalRequest, Arc, CancellationToken, Commit, CompletionSource,
-    ContentBlock, ContextInputs, DriveResult, EngineLink, EngineTurn, EngineTurnGuard,
+    ContentBlock, ContextInputs, DriveResult, EngineKind, EngineLink, EngineTurn, EngineTurnGuard,
     EngineTurnHandle, EngineVerdict, EventKind, McpBridge, MessageRole, ModelResponse, Mutation,
     Next, PROTOCOL_NOTE_EVENT, ResolvedModel, Result, Runtime, RuntimeError, SHRUNK_CLOSING_USAGE,
     SubtreeUsage, Task, TaskFilter, ToolEffects, ToolSpec, TurnCtx, Uncommitted, Usage,
@@ -20,9 +22,24 @@ pub(crate) async fn execute(
     resolved: &ResolvedModel,
     model: &aether_core::model::ModelRef,
     cancel: CancellationToken,
+    refused_input: &mut Option<PendingInbox>,
 ) -> Result<EngineLink> {
     let Some(kind) = engine_kind(resolved.provider.protocol) else {
         return Err(RuntimeError::Internal("not an engine provider".into()));
+    };
+    let mut pending_replay = lost_session::read_replay(runtime, ctx.agent.id)?;
+    if let Some(detail) = lost_session::missing_submission_thread(ctx, pending_replay.as_ref()) {
+        return Ok(EngineLink::Done(Next::NeedsInspection(detail)));
+    }
+    let verifying_replay = pending_replay
+        .as_ref()
+        .is_some_and(|p| p.submission.is_some());
+    let preflight_failed = |reason: String| {
+        EngineLink::Done(if verifying_replay {
+            Next::NeedsInspection(format!("{} {reason}", lost_session::REPLAY_UNCERTAIN))
+        } else {
+            Next::Failed(reason)
+        })
     };
     // An engine found unusable is probed again, and waited for, here.
     let engine = match super::availability::wait_for_engine(
@@ -36,20 +53,24 @@ pub(crate) async fn execute(
     {
         super::availability::Availability::Ready(engine) => engine,
         super::availability::Availability::Unavailable(reason) => {
-            return Ok(EngineLink::Done(Next::Failed(reason)));
+            return Ok(preflight_failed(reason));
         }
         super::availability::Availability::Cancelled => {
             return Ok(EngineLink::Done(Next::Cancelled(Some("cancelled".into()))));
         }
     };
     if let Some(reason) = ungated_refusal(runtime, &ctx.agent, engine.as_ref()) {
-        return Ok(EngineLink::Done(Next::Failed(reason)));
+        return Ok(preflight_failed(reason));
     }
     let Some(bridge) = runtime.config.bridge.clone() else {
-        return Ok(EngineLink::Done(Next::Failed(
+        return Ok(preflight_failed(
             "engine bridge is not configured on this daemon".into(),
-        )));
+        ));
     };
+    if pending_replay.is_some() && !verifying_replay {
+        ctx.agent.engine_session = None;
+        ctx.agent.engine_sent = None;
+    }
     // Long-lived agents keep a settled task as `current_task`, so only a
     // settlement made during this turn may outrank a late provider failure.
     let task_open_at_start = ctx
@@ -73,9 +94,19 @@ pub(crate) async fn execute(
         .filter(|t| t.creator == Actor::agent(ctx.agent.id))
         .collect();
     let queued_inbox = runtime.store.inbox(ctx.agent.id, ctx.agent.inbox_cursor)?;
-    // Messages whose images would not fit one input line stay queued: they
-    // are steered in mid-turn or open the next turn.
-    let pending_inbox = aether_context::render::deliverable_prefix(&queued_inbox);
+    let refused = refused_input.take().filter(|_| pending_replay.is_none());
+    debug_assert!(
+        refused
+            .as_ref()
+            .is_none_or(|input| input.up_to <= ctx.agent.inbox_cursor)
+    );
+    let retrying_refused = refused.is_some();
+    // Keep new messages queued behind a replay check or a refused request.
+    let pending_inbox = if verifying_replay || retrying_refused {
+        &[]
+    } else {
+        aether_context::render::deliverable_prefix(&queued_inbox)
+    };
     ctx.user_reply_pending |= crate::turn::has_direct_user_message(pending_inbox);
     let pending_approvals: Vec<ApprovalRequest> = runtime
         .store
@@ -86,7 +117,8 @@ pub(crate) async fn execute(
     // A handoff onto this engine owes a checkpoint: the previous model's
     // context is folded here, before the engine is told anything.
     let mut checkpoint = runtime.store.latest_checkpoint(ctx.agent.id)?;
-    if let Some(trigger) = crate::turn::compaction_pending_for_turn(runtime, ctx)?
+    if pending_replay.is_none()
+        && let Some(trigger) = crate::turn::compaction_pending_for_turn(runtime, ctx)?
         && let Some(fresh) = crate::turn::compact(
             runtime,
             ctx,
@@ -159,6 +191,22 @@ pub(crate) async fn execute(
         String::new()
     };
     status.push_str(&resume_notes);
+    let mut initial_input =
+        lost_session::submitted_inbox(runtime, ctx, pending_replay.as_ref())?.or(refused);
+    let stage_inbox = pending_replay.is_some()
+        || (kind == EngineKind::CODEX && ctx.agent.engine_session.is_some());
+    // Retained Claude input is committed before dispatch but tracked for live fallback.
+    let retained_claude = kind == EngineKind::CLAUDE_CODE && ctx.agent.engine_session.is_some();
+    if (stage_inbox || retained_claude) && !verifying_replay && !retrying_refused {
+        debug_assert!(initial_input.is_none());
+        initial_input = PendingInbox::from_assembled(&assembled, pending_inbox);
+        debug_assert!(
+            initial_input
+                .as_ref()
+                .is_none_or(|input| input.up_to > ctx.agent.inbox_cursor)
+        );
+    }
+    let defer_current = stage_inbox && assembled.consumed_up_to.is_some();
     let mut snapshot = assembled.snapshot;
     snapshot.memory_retrieval = memories.trace.clone();
     // Explicit (or model-default) effort is independent of registry capability
@@ -176,27 +224,49 @@ pub(crate) async fn execute(
     {
         layer.text = Some(status);
     }
-    let message = if assembled.synthesized_task_message {
+    let current_user = if retrying_refused {
+        initial_input.as_ref().map(|input| &input.message)
+    } else {
+        assembled.new_user_message.as_ref()
+    };
+    let message = if assembled.synthesized_task_message && !retrying_refused {
         // The hoisted assignment already carries the complete objective.
         // Use provenance, never text matching, to distinguish real user input.
         String::new()
     } else {
-        assembled
-            .new_user_message
-            .as_ref()
+        current_user
             .map(|m| m.text())
             .filter(|text| !text.trim().is_empty())
             .unwrap_or_else(|| "Continue with your task.".into())
     };
-    let message_images = assembled
-        .new_user_message
-        .as_ref()
+    let message_images = current_user
         .map(|message| runtime.engine_images(message))
         .unwrap_or_default();
     // A retained session already holds what it was sent, so an unchanged
     // task or checkpoint is not repeated into it; the nonce marks this
     // turn's harness blocks as unforgeable by earlier-written content.
     let nonce = ulid::Ulid::generate().to_string();
+    let replay_image_count = message_images.len()
+        + assembled
+            .reference_turn
+            .and_then(|at| snapshot.messages.get(at))
+            .map_or(0, |message| {
+                message
+                    .content
+                    .iter()
+                    .filter(|block| matches!(block, ContentBlock::ImageRef(_)))
+                    .count()
+            });
+    // Sent only if the engine loses its session: then the fresh one replays it.
+    let (history, reference_turn) = match assembled.native_history_before_trim {
+        Some(history) => (history, None),
+        None => (
+            std::mem::take(&mut snapshot.messages),
+            assembled.reference_turn,
+        ),
+    };
+    let mut replay =
+        contract::Replay::from_tail(history, reference_turn, current_user).with_tool_ids();
     let prepared = contract::prepare_user_prompt(
         &mut snapshot,
         &message,
@@ -205,7 +275,31 @@ pub(crate) async fn execute(
             nonce: &nonce,
         },
     );
-    let prompt = prepared.prompt.clone();
+    let network_access = ctx.agent.scope.network == aether_core::agent::NetworkPolicy::Allowed;
+    let bypass_permissions = ctx.agent.config.approval.require_for.is_empty();
+    let network_note = if kind == EngineKind::CODEX {
+        aether_engine::codex_app::fresh_turn_network_note(network_access, bypass_permissions)
+    } else {
+        None
+    };
+    let replay_limit = replay_prompt_byte_limit(
+        &snapshot,
+        resolved.model.capabilities.context_window,
+        replay_image_count,
+        network_note,
+    );
+    let prompt = if let Some(pending) = pending_replay.as_ref().filter(|p| p.submission.is_none()) {
+        let replacement = prepared.replacement_prompt(&mut replay, replay_limit);
+        if pending.report_teardown
+            && let Some(session) = pending.lost_session.as_deref()
+        {
+            lost_session::report_teardown_replay(runtime, ctx, session, &replay)?;
+        }
+        contract::resend_everything(&mut snapshot, &prepared, replacement)
+            .unwrap_or_else(|| prepared.prompt.clone())
+    } else {
+        prepared.prompt.clone()
+    };
     let vision = resolved.model.capabilities.vision;
     let images = with_reference_images(runtime, ctx, &snapshot, vision, message_images);
     recompute_snapshot_accounting(&mut snapshot);
@@ -218,14 +312,17 @@ pub(crate) async fn execute(
             layers: snapshot.layers.clone(),
         }))
         .mutate(Mutation::PutSnapshot(snapshot.clone()));
-    if let Some(user) = &assembled.new_user_message {
+    if !defer_current
+        && !retrying_refused
+        && let Some(user) = current_user
+    {
         commit.push_event(ctx.draft(EventKind::AgentMessage {
             role: MessageRole::User,
             content: user.content.clone(),
             invocation: None,
         }));
     }
-    if let Some(up_to) = assembled.consumed_up_to {
+    if !defer_current && let Some(up_to) = assembled.consumed_up_to {
         ctx.agent.inbox_cursor = up_to;
         ctx.agent.updated_at = now();
         commit.push_event(ctx.draft(EventKind::InboxConsumed {
@@ -240,7 +337,7 @@ pub(crate) async fn execute(
     // commit writes back, so both run under it.
     {
         let hold = runtime.hold();
-        if assembled.consumed_up_to.is_some() {
+        if !defer_current && assembled.consumed_up_to.is_some() {
             commit.push_mutation(Mutation::UpsertAgent(crate::turn::agent_row(
                 runtime, ctx, &hold,
             )?));
@@ -271,7 +368,7 @@ pub(crate) async fn execute(
             .filter(|usage| Some(&usage.session) == ctx.agent.engine_session.as_ref())
             .and_then(|usage| usage.models.clone()),
         new_session_id: aether_engine::new_session_id(),
-        session_recorder: Some(super::session_recorder(runtime, ctx.agent.id)),
+        session_recorder: None,
         model: Some(resolved.model.id.clone()),
         // Launch the same explicit override (or omission) the ledger recorded.
         effort: snapshot.params.effort_effective,
@@ -294,8 +391,8 @@ pub(crate) async fn execute(
                     || *tokens < resolved.model.capabilities.context_window
             }),
         lean_host_context: ctx.agent.config.host_context.is_lean(),
-        network_access: ctx.agent.scope.network == aether_core::agent::NetworkPolicy::Allowed,
-        bypass_permissions: ctx.agent.config.approval.require_for.is_empty(),
+        network_access,
+        bypass_permissions,
         temp_dir: None,
         build_env: Vec::new(),
         mcp: None,
@@ -324,11 +421,12 @@ pub(crate) async fn execute(
     let mut pending_prompt = turn.prompt.clone();
     // An earlier attempt of this turn reached the model, so its session holds
     // the prompt: it may only be continued, never sent the prompt again.
-    let mut delivered = false;
+    let mut resumed_after_failure = false;
     let mut earlier_tools = false;
     // A fold replaced what the session held, the pictures included.
     let mut folded_this_turn = false;
     let mut recovered_session = false;
+    let mut replay_inspection;
     let mut stalls = 0u32;
     let mut run = loop {
         if cancel.is_cancelled() {
@@ -351,12 +449,36 @@ pub(crate) async fn execute(
             });
         turn.temp_dir = crate::turn::agent_temp_dir(runtime, ctx.agent.id)?;
         turn.build_env = crate::build_cache::prepare(runtime, &ctx.agent)?;
+        let staged_input = initial_input
+            .as_ref()
+            .filter(|input| input.up_to > ctx.agent.inbox_cursor);
+        turn.session_recorder = Some(
+            match lost_session::recorder(
+                runtime,
+                ctx,
+                pending_replay.as_ref(),
+                kind,
+                &turn.prompt,
+                staged_input,
+            ) {
+                Ok(recorder) => recorder,
+                Err(aether_engine::EngineError::StaleReplaySelection) => {
+                    return Ok(EngineLink::Done(Next::Ready));
+                }
+                Err(error) => return Err(RuntimeError::Internal(error.to_string())),
+            },
+        );
         let (req_tx, mut req_rx) = mpsc::channel(16);
         let registered = EngineTurnGuard::register(
             runtime,
             ctx.agent.id,
             EngineTurnHandle { token, tx: req_tx },
         );
+        let tracking_input =
+            pending_replay.is_some() || (kind == EngineKind::CODEX && staged_input.is_some());
+        let checking_submission = pending_replay
+            .as_ref()
+            .is_some_and(|p| p.submission.is_some());
         let mut run = drive(
             runtime,
             ctx,
@@ -368,6 +490,8 @@ pub(crate) async fn execute(
             &mut effects,
             resolved,
             &cancel,
+            &mut initial_input,
+            tracking_input && !checking_submission,
         )
         .await?;
         let pending_request = !req_rx.is_empty();
@@ -392,6 +516,91 @@ pub(crate) async fn execute(
                 run.outcome.error.as_deref().unwrap_or("unknown error"),
             ),
         };
+        if tracking_input {
+            pending_replay =
+                lost_session::after_run(runtime, ctx, &run, pending_replay.as_ref(), class)?;
+        }
+        replay_inspection =
+            lost_session::inspect_uncertain_submission(runtime, &run, pending_replay.as_ref());
+        let verify_after_retry = !checking_submission
+            && pending_replay
+                .as_ref()
+                .is_some_and(|p| p.lost_session.is_none())
+            && crate::exhaustion::native_transient(class);
+        // A crossed grant is not a lost session: retrying would spend past a
+        // budget that is already gone. Nor is a transient failure to reopen
+        // it: that session still holds its context and is waited out below.
+        if run.park.is_none()
+            && run.budget_stop.is_none()
+            && !cancel.is_cancelled()
+            && !run.outcome.interrupted
+            && run.outcome.session_lost
+            && !crate::exhaustion::native_suspends(class)
+            && !crate::exhaustion::native_transient(class)
+            && run.unanswered()
+            && !pending_request
+            && !recovered_session
+            && replay_inspection.is_none()
+            && !resumed_after_failure
+            && (!run.outcome.teardown_unconfirmed || run.outcome.prompt_not_submitted)
+            && let Some(session) = turn.session.as_deref()
+        {
+            recovered_session = true;
+            let replacement = prepared.replacement_prompt(&mut replay, replay_limit);
+            pending_replay =
+                lost_session::replace(runtime, ctx, kind, session, &run.outcome, &replay)?;
+            if kind == EngineKind::CODEX && pending_replay.is_none() {
+                run.outcome.interrupted = true;
+                run.outcome.error =
+                    Some("Codex replay deferred because the model chain or session changed".into());
+                break run;
+            }
+            turn.session = None;
+            turn.session_usage = Usage::default();
+            turn.session_model_usage = None;
+            // The refused session retained nothing, so anything left out of
+            // this prompt because it already held it must go in after all.
+            // The snapshot is rewritten to what is really sent, its tail and
+            // token_estimate recomputed over the rewritten messages, and the
+            // `SnapshotCreated` re-announced so a store rebuilt from events
+            // matches the stored row instead of the trimmed turn's record.
+            if let Some(prompt) = contract::resend_everything(&mut snapshot, &prepared, replacement)
+            {
+                turn.prompt = prompt;
+                let message_images = std::mem::take(&mut turn.images);
+                turn.images =
+                    with_reference_images(runtime, ctx, &snapshot, vision, message_images);
+                pending_prompt.clone_from(&turn.prompt);
+                recompute_snapshot_accounting(&mut snapshot);
+                runtime.apply(
+                    Commit::new()
+                        .event(ctx.draft(EventKind::SnapshotCreated {
+                            snapshot: snapshot.id,
+                            turn: ctx.turn,
+                            model: snapshot.model.clone(),
+                            token_estimate: snapshot.token_estimate,
+                            layers: snapshot.layers.clone(),
+                        }))
+                        .mutate(Mutation::PutSnapshot(snapshot.clone())),
+                )?;
+            }
+            continue;
+        }
+        if run.outcome.teardown_unconfirmed {
+            lost_session::fence(runtime, ctx, pending_replay.as_ref())?;
+        }
+        if run.outcome.stale_replay_selection && !cancel.is_cancelled() {
+            debug_assert!(run.outcome.prompt_not_submitted);
+            debug_assert!(
+                pending_replay
+                    .as_ref()
+                    .is_none_or(|p| p.submission.is_none())
+            );
+            return Ok(EngineLink::Done(Next::Ready));
+        }
+        if replay_inspection.is_some() && !verify_after_retry {
+            break run;
+        }
         if run.stalled.is_none() {
             super::stall::clear_problem(runtime, ctx);
         }
@@ -410,58 +619,8 @@ pub(crate) async fn execute(
                 break run;
             }
         }
-        // A crossed grant is not a lost session: retrying would spend past a
-        // budget that is already gone. Nor is a transient failure to reopen
-        // it: that session still holds its context and is waited out below.
-        if run.park.is_none()
-            && run.budget_stop.is_none()
-            && !cancel.is_cancelled()
-            && !run.outcome.interrupted
-            && run.outcome.session_lost
-            && !crate::exhaustion::native_suspends(class)
-            && !crate::exhaustion::native_transient(class)
-            && run.unanswered()
-            && !pending_request
-            && !recovered_session
-            && !delivered
-            && turn.session.is_some()
-        {
-            recovered_session = true;
-            tracing::warn!(agent = %ctx.agent.id, "engine session could not be resumed; starting a fresh one");
-            turn.session = None;
-            turn.session_usage = Usage::default();
-            turn.session_model_usage = None;
-            ctx.agent.engine_session = None;
-            // The refused session retained nothing, so anything left out of
-            // this prompt because it already held it must go in after all.
-            // The snapshot is rewritten to what is really sent, its tail and
-            // token_estimate recomputed over the rewritten messages, and the
-            // `SnapshotCreated` re-announced so a store rebuilt from events
-            // matches the stored row instead of the trimmed turn's record.
-            ctx.agent.engine_sent = None;
-            if turn.prompt != prepared.full_prompt {
-                turn.prompt = contract::resend_everything(&mut snapshot, &prepared);
-                let message_images = std::mem::take(&mut turn.images);
-                turn.images =
-                    with_reference_images(runtime, ctx, &snapshot, vision, message_images);
-                pending_prompt.clone_from(&turn.prompt);
-                recompute_snapshot_accounting(&mut snapshot);
-                runtime.apply(
-                    Commit::new()
-                        .event(ctx.draft(EventKind::SnapshotCreated {
-                            snapshot: snapshot.id,
-                            turn: ctx.turn,
-                            model: snapshot.model.clone(),
-                            token_estimate: snapshot.token_estimate,
-                            layers: snapshot.layers.clone(),
-                        }))
-                        .mutate(Mutation::PutSnapshot(snapshot.clone())),
-                )?;
-            }
-            let hold = runtime.hold();
-            let row = crate::turn::agent_row_with_session(runtime, ctx, &hold)?;
-            runtime.apply_held(hold, Commit::new().mutate(Mutation::UpsertAgent(row)))?;
-            continue;
+        if run.outcome.teardown_unconfirmed {
+            break run;
         }
         let auth = auth_retry.applies(runtime, &ctx.agent, engine.kind(), model, class)?;
         let session_known = ctx.agent.engine_session.is_some();
@@ -487,6 +646,11 @@ pub(crate) async fn execute(
             super::transient::Retry::Unconfirmed => {
                 gave_up = Some(super::transient::UNCONFIRMED_CLEANUP.to_owned());
                 break run;
+            }
+            super::transient::Retry::Resume(super::transient::Resume::Continue)
+                if initial_input.is_some() =>
+            {
+                super::transient::Resume::Recheck
             }
             super::transient::Retry::Resume(resume) => resume,
         };
@@ -568,24 +732,32 @@ pub(crate) async fn execute(
             run.budget_stop = Some(crossed);
             break run;
         }
+        if verify_after_retry {
+            // Re-enter through the saved-prompt verifier with the original input still staged.
+            return Ok(EngineLink::Done(Next::Ready));
+        }
         earlier_tools |= run.ran_tools;
         folded_this_turn |= run.compacted;
         match resume {
             super::transient::Resume::Replay => {}
             super::transient::Resume::Continue => {
-                delivered = true;
+                resumed_after_failure = true;
                 pending_prompt = super::transient::continuation_note(class);
                 turn.prompt.clone_from(&pending_prompt);
                 // The session holds the message's images with its prompt.
                 turn.images.clear();
             }
             super::transient::Resume::Recheck => {
-                delivered = true;
+                resumed_after_failure = true;
                 turn.prompt = super::transient::recheck_note(class, &pending_prompt);
             }
         }
         run_settled = false;
-        turn.session.clone_from(&ctx.agent.engine_session);
+        if pending_replay.is_some() {
+            turn.session = None;
+        } else {
+            turn.session.clone_from(&ctx.agent.engine_session);
+        }
         if turn.session.is_none() {
             // Nothing reported a session, so nothing in one can be lost; a
             // fresh id keeps a half-created one from colliding with the retry.
@@ -742,6 +914,10 @@ pub(crate) async fn execute(
         }
         EngineVerdict::Ran => {}
     }
+    if let Some(detail) = replay_inspection {
+        super::outcome::record_engine_partial(runtime, ctx, &snapshot, &detail, uncommitted)?;
+        return Ok(EngineLink::Done(Next::NeedsInspection(detail)));
+    }
     if outcome.interrupted && !hard_exhaustion {
         let next = super::outcome::record_engine_interrupted(
             runtime,
@@ -771,6 +947,7 @@ pub(crate) async fn execute(
             return Ok(EngineLink::Done(Next::Interrupted));
         }
         if crate::exhaustion::native_suspends(class) {
+            *refused_input = initial_input.filter(|input| input.up_to <= ctx.agent.inbox_cursor);
             return Ok(EngineLink::Exhausted { class, error });
         }
         return Ok(EngineLink::Done(Next::Failed(error)));
@@ -778,7 +955,8 @@ pub(crate) async fn execute(
     // Nothing said and nothing billed: the model never saw the prompt. The
     // blank reply below then counts as a silent turn, never as an answer.
     let blank = outcome.text.as_deref().is_none_or(|t| t.trim().is_empty());
-    if blank && !delivered && !invoked && no_usage && outcome.usage.total_tokens() == 0 {
+    if blank && !resumed_after_failure && !invoked && no_usage && outcome.usage.total_tokens() == 0
+    {
         record_unanswered_prompt(runtime, ctx, engine.kind(), &snapshot)?;
     }
     // `effects.next` was taken above (`next`) and never reassigned since, so
@@ -1226,10 +1404,35 @@ pub(super) fn test_run() -> DriveResult {
     }
 }
 
-/// The turn's images with the task's reference images ahead of them, when
-/// this turn sends the assignment: a fresh session, a resend after a failed
-/// resume, or the first turn after the session was compacted. A session that
-/// retains the assignment already holds them.
+fn replay_prompt_byte_limit(
+    snapshot: &aether_core::snapshot::InvocationSnapshot,
+    context_window: u32,
+    image_count: usize,
+    network_note: Option<&str>,
+) -> usize {
+    use aether_context::estimate::TokenEstimator;
+    use aether_core::snapshot::LayerKind;
+
+    let fixed_tokens = snapshot
+        .layers
+        .iter()
+        .filter(|layer| layer.kind != LayerKind::RecentTail)
+        .fold(0_u32, |total, layer| total.saturating_add(layer.tokens));
+    debug_assert!(snapshot.layers.iter().all(|layer| layer.text.is_none()));
+    debug_assert!(snapshot.params.max_output_tokens.is_some());
+    // Only the Codex app-server adds a separate text item to the fresh prompt.
+    let network_tokens = network_note.map_or(0, |note| TokenEstimator.text(note) + 4);
+    let text_tokens = context_window
+        .saturating_sub(snapshot.params.max_output_tokens.unwrap_or_default())
+        .saturating_sub(fixed_tokens)
+        .saturating_sub(network_tokens)
+        .saturating_sub(TokenEstimator.stored_image_tokens(image_count))
+        .saturating_sub(4);
+    TokenEstimator.text_byte_budget(text_tokens)
+}
+
+/// Prepend the task's reference images when sending its assignment. A session
+/// that retains the assignment already holds them.
 fn with_reference_images(
     runtime: &Runtime,
     ctx: &TurnCtx,

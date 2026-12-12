@@ -53,6 +53,9 @@ pub struct TurnState {
     /// Messages to steer with once the turn has an id.
     pub queued_input: Vec<crate::EngineInput>,
     pub done: bool,
+    /// Codex reported `turn/completed`, which it sends only once the turn's
+    /// rollout is written: the server holds nothing left to save.
+    pub(super) completed: bool,
     pub(super) cancelling: bool,
 }
 
@@ -88,6 +91,7 @@ impl TurnState {
             requests: HashMap::new(),
             queued_input: Vec::new(),
             done: false,
+            completed: false,
             cancelling: false,
         }
     }
@@ -193,6 +197,7 @@ impl TurnState {
                     || unexpected_interrupt
                     || (status == "interrupted" && error.is_some());
                 self.done = true;
+                self.completed = true;
                 let mut events = Vec::new();
                 // Billing rides these updates alone, so a turn that saw none
                 // is billed zero - loudly, never silently.

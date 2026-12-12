@@ -6,6 +6,7 @@ use aether_core::model::{ContentBlock, Message, ToolResultBlock, ToolSpec};
 /// What a stored image costs: the providers scale one down to about this
 /// many tokens whatever its file size.
 const STORED_IMAGE_TOKENS: u32 = 1_600;
+const BYTES_PER_TOKEN: f64 = 3.6;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TokenEstimator;
@@ -17,7 +18,18 @@ impl TokenEstimator {
     }
 
     pub(crate) fn text_bytes(&self, bytes: usize) -> u32 {
-        (bytes as f64 / 3.6).ceil() as u32
+        (bytes as f64 / BYTES_PER_TOKEN).ceil() as u32
+    }
+
+    /// Byte limit for text that must fit in an estimated token budget.
+    pub fn text_byte_budget(&self, tokens: u32) -> usize {
+        (f64::from(tokens) * BYTES_PER_TOKEN).floor() as usize
+    }
+
+    pub fn stored_image_tokens(&self, count: usize) -> u32 {
+        u32::try_from(count)
+            .unwrap_or(u32::MAX)
+            .saturating_mul(STORED_IMAGE_TOKENS)
     }
 
     pub fn message(&self, message: &Message) -> u32 {

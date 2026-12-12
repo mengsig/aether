@@ -287,6 +287,61 @@ async fn engine_exhaustion_uses_fallback_without_crossing_native_sessions() {
 }
 
 #[tokio::test]
+async fn a_codex_fallback_replays_after_its_teardown_is_unconfirmed() {
+    let engine = QueuedEngine::new(vec![
+        vec![EngineEvent::Done(EngineOutcome {
+            is_error: true,
+            error: Some("You've hit your Fable limit; resets tomorrow 14:00".into()),
+            ..Default::default()
+        })],
+        session_recovery::history_with_receipt("fenced-codex".into(), true).into(),
+        session_recovery::history_with_receipt("new-codex".into(), false).into(),
+    ]);
+    let h = harness_with_engine(engine.clone(), Arc::default(), Arc::default()).await;
+    let primary = ModelRef::new("claude-code", "haiku");
+    let (agent, _) = h
+        .runtime
+        .create_agent(
+            CreateAgentSpec {
+                role: "assistant".into(),
+                start: true,
+                model: Some(primary.clone()),
+                fallbacks: vec![ModelRef::new("codex", "gpt-6.1-sol")],
+                ..Default::default()
+            },
+            Actor::user(),
+        )
+        .unwrap();
+    for (turn, text) in [(1, "check the ledger"), (2, "what did it find?")] {
+        h.runtime
+            .send_message(agent.id, vec![ContentBlock::text(text)], Actor::user())
+            .unwrap();
+        let waited = tokio::time::timeout(
+            Duration::from_secs(4),
+            wait_for(h.store.as_ref(), agent.id, |a| {
+                a.stats.turns >= turn && a.status.kind() == AgentStatusKind::Waiting
+            }),
+        )
+        .await
+        .expect("fallback settled");
+        assert_eq!(waited.model, primary);
+        if turn == 1 {
+            assert!(
+                waited.engine_session.is_none(),
+                "the Codex fallback was fenced"
+            );
+        }
+    }
+    assert_eq!(*engine.sessions.lock().unwrap(), vec![None, None, None]);
+    let prompts = engine.prompts.lock().unwrap().clone();
+    assert!(
+        prompts[2].contains(session_recovery::PRIOR_OUTPUT),
+        "the Codex fallback lost its replay"
+    );
+    h.runtime.shutdown().await;
+}
+
+#[tokio::test]
 async fn an_exhausted_engine_cause_survives_an_unrelated_fallback_failure() {
     let engine = QueuedEngine::new(vec![
         vec![EngineEvent::Done(EngineOutcome {

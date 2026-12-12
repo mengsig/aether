@@ -1,6 +1,9 @@
 //! Native engine driver.
 use std::collections::VecDeque;
 
+use super::events::SYNTHETIC_ERROR_MODEL;
+use super::lost_session::acknowledge_native_input;
+use super::steering::PendingInbox;
 use super::{
     Arc, BACKGROUND_GRACE, BTreeSet, BusMessage, CancellationToken, Commit, ContentBlock, Crossed,
     DeltaKind, Engine, EngineEvent, EngineOutcome, EngineRequest, EngineTurn, EventKind,
@@ -163,6 +166,25 @@ fn event_may_start_request(event: &EngineEvent) -> bool {
     )
 }
 
+fn confirms_prompt_delivery(event: &EngineEvent) -> bool {
+    match event {
+        EngineEvent::Done(outcome) => {
+            !outcome.prompt_not_submitted
+                && !outcome.is_error
+                && !outcome.interrupted
+                && !outcome.forced
+        }
+        EngineEvent::Assistant { model, .. }
+        | EngineEvent::Delta(aether_core::model::StreamEvent::MessageStart { model, .. }) => {
+            model.as_deref() != Some(SYNTHETIC_ERROR_MODEL)
+        }
+        EngineEvent::BackgroundTask { .. }
+        | EngineEvent::ToolResult { .. }
+        | EngineEvent::InputAccepted => false,
+        _ => event_may_start_request(event),
+    }
+}
+
 /// Begin the wind-down for the end a harness action just recorded.
 #[allow(clippy::too_many_arguments)]
 fn begin_park(
@@ -200,11 +222,14 @@ fn begin_park(
 
 fn failed_launch(
     error: aether_engine::EngineError,
+    kind: super::EngineKind,
     pricing: TurnPricing,
     user_cancelled: bool,
 ) -> DriveResult {
     debug_assert!(pricing.billed.is_none() || pricing.estimate.is_none());
     let prompt_not_submitted = error.proves_no_submission();
+    let teardown_unconfirmed =
+        kind == super::EngineKind::CODEX && matches!(error, aether_engine::EngineError::Exited(_));
     debug_assert!(
         pricing
             .billed
@@ -217,6 +242,11 @@ fn failed_launch(
             is_error: true,
             error: Some(error.to_string()),
             prompt_not_submitted,
+            teardown_unconfirmed,
+            stale_replay_selection: matches!(
+                error,
+                aether_engine::EngineError::StaleReplaySelection
+            ),
             ..Default::default()
         },
         receipt_seen: false,
@@ -234,7 +264,7 @@ fn failed_launch(
         request_usage_seen: false,
         budget_stop: None,
         pricing,
-        cleaned_up: true,
+        cleaned_up: !teardown_unconfirmed,
         uncommitted: Uncommitted::default(),
         stalled: None,
         answer_jobs: crate::turn::AnswerJobs::Idle,
@@ -282,6 +312,8 @@ pub(super) async fn drive(
     effects: &mut ToolEffects,
     resolved: &ResolvedModel,
     cancel: &CancellationToken,
+    initial_input: &mut Option<PendingInbox>,
+    mut acknowledge_replay: bool,
 ) -> Result<DriveResult> {
     // The registry's price is the cost authority when it has one, exactly as
     // on the API path. The engine's own turn total is the fallback, so a
@@ -306,20 +338,34 @@ pub(super) async fn drive(
     {
         Ok(r) => r,
         Err(e) => {
-            return Ok(failed_launch(e, pricing, cancel.is_cancelled()));
+            return Ok(failed_launch(
+                e,
+                engine.kind(),
+                pricing,
+                cancel.is_cancelled(),
+            ));
         }
     };
     let mut input = run.input.take();
     let decisions = run.decisions.take();
     let stop = run.stop.take();
-    let inbox_before = ctx.agent.inbox_cursor;
+    let initial_cursor = initial_input
+        .as_ref()
+        .map_or(ctx.agent.inbox_cursor, |input| input.up_to);
+    let inbox_before = initial_cursor;
     let mut activity_seen = false;
     let mut receipt_seen = false;
+    let mut cleaned_up = false;
+    let mut cleanup_expired = false;
     let mut request_after_stop = false;
     let mut receipt_input_cursor = inbox_before;
     let mut steering = Steering::new(inbox_before);
     // Delivered between context assembly and now: hand it over straight away.
-    steer(runtime, ctx, &mut steering, &mut input).await?;
+    if initial_input.is_some() || acknowledge_replay {
+        steering.retry = true;
+    } else {
+        steer(runtime, ctx, &mut steering, &mut input).await?;
+    }
     // A question the engine is blocked on; the next message answers it.
     let mut question: Option<String> = None;
     let mut state = StreamState::new(pricing, resolved.clone());
@@ -446,7 +492,7 @@ pub(super) async fn drive(
                     park_reply.is_some(),
                 );
                 if started.killed() {
-                    reap_grace = Some(ReapGrace::start());
+                    reap_grace = Some(ReapGrace::start(engine.kind()));
                 }
                 park = Some(started);
             }
@@ -508,7 +554,7 @@ pub(super) async fn drive(
             overdue_reason = stopped.error.clone();
             settled = Some(stopped);
             // Reaped like a park: the next turn must not resume a session still being killed.
-            reap_grace = Some(ReapGrace::start());
+            reap_grace = Some(ReapGrace::start(engine.kind()));
             continue;
         }
         // Only the events buffered when it arrived: later ones cannot hold it back.
@@ -527,7 +573,8 @@ pub(super) async fn drive(
                     Some(tx) => tx.reserve().await.is_ok(),
                     None => false,
                 }
-            }, if steering.retry && input.is_some() && park.is_none() && question.is_none() => {
+            }, if steering.retry && input.is_some() && park.is_none() && question.is_none()
+                && initial_input.is_none() && !acknowledge_replay => {
                 if ready {
                     flush_accounting(runtime, ctx, &mut state.accounting)?;
                     steer(runtime, ctx, &mut steering, &mut input).await?;
@@ -564,6 +611,9 @@ pub(super) async fn drive(
                     subtree.note_own_commits(runtime.store.commits().saturating_sub(commits_before));
                 }
                 let active = ev.as_ref().is_some_and(|event| event_has_activity(event, ctx));
+                if ev.as_ref().is_some_and(confirms_prompt_delivery) {
+                    acknowledge_native_input(runtime, ctx, initial_input, &mut acknowledge_replay)?;
+                }
                 tool_touch_pending |= active;
                 if let Some(EngineEvent::Done(outcome)) = &ev {
                     // A requested park stop only loses usage if a request began after it.
@@ -582,14 +632,17 @@ pub(super) async fn drive(
                 activity_seen |= active;
                 state.interruption = interruption_cause(runtime, ctx, cancel, park.as_ref(), budget_stop.as_ref());
                 match ev {
-                None => break settled.take().unwrap_or_else(|| EngineOutcome {
+                None => {
+                    cleaned_up = true;
+                    break settled.take().unwrap_or_else(|| EngineOutcome {
                     is_error: true,
                     error: Some(match reap_grace {
                         Some(_) => "engine stopped after a harness tool ended the turn".into(),
                         None => "engine stream ended unexpectedly".into(),
                     }),
                     ..Default::default()
-                }),
+                    });
+                }
                 // Being reaped: keep its last word, but the turn is not over
                 // until the stream closes, which is when the process is gone.
                 Some(EngineEvent::Done(o)) if reap_grace.is_some() || stopping(&park) || cancel.is_cancelled() => {
@@ -604,7 +657,7 @@ pub(super) async fn drive(
                         outcome.error = Some(error);
                         outcome.is_error = true;
                     }
-                    reap_grace.get_or_insert_with(ReapGrace::start);
+                    reap_grace.get_or_insert_with(|| ReapGrace::start(engine.kind()));
                 }
                 Some(EngineEvent::Done(o)) => {
                     answered_over_jobs = !background.is_empty();
@@ -669,7 +722,7 @@ pub(super) async fn drive(
                             && !park.killed()
                         {
                             park.stop_now(&engine_cancel);
-                            reap_grace = Some(ReapGrace::start());
+                            reap_grace = Some(ReapGrace::start(engine.kind()));
                         } else if park.is_none() {
                             // Decided at the loop's top, once buffered events are handled.
                             held_park_due = true;
@@ -680,7 +733,7 @@ pub(super) async fn drive(
                     if park.is_some() {
                         // Taken in after the turn's end was decided, only to be stopped:
                         // the model never acts on it, so it stays queued and wakes the next turn.
-                        steering.rewind(ctx.agent.inbox_cursor);
+                        steering.rewind(ctx.agent.inbox_cursor.max(initial_cursor));
                     } else if let Some(pending) = steering.outstanding.pop_front() {
                         record_consumed(runtime, ctx, pending)?;
                     }
@@ -692,7 +745,7 @@ pub(super) async fn drive(
                 }
                 Some(EngineEvent::InputRejected { reason }) => {
                     tracing::warn!(agent = %ctx.agent.id, %reason, "engine refused a steered message; it waits for the next turn");
-                    steering.rewind(ctx.agent.inbox_cursor);
+                    steering.rewind(ctx.agent.inbox_cursor.max(initial_cursor));
                     // Nothing else owed: the result already in hand is final.
                     if background.is_empty()
                         && let Some(o) = settled.take()
@@ -847,10 +900,9 @@ pub(super) async fn drive(
             // The park's own timer stopped the process. From here the turn
             // only reaps what the engine measured before it went.
             Some(()) = stop_fired_rx.recv(), if reap_grace.is_none() => {
-                reap_grace = Some(ReapGrace::start());
+                reap_grace = Some(ReapGrace::start(engine.kind()));
             }
-            // The stopped process did not report in. Its result is a floor,
-            // not a sum, and the next turn may resume the session anyway.
+            // A stopped Codex process without a receipt may still own its thread.
             () = async {
                 match reap_grace.as_mut() {
                     Some(grace) => grace.spent().await,
@@ -858,6 +910,7 @@ pub(super) async fn drive(
                 }
             } => {
                 tracing::warn!(agent = %ctx.agent.id, "stopped engine did not exit within the reap grace");
+                cleanup_expired = true;
                 break settled.take().unwrap_or_default();
             }
             // What the engine owed was not answered in time.
@@ -905,6 +958,7 @@ pub(super) async fn drive(
                 if let Some((req, settled)) = next {
                     receipt_seen = false;
                     activity_seen = true;
+                    acknowledge_native_input(runtime, ctx, initial_input, &mut acknowledge_replay)?;
                     // What the engine spent before it asked is on the record
                     // before whatever the request commits.
                     flush_accounting(runtime, ctx, &mut state.accounting)?;
@@ -960,7 +1014,7 @@ pub(super) async fn drive(
                                 stop_fired_tx.clone(),
                             )
                         {
-                            reap_grace = Some(ReapGrace::start());
+                            reap_grace = Some(ReapGrace::start(engine.kind()));
                         }
                     } else if stopping(&park) || overdue_reason.is_some() {
                         // The process is being killed. Nothing served now can
@@ -1009,7 +1063,7 @@ pub(super) async fn drive(
                                 park_reply.is_some(),
                             );
                             if started.killed() {
-                                reap_grace = Some(ReapGrace::start());
+                                reap_grace = Some(ReapGrace::start(engine.kind()));
                             }
                             park = Some(started);
                         }
@@ -1042,7 +1096,10 @@ pub(super) async fn drive(
                         None if native_wait.as_ref().is_some_and(|wait| wait.is_held()) => {}
                         // Steering: what arrived goes to the engine at its next
                         // step instead of waiting for this turn to end.
-                        None => steer(runtime, ctx, &mut steering, &mut input).await?,
+                        None if initial_input.is_none() && !acknowledge_replay => {
+                            steer(runtime, ctx, &mut steering, &mut input).await?;
+                        }
+                        None => {}
                     }
                 }
             }
@@ -1061,21 +1118,22 @@ pub(super) async fn drive(
         super::overdue::keep_reason(&mut outcome, reason);
     }
     let class = crate::exhaustion::engine_error_class(outcome.error.as_deref().unwrap_or(""));
-    let mut cleaned_up = false;
     // A refused sign-in may be relaunched too, so it waits for cleanup as well.
     let relaunchable = crate::exhaustion::native_transient(class)
         || class == aether_core::model::ModelErrorClass::Auth;
-    if outcome.is_error
+    let retry_cleanup = outcome.is_error
         && (stalled.is_some() || relaunchable)
         && park.is_none()
         && budget_stop.is_none()
-        && !outcome.interrupted
-        && !cancel.is_cancelled()
+        && !outcome.interrupted;
+    if !cleaned_up
+        && !cleanup_expired
+        && (engine.kind() == super::EngineKind::CODEX || retry_cleanup)
     {
-        // Done precedes native process cleanup; replay must wait for stream closure.
+        // A legacy Codex receipt arrives before process exit.
         drop(input.take());
         engine_cancel.cancel();
-        let mut cleanup_grace = ReapGrace::start();
+        let mut cleanup_grace = ReapGrace::start(engine.kind());
         loop {
             let accounting_deadline = state.accounting.deadline();
             tokio::select! {
@@ -1088,7 +1146,7 @@ pub(super) async fn drive(
                 }
                 () = cleanup_grace.spent() => {
                     activity_seen = true;
-                    tracing::warn!(agent = %ctx.agent.id, "failed engine did not close its stream; not retrying it");
+                    tracing::warn!(agent = %ctx.agent.id, "engine did not close its stream within the cleanup grace");
                     break;
                 }
                 request = req_rx.recv() => if let Some(request) = request {
@@ -1096,34 +1154,40 @@ pub(super) async fn drive(
                     activity_seen = true;
                     let _ = request.reply.send((TURN_IS_OVER.to_owned(), true));
                 },
-                event = next_event(&mut run.events, &mut kept) => match event {
-                    None => {
+                event = next_event(&mut run.events, &mut kept) => {
+                    let Some(event) = event else {
                         cleaned_up = true;
                         break;
+                    };
+                    if confirms_prompt_delivery(&event) {
+                        acknowledge_native_input(runtime, ctx, initial_input, &mut acknowledge_replay)?;
                     }
-                    Some(EngineEvent::Done(receipt)) => {
-                        observe_closing(&receipt, true, steering.sent_up_to, &mut receipt_seen, &mut receipt_input_cursor);
-                        activity_seen = true;
-                        merge_cleanup_receipt(&mut outcome, receipt);
-                    }
-                    Some(event) => {
-                        state.interruption = interruption_cause(runtime, ctx, cancel, park.as_ref(), budget_stop.as_ref());
-                        let active = event_has_activity(&event, ctx);
-                        receipt_seen &= !event_may_start_request(&event);
-                        activity_seen |= active;
-                        let usage_before = ctx.agent.stats.usage;
-                        handle_event(runtime, ctx, snapshot, event, &mut state)?;
-                        if ctx.agent.stats.usage != usage_before
-                            && budget_stop.is_none()
-                            && let Some(crossed) = budget_crossed(runtime, ctx, &mut subtree)?
-                        {
-                            budget_stop = Some(crossed);
+                    match event {
+                        EngineEvent::Done(receipt) => {
+                            observe_closing(&receipt, true, steering.sent_up_to, &mut receipt_seen, &mut receipt_input_cursor);
+                            activity_seen = true;
+                            merge_cleanup_receipt(&mut outcome, receipt);
+                        }
+                        event => {
+                            state.interruption = interruption_cause(runtime, ctx, cancel, park.as_ref(), budget_stop.as_ref());
+                            let active = event_has_activity(&event, ctx);
+                            receipt_seen &= !event_may_start_request(&event);
+                            activity_seen |= active;
+                            let usage_before = ctx.agent.stats.usage;
+                            handle_event(runtime, ctx, snapshot, event, &mut state)?;
+                            if ctx.agent.stats.usage != usage_before
+                                && budget_stop.is_none()
+                                && let Some(crossed) = budget_crossed(runtime, ctx, &mut subtree)?
+                            {
+                                budget_stop = Some(crossed);
+                            }
                         }
                     }
                 }
             }
         }
     }
+    outcome.teardown_unconfirmed |= engine.kind() == super::EngineKind::CODEX && !cleaned_up;
     // The turn is over: a timer still counting down would stop a process
     // that is no longer this turn's, and would misreport who stopped it.
     if let Some(park) = park.as_mut() {
@@ -1389,6 +1453,7 @@ fn merge_reaped_outcome(held: Option<EngineOutcome>, mut receipt: EngineOutcome)
     receipt.is_error |= held.is_error;
     receipt.forced |= held.forced;
     receipt.interrupted |= held.interrupted;
+    receipt.teardown_unconfirmed |= held.teardown_unconfirmed;
     receipt.error = receipt.error.or(held.error.take());
     if receipt.usage.total_tokens() > 0 || held.usage.total_tokens() == 0 {
         return receipt;
@@ -1396,6 +1461,7 @@ fn merge_reaped_outcome(held: Option<EngineOutcome>, mut receipt: EngineOutcome)
     held.is_error = receipt.is_error;
     held.forced = receipt.forced;
     held.interrupted = receipt.interrupted;
+    held.teardown_unconfirmed = receipt.teardown_unconfirmed;
     held.error = receipt.error;
     held
 }
@@ -1429,6 +1495,7 @@ fn merge_cleanup_receipt(outcome: &mut EngineOutcome, receipt: EngineOutcome) {
     }
     outcome.forced |= receipt.forced;
     outcome.interrupted |= receipt.interrupted;
+    outcome.teardown_unconfirmed |= receipt.teardown_unconfirmed;
 }
 
 fn interruption_cause(

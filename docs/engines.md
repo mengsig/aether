@@ -1083,6 +1083,35 @@ settings only take effect when the relevant session/configuration is refreshed.
 See [current limitations](known-limitations.md); the retired migration checklist
 is retained in the historical archive.
 
+When an engine cannot reopen the agent's session (Codex refuses
+`thread/resume`, Claude Code reports "No conversation found"), the turn runs
+once more on a fresh session. An `engine.session_lost` event records the
+engine, the lost session, the engine's redacted error and how many transcript
+messages the fresh session is sent. That session gets every hoisted layer,
+then the transcript since the checkpoint, then the message. Each replayed
+block carries its role, type and the turn's nonce. Codex holds
+the turn outcome while its app-server's process group exits and releases the
+thread's writer lock. If the teardown deadline expires, Aether keeps the
+outcome and replays the transcript into a fresh session on the next wake.
+Both engines pair parallel tool calls and results by ID before fitting the
+newest replay records. The replay reserves room for the new input, adapter
+additions and output. Codex records that replay is pending when it clears the lost
+session. Opening a Codex replacement thread leaves the obligation pending.
+An unsent replay goes to whichever native link the chain selects, together
+with the new input. The inbox stays unread until the engine acknowledges the
+input, so a replacement that fails before submission leaves the request and
+its attachments available. An API link builds its ordinary request from the durable
+transcript and clears the native replay with `engine.replay_abandoned` when it
+records a response, including text kept after an operator interrupt. An API
+attempt rejected before delivery leaves the replay and inbox for the fallback.
+The app-server checks the thread's saved input before continuing after a daemon
+restart or a live disconnect with staged input. A provider refusal before model
+activity leaves the staged request available to the configured fallback.
+Other native links record possible submission of a transferred replay before
+launch and clear it on a successful receipt. When delivery
+cannot be confirmed, the agent waits for inspection with later messages queued.
+A per-agent operator resume clears the replay and starts a fresh session.
+
 Aether exposes `inspect_state`, `list_models`, and `wait_for(wake_at=...)` to
 engines as well as API models. Absolute wake times include a timezone, must be
 within one year, and use the existing durable wait scheduler. Inbox messages

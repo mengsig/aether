@@ -68,6 +68,78 @@ async fn exec_ownership_storage_failure_is_visible_and_cancels_process() {
     assert!(cancel.is_cancelled());
 }
 
+#[derive(Debug)]
+struct ReplayRecorder {
+    marker: PathBuf,
+    prior_digest: Option<String>,
+}
+
+impl crate::SessionRecorder for ReplayRecorder {
+    fn record(&self, _: EngineKind, _: &str, _: Vec<PathBuf>) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn codex_replay_to_confirm(&self) -> Option<&str> {
+        self.prior_digest.as_deref()
+    }
+
+    fn before_codex_prompt(&self, session: Option<&str>, prompt: &str) -> Result<(), EngineError> {
+        assert!(session.is_none(), "exec has no fresh thread ID at dispatch");
+        assert!(!prompt.is_empty());
+        std::fs::write(&self.marker, prompt)
+            .map_err(|error| EngineError::SessionOwnership(error.to_string()))
+    }
+}
+
+#[tokio::test]
+async fn exec_marks_replay_submission_before_the_command_reads_input() {
+    let dir = fake_codex("test -f marker || exit 91\ncat > input");
+    let engine = CodexEngine::new(dir.path().join("codex").to_string_lossy(), "test");
+    let t = EngineTurn {
+        cwd: dir.path().into(),
+        session_recorder: Some(Arc::new(ReplayRecorder {
+            marker: dir.path().join("marker"),
+            prior_digest: None,
+        })),
+        ..turn_with_effort(None)
+    };
+    let prompt = t.prompt.clone();
+    let mut run = engine.run(t, CancellationToken::new()).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        while run.events.recv().await.is_some() {}
+    })
+    .await
+    .expect("exec exits after reading stdin");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("input")).unwrap(),
+        prompt
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("marker")).unwrap(),
+        prompt
+    );
+}
+
+#[tokio::test]
+async fn exec_cannot_send_input_until_an_uncertain_replay_is_verified() {
+    let dir = fake_codex("cat > input");
+    let engine = CodexEngine::new(dir.path().join("codex").to_string_lossy(), "test");
+    let t = EngineTurn {
+        cwd: dir.path().into(),
+        session: Some("replacement".into()),
+        session_recorder: Some(Arc::new(ReplayRecorder {
+            marker: dir.path().join("marker"),
+            prior_digest: Some("unknown-delivery".into()),
+        })),
+        ..turn_with_effort(None)
+    };
+    let outcome = engine.run(t, CancellationToken::new()).await;
+    assert!(
+        matches!(outcome, Err(EngineError::Unsupported(reason)) if reason.contains("uncertain Codex replay"))
+    );
+    assert!(!dir.path().join("input").exists());
+}
+
 /// Writes an executable shell script named `codex` under a fresh temp
 /// dir and returns that dir, so `detect_verbose_on` can be pointed at it
 /// instead of the host's real CLI.

@@ -22,6 +22,7 @@ use crate::{
 };
 
 mod driver;
+pub use driver::REAP_GRACE;
 mod items;
 mod loopback;
 mod read_usage;
@@ -69,6 +70,8 @@ const NETWORK_RESTORED_INSTRUCTIONS: &str = "Network for this turn: external hos
 pub struct CodexAppEngine {
     program: String,
     version: String,
+    #[cfg(all(test, target_os = "linux"))]
+    group_proc_root: Option<&'static std::path::Path>,
 }
 
 impl CodexAppEngine {
@@ -76,6 +79,8 @@ impl CodexAppEngine {
         Self {
             program: program.into(),
             version: version.into(),
+            #[cfg(all(test, target_os = "linux"))]
+            group_proc_root: None,
         }
     }
 
@@ -282,12 +287,15 @@ pub fn steer_params(thread_id: &str, turn_id: &str, message: &crate::EngineInput
 /// `loopback_note_in_effect`: the thread's latest network note is an offline or gated one.
 pub fn turn_params(turn: &EngineTurn, thread_id: &str, loopback_note_in_effect: bool) -> Value {
     let mut input = Vec::new();
-    if loopback_sandboxed(turn) {
-        input.push(json!({ "type": "text", "text": LOOPBACK_INSTRUCTIONS }));
-    } else if network_gated(turn) {
-        input.push(json!({ "type": "text", "text": GATED_NETWORK_INSTRUCTIONS }));
-    } else if loopback_note_in_effect && turn.network_access && !turn.summary_only {
-        input.push(json!({ "type": "text", "text": NETWORK_RESTORED_INSTRUCTIONS }));
+    if !turn.summary_only {
+        let note =
+            fresh_turn_network_note(turn.network_access, turn.bypass_permissions).or_else(|| {
+                (loopback_note_in_effect && turn.network_access)
+                    .then_some(NETWORK_RESTORED_INSTRUCTIONS)
+            });
+        if let Some(note) = note {
+            input.push(json!({ "type": "text", "text": note }));
+        }
     }
     input.push(json!({ "type": "text", "text": turn.prompt }));
     input.extend(turn.images.iter().map(local_image_item));
@@ -326,6 +334,20 @@ pub fn turn_params(turn: &EngineTurn, thread_id: &str, loopback_note_in_effect: 
         }
     }
     params
+}
+
+/// The extra text item a fresh app-server thread receives ahead of its prompt.
+pub fn fresh_turn_network_note(
+    network_access: bool,
+    bypass_permissions: bool,
+) -> Option<&'static str> {
+    if cfg!(target_os = "linux") && !network_access {
+        Some(LOOPBACK_INSTRUCTIONS)
+    } else if network_access && !bypass_permissions {
+        Some(GATED_NETWORK_INSTRUCTIONS)
+    } else {
+        None
+    }
 }
 
 /// Whether `turn_params` gives the turn Codex's `workspaceWrite` sandbox.
@@ -535,9 +557,10 @@ impl CodexAppEngine {
             turn.redactor.clone(),
         ));
         let version = EngineVersion::parse(&self.version);
+        #[cfg(all(test, target_os = "linux"))]
+        let group_proc_root = self.group_proc_root;
         tokio::spawn(async move {
             let _engine_record = engine_record;
-            let _group_watch = group_watch;
             let mut sandbox = sandbox;
             let sandbox_exit = async {
                 match sandbox.as_mut() {
@@ -546,6 +569,11 @@ impl CodexAppEngine {
                 }
             };
             let mut driver = Driver::new(stdin, events_tx, turn, environment, version);
+            driver.watchdog = group_watch.watchdog();
+            #[cfg(all(test, target_os = "linux"))]
+            {
+                driver.group_proc_root = group_proc_root;
+            }
             driver
                 .drive(
                     child,

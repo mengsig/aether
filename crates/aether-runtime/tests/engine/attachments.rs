@@ -83,7 +83,7 @@ async fn recording_harness(engine: Arc<RecordingEngine>, dir: &std::path::Path) 
     harness_with_engine_config(engine, |config| config.attachment_dir = Some(dir)).await
 }
 
-fn send_screenshot(h: &Harness, agent: AgentId, text: &str) {
+pub(super) fn send_screenshot(h: &Harness, agent: AgentId, text: &str) {
     let images = h
         .runtime
         .store_attachments(&[screenshot()])
@@ -94,7 +94,7 @@ fn send_screenshot(h: &Harness, agent: AgentId, text: &str) {
 }
 
 /// The one stored file an engine was handed, checked against what was sent.
-fn assert_is_the_screenshot(images: &[EngineImage], dir: &std::path::Path) {
+pub(super) fn assert_is_the_screenshot(images: &[EngineImage], dir: &std::path::Path) {
     assert_eq!(images.len(), 1, "{images:?}");
     assert_eq!(images[0].media_type, "image/png");
     assert!(images[0].path.starts_with(dir), "{:?}", images[0].path);

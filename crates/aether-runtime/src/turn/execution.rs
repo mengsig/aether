@@ -1,4 +1,5 @@
 use super::*;
+use crate::turn_engine::{PendingInbox, ReplayDispatch};
 
 pub(super) fn latest_invocation_id(
     runtime: &Runtime,
@@ -42,13 +43,29 @@ pub(super) async fn execute_inner(
     // A stop may land after tool outcomes but before their transcript message.
     compose_tool_results(runtime, ctx)?;
 
-    if let Some(next) = manual_compaction(runtime, ctx, &cancel).await? {
+    let replay = crate::turn_engine::replay_dispatch(runtime, ctx.agent.id)?;
+    match replay {
+        Some(ReplayDispatch::VerifyCodex) => {
+            return verify_codex_replay(runtime, ctx, &tool_ctx, cancel).await;
+        }
+        Some(ReplayDispatch::InspectTransfer) => {
+            return Ok(Next::NeedsInspection(format!(
+                "{} The replacement engine cannot verify replay delivery.",
+                crate::turn_engine::REPLAY_UNCERTAIN
+            )));
+        }
+        Some(ReplayDispatch::Unsent) | None => {}
+    }
+    if replay.is_none()
+        && let Some(next) = manual_compaction(runtime, ctx, &cancel).await?
+    {
         return Ok(next);
     }
 
     // ---- 2b. walk the model chain (VISION §4.5) ------------------------------
     let chain = ctx.agent.chain();
-    let links: Vec<aether_core::model::ModelRef> = chain.links().cloned().collect();
+    let links: Vec<ModelRef> = chain.links().cloned().collect();
+    let mut refused_input = None;
     for (position, model) in links.iter().enumerate() {
         let rest = &links[position + 1..];
         // A link the scheduler would not have admitted - backed off, or at its
@@ -70,7 +87,18 @@ pub(super) async fn execute_inner(
                 }
             }
         }
-        match run_link(runtime, ctx, &tool_ctx, model, rest, cancel.clone()).await? {
+        match run_link(
+            runtime,
+            ctx,
+            &tool_ctx,
+            model,
+            rest,
+            cancel.clone(),
+            false,
+            &mut refused_input,
+        )
+        .await?
+        {
             LinkOutcome::Done(next) => return Ok(next),
             LinkOutcome::FellBack => continue,
         }
@@ -80,6 +108,36 @@ pub(super) async fn execute_inner(
     Err(RuntimeError::Internal(format!(
         "model chain `{chain}` ended without a verdict"
     )))
+}
+
+async fn verify_codex_replay(
+    runtime: &Arc<Runtime>,
+    ctx: &mut TurnCtx,
+    tool_ctx: &Arc<ToolContext>,
+    cancel: CancellationToken,
+) -> Result<Next> {
+    let codex = ctx
+        .agent
+        .chain()
+        .links()
+        .find(|model| runtime.engine_of(model) == Some(aether_engine::EngineKind::CODEX))
+        .cloned();
+    let Some(codex) = codex else {
+        return Ok(Next::NeedsInspection(format!(
+            "{} The model chain has no Codex link to verify the replay.",
+            crate::turn_engine::REPLAY_UNCERTAIN
+        )));
+    };
+    if let Err(reason) = crate::scheduler::claim_link(runtime, ctx.agent.id, &codex.provider) {
+        return Ok(Next::NeedsInspection(format!(
+            "{} {reason}",
+            crate::turn_engine::REPLAY_UNCERTAIN
+        )));
+    }
+    match run_link(runtime, ctx, tool_ctx, &codex, &[], cancel, true, &mut None).await? {
+        LinkOutcome::Done(next) => Ok(next),
+        LinkOutcome::FellBack => unreachable!("replay verification cannot fall back"),
+    }
 }
 
 async fn manual_compaction(
@@ -265,6 +323,7 @@ pub(super) fn prepare_fallback_session(
 }
 
 /// One attempt at one model. `rest` is what remains of the chain after it.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_link(
     runtime: &Arc<Runtime>,
     ctx: &mut TurnCtx,
@@ -272,6 +331,8 @@ pub(super) async fn run_link(
     model: &aether_core::model::ModelRef,
     rest: &[aether_core::model::ModelRef],
     cancel: CancellationToken,
+    verifying_replay: bool,
+    refused_input: &mut Option<PendingInbox>,
 ) -> Result<LinkOutcome> {
     // ---- 3. assemble context and freeze the snapshot -------------------------
     // A link that cannot even be built was never usable: an unknown or
@@ -279,14 +340,40 @@ pub(super) async fn run_link(
     // reason to try the next link, not to spend the turn's verdict here.
     let resolved = match runtime.resolve_for_agent(&ctx.agent, model) {
         Ok(r) => r,
+        Err(e) if verifying_replay => {
+            return Ok(LinkOutcome::Done(Next::NeedsInspection(format!(
+                "{} {}",
+                crate::turn_engine::REPLAY_UNCERTAIN,
+                aether_model::http::safe_provider_text(&e.to_string(), 500),
+            ))));
+        }
         Err(e) => return unusable_link(runtime, ctx, model, rest, e.to_string()),
     };
-    if runtime.client_override.is_none() {
+    if verifying_replay
+        && (runtime.client_override.is_some()
+            || crate::turn_engine::engine_kind(resolved.provider.protocol)
+                != Some(aether_engine::EngineKind::CODEX))
+    {
+        return Ok(LinkOutcome::Done(Next::NeedsInspection(format!(
+            "{} The selected link cannot verify a Codex thread.",
+            crate::turn_engine::REPLAY_UNCERTAIN
+        ))));
+    }
+    if runtime.client_override.is_none() && !verifying_replay {
         prepare_fallback_session(runtime, ctx, model)?;
     }
     if runtime.client_override.is_none() && resolved.provider.protocol.is_engine() {
         use crate::turn_engine::EngineLink;
-        return match crate::turn_engine::execute(runtime, ctx, &resolved, model, cancel).await? {
+        return match crate::turn_engine::execute(
+            runtime,
+            ctx,
+            &resolved,
+            model,
+            cancel,
+            refused_input,
+        )
+        .await?
+        {
             EngineLink::Exhausted { class, error } => match rest.first() {
                 Some(fallback) => {
                     super::failure::bench_left_link(runtime, &model.provider, class, None)?;
@@ -317,6 +404,12 @@ pub(super) async fn run_link(
             Err(e) => return unusable_link(runtime, ctx, model, rest, e.to_string()),
         },
     };
+    // API links already see the consumed input in the transcript.
+    *refused_input = None;
+    let replay_pending = matches!(
+        crate::turn_engine::replay_dispatch(runtime, ctx.agent.id)?,
+        Some(ReplayDispatch::Unsent)
+    );
     let children = runtime.store.agents(&AgentFilter {
         parent: Some(ctx.agent.id),
         ..Default::default()
@@ -409,6 +502,9 @@ pub(super) async fn run_link(
         now: now(),
     });
 
+    let staged_replay = replay_pending.then(|| crate::turn_engine::StagedApiReplay {
+        input: crate::turn_engine::PendingInbox::from_assembled(&assembled, pending_inbox),
+    });
     let mut snapshot = assembled.snapshot;
     if replaying {
         super::responses_reasoning::clean_snapshot(&mut snapshot);
@@ -457,6 +553,7 @@ pub(super) async fn run_link(
             rest,
             error,
             ModelResponse::default(),
+            None,
             &cancel,
         )
         .await;
@@ -477,14 +574,14 @@ pub(super) async fn run_link(
                 snapshot.clone(),
                 &canonical,
             ));
-        if let Some(user) = &assembled.new_user_message {
+        if !replay_pending && let Some(user) = &assembled.new_user_message {
             commit.push_event(ctx.draft(EventKind::AgentMessage {
                 role: MessageRole::User,
                 content: user.content.clone(),
                 invocation: None,
             }));
         }
-        if let Some(up_to) = assembled.consumed_up_to {
+        if !replay_pending && let Some(up_to) = assembled.consumed_up_to {
             ctx.agent.inbox_cursor = up_to;
             ctx.agent.updated_at = now();
             commit.push_event(ctx.draft(EventKind::InboxConsumed {
@@ -566,6 +663,7 @@ pub(super) async fn run_link(
                 rest,
                 e,
                 ModelResponse::default(),
+                None,
                 &cancel,
             )
             .await;
@@ -624,6 +722,22 @@ pub(super) async fn run_link(
         .bus
         .publish_delta(ctx.agent.id, &mut deltas, DeltaKind::TurnFinished);
 
+    let outcome = outcome.and_then(|response| {
+        if replay_pending
+            && !receipt_seen
+            && response.content.is_empty()
+            && response.stop_reason.is_none()
+        {
+            return Err(Box::new(aether_model::client::PartialFailure {
+                error: ModelError::new(
+                    ModelErrorClass::Server,
+                    "the API stream ended without a response to the replay",
+                ),
+                partial: response,
+            }));
+        }
+        Ok(response)
+    });
     let mut response = match outcome {
         Ok(r) => r,
         Err(mut failure) => {
@@ -644,6 +758,7 @@ pub(super) async fn run_link(
                 rest,
                 failure.error,
                 failure.partial,
+                staged_replay.as_ref(),
                 &cancel,
             )
             .await;
@@ -677,6 +792,7 @@ pub(super) async fn run_link(
                 ),
             ),
             partial,
+            staged_replay.as_ref(),
             &cancel,
         )
         .await;
@@ -751,16 +867,28 @@ pub(super) async fn run_link(
     // episode check is reset so a retry builds the same commit again.
     let checked = ctx.recovery_checked_for.clone();
     let mut answered_refused = None;
-    super::contention::write_through_lock(runtime, ctx.agent.id, "the model's response", || {
-        let hold = runtime.hold();
-        let mut commit = commit.clone();
-        ctx.recovery_checked_for.clone_from(&checked);
-        commit.push_mutation(Mutation::UpsertAgent(agent_row(runtime, ctx, &hold)?));
-        answered_refused =
-            close_exhaustion_episode(runtime, ctx, &hold, &mut commit, model, finished_at)?;
-        runtime.apply_held(hold, commit)
-    })
+    let response_cursor = super::contention::write_through_lock(
+        runtime,
+        ctx.agent.id,
+        "the model's response",
+        || {
+            let hold = runtime.hold();
+            ctx.recovery_checked_for.clone_from(&checked);
+            let mut row = agent_row(runtime, ctx, &hold)?;
+            let mut commit = commit.clone();
+            if let Some(replay) = &staged_replay {
+                replay.record_delivery(runtime, ctx, &hold, &mut row, &mut commit)?;
+            }
+            let cursor = row.inbox_cursor;
+            commit.push_mutation(Mutation::UpsertAgent(row));
+            answered_refused =
+                close_exhaustion_episode(runtime, ctx, &hold, &mut commit, model, finished_at)?;
+            runtime.apply_held(hold, commit)?;
+            Ok(cursor)
+        },
+    )
     .await?;
+    ctx.agent.inbox_cursor = response_cursor;
     if let Some((provider, at)) = answered_refused {
         crate::scheduler::settle_auth_answer(runtime, &provider, at);
     }

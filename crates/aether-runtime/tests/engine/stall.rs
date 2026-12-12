@@ -11,6 +11,8 @@ enum Ending {
     Finish,
     /// Stay silent, stream open, until the runtime stops the process.
     Silent,
+    /// Ignore cancellation and keep the stream open for the whole reap.
+    IgnoreStop,
     /// Stay silent for this long, then send the rest and finish.
     Pause(Duration, Vec<EngineEvent>),
     /// Stay silent until stopped, then send these on the way out.
@@ -18,6 +20,7 @@ enum Ending {
 }
 
 struct StallEngine {
+    kind: EngineKind,
     runs: Mutex<std::collections::VecDeque<(Vec<EngineEvent>, Ending)>>,
     sessions: Mutex<Vec<Option<String>>>,
     prompts: Mutex<Vec<String>>,
@@ -25,7 +28,12 @@ struct StallEngine {
 
 impl StallEngine {
     fn new(runs: Vec<(Vec<EngineEvent>, Ending)>) -> Arc<Self> {
+        Self::for_kind(EngineKind::CLAUDE_CODE, runs)
+    }
+
+    fn for_kind(kind: EngineKind, runs: Vec<(Vec<EngineEvent>, Ending)>) -> Arc<Self> {
         Arc::new(Self {
+            kind,
             runs: Mutex::new(runs.into()),
             sessions: Mutex::default(),
             prompts: Mutex::default(),
@@ -36,7 +44,7 @@ impl StallEngine {
 #[async_trait::async_trait]
 impl Engine for StallEngine {
     fn kind(&self) -> EngineKind {
-        EngineKind::CLAUDE_CODE
+        self.kind
     }
 
     fn adapter(&self) -> String {
@@ -61,6 +69,7 @@ impl Engine for StallEngine {
             match ending {
                 Ending::Finish => {}
                 Ending::Silent => cancel.cancelled().await,
+                Ending::IgnoreStop => tx.closed().await,
                 Ending::Pause(pause, rest) => {
                     tokio::time::sleep(pause).await;
                     for event in rest {
@@ -144,6 +153,54 @@ async fn a_silent_engine_is_interrupted_and_its_session_resumed() {
         "the retry resumes the session the stalled run opened"
     );
     assert!(engine.prompts.lock().unwrap()[1].contains("do the work"));
+    h.runtime.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn codex_wake_replays_after_the_silence_watchdog_cannot_reap_the_writer() {
+    const OLD_THREAD: &str = "still-writing";
+    let engine = StallEngine::for_kind(
+        EngineKind::CODEX,
+        vec![
+            (
+                vec![session(OLD_THREAD), answered("prior output")[0].clone()],
+                Ending::IgnoreStop,
+            ),
+            (answered("recovered"), Ending::Finish),
+        ],
+    );
+    let h = harness_with_engine_config(engine.clone(), |config| {
+        config.default_model = Some(ModelRef::new("codex", "gpt-6.1-sol"));
+        config.engine_stall_timeout = Duration::from_millis(150);
+    })
+    .await;
+    let id = chat_agent(&h);
+    h.runtime
+        .send_message(
+            id,
+            vec![ContentBlock::text("start on the old thread")],
+            Actor::user(),
+        )
+        .unwrap();
+    let fenced = tokio::time::timeout(
+        aether_engine::codex_app::REAP_GRACE + Duration::from_secs(2),
+        wait_for(h.store.as_ref(), id, |agent| {
+            agent.stats.turns > 0 && agent.status.kind() == AgentStatusKind::Waiting
+        }),
+    )
+    .await
+    .expect("the stalled turn finishes within its grace");
+    assert_eq!(fenced.engine_session, None);
+    assert_eq!(engine.sessions.lock().unwrap().len(), 1);
+    assert_eq!(stalls(&h, id).len(), 1);
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        engine_turn(&h, id, "wake after the stall"),
+    )
+    .await
+    .expect("the next wake runs a fresh thread");
+    assert_eq!(*engine.sessions.lock().unwrap(), [None, None]);
+    assert!(engine.prompts.lock().unwrap()[1].contains("prior output"));
     h.runtime.shutdown().await;
 }
 

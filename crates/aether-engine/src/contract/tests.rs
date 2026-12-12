@@ -90,7 +90,9 @@ fn retained_state_is_not_repeated_but_session_loss_restores_it() {
     );
     assert!(system_prompt(&resumed).is_empty());
     assert_eq!(resumed.layers[0].placement, LayerPlacement::Retained);
-    let restored = resend_everything(&mut resumed, &prepared);
+    let prompt = prepared.replacement_prompt(&mut Replay::default(), usize::MAX);
+    let restored = resend_everything(&mut resumed, &prepared, prompt)
+        .expect("the held layer goes in after all");
     assert!(restored.contains("saved progress"));
     assert!(restored.ends_with("next"));
     assert_eq!(resumed.messages[0].text(), restored);
@@ -142,7 +144,58 @@ fn no_state_sends_the_original_message_without_a_wrapper() {
         },
     );
     assert_eq!(prepared.prompt, "exact request");
-    assert_eq!(prepared.full_prompt, prepared.prompt);
+    assert!(prepared.full_head.is_empty());
+    let prompt = prepared.replacement_prompt(&mut Replay::default(), usize::MAX);
+    assert_eq!(
+        resend_everything(&mut snapshot, &prepared, prompt),
+        None,
+        "a fresh session needs nothing the turn did not already carry"
+    );
     assert!(prepared.sent.is_empty());
     assert!(system_prompt(&snapshot).is_empty());
+}
+
+/// The lost session held the conversation; the fresh one is given it after
+/// the fenced harness blocks, so replayed tool output can never pass for them,
+/// and the turn's own message still comes last.
+#[test]
+fn session_loss_replays_the_transcript_after_the_fence_and_before_the_message() {
+    let mut first = snapshot();
+    let initial = prepare_user_prompt(
+        &mut first,
+        "first",
+        HoistPlan {
+            retained: None,
+            nonce: "12345678",
+        },
+    );
+    let mut resumed = snapshot();
+    let current = Message::user_text("reminder: finish the task");
+    let tail = vec![
+        Message::user_text("Your task: plan production"),
+        Message::assistant_text("drafted plan.sql and validated it"),
+        current.clone(),
+    ];
+    let mut replay = Replay::from_tail(tail, None, Some(&current));
+    let prepared = prepare_user_prompt(
+        &mut resumed,
+        "reminder: finish the task",
+        HoistPlan {
+            retained: Some(&initial.sent),
+            nonce: "abcdefgh",
+        },
+    );
+    assert!(!prepared.prompt.contains("drafted plan.sql"));
+    let prompt = prepared.replacement_prompt(&mut replay, usize::MAX);
+    let restored = resend_everything(&mut resumed, &prepared, prompt).expect("a replay");
+    let fence_end = restored.find("--- end Aether [").expect("fenced");
+    let history = restored.find("drafted plan.sql").expect("replayed");
+    assert!(fence_end < history, "{restored}");
+    assert!(restored.contains("saved progress"), "{restored}");
+    assert!(
+        restored.ends_with("--- end replay [abcdefgh] ---\n\nreminder: finish the task"),
+        "the replay ends at this turn's own marker, right before the message: {restored}"
+    );
+    assert_eq!(restored.matches("reminder: finish the task").count(), 1);
+    assert_eq!(resumed.messages[0].text(), restored);
 }

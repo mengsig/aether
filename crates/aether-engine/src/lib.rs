@@ -15,6 +15,7 @@ pub mod codex_app;
 pub mod contract;
 pub mod detect;
 mod git_dir;
+mod group_stop;
 mod lifeline;
 mod offline;
 pub mod orphans;
@@ -92,6 +93,8 @@ impl std::fmt::Display for EngineKind {
 pub enum EngineError {
     #[error("cannot record engine session ownership: {0}")]
     SessionOwnership(String),
+    #[error("the agent's model chain changed before replay dispatch")]
+    StaleReplaySelection,
     #[error("unsupported engine configuration: {0}")]
     Unsupported(String),
     #[error("{program} is not installed or not on PATH")]
@@ -111,7 +114,8 @@ impl EngineError {
     /// These failures occur before any model request can be submitted.
     pub fn proves_no_submission(&self) -> bool {
         match self {
-            Self::Unsupported(_)
+            Self::StaleReplaySelection
+            | Self::Unsupported(_)
             | Self::NotInstalled { .. }
             | Self::WorkspaceMissing { .. }
             | Self::Spawn { .. } => true,
@@ -128,9 +132,24 @@ pub struct McpBridge {
     pub args: Vec<String>,
 }
 
-/// Persists evidence only for sessions explicitly created by this launch.
+/// Persists native session ownership and, for a Codex replay, prompt delivery state.
 pub trait SessionRecorder: Send + Sync + std::fmt::Debug {
     fn record(&self, engine: EngineKind, id: &str, log_paths: Vec<PathBuf>) -> Result<(), String>;
+
+    /// Digest of a previously submitted replay that a resumed thread must prove it holds.
+    fn codex_replay_to_confirm(&self) -> Option<&str> {
+        None
+    }
+
+    /// Record dispatch before writing the replay, or confirm a verified replay.
+    /// Codex exec may send its first prompt before reporting the thread ID.
+    fn before_codex_prompt(
+        &self,
+        _session: Option<&str>,
+        _prompt: &str,
+    ) -> Result<(), EngineError> {
+        Ok(())
+    }
 }
 
 /// One turn handed to an engine.
@@ -352,9 +371,13 @@ pub struct EngineOutcome {
     pub text: Option<String>,
     /// The engine could not resume the requested session.
     pub session_lost: bool,
+    /// Process exit could not be confirmed. Fence the session from further use.
+    pub teardown_unconfirmed: bool,
     /// The adapter proves the turn prompt was never submitted to the engine.
     /// A missing start acknowledgement alone does not establish this.
     pub prompt_not_submitted: bool,
+    /// The selection changed before an unsent replay could leave the runtime.
+    pub stale_replay_selection: bool,
     /// The adapter stopped the turn to enforce a harness boundary. Preserve
     /// the agent/task for resumption; `error` explains the interruption.
     pub interrupted: bool,
@@ -974,7 +997,7 @@ pub(crate) async fn kill_group(pid: Option<u32>) {
 /// Send one signal to the whole group; false when the group is already gone.
 /// Any other failure means a process may have been leaked, so it is logged
 /// with its errno rather than discarded.
-fn signal_group(pid: u32, signal: Signal) -> bool {
+pub(crate) fn signal_group(pid: u32, signal: Signal) -> bool {
     // Negative pid targets the process group created by setsid.
     match killpg(Pid::from_raw(pid as i32), signal) {
         Ok(()) => true,
