@@ -28,6 +28,7 @@ pub const REAP_GRACE: Duration = INTERRUPT_GRACE
     .saturating_add(SERVER_EXIT_GRACE)
     .saturating_add(crate::group_stop::KILL_GRACE)
     .saturating_add(Duration::from_secs(1));
+const STDERR_GRACE: Duration = Duration::from_millis(100);
 // Nested shell filters and preserved model auth verified against codex-cli 0.162.0.
 const COMMAND_FILTER_MIN_VERSION: EngineVersion = EngineVersion::new(0, 162, 0);
 
@@ -182,21 +183,14 @@ impl Driver {
         decision_rx: mpsc::Receiver<PermissionDecision>,
         stop_rx: mpsc::Receiver<Duration>,
         cancel: CancellationToken,
-        stderr_task: tokio::task::JoinHandle<crate::output::StderrCapture>,
+        mut stderr_task: tokio::task::JoinHandle<crate::output::StderrCapture>,
         sandbox_exit: impl std::future::Future<Output = String>,
     ) {
         let pid = child.id();
         self.hold_done = true;
-        self.converse(
-            stdout,
-            input_rx,
-            decision_rx,
-            stop_rx,
-            cancel,
-            stderr_task,
-            sandbox_exit,
-        )
-        .await;
+        let stdout_closed = self
+            .converse(stdout, input_rx, decision_rx, stop_rx, cancel, sandbox_exit)
+            .await;
         let confirmed = match pid {
             Some(pid) => self.stop_server(&mut child, pid).await,
             None => false,
@@ -205,6 +199,11 @@ impl Driver {
             tracing::warn!(?pid, %error, "could not reap codex app-server");
         }
         drop(child);
+        if stdout_closed {
+            let error = stdout_exit_error(&mut stderr_task).await;
+            self.finish_error(error).await;
+        }
+        stderr_task.abort();
         if let Some(mut done) = self.held_done.take() {
             done.teardown_unconfirmed = !confirmed;
             let _ = self.events.send(EngineEvent::Done(done)).await;
@@ -235,7 +234,7 @@ impl Driver {
         confirmed
     }
 
-    /// Run the JSON-RPC conversation until the turn ends or the server goes away.
+    /// Run the JSON-RPC conversation. Return true if stdout closed without a receipt.
     #[allow(clippy::too_many_arguments)]
     async fn converse(
         &mut self,
@@ -244,16 +243,15 @@ impl Driver {
         mut decision_rx: mpsc::Receiver<PermissionDecision>,
         mut stop_rx: mpsc::Receiver<Duration>,
         cancel: CancellationToken,
-        stderr_task: tokio::task::JoinHandle<crate::output::StderrCapture>,
         sandbox_exit: impl std::future::Future<Output = String>,
-    ) {
+    ) -> bool {
         tokio::pin!(sandbox_exit);
         let mut lines = crate::output::BoundedLines::new(stdout);
         if !self
             .request(Sent::Initialize, "initialize", init_params())
             .await
         {
-            return;
+            return false;
         }
         let startup = tokio::time::sleep(STARTUP_TIMEOUT);
         tokio::pin!(startup);
@@ -272,13 +270,7 @@ impl Driver {
                             break;
                         }
                     }
-                    Ok(None) => {
-                        let stderr = stderr_task.await.map(|capture| capture.text)
-                            .unwrap_or_else(|error| format!("stderr capture task failed: {error}"));
-                        let tail: String = stderr.lines().rev().take(5).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
-                        self.finish_error(format!("codex app-server exited{}", if tail.is_empty() { String::new() } else { format!(": {tail}") })).await;
-                        break;
-                    }
+                    Ok(None) => return true,
                     Err(e) => {
                         self.finish_error(format!("codex app-server read error: {e}")).await;
                         break;
@@ -346,6 +338,7 @@ impl Driver {
                 }
             }
         }
+        false
     }
 
     /// Ask the app-server to end the current turn. The caller starts the
@@ -800,6 +793,25 @@ impl Driver {
             }))
             .await;
     }
+}
+
+async fn stdout_exit_error(
+    stderr: &mut tokio::task::JoinHandle<crate::output::StderrCapture>,
+) -> String {
+    let mut error = "codex app-server exited".to_owned();
+    match tokio::time::timeout(STDERR_GRACE, stderr).await {
+        Ok(Ok(capture)) => {
+            let mut tail: Vec<_> = capture.text.lines().rev().take(5).collect();
+            if !tail.is_empty() {
+                tail.reverse();
+                error.push_str(": ");
+                error.push_str(&tail.join("\n"));
+            }
+        }
+        Ok(Err(join)) => error.push_str(&format!(": stderr capture task failed: {join}")),
+        Err(_) => error.push_str(": stderr stayed open after process cleanup"),
+    }
+    error
 }
 
 fn thread_holds_replay(thread: &Value, digest: &str) -> bool {

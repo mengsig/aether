@@ -14,6 +14,8 @@ enum Ending {
     Completed,
     /// Its output closes, as a crashing server's does, and it lingers until SIGTERM.
     Failed,
+    /// Stdout closes while the server keeps stderr and the writer lock open.
+    StdoutClosed,
 }
 
 /// A `codex app-server` stand-in, `server`, that takes the thread's writer
@@ -25,6 +27,10 @@ fn native_server(dir: &Path, ending: Ending) {
             r#"echo '{"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"id":"u1","status":"completed","items":[]}}}'"#,
         ),
         Ending::Failed => ("trap 'exit 0' TERM", "exec >&- 2>&-"),
+        Ending::StdoutClosed => (
+            "trap 'exit 0' TERM",
+            "echo 'server kept stderr open' >&2\nexec >&-",
+        ),
     };
     let script = format!(
         r#"#!/bin/sh
@@ -41,7 +47,7 @@ read -r turn
 echo '{{"jsonrpc":"2.0","id":3,"result":{{"turn":{{"id":"u1"}}}}}}'
 echo '{{"jsonrpc":"2.0","method":"item/completed","params":{{"item":{{"type":"agentMessage","id":"reply","text":"original reply"}}}}}}'
 {end}
-while :; do sleep 0.1; done
+while [ -d "$here" ]; do sleep 0.1; done
 "#
     );
     crate::test_script::write(&dir.join("server"), &script);
@@ -78,7 +84,7 @@ async fn run_turn(dir: &Path) -> Ended {
         .await
         .expect("spawns");
     let started = Instant::now();
-    let outcome = tokio::time::timeout(Duration::from_secs(20), async {
+    let outcome = tokio::time::timeout(crate::codex_app::REAP_GRACE, async {
         loop {
             match run.events.recv().await {
                 Some(EngineEvent::Done(outcome)) => break outcome,
@@ -151,6 +157,18 @@ async fn a_launched_server_is_gone_too_when_its_turn_completes() {
 async fn a_failed_turn_lets_its_server_exit_before_reporting() {
     let ended = assert_turn_ends_with_server_gone(Ending::Failed, false).await;
     assert!(ended.outcome.is_error, "{:?}", ended.outcome);
+}
+
+#[tokio::test]
+async fn stdout_eof_reaps_the_server_even_while_stderr_stays_open() {
+    let ended = assert_turn_ends_with_server_gone(Ending::StdoutClosed, false).await;
+    assert!(ended.outcome.is_error);
+    assert!(!ended.outcome.teardown_unconfirmed);
+    assert_eq!(ended.outcome.text.as_deref(), Some("original reply"));
+    assert_eq!(
+        ended.outcome.error.as_deref(),
+        Some("codex app-server exited: server kept stderr open")
+    );
 }
 
 #[tokio::test]

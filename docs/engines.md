@@ -1094,8 +1094,9 @@ message. The agent continues instead of starting the task over. Codex holds
 the turn outcome while its app-server's process group exits and releases the
 thread's writer lock. If the teardown deadline expires, Aether keeps the
 outcome and replays the transcript into a fresh session on the next wake.
-The replay pairs parallel tool calls and results by ID. Codex records that
-replay is pending when it clears the lost session. Opening the replacement
+The replay pairs parallel tool calls and results by ID and sends the newest
+records that fit after reserving room for the new input and output. Codex records
+that replay is pending when it clears the lost session. Opening the replacement
 thread leaves the obligation pending. After an interrupted submission,
 Aether uses the app-server to check the replacement's saved user input
 before continuing, even when Codex is a fallback. If it cannot confirm

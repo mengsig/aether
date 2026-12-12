@@ -25,6 +25,24 @@ pub(crate) async fn execute(
     let Some(kind) = engine_kind(resolved.provider.protocol) else {
         return Err(RuntimeError::Internal("not an engine provider".into()));
     };
+    let mut pending_replay = if kind == EngineKind::CODEX {
+        lost_session::read_replay(runtime, ctx.agent.id)?
+    } else {
+        None
+    };
+    if let Some(detail) = lost_session::missing_submission_thread(ctx, pending_replay.as_ref()) {
+        return Ok(EngineLink::Done(Next::NeedsInspection(detail)));
+    }
+    let verifying_replay = pending_replay
+        .as_ref()
+        .is_some_and(|p| p.submission.is_some());
+    let preflight_failed = |reason: String| {
+        EngineLink::Done(if verifying_replay {
+            Next::NeedsInspection(format!("{} {reason}", lost_session::REPLAY_UNCERTAIN))
+        } else {
+            Next::Failed(reason)
+        })
+    };
     // An engine found unusable is probed again, and waited for, here.
     let engine = match super::availability::wait_for_engine(
         runtime,
@@ -37,27 +55,23 @@ pub(crate) async fn execute(
     {
         super::availability::Availability::Ready(engine) => engine,
         super::availability::Availability::Unavailable(reason) => {
-            return Ok(EngineLink::Done(Next::Failed(reason)));
+            return Ok(preflight_failed(reason));
         }
         super::availability::Availability::Cancelled => {
             return Ok(EngineLink::Done(Next::Cancelled(Some("cancelled".into()))));
         }
     };
     if let Some(reason) = ungated_refusal(runtime, &ctx.agent, engine.as_ref()) {
-        return Ok(EngineLink::Done(Next::Failed(reason)));
+        return Ok(preflight_failed(reason));
     }
     let Some(bridge) = runtime.config.bridge.clone() else {
-        return Ok(EngineLink::Done(Next::Failed(
+        return Ok(preflight_failed(
             "engine bridge is not configured on this daemon".into(),
-        )));
+        ));
     };
-    let mut pending_replay = if kind == EngineKind::CODEX {
-        lost_session::pending_replay(runtime, ctx)?
-    } else {
-        None
-    };
-    if let Some(detail) = lost_session::missing_submission_thread(ctx, pending_replay.as_ref()) {
-        return Ok(EngineLink::Done(Next::NeedsInspection(detail)));
+    if pending_replay.is_some() && !verifying_replay {
+        ctx.agent.engine_session = None;
+        ctx.agent.engine_sent = None;
     }
     // Long-lived agents keep a settled task as `current_task`, so only a
     // settlement made during this turn may outrank a late provider failure.
@@ -83,9 +97,6 @@ pub(crate) async fn execute(
         .collect();
     let queued_inbox = runtime.store.inbox(ctx.agent.id, ctx.agent.inbox_cursor)?;
     // Until a replay check succeeds, steering keeps new messages queued and ack-gated.
-    let verifying_replay = pending_replay
-        .as_ref()
-        .is_some_and(|p| p.submission.is_some());
     let pending_inbox = if verifying_replay {
         &[]
     } else {
@@ -217,17 +228,23 @@ pub(crate) async fn execute(
     // task or checkpoint is not repeated into it; the nonce marks this
     // turn's harness blocks as unforgeable by earlier-written content.
     let nonce = ulid::Ulid::generate().to_string();
+    let replay_image_count = message_images.len()
+        + assembled
+            .reference_turn
+            .and_then(|at| snapshot.messages.get(at))
+            .map_or(0, |message| {
+                message
+                    .content
+                    .iter()
+                    .filter(|block| matches!(block, ContentBlock::ImageRef(_)))
+                    .count()
+            });
     // Sent only if the engine loses its session: then the fresh one replays it.
     let replay = contract::Replay::from_tail(
         std::mem::take(&mut snapshot.messages),
         assembled.reference_turn,
         assembled.new_user_message.as_ref(),
     );
-    let replay = if kind == EngineKind::CODEX {
-        replay.with_tool_ids()
-    } else {
-        replay
-    };
     let prepared = contract::prepare_user_prompt(
         &mut snapshot,
         &message,
@@ -236,7 +253,23 @@ pub(crate) async fn execute(
             nonce: &nonce,
         },
     );
+    let mut replay = if kind == EngineKind::CODEX {
+        replay.with_tool_ids()
+    } else {
+        replay
+    };
+    let replay_limit = (kind == EngineKind::CODEX).then(|| {
+        replay_byte_budget(
+            &snapshot,
+            &prepared,
+            resolved.model.capabilities.context_window,
+            replay_image_count,
+        )
+    });
     let prompt = if let Some(pending) = pending_replay.as_ref().filter(|p| p.submission.is_none()) {
+        if let Some(max_bytes) = replay_limit {
+            replay.fit(&prepared.nonce, max_bytes);
+        }
         if pending.report_teardown {
             lost_session::report_teardown_replay(runtime, ctx, &pending.lost_session, &replay)?;
         }
@@ -463,6 +496,9 @@ pub(crate) async fn execute(
             && let Some(session) = turn.session.as_deref()
         {
             recovered_session = true;
+            if let Some(max_bytes) = replay_limit {
+                replay.fit(&prepared.nonce, max_bytes);
+            }
             pending_replay =
                 lost_session::replace(runtime, ctx, kind, session, &run.outcome, &replay)?;
             if kind == EngineKind::CODEX && pending_replay.is_none() {
@@ -1294,10 +1330,37 @@ pub(super) fn test_run() -> DriveResult {
     }
 }
 
-/// The turn's images with the task's reference images ahead of them, when
-/// this turn sends the assignment: a fresh session, a resend after a failed
-/// resume, or the first turn after the session was compacted. A session that
-/// retains the assignment already holds them.
+fn replay_byte_budget(
+    snapshot: &aether_core::snapshot::InvocationSnapshot,
+    prepared: &contract::Prepared,
+    context_window: u32,
+    image_count: usize,
+) -> usize {
+    use aether_context::estimate::TokenEstimator;
+    use aether_core::snapshot::LayerKind;
+
+    let fixed_tokens = snapshot
+        .layers
+        .iter()
+        .filter(|layer| layer.kind != LayerKind::RecentTail)
+        .fold(0_u32, |total, layer| total.saturating_add(layer.tokens));
+    debug_assert!(prepared.prompt.ends_with(&prepared.message));
+    debug_assert!(!prepared.nonce.is_empty());
+    // A fresh thread receives even the layers omitted from a resumed prompt.
+    let text_tokens = context_window
+        .saturating_sub(snapshot.params.max_output_tokens.unwrap_or_default())
+        .saturating_sub(fixed_tokens)
+        .saturating_sub(TokenEstimator.stored_image_tokens(image_count))
+        .saturating_sub(4);
+    TokenEstimator
+        .text_byte_budget(text_tokens)
+        .saturating_sub(prepared.full_head.len())
+        .saturating_sub(prepared.message.len())
+        .saturating_sub(2)
+}
+
+/// Prepend the task's reference images when sending its assignment. A session
+/// that retains the assignment already holds them.
 fn with_reference_images(
     runtime: &Runtime,
     ctx: &TurnCtx,

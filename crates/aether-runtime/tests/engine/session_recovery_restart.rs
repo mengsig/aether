@@ -179,6 +179,14 @@ async fn restart_harness(
     store: Arc<dyn Store>,
     mode: Mode,
 ) -> (Harness, mpsc::UnboundedReceiver<EngineTurn>) {
+    restart_harness_with(store, mode, |_| {}).await
+}
+
+async fn restart_harness_with(
+    store: Arc<dyn Store>,
+    mode: Mode,
+    configure: impl FnOnce(&mut RuntimeConfig),
+) -> (Harness, mpsc::UnboundedReceiver<EngineTurn>) {
     let (started, launches) = mpsc::unbounded_channel();
     let holder = match mode {
         Mode::Crash(_) => "before-restart",
@@ -197,7 +205,10 @@ async fn restart_harness(
         None,
         None,
         Some(store),
-        |config| config.holder = holder.into(),
+        |config| {
+            config.holder = holder.into();
+            configure(config);
+        },
     )
     .await;
     (harness, launches)
@@ -213,6 +224,7 @@ async fn launch(rx: &mut mpsc::UnboundedReceiver<EngineTurn>, phase: &str) -> En
 async fn restart_at(
     path: &std::path::Path,
     cut: Cut,
+    configure: impl FnOnce(&mut RuntimeConfig),
 ) -> (
     Harness,
     AgentId,
@@ -248,9 +260,10 @@ async fn restart_at(
     let crashed = path.with_file_name("crashed.db");
     copy_crash_state(path, &crashed);
     before.runtime.shutdown().await;
-    let (after, resumed) = restart_harness(
+    let (after, resumed) = restart_harness_with(
         Arc::new(SqliteStore::open(crashed).unwrap()),
         Mode::Restart(cut),
+        configure,
     )
     .await;
     (after, id, resumed, before)
@@ -293,7 +306,7 @@ fn copy_crash_state(source: &std::path::Path, destination: &std::path::Path) {
 async fn assert_replay_survives_restart(cut: Cut) {
     let database = tempfile::tempdir().unwrap();
     let (after, id, mut resumed, _before) =
-        restart_at(&database.path().join("recovery.db"), cut).await;
+        restart_at(&database.path().join("recovery.db"), cut, |_| {}).await;
     let turn = launch(&mut resumed, "restart recovery").await;
     assert!(
         turn.session.is_none(),
@@ -350,10 +363,31 @@ async fn restart_verifies_the_codex_fallback_before_an_available_primary() {
     assert_verifies_on_codex_after_restart(Cut::FallbackReplaySubmitting).await;
 }
 
+#[tokio::test]
+async fn restart_with_an_unusable_verifier_keeps_the_task_and_replay_for_inspection() {
+    let database = tempfile::tempdir().unwrap();
+    let (after, id, mut resumed, _before) = restart_at(
+        &database.path().join("recovery.db"),
+        Cut::FallbackReplaySubmitting,
+        |config| config.bridge = None,
+    )
+    .await;
+    assert_waits_for_inspection(&after, id).await;
+    let row = after.store.agent(id).unwrap().unwrap();
+    let task = after
+        .store
+        .task(row.current_task.unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(task.status, aether_core::task::TaskStatus::Active);
+    assert!(resumed.try_recv().is_err(), "no verifier can launch");
+    after.runtime.shutdown().await;
+}
+
 async fn assert_verifies_on_codex_after_restart(cut: Cut) {
     let database = tempfile::tempdir().unwrap();
     let (after, id, mut resumed, _before) =
-        restart_at(&database.path().join("recovery.db"), cut).await;
+        restart_at(&database.path().join("recovery.db"), cut, |_| {}).await;
     let turn = launch(&mut resumed, "prior-submission check").await;
     assert_eq!(turn.model.as_deref(), Some("gpt-6.1-sol"));
     assert_eq!(turn.session.as_deref(), Some(REPLACEMENT));
@@ -439,6 +473,7 @@ async fn legacy_replay_without_a_known_thread_stays_fenced_with_unread_input() {
     let (after, id, mut resumed, _before) = restart_at(
         &database.path().join("recovery.db"),
         Cut::LegacySubmittingWithoutThread,
+        |_| {},
     )
     .await;
     assert_waits_for_inspection(&after, id).await;

@@ -454,6 +454,107 @@ fn assert_codex_retry_prompts(sent: &[String]) {
 }
 
 #[tokio::test]
+async fn codex_replay_fits_a_merged_run_of_historical_user_messages() {
+    const WAKE: &str = "report the recent notes";
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let engine = Arc::new(LostSessionEngine::new(
+        EngineKind::CODEX,
+        SessionFailure::ResumeRefused {
+            reason: "could not resume thread: active writer",
+            follow_up: WAKE,
+            teardown_unconfirmed: false,
+        },
+        prompts.clone(),
+    ));
+    let h = harness_with_engine(engine, prompts.clone(), Arc::default()).await;
+    let id = start_codex_recovery_agent(&h);
+    let waiting = |row: &aether_core::agent::Agent, turns| {
+        row.stats.turns >= turns && row.status.kind() == AgentStatusKind::Waiting
+    };
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        wait_for(h.store.as_ref(), id, |row| waiting(row, 2)),
+    )
+    .await
+    .expect("the completion reminder settled");
+    add_large_user_history(h.store.as_ref(), id);
+    h.runtime
+        .send_message(id, vec![ContentBlock::text(WAKE)], Actor::user())
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        wait_for(h.store.as_ref(), id, |row| waiting(row, 3)),
+    )
+    .await
+    .expect("the replacement settled");
+
+    let sent = prompts.lock().unwrap().clone();
+    assert_fitted_codex_replay(&h, id, &sent, WAKE);
+    h.runtime.shutdown().await;
+}
+
+fn assert_fitted_codex_replay(h: &Harness, id: AgentId, sent: &[String], wake: &str) {
+    use aether_context::estimate::TokenEstimator;
+
+    assert_eq!(
+        sent.len(),
+        4,
+        "a reminder, a refused resume, and one replacement"
+    );
+    let fresh = &sent[3];
+    let events = h
+        .store
+        .latest_events(
+            1,
+            &EventFilter {
+                types: vec!["snapshot.created".into()],
+                ..EventFilter::own_events(id)
+            },
+        )
+        .unwrap();
+    let EventKind::SnapshotCreated { snapshot, .. } = events[0].kind else {
+        panic!("expected the replacement snapshot");
+    };
+    let snapshot = h.store.snapshot(snapshot).unwrap().unwrap();
+    assert_eq!(snapshot.messages[0].text(), *fresh);
+    let window = snapshot.capabilities.unwrap().context_window;
+    let input = snapshot.token_estimate.max(TokenEstimator.text(fresh));
+    assert!(
+        input + snapshot.params.max_output_tokens.unwrap() <= window,
+        "{input} input tokens exceed the {window}-token window with output reserved"
+    );
+    assert!(fresh.contains("Earlier records were omitted"));
+    assert!(fresh.contains("historical note 63:"));
+    assert!(!fresh.contains("historical note 0:"));
+    assert!(fresh.ends_with(wake));
+}
+
+fn add_large_user_history(store: &dyn Store, id: AgentId) {
+    use aether_core::event::EventDraft;
+    use aether_store::Commit;
+
+    let mut commit = Commit::new();
+    let note = "details ".repeat(2_025);
+    for i in 0..64 {
+        commit.push_event(
+            EventDraft::new(
+                Actor::user(),
+                EventKind::AgentMessage {
+                    role: MessageRole::User,
+                    content: vec![ContentBlock::text(format!("historical note {i}: {note}"))],
+                    invocation: None,
+                },
+            )
+            .agent(id),
+        );
+    }
+    let applied = store.commit(commit).unwrap();
+    assert_eq!(applied.len(), 64);
+    let last = applied.last().unwrap();
+    assert_eq!(last.agent_id, Some(id));
+}
+
+#[tokio::test]
 async fn unconfirmed_codex_teardown_fences_the_thread_and_replays_on_wake() {
     let prompts = Arc::new(Mutex::new(Vec::new()));
     let engine = Arc::new(LostSessionEngine::new(

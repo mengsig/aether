@@ -53,22 +53,7 @@ fn save_replay(agent: AgentId, pending: &PendingReplay) -> Result<Mutation> {
     })
 }
 
-pub(super) fn pending_replay(
-    runtime: &Runtime,
-    ctx: &mut TurnCtx,
-) -> Result<Option<PendingReplay>> {
-    let pending = read_replay(runtime, ctx.agent.id)?;
-    if pending
-        .as_ref()
-        .is_some_and(|replay| replay.submission.is_none())
-    {
-        ctx.agent.engine_session = None;
-        ctx.agent.engine_sent = None;
-    }
-    Ok(pending)
-}
-
-fn read_replay(runtime: &Runtime, agent: AgentId) -> Result<Option<PendingReplay>> {
+pub(super) fn read_replay(runtime: &Runtime, agent: AgentId) -> Result<Option<PendingReplay>> {
     let Some(value) = runtime.store.meta(&replay_key(agent))? else {
         return Ok(None);
     };
