@@ -32,7 +32,7 @@ Archon 1.7.2 recommends Aether 1.5.6.
 - **1.5.5 can reopen a store written by 1.5.6.** Stop the 1.5.6 daemon before
   starting 1.5.5. No backup restore is needed.
 - Stores from 1.5.4 and earlier still migrate to schema 35. See the 1.5.5
-  upgrade notes below.
+  [upgrade notes](https://github.com/mengsig/aether/releases/tag/v1.5.5).
 
 ### Fixed
 
