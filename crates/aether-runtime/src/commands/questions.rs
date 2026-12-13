@@ -8,7 +8,7 @@
 
 use crate::{Result, Runtime};
 use aether_core::agent::Agent;
-use aether_core::event::{Actor, Event, EventDraft, EventKind};
+use aether_core::event::{Actor, Event, EventDraft, EventKind, OperatorOrigin};
 use aether_core::id::{AgentId, MessageId, RunId};
 use aether_store::{EventFilter, Store};
 use std::collections::{BTreeMap, HashSet};
@@ -21,13 +21,39 @@ pub(crate) const HEADLESS_QUESTION_REPLY: &str = "Nobody can answer in this head
 
 pub(crate) fn has_operator(runtime: &Runtime, agent: &Agent) -> Result<bool> {
     let Some(parent) = agent.parent else {
-        return Ok(agent.config.interactive != Some(false));
+        return root_has_operator(runtime, agent);
     };
+    debug_assert_ne!(parent, agent.id, "an agent cannot be its own parent");
     let ancestors = runtime.store.ancestry(&[parent])?;
     let mut roots = ancestors.iter().filter(|row| row.parent.is_none());
     let root = roots.next();
     debug_assert!(roots.next().is_none(), "a lineage has at most one root");
-    Ok(root.is_some_and(|root| root.config.interactive != Some(false)))
+    match root {
+        Some(root) => root_has_operator(runtime, root),
+        None => Ok(false),
+    }
+}
+
+fn root_has_operator(runtime: &Runtime, root: &Agent) -> Result<bool> {
+    debug_assert!(root.parent.is_none(), "question delivery follows the root");
+    if root.config.interactive != Some(false) {
+        return Ok(true);
+    }
+    // Web Start in 1.5.5 omitted the interactive flag. The creation event
+    // carries the daemon-verified device origin for those saved roots.
+    let mut filter = EventFilter::own_events(root.id);
+    filter.types = vec!["agent.created".into()];
+    let created = runtime.store.events(0, 1, &filter)?.pop();
+    Ok(created.is_some_and(|event| {
+        debug_assert_eq!(event.agent_id, Some(root.id));
+        matches!(
+            event.actor,
+            Actor::User {
+                origin: Some(OperatorOrigin::Device { .. }),
+                ..
+            }
+        )
+    }))
 }
 
 /// Events read per page while walking an agent's history back.

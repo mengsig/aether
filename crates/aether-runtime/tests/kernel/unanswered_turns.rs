@@ -50,25 +50,84 @@ fn coordinating_worker(h: &Harness, objective: &str) -> (Agent, TaskId) {
 }
 
 #[tokio::test]
-async fn an_api_prose_answer_completes_on_the_last_allowed_turn() {
-    let h = harness(vec![ScriptedClient::text("Here is the result.")]).await;
-    let mut worker = spec("investigate the flake");
-    worker.config.as_mut().expect("worker config").max_turns = Some(1);
+async fn an_api_prose_answer_with_an_empty_inbox_completes_in_one_turn() {
+    for max_turns in [None, Some(1)] {
+        let h = harness(vec![ScriptedClient::text("Here is the result.")]).await;
+        let mut worker = spec("investigate the flake");
+        worker.config.as_mut().expect("worker config").max_turns = max_turns;
+        let (agent, task) = h
+            .runtime
+            .create_agent(worker, Actor::user())
+            .expect("create");
+        let status = h.wait_until(agent.id, |s| s.is_terminal()).await;
+        assert_eq!(
+            status,
+            AgentStatus::Completed {
+                summary: Some("Here is the result.".into())
+            }
+        );
+        let task = h.store.task(task.expect("task").id).unwrap().unwrap();
+        assert!(task.result().expect("completed").ended_without_completion);
+        assert_eq!(h.client.requests().len(), 1);
+        assert!(h.store.inbox(agent.id, 0).unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_one_shot_worker_answers_a_steer_accepted_during_its_first_prose_reply() {
+    let h = harness(vec![
+        ScriptedClient::text("I inspected the build."),
+        ScriptedClient::text("The release build is green."),
+    ])
+    .await;
+    let release = h.client.hold_next_response().drop_guard();
     let (agent, task) = h
         .runtime
-        .create_agent(worker, Actor::user())
-        .expect("create");
-    let status = h.wait_until(agent.id, |s| s.is_terminal()).await;
+        .create_agent(spec("inspect the build"), Actor::user())
+        .expect("start worker");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        h.wait_for("first request built", || !h.client.requests().is_empty()),
+    )
+    .await
+    .expect("first request");
+    let steer = "check the release build specifically";
+    assert!(!last_request_mentions(&h, steer));
+    h.runtime
+        .send_message(agent.id, vec![ContentBlock::text(steer)], Actor::user())
+        .expect("steer accepted");
+    drop(release);
+
+    let status = tokio::time::timeout(
+        Duration::from_secs(5),
+        h.wait_until(agent.id, |s| s.is_terminal()),
+    )
+    .await
+    .expect("worker settled");
     assert_eq!(
         status,
         AgentStatus::Completed {
-            summary: Some("Here is the result.".into())
+            summary: Some("The release build is green.".into())
         }
     );
-    let task = h.store.task(task.expect("task").id).unwrap().unwrap();
-    assert!(task.result().expect("completed").ended_without_completion);
-    assert_eq!(h.client.requests().len(), 1);
-    assert!(h.store.inbox(agent.id, 0).unwrap().is_empty());
+    assert!(last_request_mentions(&h, steer));
+    assert_eq!(h.client.requests().len(), 2);
+    let task = h
+        .store
+        .task(task.expect("assigned task").id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        task.result().unwrap().summary,
+        "The release build is green."
+    );
+    let settled = h.store.agent(agent.id).unwrap().unwrap();
+    assert!(
+        h.store
+            .inbox(agent.id, settled.inbox_cursor)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 /// Nudged once, a worker's next turn said nothing. An empty reply is no answer:

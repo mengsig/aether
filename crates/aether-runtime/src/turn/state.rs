@@ -108,7 +108,7 @@ pub(super) fn record_end(runtime: &Runtime, ctx: &TurnCtx, next: Next) -> Result
     let mut commit = Commit::new();
     let mut reap = None;
     let mut bench = None;
-    let (next, implicit) = prepare_implicit_completion(runtime, &agent, next)?;
+    let (next, implicit) = prepare_implicit_completion(runtime, &hold, &agent, ctx.turn, next)?;
     let cancelled = matches!(next, Next::Cancelled(_));
     // Asked for while the turn ran: fold now rather than at the next message.
     let owed_by = match compaction_pending(runtime, ctx.agent.id)? {
@@ -249,7 +249,9 @@ pub(super) fn record_end(runtime: &Runtime, ctx: &TurnCtx, next: Next) -> Result
 
 fn prepare_implicit_completion(
     runtime: &Runtime,
+    _hold: &CommitHold<'_>,
     agent: &Agent,
+    turn: u32,
     next: Next,
 ) -> Result<(Next, Option<aether_core::task::TaskResult>)> {
     let Next::ImplicitlyCompleted { task, result } = next else {
@@ -259,6 +261,7 @@ fn prepare_implicit_completion(
         result.ended_without_completion,
         "a prose result is marked implicit"
     );
+    debug_assert!(!agent.status.is_terminal());
     if agent.current_task != Some(task)
         || !runtime
             .store
@@ -266,6 +269,12 @@ fn prepare_implicit_completion(
             .is_some_and(|task| !task.status.is_terminal())
     {
         return Ok((Next::Waiting(WaitCondition::Inbox), None));
+    }
+    // A delivery accepted before this commit must reach the worker if it has another turn.
+    if agent.config.max_turns.is_none_or(|max| turn < max)
+        && crate::scheduler::has_unread_inbox(runtime, agent)?
+    {
+        return Ok((Next::Ready, None));
     }
     Ok((Next::Completed(Some(result.summary.clone())), Some(result)))
 }

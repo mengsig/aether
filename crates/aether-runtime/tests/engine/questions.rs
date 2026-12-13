@@ -136,6 +136,87 @@ async fn a_native_question_in_a_headless_tree_continues_without_operator_input()
     h.runtime.shutdown().await;
 }
 
+fn legacy_browser_child(h: &Harness) -> (AgentId, Actor) {
+    use aether_core::event::{DeviceRole, OperatorOrigin};
+    let operator = Actor::connected_user(OperatorOrigin::Device {
+        device: aether_core::id::DeviceId::new(),
+        name: "Browser".into(),
+        connection: "paired".into(),
+        role: Some(DeviceRole::Operator),
+    });
+    let (root, _) = h
+        .runtime
+        .create_agent(
+            CreateAgentSpec {
+                role: "worker".into(),
+                start: true,
+                ..Default::default()
+            },
+            operator.clone(),
+        )
+        .expect("legacy browser root");
+    let (child, _) = h
+        .runtime
+        .create_agent(
+            CreateAgentSpec {
+                role: "worker".into(),
+                parent: Some(root.id),
+                objective: Some("Choose a colour".into()),
+                start: true,
+                config: Some(AgentConfig {
+                    effort: Some(Effort::Medium),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            Actor::agent(root.id),
+        )
+        .expect("child");
+    assert_eq!(root.config.interactive, Some(false));
+    assert_eq!(child.config.interactive, Some(false));
+    (child.id, operator)
+}
+
+#[tokio::test]
+async fn a_native_question_from_a_legacy_browser_roots_child_reaches_the_operator() {
+    let h = harness_with_engine(
+        Arc::new(QuestionEngine(QuestionChannel::Open)),
+        Arc::default(),
+        Arc::default(),
+    )
+    .await;
+    let (child, operator) = legacy_browser_child(&h);
+    let prompt = tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_until("native question", || {
+            spoken(h.store.as_ref(), child)
+                .into_iter()
+                .find_map(|(role, text)| (role == MessageRole::Assistant).then_some(text))
+        }),
+    )
+    .await
+    .expect("question or refusal arrived");
+    assert_eq!(prompt, "Which colour?");
+    h.runtime
+        .send_message(child, vec![ContentBlock::text("blue")], operator)
+        .expect("answer");
+    let done = tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_for(h.store.as_ref(), child, |a| a.status.is_terminal()),
+    )
+    .await
+    .expect("native turn settled");
+    let AgentStatus::Completed {
+        summary: Some(summary),
+    } = done.status
+    else {
+        panic!("native question did not complete: {:?}", done.status);
+    };
+    assert!(summary.starts_with("Selected: "), "{summary}");
+    assert_eq!(summary.lines().last(), Some("blue"));
+    h.runtime.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_full_native_question_reply_channel_cannot_stall_a_headless_turn() {
     let h = harness_with_engine(

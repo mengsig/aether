@@ -1,6 +1,7 @@
 //! Questions keyed by seq: each is open until its own answer, and no count
 //! caps how many one agent may ask.
 use super::*;
+use aether_core::event::OperatorOrigin;
 use aether_runtime::{QUESTION_ANSWERED, pending_questions};
 
 /// A started agent waiting on its first turn's question, with the run
@@ -79,6 +80,88 @@ fn asking_harness() -> Vec<aether_model::testing::ScriptedResponse> {
         "ask_user",
         json!({"question": "which colour?"}),
     )])
+}
+
+async fn parked_legacy_browser_root() -> (Harness, AgentId, Actor) {
+    let first = harness(vec![ScriptedClient::tool_call(
+        "wait_for",
+        json!({ "timeout_seconds": 300 }),
+    )])
+    .await;
+    // Web Start in 1.5.5 omitted interactive. The daemon recorded the paired
+    // device as the actor and stored false on the agent.
+    let operator = Actor::connected_user(OperatorOrigin::Device {
+        device: aether_core::id::DeviceId::new(),
+        name: "Browser".into(),
+        connection: "paired".into(),
+        role: Some(aether_core::event::DeviceRole::Operator),
+    });
+    let (agent, task) = first
+        .runtime
+        .create_agent(spec("paint it"), operator.clone())
+        .expect("legacy browser start");
+    assert_eq!(agent.config.interactive, Some(false));
+    assert_eq!(
+        agent.current_task,
+        Some(task.expect("browser objective").id)
+    );
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        first.wait_until(agent.id, |s| matches!(s, AgentStatus::Waiting { .. })),
+    )
+    .await
+    .expect("legacy browser root parked");
+    (first, agent.id, operator)
+}
+
+#[tokio::test]
+async fn a_legacy_browser_root_can_ask_the_operator_after_restart() {
+    let (first, agent, operator) = parked_legacy_browser_root().await;
+    let ask = ScriptedClient::tool_call("ask_user", json!({ "question": "Which colour?" }));
+    let finish = ScriptedClient::tool_call("complete_task", json!({ "summary": "I chose blue." }));
+    let h = restart_over(&first, vec![ask, finish]).await;
+    h.runtime
+        .send_message(
+            agent,
+            vec![ContentBlock::text("ask before painting")],
+            operator,
+        )
+        .expect("operator steers the saved agent");
+    let status = tokio::time::timeout(Duration::from_secs(5), async {
+        h.wait_for("the resumed request", || !h.client.requests().is_empty())
+            .await;
+        h.wait_until(agent, |s| {
+            matches!(s, AgentStatus::Waiting { .. }) || s.is_terminal()
+        })
+        .await
+    })
+    .await
+    .expect("question or refusal settled");
+    let questions = pending_seqs(&h, agent);
+    assert_eq!(
+        questions.len(),
+        1,
+        "one question for the operator, got {status:?}"
+    );
+    assert!(matches!(status, AgentStatus::Waiting { .. }));
+    reply(&h, agent, questions[0], "blue").expect("operator reply");
+    let status = tokio::time::timeout(
+        Duration::from_secs(5),
+        h.wait_until(agent, |s| s.is_terminal()),
+    )
+    .await
+    .expect("browser answer settled");
+    assert_eq!(
+        status,
+        AgentStatus::Completed {
+            summary: Some("I chose blue.".into())
+        }
+    );
+    assert!(pending_seqs(&h, agent).is_empty());
+    let requests = h.client.requests();
+    assert_eq!(requests.len(), 2);
+    let messages = &requests[1].messages;
+    assert!(messages.iter().any(|m| m.text().contains("blue")));
 }
 
 /// A reply addressed to one question answers it and no other.
