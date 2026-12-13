@@ -132,20 +132,25 @@ async fn state_tools_report_runtime_facts_without_mutating_task_state() {
 fn assert_catalog(catalog: &serde_json::Value) {
     assert!(!catalog["models"].as_array().unwrap().is_empty());
     let models = catalog["models"].as_array().unwrap();
-    assert_eq!(models[0]["model"]["model"], "gpt-6.2-astra");
+    assert_eq!(models[0]["model"]["model"], "gpt-6.3-astra");
     assert_eq!(models[1]["model"]["model"], "gpt-6.1-terra");
     assert_eq!(models[2]["model"]["model"], "gpt-6.2-sol");
     assert_eq!(models[3]["model"]["model"], "gpt-6-luna");
-    let old = models
-        .iter()
-        .find(|m| m["model"]["model"] == "gpt-6-astra")
-        .unwrap();
-    assert_eq!(old["superseded_by"], "gpt-6.2-astra");
-    assert!(old["tier"].is_null());
-    assert_eq!(
-        old["efforts"],
-        json!(["low", "medium", "high", "xhigh", "max"])
-    );
+    for (previous, successor) in [
+        ("gpt-6-astra", "gpt-6.2-astra"),
+        ("gpt-6.2-astra", "gpt-6.3-astra"),
+    ] {
+        let old = models
+            .iter()
+            .find(|m| m["model"]["model"] == previous)
+            .unwrap();
+        assert_eq!(old["superseded_by"], successor);
+        assert!(old["tier"].is_null());
+        assert_eq!(
+            old["efforts"],
+            json!(["low", "medium", "high", "xhigh", "max"])
+        );
+    }
     let retired = catalog["retired"].as_array().unwrap();
     assert!(retired.contains(&json!({"model":"codex/gpt-6-sol", "successor":"codex/gpt-6.2-sol"})));
     assert!(

@@ -25,7 +25,14 @@ async fn gpt_6_1_sol_requests_high_unless_an_effort_was_asked_for() {
             "gpt-6.1-sol",
         ),
         ("openai-responses", "luna", None, None, "gpt-6-luna"),
-        ("openai-responses", "astra", None, None, "gpt-6.2-astra"),
+        ("openai-responses", "astra", None, None, "gpt-6.3-astra"),
+        (
+            "openai-responses",
+            "gpt-6.2-astra",
+            None,
+            None,
+            "gpt-6.2-astra",
+        ),
         ("openai-responses", "gpt-6-astra", None, None, "gpt-6-astra"),
     ] {
         let h = harness(vec![ScriptedClient::tool_call(

@@ -226,23 +226,28 @@ fn openai_current_models() -> Vec<ModelDef> {
         };
         gpt6_profile(cost)
     };
-    let gpt62 = |mut profile: CapabilityProfile| {
+    let turn_scoped = |mut profile: CapabilityProfile| {
         profile
             .extensions
             .insert(OPENAI_TURN_SCOPED_INSTRUCTIONS.into(), true.into());
         profile
     };
     vec![
-        // GPT-6.2 prices are not published yet: copied from GPT-6 Astra and GPT-6.1 Sol.
-        ModelDef::new("gpt-6.2-astra", "GPT-6.2 Astra", gpt62(gpt6(10.0, 50.0)))
-            .with_aliases(["astra"])
-            .with_tier(ModelTier::Strong),
+        // GPT-6.3 prices are not published yet: copied from GPT-6.2 Astra.
+        ModelDef::new(
+            "gpt-6.3-astra",
+            "GPT-6.3 Astra",
+            turn_scoped(gpt6(10.0, 50.0)),
+        )
+        .with_aliases(["astra"])
+        .with_tier(ModelTier::Strong),
         // Listed before Sol so it is the balanced choice and the default.
         ModelDef::new("gpt-6.1-terra", "GPT-6.1 Terra", gpt61(1.0, 5.0))
             .with_aliases(["terra", "gpt-5.6-terra"])
             .with_default_effort(GPT_6_1_EFFORT)
             .with_tier(ModelTier::Balanced),
-        ModelDef::new("gpt-6.2-sol", "GPT-6.2 Sol", gpt62(gpt61(2.0, 10.0)))
+        // GPT-6.2 Sol's unpublished price was copied from GPT-6.1 Sol.
+        ModelDef::new("gpt-6.2-sol", "GPT-6.2 Sol", turn_scoped(gpt61(2.0, 10.0)))
             .with_aliases(["sol"])
             .with_default_effort(GPT_6_1_EFFORT)
             .with_tier(ModelTier::Balanced),
@@ -250,6 +255,11 @@ fn openai_current_models() -> Vec<ModelDef> {
             .with_aliases(["luna"])
             .with_tier(ModelTier::Fast),
         // Superseded, still valid by id for existing configs and plans.
+        ModelDef::new(
+            "gpt-6.2-astra",
+            "GPT-6.2 Astra",
+            turn_scoped(gpt6(10.0, 50.0)),
+        ),
         ModelDef::new("gpt-6-astra", "GPT-6 Astra", gpt6(10.0, 50.0)),
         ModelDef::new("gpt-6.1-sol", "GPT-6.1 Sol", gpt61(2.0, 10.0))
             .with_default_effort(GPT_6_1_EFFORT),
@@ -435,7 +445,7 @@ const CODEX_CONTEXT: u32 = 272_000;
 /// ([`crate::Registry::api_equivalent_price`]) and reports it as an estimate.
 fn codex_models() -> Vec<ModelDef> {
     vec![
-        engine_model("gpt-6.2-astra", "GPT-6.2 Astra", CODEX_CONTEXT, 128_000)
+        engine_model("gpt-6.3-astra", "GPT-6.3 Astra", CODEX_CONTEXT, 128_000)
             .with_aliases(["astra"])
             .with_tier(ModelTier::Strong),
         // Listed before Sol so it is the balanced choice and the default.
@@ -451,6 +461,7 @@ fn codex_models() -> Vec<ModelDef> {
             .with_aliases(["luna"])
             .with_tier(ModelTier::Fast),
         // Superseded, still valid by id for existing configs and plans.
+        engine_model("gpt-6.2-astra", "GPT-6.2 Astra", CODEX_CONTEXT, 128_000),
         engine_model("gpt-6-astra", "GPT-6 Astra", CODEX_CONTEXT, 128_000),
         engine_model("gpt-6.1-sol", "GPT-6.1 Sol", CODEX_CONTEXT, 128_000)
             .with_default_effort(GPT_6_1_EFFORT),

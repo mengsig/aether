@@ -91,6 +91,7 @@ async fn explicit_codex_defaults_are_kept_over_the_terra_default() {
         "luna",
         "gpt-6.2-sol",
         "gpt-6.1-sol",
+        "gpt-6.2-astra",
         "gpt-6-astra",
     ] {
         assert_eq!(
@@ -109,8 +110,9 @@ async fn terra_names_select_gpt_6_1_terra_and_sol_stays_selectable() {
         ("codex/terra", "gpt-6.1-terra"),
         ("codex/gpt-5.6-terra", "gpt-6.1-terra"),
         ("codex/sol", "gpt-6.2-sol"),
-        ("codex/astra", "gpt-6.2-astra"),
+        ("codex/astra", "gpt-6.3-astra"),
         ("codex/gpt-6.1-sol", "gpt-6.1-sol"),
+        ("codex/gpt-6.2-astra", "gpt-6.2-astra"),
         ("codex/gpt-6-astra", "gpt-6-astra"),
     ] {
         let models = configured(false, true, Some(text), None).unwrap();

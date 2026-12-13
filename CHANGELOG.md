@@ -24,6 +24,8 @@ Released 2026-12-13. Unattended tasks finish with fewer unnecessary turns,
 and the daemon keeps saved results readable during a timed shutdown.
 Archon 1.7.2 recommends Aether 1.5.6.
 
+`astra` now resolves to GPT-6.3 Astra. `gpt-6.2-astra` remains available by ID.
+
 ### Before updating
 
 - **A 1.5.5 store opens as is.** Both versions use schema 35. Updating from
@@ -59,8 +61,9 @@ Terminal-Bench 4 used Claude Sonnet 5.5 at high effort on the 12-task
 
 All paired sign tests had p ≥ 0.5. This 12-task sample did not establish
 statistical significance. Costs are notional subscription-equivalent
-dollars. Infrastructure failures were excluded and rerun. Store compatibility
-is the only runtime code difference from the benchmarked build.
+dollars. Infrastructure failures were excluded and rerun. The Sonnet 5.5
+runtime matches the benchmarked build apart from store compatibility and
+retention. The Astra catalog update does not affect these Sonnet trials.
 
 ## 1.5.5
 
