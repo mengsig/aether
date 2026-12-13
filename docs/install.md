@@ -138,6 +138,9 @@ config that sets a key it does not know, and its daemon does not start.
 Aether 1.5.6 and 1.5.5 both use store schema 35. To roll back, stop the
 1.5.6 daemon, install 1.5.5 with `aether update --version v1.5.5`, then
 start the daemon with its usual launcher. No store restore is needed.
+To resume agents saved on `codex/gpt-6.3-astra`, switch them to a model
+supported by 1.5.5 before rolling back, or register the full model ID in
+`providers.toml` for the 1.5.5 daemon.
 
 Before rolling back from 1.5.4 to 1.5.3, which share store schema 33, remove
 these settings from `config.toml`:

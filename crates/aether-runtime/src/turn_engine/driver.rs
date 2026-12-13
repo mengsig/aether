@@ -735,14 +735,16 @@ pub(super) async fn drive(
                     }
                 }
                 Some(EngineEvent::Question { request_id, .. }) if park.is_some() => {
-                    // An inbox answer would be consumed by a process being stopped; it waits instead.
-                    if let Some(tx) = decisions.as_ref() {
-                        let _ = tx.send(PermissionDecision {
+                    // The park timer stops the engine if it cannot read the refusal.
+                    if let Some(tx) = decisions.as_ref()
+                        && let Err(error) = tx.try_send(PermissionDecision {
                             request_id,
                             allow: false,
                             message: Some(TURN_IS_OVER.to_owned()),
                             answer: None,
-                        }).await;
+                        })
+                    {
+                        tracing::debug!(agent = %ctx.agent.id, %error, "could not decline a question during wind-down");
                     }
                 }
                 Some(EngineEvent::Question { request_id, .. }) if !has_operator(runtime, &ctx.agent)? => {

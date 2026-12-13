@@ -26,18 +26,12 @@ impl Engine for QuestionEngine {
         cancel: CancellationToken,
     ) -> Result<EngineRun, EngineError> {
         let (events, rx) = mpsc::channel(8);
-        let (decisions, answers) = mpsc::channel::<aether_engine::PermissionDecision>(1);
         let full = matches!(self.0, QuestionChannel::Full);
-        if full {
-            decisions
-                .try_send(aether_engine::PermissionDecision {
-                    request_id: "earlier-question".into(),
-                    allow: false,
-                    message: None,
-                    answer: None,
-                })
-                .expect("prefill the decision channel");
-        }
+        let (decisions, answers) = if full {
+            full_question_channel()
+        } else {
+            mpsc::channel(1)
+        };
         let mut answers = if matches!(self.0, QuestionChannel::Open | QuestionChannel::Full) {
             Some(answers)
         } else {
@@ -173,6 +167,137 @@ async fn a_full_native_question_reply_channel_cannot_stall_a_headless_turn() {
     .expect("a full decision channel must not hold the turn open");
     assert!(format!("{:?}", failed.status).contains("declining a headless engine question"));
     h.runtime.shutdown().await;
+}
+
+struct ParkedQuestionEngine {
+    handover: Mutex<Option<BridgeHandover>>,
+    run: Mutex<Option<EngineRun>>,
+}
+
+#[async_trait::async_trait]
+impl Engine for ParkedQuestionEngine {
+    fn kind(&self) -> EngineKind {
+        EngineKind::CLAUDE_CODE
+    }
+
+    fn adapter(&self) -> String {
+        "parked-question-test/1".into()
+    }
+
+    async fn run(
+        &self,
+        turn: EngineTurn,
+        _cancel: CancellationToken,
+    ) -> Result<EngineRun, EngineError> {
+        let args = &turn.mcp.as_ref().expect("the turn carries a bridge").args;
+        let after = |flag: &str| {
+            let at = args
+                .iter()
+                .position(|arg| arg == flag)
+                .expect("bridge flag");
+            args[at + 1].clone()
+        };
+        let agent = after("--agent").parse().expect("agent ID");
+        let handover = self.handover.lock().unwrap().take().expect("one turn");
+        handover
+            .send((agent, after("--token")))
+            .expect("bridge credentials");
+        Ok(self.run.lock().unwrap().take().expect("one engine run"))
+    }
+}
+
+fn full_question_channel() -> (
+    mpsc::Sender<aether_engine::PermissionDecision>,
+    mpsc::Receiver<aether_engine::PermissionDecision>,
+) {
+    let (decisions, answers) = mpsc::channel(1);
+    decisions
+        .try_send(aether_engine::PermissionDecision {
+            request_id: "earlier-question".into(),
+            allow: false,
+            message: None,
+            answer: None,
+        })
+        .expect("prefill the decision channel");
+    (decisions, answers)
+}
+
+async fn complete_parked_question_task(
+    h: &Harness,
+    expected: AgentId,
+    credentials: (AgentId, String),
+) {
+    let (id, token) = credentials;
+    assert_eq!(id, expected);
+    let (reply, is_error) = h
+        .runtime
+        .engine_tool(
+            id,
+            &token,
+            "complete_task".into(),
+            serde_json::json!({"summary": "done"}),
+        )
+        .await
+        .unwrap();
+    assert!(!is_error, "{reply}");
+}
+
+#[tokio::test]
+async fn a_full_question_channel_during_park_preserves_the_committed_task_outcome() {
+    let (decisions, mut answers) = full_question_channel();
+    let (handover, ready) = tokio::sync::oneshot::channel();
+    let (input, mut inputs) = mpsc::channel(1);
+    let (events, rx) = mpsc::channel(1);
+    let engine = Arc::new(ParkedQuestionEngine {
+        handover: Mutex::new(Some(handover)),
+        run: Mutex::new(Some(EngineRun {
+            events: rx,
+            input: Some(input),
+            decisions: Some(decisions),
+            stop: None,
+        })),
+    });
+    let h = harness_with_engine(engine, Arc::default(), Arc::default()).await;
+    let (agent, task) = h
+        .runtime
+        .create_agent(
+            CreateAgentSpec {
+                role: "worker".into(),
+                objective: Some("complete before the question".into()),
+                start: true,
+                ..Default::default()
+            },
+            Actor::user(),
+        )
+        .unwrap();
+    let task = task.expect("worker task").id;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        complete_parked_question_task(&h, agent.id, ready.await.expect("bridge credentials")).await;
+        // The driver closes engine input when it starts parking.
+        assert!(inputs.recv().await.is_none(), "unexpected steered input");
+        events
+            .send(EngineEvent::Question {
+                request_id: "late-question".into(),
+                prompt: "Which colour?".into(),
+            })
+            .await
+            .expect("question delivered");
+        drop(events);
+        let ended = wait_for(h.store.as_ref(), agent.id, |agent| {
+            agent.status.is_terminal()
+        })
+        .await;
+        assert_eq!(ended.status.kind(), AgentStatusKind::Completed);
+        h.runtime.shutdown().await;
+    })
+    .await
+    .expect("wind-down must finish while the decision channel remains full");
+    let stored_task = h.store.task(task).unwrap().unwrap();
+    let aether_core::task::TaskStatus::Completed { result } = stored_task.status else {
+        panic!("expected completed task, got {:?}", stored_task.status);
+    };
+    assert_eq!(result.summary, "done");
+    assert_eq!(answers.try_recv().unwrap().request_id, "earlier-question");
 }
 
 #[tokio::test]

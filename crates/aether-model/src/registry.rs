@@ -401,8 +401,9 @@ pub struct AddedModel {
     pub id: String,
     #[serde(default)]
     pub name: String,
+    /// Omission preserves the promoted Astra default. An explicit list replaces it.
     #[serde(default)]
-    pub aliases: Vec<String>,
+    pub aliases: Option<Vec<String>>,
     /// Id or alias of the listed model whose capabilities this entry copies.
     #[serde(default)]
     pub capabilities_from: Option<String>,
@@ -759,20 +760,7 @@ fn apply_override(def: &mut ProviderDef, o: ProviderOverride) -> Result<(), Regi
     if let Some(v) = o.headers {
         def.headers = v;
     }
-    if let Some(v) = o.models {
-        def.models = v;
-    } else if o
-        .add_models
-        .iter()
-        .rfind(|model| model.id == "gpt-6.2-astra")
-        .is_some_and(|model| model.aliases.iter().any(|alias| alias == "astra"))
-    {
-        restore_legacy_astra_alias(def);
-    }
-    for added in o.add_models {
-        let model = added_model(def, added)?;
-        add_model(def, model);
-    }
+    apply_model_overrides(def, o.models, o.add_models)?;
     if let Some(v) = o.default_capabilities {
         def.default_capabilities = Some(v);
     }
@@ -797,21 +785,90 @@ fn apply_override(def: &mut ProviderDef, o: ProviderOverride) -> Result<(), Regi
     Ok(())
 }
 
-/// Keep the 1.5.5 name binding while resolving a config that explicitly pins it.
-fn restore_legacy_astra_alias(def: &mut ProviderDef) {
-    let Some(legacy) = def.models.iter().position(|m| m.id == "gpt-6.2-astra") else {
-        return;
+const ASTRA_ALIAS: &str = "astra";
+const LEGACY_ASTRA: &str = "gpt-6.2-astra";
+const CURRENT_ASTRA: &str = "gpt-6.3-astra";
+
+fn apply_model_overrides(
+    def: &mut ProviderDef,
+    models: Option<Vec<ModelDef>>,
+    additions: Vec<AddedModel>,
+) -> Result<(), RegistryError> {
+    let promotion = if let Some(models) = models {
+        def.models = models;
+        None
+    } else if additions.is_empty() {
+        None
+    } else {
+        begin_astra_alias_replay(def)
     };
-    let Some(current) = def
+
+    let mut implicit_legacy_alias = true;
+    let mut keep_promoted_alias = true;
+    let result = additions.into_iter().try_for_each(|added| {
+        let aliases_omitted = added.aliases.is_none();
+        let model = added_model(def, added)?;
+        if promotion.is_some() {
+            match model.id.as_str() {
+                LEGACY_ASTRA | ASTRA_ALIAS => implicit_legacy_alias = false,
+                CURRENT_ASTRA => keep_promoted_alias = aliases_omitted,
+                _ => {}
+            }
+        }
+        add_model(def, model);
+        Ok(())
+    });
+    if let Some((current, legacy)) = promotion {
+        finish_astra_alias_replay(
+            def,
+            current,
+            legacy,
+            implicit_legacy_alias,
+            keep_promoted_alias,
+        );
+    }
+    result
+}
+
+// Use the 1.5.5 alias and lookup precedence while reading capabilities_from.
+fn begin_astra_alias_replay(def: &mut ProviderDef) -> Option<(usize, usize)> {
+    let legacy = def.models.iter().position(|m| m.id == LEGACY_ASTRA)?;
+    let current = def
         .models
-        .iter_mut()
-        .find(|m| m.id == "gpt-6.3-astra" && m.matches("astra"))
-    else {
-        return;
-    };
-    current.aliases.retain(|alias| alias != "astra");
-    debug_assert!(!current.matches("astra"), "6.3 yields the built-in alias");
-    def.models[legacy].aliases.push("astra".into());
+        .iter()
+        .position(|m| m.id == CURRENT_ASTRA && m.matches(ASTRA_ALIAS))?;
+    def.models[current]
+        .aliases
+        .retain(|alias| alias != ASTRA_ALIAS);
+    def.models[legacy].aliases.push(ASTRA_ALIAS.into());
+    debug_assert!(!def.models[current].matches(ASTRA_ALIAS));
+    debug_assert!(def.models[legacy].matches(ASTRA_ALIAS));
+    def.models.swap(current, legacy);
+    Some((current, legacy))
+}
+
+fn finish_astra_alias_replay(
+    def: &mut ProviderDef,
+    current: usize,
+    legacy: usize,
+    implicit_legacy_alias: bool,
+    keep_promoted_alias: bool,
+) {
+    def.models.swap(current, legacy);
+    debug_assert_eq!(def.models[current].id, CURRENT_ASTRA);
+    debug_assert_eq!(def.models[legacy].id, LEGACY_ASTRA);
+    let alias_claimed = def.models.iter().enumerate().any(|(index, model)| {
+        !(implicit_legacy_alias && index == legacy) && model.matches(ASTRA_ALIAS)
+    });
+    // Leave a collision with the replayed legacy alias for validation to report.
+    if implicit_legacy_alias && !alias_claimed {
+        def.models[legacy]
+            .aliases
+            .retain(|alias| alias != ASTRA_ALIAS);
+    }
+    if keep_promoted_alias && !alias_claimed {
+        def.models[current].aliases.push(ASTRA_ALIAS.into());
+    }
 }
 
 /// The model an `add_models` entry describes, its capabilities resolved
@@ -841,7 +898,7 @@ fn added_model(def: &ProviderDef, added: AddedModel) -> Result<ModelDef, Registr
     Ok(ModelDef {
         id,
         name,
-        aliases,
+        aliases: aliases.unwrap_or_default(),
         capabilities,
         family,
         default_effort,

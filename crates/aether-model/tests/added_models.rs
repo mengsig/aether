@@ -243,6 +243,55 @@ capabilities = { context_window = 300000, max_output_tokens = 32000 }
 }
 
 #[test]
+fn a_custom_model_can_claim_astra_after_the_legacy_model_releases_it() {
+    let models = load(
+        r#"
+[providers.codex]
+add_models = [
+    { id = "gpt-6.2-astra", aliases = [] },
+    { id = "custom-astra", aliases = ["astra"] },
+]
+"#,
+    );
+    let resolve = |id| models.resolve(&ModelRef::new("codex", id)).unwrap().model;
+    assert_eq!(resolve("astra").id, "custom-astra");
+    assert!(resolve("gpt-6.2-astra").aliases.is_empty());
+    assert!(resolve("gpt-6.3-astra").aliases.is_empty());
+}
+
+#[test]
+fn a_pre_registered_astra_inherits_legacy_capabilities_and_keeps_the_default_alias() {
+    let models = load(
+        r#"
+[providers.codex]
+add_models = [
+    { id = "gpt-6.2-astra", aliases = ["astra"], capabilities = { context_window = 65536, max_output_tokens = 8192 } },
+    { id = "gpt-6.3-astra", capabilities_from = "astra" },
+    { id = "gpt-6.2-astra", aliases = [] },
+]
+"#,
+    );
+    let resolve = |id| models.resolve(&ModelRef::new("codex", id)).unwrap().model;
+    let promoted = resolve("gpt-6.3-astra");
+    assert_eq!(resolve("astra").id, promoted.id);
+    assert_eq!(promoted.capabilities.context_window, 65_536);
+    assert_eq!(promoted.capabilities.max_output_tokens, 8_192);
+}
+
+#[test]
+fn an_explicit_empty_alias_list_removes_the_promoted_default() {
+    let models = load(
+        r#"
+[providers.codex]
+add_models = [{ id = "gpt-6.3-astra", capabilities_from = "astra", aliases = [] }]
+"#,
+    );
+    assert!(models.resolve(&ModelRef::new("codex", "astra")).is_err());
+    let full_id = ModelRef::new("codex", "gpt-6.3-astra");
+    assert!(models.resolve(&full_id).unwrap().model.aliases.is_empty());
+}
+
+#[test]
 fn a_malformed_entry_is_refused_naming_the_file_and_the_entry() {
     let entry = |body: &str| format!("[[providers.claude-code.add_models]]\n{body}\n");
     for (body, expected) in [

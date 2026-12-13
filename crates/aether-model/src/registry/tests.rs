@@ -106,6 +106,10 @@ fn an_astra_alias_retracted_by_a_later_override_keeps_the_default() {
 [[providers.codex.add_models]]
 id = "gpt-6.2-astra"
 aliases = ["astra"]
+capabilities = { context_window = 65536, max_output_tokens = 8192 }
+[[providers.codex.add_models]]
+id = "astra-copy"
+capabilities_from = "astra"
 [[providers.codex.add_models]]
 id = "gpt-6.2-astra"
 name = "Astra 6.2 by ID"
@@ -114,6 +118,9 @@ name = "Astra 6.2 by ID"
     .unwrap();
     registry.apply_overrides(file).unwrap();
     let codex = registry.provider("codex").unwrap();
+    let inherited = &codex.model("astra-copy").unwrap().capabilities;
+    assert_eq!(inherited.context_window, 65_536);
+    assert_eq!(inherited.max_output_tokens, 8_192);
     assert_eq!(codex.model("astra").unwrap().id, "gpt-6.3-astra");
     assert_eq!(
         codex.model("gpt-6.2-astra").unwrap().name,
@@ -650,7 +657,7 @@ fn overrides_reject_colliding_model_ids_and_aliases() {
     for (settings, first, second, key) in [
         (
             r#"add_models = [{id = "custom", aliases = ["astra"]}]"#,
-            "gpt-6.3-astra",
+            "gpt-6.2-astra",
             "custom",
             "astra",
         ),

@@ -31,20 +31,21 @@ async fn a_kill_mid_steer_loses_neither_the_turn_nor_the_message() {
         "committed against a turn that never read it"
     );
 
-    let h2 = second_daemon_over(&h, vec![ScriptedClient::text("On it.")]).await;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    let transcript = loop {
-        let t = h2.store.transcript(agent.id, 0).expect("transcript");
-        if t.iter().any(|e| e.message.text() == "On it.") {
-            break t;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the message a person sent before the restart was never answered: {:?}",
-            types(h2.store.as_ref(), agent.id)
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
+    let h2 = second_daemon_over(
+        &h,
+        vec![
+            ScriptedClient::text("On it."),
+            ScriptedClient::tool_call("complete_task", json!({"summary": "shipped"})),
+        ],
+    )
+    .await;
+    // The long-lived agent gets a completion reminder after its first reply.
+    wait_for_event(h2.store.as_ref(), agent.id, "task.completed").await;
+    let transcript = h2.store.transcript(agent.id, 0).expect("transcript");
+    assert!(
+        transcript.iter().any(|e| e.message.text() == "On it."),
+        "the recovered turn replied"
+    );
     assert!(
         transcript
             .iter()
@@ -55,7 +56,7 @@ async fn a_kill_mid_steer_loses_neither_the_turn_nor_the_message() {
     assert_eq!(
         after.inbox_cursor,
         h2.store.inbox_last_seq(agent.id).expect("seq"),
-        "nothing is left unread"
+        "nothing is left unread after the completion reminder"
     );
 }
 
