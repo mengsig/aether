@@ -12,9 +12,10 @@ async function seedAgent(fixture,objective,name) {
   expect(objective.length).toBeGreaterThan(0);
   const reply=await fixture.request({cmd:'create_agent',name,role:'chat',objective,
     model:{provider:'mock',model:'mock-1'},scope:{workspace_root:fixture.workspace,network:'allowed'},
-    config:{long_lived:true,effort:'low'},approval:{require_for:['external']}});
+    config:{long_lived:true,effort:'low',interactive:true},approval:{require_for:['external']}});
   expect(reply.reply).toBe('agent');
   expect(reply.data.id).toMatch(/^agt_[0-9A-Z]{26}$/);
+  expect(reply.data.config.interactive).toBe(true);
   return /** @type {string} */ (reply.data.id);
 }
 

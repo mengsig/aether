@@ -45,7 +45,8 @@ async function settleTheme(page,theme) {
 export async function seedCaptureAttention(fixture) {
   const base={cmd:'create_agent',role:'worker',scope:{workspace_root:fixture.workspace,network:'allowed'},model:{provider:'mock',model:'mock-1'},approval:{require_for:['external']}};
   await fixture.request({...base,name:'Deployment review',objective:'Fetch the changelog page'});
-  await fixture.request({...base,name:'Release decision',objective:'live acceptance question'});
+  const decision=await fixture.request({...base,name:'Release decision',objective:'live acceptance question',config:{interactive:true}});
+  expect(decision.data.config.interactive).toBe(true);
   await until(()=>fixture.request({cmd:'get_attention'}),reply=>reply.data.approvals.length>0 && reply.data.questions.length>0,'pending decisions for capture');
 }
 
@@ -64,6 +65,7 @@ export async function startAgent(page,fixture) {
   await expect(page).toHaveURL(/#agent\/agt_/,{timeout:15000});
   const id = new URL(page.url()).hash.slice('#agent/'.length);
   expect(id).toMatch(/^agt_[0-9A-Z]{26}$/);
+  expect((await fixture.request({cmd:'get_agent',id})).data.config.interactive).toBe(true);
   await expect(page.locator('.conversation-message').filter({hasText:'Hello. I am a mock model'})).toBeVisible({timeout:20000});
   return id;
 }
