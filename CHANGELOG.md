@@ -17,6 +17,10 @@ release is also the text of its GitHub release.
   returns the freed pages to the filesystem while the daemon runs
   ([reclaiming an existing store](docs/log-retention.md#reclaiming-an-existing-store)).
 
+### Changed
+
+- `astra` now resolves to GPT-6.3 Astra; `gpt-6.2-astra` remains available by id.
+
 ### Fixed
 
 - **A woken Codex agent keeps its thread (#565).** A turn was reported over

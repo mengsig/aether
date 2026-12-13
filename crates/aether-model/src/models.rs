@@ -738,16 +738,18 @@ mod tests {
             (1_000_000, Some(256_000))
         );
         assert_eq!(
-            threshold("codex", "gpt-6.2-astra"),
+            threshold("codex", "gpt-6.3-astra"),
             (272_000, Some(272_000))
         );
-        assert_eq!(threshold("codex", "gpt-6-astra"), (272_000, Some(272_000)));
+        for id in ["gpt-6.2-astra", "gpt-6-astra"] {
+            assert_eq!(threshold("codex", id), (272_000, Some(272_000)));
+        }
         assert_eq!(
             threshold("groq", "openai/gpt-oss-120b").1,
             Some(50_000),
             "an operator value reaches the catalogue"
         );
-        assert_eq!(threshold("openai", "gpt-6.2-astra").1, None);
+        assert_eq!(threshold("openai", "gpt-6.3-astra").1, None);
     }
 
     #[test]
@@ -857,11 +859,12 @@ mod tests {
             )
             .unwrap();
             for (provider, active, expected) in [
+                ("codex", "gpt-6.3-astra", "gpt-6-luna"),
                 ("codex", "gpt-6.2-astra", "gpt-6-luna"),
                 ("codex", "gpt-6-astra", "gpt-6-luna"),
                 ("claude-code", "opus", "sonnet"),
                 ("anthropic", "opus", "claude-sonnet-5-5"),
-                ("openai", "gpt-6.2-astra", "gpt-6-luna"),
+                ("openai", "gpt-6.3-astra", "gpt-6-luna"),
                 ("openai-responses", "gpt-6.2-sol", "gpt-6-luna"),
                 ("codex", "gpt-6.1-terra", "gpt-6-luna"),
             ] {
