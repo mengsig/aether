@@ -84,6 +84,7 @@ pub(crate) fn supersession(provider: &str, id: &str) -> Option<Supersession> {
     use crate::ModelTier::{Balanced, Frontier, Strong};
     let (successor, previous_tier) = match id {
         "claude-fable-5-1" if CLAUDE.contains(&provider) => ("claude-fable-5-2", Frontier),
+        "gpt-6.2-astra" if GPT.contains(&provider) => ("gpt-6.3-astra", Strong),
         "gpt-6-astra" if GPT.contains(&provider) => ("gpt-6.2-astra", Strong),
         "gpt-6.1-sol" if GPT.contains(&provider) => ("gpt-6.2-sol", Balanced),
         _ => return None,

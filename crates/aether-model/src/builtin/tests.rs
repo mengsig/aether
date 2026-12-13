@@ -106,6 +106,7 @@ fn codex_engine_models_are_estimated_from_the_api_models_behind_them() {
         assert_eq!(model.capabilities.cost, None, "codex/{}", model.id);
     }
     for id in [
+        "gpt-6.3-astra",
         "gpt-6.2-astra",
         "gpt-6.1-terra",
         "gpt-6.2-sol",
@@ -135,6 +136,7 @@ fn codex_engine_models_are_estimated_from_the_api_models_behind_them() {
         .find(|p| p.id == "openai-codex")
         .expect("dialect");
     for id in [
+        "gpt-6.3-astra",
         "gpt-6.2-astra",
         "gpt-6.1-terra",
         "gpt-6.2-sol",
@@ -274,12 +276,12 @@ fn current_openai_and_engine_models_resolve_by_alias() {
     let all = providers();
     let by_id = |id: &str| all.iter().find(|p| p.id == id).expect(id);
     let astra = by_id("openai").model("astra").expect("astra alias");
-    assert_eq!(astra.id, "gpt-6.2-astra");
+    assert_eq!(astra.id, "gpt-6.3-astra");
     let c = astra.capabilities.cost.expect("astra cost");
     assert_eq!((c.input_per_mtok, c.output_per_mtok), (10.0, 50.0));
     assert_eq!(astra.capabilities.context_window, 1_050_000);
     for (alias, id) in [
-        ("astra", "gpt-6.2-astra"),
+        ("astra", "gpt-6.3-astra"),
         ("terra", "gpt-6.1-terra"),
         ("gpt-5.6-terra", "gpt-6.1-terra"),
         ("sol", "gpt-6.2-sol"),
@@ -413,31 +415,34 @@ fn first_party_providers_ship_only_the_current_lineup() {
             "claude-haiku-5-5"
         ]
     );
-    assert_eq!(
-        ids("codex"),
-        [
-            "gpt-6.2-astra",
-            "gpt-6.1-terra",
-            "gpt-6.2-sol",
-            "gpt-6-luna",
-            "gpt-6-astra",
-            "gpt-6.1-sol",
-            "default"
-        ]
-    );
+    let gpt_models = [
+        "gpt-6.3-astra",
+        "gpt-6.1-terra",
+        "gpt-6.2-sol",
+        "gpt-6-luna",
+        "gpt-6.2-astra",
+        "gpt-6-astra",
+        "gpt-6.1-sol",
+    ];
     for id in ["openai", "openai-responses", "openai-codex"] {
-        assert_eq!(
-            ids(id),
-            [
-                "gpt-6.2-astra",
-                "gpt-6.1-terra",
-                "gpt-6.2-sol",
-                "gpt-6-luna",
-                "gpt-6-astra",
-                "gpt-6.1-sol"
-            ],
-            "{id}"
-        );
+        assert_eq!(ids(id), gpt_models, "{id}");
+    }
+    let mut codex_models = gpt_models.to_vec();
+    codex_models.push("default");
+    assert_eq!(ids("codex"), codex_models);
+}
+
+#[test]
+fn gpt_6_3_astra_inherits_its_predecessors_capabilities_and_effort() {
+    let all = providers();
+    for id in ["codex", "openai", "openai-responses", "openai-codex"] {
+        let provider = all.iter().find(|p| p.id == id).expect(id);
+        let current = provider.model("astra").expect(id);
+        let previous = provider.model("gpt-6.2-astra").expect(id);
+        assert_eq!(current.name, "GPT-6.3 Astra", "{id}");
+        assert_eq!(current.tier, Some(ModelTier::Strong), "{id}");
+        assert_eq!(current.capabilities, previous.capabilities, "{id}");
+        assert_eq!(current.default_effort, previous.default_effort, "{id}");
     }
 }
 
@@ -454,7 +459,7 @@ fn gpt6_preference_order_and_prices_are_consistent() {
                 .map(|m| m.id.as_str())
                 .collect::<Vec<_>>(),
             [
-                "gpt-6.2-astra",
+                "gpt-6.3-astra",
                 "gpt-6.1-terra",
                 "gpt-6.2-sol",
                 "gpt-6-luna"
@@ -462,7 +467,7 @@ fn gpt6_preference_order_and_prices_are_consistent() {
         );
         // Cache reads are 10% of input, except GPT-6.1's 5%.
         for (alias, expected, input, output, write, read) in [
-            ("astra", "gpt-6.2-astra", 10.0, 50.0, 12.5, 1.0),
+            ("astra", "gpt-6.3-astra", 10.0, 50.0, 12.5, 1.0),
             ("terra", "gpt-6.1-terra", 1.0, 5.0, 1.25, 0.05),
             ("sol", "gpt-6.2-sol", 2.0, 10.0, 2.5, 0.10),
             ("luna", "gpt-6-luna", 0.10, 0.50, 0.125, 0.01),
@@ -771,6 +776,11 @@ fn superseded_models_resolve_by_id_and_never_acquire_a_tier_from_price() {
         ),
         (
             &["codex", "openai", "openai-responses", "openai-codex"][..],
+            "gpt-6.2-astra",
+            "gpt-6.3-astra",
+        ),
+        (
+            &["codex", "openai", "openai-responses", "openai-codex"][..],
             "gpt-6.1-sol",
             "gpt-6.2-sol",
         ),
@@ -783,7 +793,7 @@ fn superseded_models_resolve_by_id_and_never_acquire_a_tier_from_price() {
                 crate::retired::supersession(provider, old).map(|s| s.successor),
                 Some(successor)
             );
-            assert!(registry.catalog_tier(provider, successor).is_some());
+            assert_eq!(def.resolve_model(successor).unwrap().id, successor);
         }
     }
 }
