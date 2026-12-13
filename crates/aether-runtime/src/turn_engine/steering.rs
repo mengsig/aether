@@ -208,6 +208,8 @@ pub(super) fn record_consumed(
     ctx: &mut TurnCtx,
     pending: PendingInbox,
 ) -> Result<()> {
+    debug_assert!(!pending.ids.is_empty());
+    debug_assert!(pending.up_to > ctx.agent.inbox_cursor);
     // Acceptance orders the message after any text still arriving for the
     // previous input. A reply emitted before this point cannot answer it.
     crate::turn::reply_obligation::owe(ctx, pending.from_user);
@@ -233,5 +235,6 @@ pub(super) fn record_consumed(
         ));
     }
     runtime.apply_held(hold, commit)?;
+    ctx.prose_after_steer = Some(String::new());
     Ok(())
 }

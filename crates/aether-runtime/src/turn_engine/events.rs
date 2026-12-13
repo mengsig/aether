@@ -98,6 +98,8 @@ pub(super) struct StreamState {
     /// The in-flight assistant message's deltas, under the id it is recorded
     /// under, so a client can retire the live text once it commits.
     pub(super) deltas: DeltaStream,
+    /// Inbox cursor at the first output delta of the in-flight assistant message.
+    message_cursor: Option<u64>,
     /// Thinking streamed for the in-flight message. Codex streams reasoning
     /// only as deltas, so its commit carries none unless folded in from here.
     pub(super) thinking: String,
@@ -225,6 +227,7 @@ impl StreamState {
             protocol_notes: 0,
             invocation_since: tokio::time::Instant::now(),
             deltas: DeltaStream::new(InvocationId::new()),
+            message_cursor: None,
             thinking: String::new(),
             thinking_truncated: false,
             text: String::new(),
@@ -368,6 +371,9 @@ pub(super) fn handle_event(
     if state.accounting.flush_before(&event) {
         // Readings land before what followed them, as when each committed alone.
         flush_accounting(runtime, ctx, &mut state.accounting)?;
+    }
+    if matches!(event, EngineEvent::Delta(_)) && super::driver::event_may_start_request(&event) {
+        state.message_cursor.get_or_insert(ctx.agent.inbox_cursor);
     }
     match event {
         EngineEvent::Session { id, model, tools } => {
@@ -653,6 +659,17 @@ pub(super) fn handle_event(
                 at,
             )?;
             runtime.apply_held_through_lock(hold, commit, ctx.agent.id, "the engine's message")?;
+            let started_at_cursor = state
+                .message_cursor
+                .take()
+                .unwrap_or(ctx.agent.inbox_cursor);
+            if has_text
+                && started_at_cursor == ctx.agent.inbox_cursor
+                && model.as_deref() != Some(SYNTHETIC_ERROR_MODEL)
+                && let Some(reply) = &mut ctx.prose_after_steer
+            {
+                *reply = aether_core::model::text_of(&content);
+            }
             if let Some((provider, at)) = refused {
                 crate::scheduler::settle_auth_answer(runtime, &provider, at);
             }

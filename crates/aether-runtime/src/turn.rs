@@ -238,6 +238,9 @@ pub(crate) struct TurnCtx {
     pub(crate) user_reply_pending: bool,
     /// The reply was answered in memory but its `reply.given` is not yet committed.
     pub(crate) reply_given_unrecorded: bool,
+    /// Latest committed prose since the last mid-turn inbox delivery.
+    /// Acceptance starts an empty answer; an unsteered turn has none.
+    pub(crate) prose_after_steer: Option<String>,
     /// The handoff this model owed when the turn started, before later
     /// selections could replace the ledger's latest request.
     pub(crate) start_handoff: Option<compaction::PendingCompaction>,
@@ -446,6 +449,7 @@ fn begin_turn(
         recovery_checked_for: None,
         user_reply_pending: reply_obligation::load(runtime, agent_id)?,
         reply_given_unrecorded: false,
+        prose_after_steer: None,
         start_handoff,
         unanswered_tool_error: None,
         resume_since: agent.inbox_cursor,
@@ -557,6 +561,7 @@ pub(crate) enum Next {
     Waiting(WaitCondition),
     Completed(Option<String>),
     ImplicitlyCompleted {
+        stale_receipt: bool,
         task: aether_core::id::TaskId,
         result: aether_core::task::TaskResult,
     },

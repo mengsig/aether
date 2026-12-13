@@ -146,7 +146,7 @@ fn uncovers_held_receipt(event: &EngineEvent) -> bool {
 }
 
 /// Only evidence of a possible new model request invalidates closing accounting.
-fn event_may_start_request(event: &EngineEvent) -> bool {
+pub(super) fn event_may_start_request(event: &EngineEvent) -> bool {
     matches!(
         event,
         EngineEvent::Assistant { .. }

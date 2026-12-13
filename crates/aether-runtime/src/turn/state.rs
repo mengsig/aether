@@ -256,7 +256,12 @@ fn prepare_implicit_completion(
     ctx: &TurnCtx,
     next: Next,
 ) -> Result<(Next, Option<aether_core::task::TaskResult>)> {
-    let Next::ImplicitlyCompleted { task, result } = next else {
+    let Next::ImplicitlyCompleted {
+        task,
+        result,
+        stale_receipt,
+    } = next
+    else {
         return Ok((next, None));
     };
     assert!(
@@ -273,16 +278,17 @@ fn prepare_implicit_completion(
     {
         return Ok((Next::Waiting(WaitCondition::Inbox), None));
     }
-    // An acknowledged steer has crossed the cursor. Check its debt even if the inbox is empty.
-    if (ctx.user_reply_pending || ctx.reply_given_unrecorded)
-        && reply_obligation::load(runtime, agent.id)?
+    // A closing receipt may repeat prose from before the engine accepted its latest input.
+    if stale_receipt
+        || ((ctx.user_reply_pending || ctx.reply_given_unrecorded)
+            && reply_obligation::load(runtime, agent.id)?)
     {
         runtime.push_inbox(
             hold,
             commit,
             agent,
             InboxKind::Wake {
-                reason: "The operator's last message still needs a reply. Reply in visible assistant text."
+                reason: "The latest inbox message still needs a reply. Respond in visible assistant text."
                     .into(),
             },
             Actor::System,

@@ -79,7 +79,12 @@ pub(crate) fn prose_only_next(
     if let Some(next) = next_after_completion_reminder(runtime, ctx, task)? {
         return Ok(next);
     }
-    Ok(complete_from_prose(task, summary))
+    let stale_receipt = matches!(source, CompletionSource::NativeTurn(_))
+        && ctx
+            .prose_after_steer
+            .as_ref()
+            .is_some_and(|reply| reply.trim() != summary.trim());
+    Ok(complete_from_prose(task, summary, stale_receipt))
 }
 
 /// Wake for a pending reminder, or park an agent configured to stay alive.
@@ -349,7 +354,7 @@ pub(crate) fn mark_completed(task: &mut Task, result: TaskResult, at: Timestamp)
 }
 
 /// Prepare the task result for the same commit that ends the worker.
-fn complete_from_prose(task: &Task, summary: String) -> Next {
+fn complete_from_prose(task: &Task, summary: String, stale_receipt: bool) -> Next {
     debug_assert!(
         !summary.trim().is_empty(),
         "a blank reply is never a result"
@@ -357,6 +362,7 @@ fn complete_from_prose(task: &Task, summary: String) -> Next {
     debug_assert!(!task.status.is_terminal(), "only an open task can complete");
     Next::ImplicitlyCompleted {
         task: task.id,
+        stale_receipt,
         result: TaskResult {
             ended_without_completion: true,
             ..super::prose_result::prose_result(summary)

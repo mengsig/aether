@@ -70,6 +70,13 @@ async fn an_api_prose_answer_with_an_empty_inbox_completes_in_one_turn() {
         let task = h.store.task(task.expect("task").id).unwrap().unwrap();
         assert!(task.result().expect("completed").ended_without_completion);
         assert_eq!(h.client.requests().len(), 1);
+        let invocations = h.store.invocations_for_agent(agent.id).unwrap();
+        let [reply] = invocations.as_slice() else {
+            panic!("expected one recorded response, got {}", invocations.len());
+        };
+        let usage = h.store.agent(agent.id).unwrap().unwrap().stats.usage;
+        assert_eq!(usage, reply.usage);
+        assert!(usage.input_tokens > 0 && usage.output_tokens > 0 && usage.cost_usd > 0.0);
         assert!(h.store.inbox(agent.id, 0).unwrap().is_empty());
     }
 }

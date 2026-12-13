@@ -23,6 +23,9 @@ The task assignment tells its owner to finish with `complete_task` or
 `fail_task`. A one-shot agent with no live children can also complete its
 task by ending the turn with a nonblank prose answer. With live children,
 Aether sends one completion reminder first if another turn is available.
+A native worker that accepts new input mid-turn must produce fresh assistant
+text matching its closing receipt before that receipt can complete the task.
+An earlier answer repeated in the receipt triggers a follow-up turn.
 An implicit completion records the final answer with
 `"ended_without_completion": true` (1.5.1 and 1.5.2 wrote it as
 `"implicit": true`, which is still read) and labels the completion as

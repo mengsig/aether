@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check that a delegated native worker answers its parent's correction before completing.
 
-Run with an Aether binary. The same script acts as the fixture's Claude CLI.
+Run with an Aether binary and optionally one of the receipt cases below.
 """
 import json
 from pathlib import Path
@@ -10,6 +10,7 @@ import shlex
 import sys
 import tempfile
 import time
+import uuid
 
 from upgrade_compat_engine import VERSION, emit, option, start
 from upgrade_compat_fixture import Daemon, Fixture, write_executable
@@ -21,7 +22,9 @@ PARENT = "Coordinate the compiler report"
 OLD = "The debug build passes."
 CORRECTION = "Check the release build instead."
 NEW = "The release build passes."
+IN_FLIGHT = "Only the debug artifact passed."
 TIMEOUT = 8
+EXPECTED_TURNS = {"stale": 2, "stale-after-reply": 2, "in-flight": 2, "fresh": 1}
 
 
 def call(bridge, tool, **arguments):
@@ -80,11 +83,11 @@ def parent(args, state):
 
 
 def assistant(text):
-    emit({"type": "assistant", "message": {"id": "answer", "role": "assistant", "model": "mock",
+    emit({"type": "assistant", "message": {"id": uuid.uuid4().hex, "role": "assistant", "model": "mock",
                                           "content": [{"type": "text", "text": text}]}})
 
 
-def mock_claude(args, state):
+def mock_claude(args, state, case):
     if "--version" in args:
         return print(VERSION)
     if args[:2] == ["auth", "status"]:
@@ -105,6 +108,9 @@ def mock_claude(args, state):
     else:
         answer = OLD
         assistant(answer)
+        if case == "in-flight":
+            emit({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0,
+                  "delta": {"type": "text_delta", "text": IN_FLIGHT}}})
         steer = json.loads(input())
         assert steer["type"] == "user" and CORRECTION in str(steer["message"]), steer
         emit(dict(steer, isReplay=True))
@@ -112,14 +118,22 @@ def mock_claude(args, state):
         while not (state / "consumed").is_file():
             assert time.monotonic() < deadline, "the daemon never recorded the acknowledgement"
             time.sleep(0.02)
+        if case == "in-flight":
+            answer = IN_FLIGHT
+            assistant(answer)
+        elif case != "stale":
+            assistant(NEW)
+        if case == "fresh":
+            answer = NEW
     emit({"type": "result", "subtype": "success", "session_id": session, "result": answer,
           "is_error": False, "usage": {"input_tokens": 3, "output_tokens": 1}})
 
 
-def check(binary, directory):
-    fixture = Fixture(directory / "steer")
+def check(binary, directory, case):
+    expected = EXPECTED_TURNS[case], NEW
+    fixture = Fixture(directory / "t")
     command = shlex.join([sys.executable, str(Path(__file__).resolve()), "--mock",
-                          str(fixture.engine_state)])
+                          str(fixture.engine_state), case])
     write_executable(fixture.fake_bin / "claude", f'#!/bin/sh\nexec {command} "$@"\n')
     daemon = Daemon(fixture, binary, "daemon")
     try:
@@ -130,15 +144,17 @@ def check(binary, directory):
             time.sleep(0.02)
         fixture.run([binary, "run", "--yes", "--model", "claude-code/default", PARENT], timeout=20)
         turns, answer = json.loads((fixture.engine_state / "observed.json").read_text())
-        print(f"Parent steer acknowledged: {turns} child turn(s), result = {answer!r}", flush=True)
-        assert (turns, answer) == (2, NEW), (turns, answer)
+        print(f"{case} receipt: {turns} child turn(s), result = {answer!r}", flush=True)
+        daemon.stop(binary)
+        assert (turns, answer) == expected, (turns, answer)
     finally:
         fixture.kill_daemons()
 
 
 if __name__ == "__main__":
     if sys.argv[1] == "--mock":
-        mock_claude(sys.argv[3:], Path(sys.argv[2]))
+        mock_claude(sys.argv[4:], Path(sys.argv[2]), sys.argv[3])
     else:
-        with tempfile.TemporaryDirectory(prefix="aether-steer-") as directory:
-            check(Path(sys.argv[1]).resolve(), Path(directory))
+        for case in sys.argv[2:] or EXPECTED_TURNS:
+            with tempfile.TemporaryDirectory(prefix="steer-") as directory:
+                check(Path(sys.argv[1]).resolve(), Path(directory), case)

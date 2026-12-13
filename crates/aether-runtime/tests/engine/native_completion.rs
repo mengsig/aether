@@ -171,7 +171,7 @@ async fn a_long_lived_native_agent_gets_one_reminder_and_keeps_its_task_open() {
 #[tokio::test]
 async fn a_native_leaf_prose_end_completes_in_one_invocation() {
     for provider in ["claude-code", "codex"] {
-        let h = harness(Reply::OneTurn).await;
+        let h = harness_priced(Reply::OneTurn, vec![Some(0.25)]).await;
         let (agent, task) = h
             .runtime
             .create_agent(
@@ -196,6 +196,13 @@ async fn a_native_leaf_prose_end_completes_in_one_invocation() {
         })
         .await;
         assert_eq!(completed.stats.turns, 1, "{provider}");
+        let usage = completed.stats.usage;
+        assert_eq!(
+            (usage.input_tokens, usage.output_tokens),
+            (70, 17),
+            "{provider}"
+        );
+        assert_eq!(usage.cost_usd, 0.25, "{provider}");
         let prompts = h.prompts.lock().unwrap().clone();
         assert_eq!(prompts.len(), 1, "{provider}: {prompts:?}");
         assert!(
