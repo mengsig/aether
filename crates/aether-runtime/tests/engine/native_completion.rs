@@ -1,5 +1,128 @@
 use super::*;
 
+const OLD_ANSWER: &str = "I inspected the build.";
+const STEER: &str = "Check the release build specifically.";
+const NEW_ANSWER: &str = "The release build is green.";
+
+struct OldReceiptAfterSteer {
+    follow_up: Arc<QueuedEngine>,
+}
+
+#[async_trait::async_trait]
+impl Engine for OldReceiptAfterSteer {
+    fn kind(&self) -> EngineKind {
+        EngineKind::CLAUDE_CODE
+    }
+
+    fn adapter(&self) -> String {
+        "old-receipt-after-steer/1".into()
+    }
+
+    async fn run(
+        &self,
+        turn: EngineTurn,
+        cancel: CancellationToken,
+    ) -> Result<EngineRun, EngineError> {
+        if turn.session.is_some() {
+            return self.follow_up.run(turn, cancel).await;
+        }
+        let (events, rx) = mpsc::channel(8);
+        let (input, mut stdin) = mpsc::channel::<aether_engine::EngineInput>(8);
+        tokio::spawn(async move {
+            let [prose, receipt]: [EngineEvent; 2] = answered(OLD_ANSWER).try_into().unwrap();
+            events
+                .send(EngineEvent::Session {
+                    id: "steered-session".into(),
+                    model: None,
+                    tools: vec![],
+                })
+                .await
+                .unwrap();
+            events.send(prose).await.unwrap();
+            let steer = stdin.recv().await.expect("the turn stays open for a steer");
+            assert!(steer.text.contains(STEER), "{}", steer.text);
+            events.send(EngineEvent::InputAccepted).await.unwrap();
+            events.send(receipt).await.unwrap();
+        });
+        Ok(EngineRun {
+            events: rx,
+            input: Some(input),
+            decisions: None,
+            stop: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn an_acknowledged_native_steer_gets_a_reply_before_prose_completion() {
+    let follow_up = QueuedEngine::new(vec![answered(NEW_ANSWER)]);
+    let engine = Arc::new(OldReceiptAfterSteer {
+        follow_up: follow_up.clone(),
+    });
+    let h = harness_with_engine(engine, Arc::default(), Arc::default()).await;
+    let (id, task) = engine_worker(&h, "Inspect the build");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_until("the initial prose", || {
+            spoken(h.store.as_ref(), id)
+                .iter()
+                .any(|(role, text)| *role == MessageRole::Assistant && text == OLD_ANSWER)
+                .then_some(())
+        }),
+    )
+    .await
+    .expect("initial prose persisted");
+    h.runtime
+        .send_message(id, vec![ContentBlock::text(STEER)], Actor::user())
+        .expect("steer accepted");
+
+    let settled = tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_for(h.store.as_ref(), id, |a| a.status.is_terminal()),
+    )
+    .await
+    .expect("worker settled");
+    assert_reply_before_completion(&h, id);
+    assert_eq!(settled.stats.turns, 2);
+    let task = h.store.task(task).unwrap().unwrap();
+    assert_eq!(task.result().unwrap().summary, NEW_ANSWER);
+    {
+        let prompts = follow_up.prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 1, "{prompts:?}");
+        assert!(prompts[0].contains("still needs a reply"), "{prompts:?}");
+    }
+    h.runtime.shutdown().await;
+}
+
+fn assert_reply_before_completion(h: &Harness, id: AgentId) {
+    let events = h
+        .store
+        .events(0, 1000, &EventFilter::own_events(id))
+        .unwrap();
+    let reply_and_completion: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::InboxConsumed { .. } => Some("inbox.consumed"),
+            EventKind::Custom { name, .. } if name == "reply.owed" || name == "reply.given" => {
+                Some(name.as_str())
+            }
+            EventKind::TaskCompleted { .. } => Some("task.completed"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        reply_and_completion,
+        [
+            "inbox.consumed",
+            "reply.owed",
+            "inbox.consumed",
+            "reply.given",
+            "task.completed"
+        ]
+    );
+    assert_eq!(count(h.store.as_ref(), id, "agent.started"), 2);
+}
+
 #[tokio::test]
 async fn a_long_lived_native_agent_gets_one_reminder_and_keeps_its_task_open() {
     let h = harness(Reply::OneTurn).await;

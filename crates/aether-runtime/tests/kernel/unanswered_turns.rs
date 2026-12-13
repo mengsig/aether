@@ -1,5 +1,6 @@
 //! unanswered turns scenarios and fixtures.
 use super::*;
+use aether_core::agent::WaitCondition;
 
 /// A reply with no content at all: no text and no tool call.
 fn empty_reply() -> aether_model::testing::ScriptedResponse {
@@ -71,6 +72,94 @@ async fn an_api_prose_answer_with_an_empty_inbox_completes_in_one_turn() {
         assert_eq!(h.client.requests().len(), 1);
         assert!(h.store.inbox(agent.id, 0).unwrap().is_empty());
     }
+}
+
+#[tokio::test]
+async fn a_live_long_lived_update_keeps_the_worker_open_after_first_prose() {
+    let h = harness(vec![
+        ScriptedClient::text("I inspected the build."),
+        ScriptedClient::text("I can keep helping."),
+        ScriptedClient::text("The release build is green."),
+    ])
+    .await;
+    let release = h.client.hold_next_response().drop_guard();
+    let (agent, task) = h
+        .runtime
+        .create_agent(spec("inspect the build"), Actor::user())
+        .expect("start worker");
+    let id = agent.id;
+    let task = task.expect("assigned task").id;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        h.wait_for("first model request", || h.client.requests().len() == 1),
+    )
+    .await
+    .expect("first response is pending");
+    #[cfg(target_os = "linux")]
+    let process = super::background_tools::Sibling::tagged(id);
+    let updated = h
+        .runtime
+        .update_agent(
+            id,
+            AgentUpdate {
+                long_lived: Some(true),
+                ..Default::default()
+            },
+            Actor::user(),
+        )
+        .expect("live update accepted");
+    assert!(updated.config.long_lived && !agent.config.long_lived);
+    drop(release);
+
+    assert_long_lived_reminder(&h, id).await;
+    confirm_operator_follow_up(&h, id).await;
+    assert_eq!(
+        h.store.task(task).unwrap().unwrap().status.kind(),
+        TaskStatusKind::Active
+    );
+    #[cfg(target_os = "linux")]
+    assert!(process.alive(), "the worker's tagged process survived");
+}
+
+async fn assert_long_lived_reminder(h: &Harness, id: AgentId) {
+    let status = tokio::time::timeout(
+        Duration::from_secs(5),
+        h.wait_until(id, |s| {
+            s.is_terminal() || s.kind() == AgentStatusKind::Waiting
+        }),
+    )
+    .await
+    .expect("prose settled");
+    assert_eq!(
+        status,
+        AgentStatus::Waiting {
+            condition: WaitCondition::Inbox
+        }
+    );
+    assert!(last_request_mentions(h, "you have not completed it"));
+    assert!(!last_request_mentions(
+        h,
+        "records your final answer as the result"
+    ));
+    assert_eq!(h.client.requests().len(), 2);
+}
+
+async fn confirm_operator_follow_up(h: &Harness, id: AgentId) {
+    let message = "Check the release build.";
+    h.runtime
+        .send_message(id, vec![ContentBlock::text(message)], Actor::user())
+        .expect("follow-up accepted");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        h.wait_for("the operator's message got a reply", || {
+            let agent = h.store.agent(id).unwrap().unwrap();
+            agent.stats.turns == 3 && agent.status.kind() == AgentStatusKind::Waiting
+        }),
+    )
+    .await
+    .expect("follow-up turn ended");
+    assert_eq!(h.client.requests().len(), 3);
+    assert!(last_request_mentions(h, message));
 }
 
 #[tokio::test]

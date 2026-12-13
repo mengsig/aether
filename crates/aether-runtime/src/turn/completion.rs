@@ -76,36 +76,41 @@ pub(crate) fn prose_only_next(
             return Ok(next);
         }
     }
-    if remind_before_completing(runtime, ctx, task)? {
-        return Ok(Next::Ready);
-    }
-    if ctx.agent.config.long_lived {
-        return Ok(Next::Waiting(WaitCondition::Inbox));
+    if let Some(next) = next_after_completion_reminder(runtime, ctx, task)? {
+        return Ok(next);
     }
     Ok(complete_from_prose(task, summary))
 }
 
-/// Queue a reminder if a turn is available. Return true while delivery is pending.
-fn remind_before_completing(runtime: &Runtime, ctx: &TurnCtx, task: &Task) -> Result<bool> {
+/// Wake for a pending reminder, or park an agent configured to stay alive.
+fn next_after_completion_reminder(
+    runtime: &Runtime,
+    ctx: &TurnCtx,
+    task: &Task,
+) -> Result<Option<Next>> {
     debug_assert_eq!(task.owner, Some(ctx.agent.id));
     debug_assert!(!task.status.is_terminal());
     let hold = runtime.hold();
     if stored_task_is_terminal(runtime, task)? {
-        return Ok(false);
+        return Ok(None);
     }
     let agent = runtime
         .store
         .agent(ctx.agent.id)?
         .ok_or_else(|| RuntimeError::NotFound(ctx.agent.id.to_string()))?;
-    if agent.config.max_turns.is_some_and(|max| ctx.turn >= max) {
-        return Ok(false);
-    }
-    let long_lived = ctx.agent.config.long_lived;
-    if !long_lived && !has_live_children(runtime, agent.id)? {
-        return Ok(false);
+    let long_lived = agent.config.long_lived;
+    let after_reminder = long_lived.then_some(Next::Waiting(WaitCondition::Inbox));
+    if agent.config.max_turns.is_some_and(|max| ctx.turn >= max)
+        || (!long_lived && !has_live_children(runtime, agent.id)?)
+    {
+        return Ok(after_reminder);
     }
     if let Some(seq) = completion_reminder_seq(runtime, ctx, task)? {
-        return Ok(seq > ctx.agent.inbox_cursor);
+        return Ok(if seq > ctx.agent.inbox_cursor {
+            Some(Next::Ready)
+        } else {
+            after_reminder
+        });
     }
 
     let mut commit = Commit::new();
@@ -127,7 +132,7 @@ fn remind_before_completing(runtime: &Runtime, ctx: &TurnCtx, task: &Task) -> Re
     marker.actor = Actor::System;
     commit.push_event(marker);
     runtime.apply_held(hold, commit)?;
-    Ok(true)
+    Ok(Some(Next::Ready))
 }
 
 fn has_live_children(runtime: &Runtime, parent: AgentId) -> Result<bool> {

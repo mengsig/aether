@@ -1,5 +1,42 @@
 use super::*;
 
+#[tokio::test]
+async fn prose_end_rechecks_long_lived_at_the_terminal_commit() {
+    use super::prose_structured::{end_in_prose, worker_turn};
+
+    let (runtime, ctx, _creator, _dir) = worker_turn().await;
+    let id = ctx.agent.id;
+    let next = end_in_prose(&runtime, &ctx, "I inspected the build.");
+    assert!(matches!(next, Next::ImplicitlyCompleted { .. }));
+    assert!(!ctx.agent.config.long_lived);
+    runtime
+        .update_agent(
+            id,
+            crate::AgentUpdate {
+                long_lived: Some(true),
+                ..Default::default()
+            },
+            Actor::user(),
+        )
+        .expect("update between the prose decision and the end commit");
+
+    finish(&runtime, &ctx, next).expect("finish turn");
+    let stored = runtime.store.agent(id).unwrap().unwrap();
+    assert!(stored.config.long_lived);
+    assert_eq!(
+        stored.status,
+        AgentStatus::Waiting {
+            condition: WaitCondition::Inbox
+        }
+    );
+    let task = runtime
+        .store
+        .task(stored.current_task.expect("task stays assigned"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(task.status.kind(), TaskStatusKind::Active);
+}
+
 async fn budget_terminated_turn() -> (Arc<Runtime>, TurnCtx, AgentId, tempfile::TempDir) {
     let (runtime, dir) = crate::test_runtime(|_| {}).await;
     runtime.shutdown().await;

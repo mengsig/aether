@@ -108,7 +108,8 @@ pub(super) fn record_end(runtime: &Runtime, ctx: &TurnCtx, next: Next) -> Result
     let mut commit = Commit::new();
     let mut reap = None;
     let mut bench = None;
-    let (next, implicit) = prepare_implicit_completion(runtime, &hold, &agent, ctx.turn, next)?;
+    let (next, implicit) =
+        prepare_implicit_completion(runtime, &hold, &mut commit, &agent, ctx, next)?;
     let cancelled = matches!(next, Next::Cancelled(_));
     // Asked for while the turn ran: fold now rather than at the next message.
     let owed_by = match compaction_pending(runtime, ctx.agent.id)? {
@@ -249,9 +250,10 @@ pub(super) fn record_end(runtime: &Runtime, ctx: &TurnCtx, next: Next) -> Result
 
 fn prepare_implicit_completion(
     runtime: &Runtime,
-    _hold: &CommitHold<'_>,
+    hold: &CommitHold<'_>,
+    commit: &mut Commit,
     agent: &Agent,
-    turn: u32,
+    ctx: &TurnCtx,
     next: Next,
 ) -> Result<(Next, Option<aether_core::task::TaskResult>)> {
     let Next::ImplicitlyCompleted { task, result } = next else {
@@ -262,6 +264,7 @@ fn prepare_implicit_completion(
         "a prose result is marked implicit"
     );
     debug_assert!(!agent.status.is_terminal());
+    debug_assert_eq!(agent.id, ctx.agent.id);
     if agent.current_task != Some(task)
         || !runtime
             .store
@@ -270,11 +273,30 @@ fn prepare_implicit_completion(
     {
         return Ok((Next::Waiting(WaitCondition::Inbox), None));
     }
+    // An acknowledged steer has crossed the cursor. Check its debt even if the inbox is empty.
+    if (ctx.user_reply_pending || ctx.reply_given_unrecorded)
+        && reply_obligation::load(runtime, agent.id)?
+    {
+        runtime.push_inbox(
+            hold,
+            commit,
+            agent,
+            InboxKind::Wake {
+                reason: "The operator's last message still needs a reply. Reply in visible assistant text."
+                    .into(),
+            },
+            Actor::System,
+        )?;
+        return Ok((Next::Ready, None));
+    }
     // A delivery accepted before this commit must reach the worker if it has another turn.
-    if agent.config.max_turns.is_none_or(|max| turn < max)
+    if agent.config.max_turns.is_none_or(|max| ctx.turn < max)
         && crate::scheduler::has_unread_inbox(runtime, agent)?
     {
         return Ok((Next::Ready, None));
+    }
+    if agent.config.long_lived {
+        return Ok((Next::Waiting(WaitCondition::Inbox), None));
     }
     Ok((Next::Completed(Some(result.summary.clone())), Some(result)))
 }
