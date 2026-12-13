@@ -16,7 +16,9 @@ const MAX_RECORD_BYTES: u64 = 64 * 1024;
 /// A record nobody read for this long has no stop waiting on it: `aether
 /// stop` waits an hour at most.
 const STALE_AFTER: Duration = Duration::from_secs(2 * 3600);
+const DEFERRED_SUFFIX: &str = ".checkpoint-deferred-v1.json";
 
+/// The original stop record, parsed strictly by released clients.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StopRecord {
@@ -24,16 +26,23 @@ pub struct StopRecord {
     pub pid: u32,
     /// All required shutdown work finished and no agent process survived.
     pub clean: bool,
-    /// The final checkpoint could not confirm that all WAL frames were copied.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub checkpoint_deferred: bool,
     /// What was not clean; empty for a clean stop.
     pub problems: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeferredCheckpointV1 {
+    pid: u32,
 }
 
 /// `<socket>.stop.<pid>.json`, beside the socket.
 pub fn path_for(socket: &Path, pid: u32) -> PathBuf {
     socket.with_file_name(format!("{}{pid}.json", prefix(socket)))
+}
+
+fn deferred_path(socket: &Path, pid: u32) -> PathBuf {
+    socket.with_file_name(format!("{}{pid}{DEFERRED_SUFFIX}", prefix(socket)))
 }
 
 fn prefix(socket: &Path) -> String {
@@ -55,22 +64,50 @@ pub(crate) fn write(
     let record = StopRecord {
         pid: std::process::id(),
         clean: problems.is_empty(),
-        checkpoint_deferred,
         problems,
     };
     assert!(record.pid > 0, "a daemon has a process id");
-    let bytes = serde_json::to_vec(&record)?;
+    if checkpoint_deferred && record.clean {
+        // Publish the detail before confirming a clean stop in the original format.
+        write_record(
+            &deferred_path(socket, record.pid),
+            &DeferredCheckpointV1 { pid: record.pid },
+        )?;
+    }
+    write_record(&path_for(socket, record.pid), &record)
+}
+
+fn write_record(path: &Path, record: &impl Serialize) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(record)?;
     assert!(
         bytes.len() as u64 <= MAX_RECORD_BYTES,
         "a stop record stays small"
     );
-    aether_core::private_file::write(&path_for(socket, record.pid), &bytes)
+    aether_core::private_file::write(path, &bytes)
 }
 
 /// The stop the daemon with `pid` recorded beside `socket`, if any.
 pub fn read(socket: &Path, pid: u32) -> anyhow::Result<Option<StopRecord>> {
-    use anyhow::Context as _;
     let path = path_for(socket, pid);
+    let Some(record): Option<StopRecord> = read_record(&path)? else {
+        return Ok(None);
+    };
+    check_pid(&path, record.pid, pid)?;
+    Ok(Some(record))
+}
+
+/// Whether a clean stop left its final WAL checkpoint deferred.
+pub fn checkpoint_deferred(socket: &Path, pid: u32) -> anyhow::Result<bool> {
+    let path = deferred_path(socket, pid);
+    let Some(record): Option<DeferredCheckpointV1> = read_record(&path)? else {
+        return Ok(false);
+    };
+    check_pid(&path, record.pid, pid)?;
+    Ok(true)
+}
+
+fn read_record<T: serde::de::DeserializeOwned>(path: &Path) -> anyhow::Result<Option<T>> {
+    use anyhow::Context as _;
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -79,7 +116,7 @@ pub fn read(socket: &Path, pid: u32) -> anyhow::Result<Option<StopRecord>> {
         // A FIFO must not block before the open descriptor can be checked.
         options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
     }
-    let file = match options.open(&path) {
+    let file = match options.open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => {
@@ -109,21 +146,30 @@ pub fn read(socket: &Path, pid: u32) -> anyhow::Result<Option<StopRecord>> {
         "{} is too large to be a stop record",
         path.display()
     );
-    let record: StopRecord = serde_json::from_slice(&bytes)
-        .with_context(|| format!("parsing the stop record {}", path.display()))?;
-    anyhow::ensure!(
-        record.pid == pid,
-        "{} names pid {}, not {pid}",
-        path.display(),
-        record.pid
-    );
-    Ok(Some(record))
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .with_context(|| format!("parsing the stop record {}", path.display()))
 }
 
-/// Remove the record of `pid`. `aether stop` leaves records in place, so
+fn check_pid(path: &Path, recorded: u32, pid: u32) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        recorded == pid,
+        "{} names pid {recorded}, not {pid}",
+        path.display()
+    );
+    Ok(())
+}
+
+/// Remove the records of `pid`. `aether stop` leaves records in place, so
 /// every caller waiting on the same daemon reads its result.
-pub(crate) fn remove(socket: &Path, pid: u32) -> std::io::Result<()> {
-    match std::fs::remove_file(path_for(socket, pid)) {
+fn remove(socket: &Path, pid: u32) -> std::io::Result<()> {
+    let stop = remove_file(&path_for(socket, pid));
+    let deferred = remove_file(&deferred_path(socket, pid));
+    stop.and(deferred)
+}
+
+fn remove_file(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
     }
@@ -139,21 +185,35 @@ pub(crate) fn clear_stale(socket: &Path) -> std::io::Result<()> {
     let prefix = prefix(socket);
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
-        let Some(pid) = record_pid(&prefix, &entry.file_name().to_string_lossy()) else {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let deferred = name.ends_with(DEFERRED_SUFFIX);
+        let suffix = if deferred { DEFERRED_SUFFIX } else { ".json" };
+        let Some(pid) = record_pid(&prefix, name, suffix) else {
             continue;
         };
         let age = entry.metadata()?.modified()?.elapsed().unwrap_or_default();
+        if age <= STALE_AFTER {
+            continue;
+        }
         // Only a file that parses as this pid's record is ours to delete.
-        if age > STALE_AFTER && matches!(read(socket, pid), Ok(Some(_))) {
-            remove(socket, pid)?;
+        let owned = if deferred {
+            matches!(checkpoint_deferred(socket, pid), Ok(true))
+        } else {
+            matches!(read(socket, pid), Ok(Some(_)))
+        };
+        if owned {
+            remove_file(&entry.path())?;
         }
     }
     Ok(())
 }
 
-/// The pid in a record's file name `<prefix><pid>.json`, if it is one.
-fn record_pid(prefix: &str, name: &str) -> Option<u32> {
-    let digits = name.strip_prefix(prefix)?.strip_suffix(".json")?;
+/// The pid in a record's file name `<prefix><pid><suffix>`.
+fn record_pid(prefix: &str, name: &str, suffix: &str) -> Option<u32> {
+    let digits = name.strip_prefix(prefix)?.strip_suffix(suffix)?;
     let pid: u32 = digits.parse().ok().filter(|pid| *pid > 0)?;
     // Only the canonical name, so the file checked is the file removed.
     (pid.to_string() == digits).then_some(pid)
@@ -196,7 +256,7 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
         let record = read(&socket, pid).unwrap().unwrap();
         assert!(record.clean);
-        assert!(!record.checkpoint_deferred, "old records omit the field");
+        assert!(!checkpoint_deferred(&socket, pid).unwrap());
 
         bytes.push(b' ');
         std::fs::write(&path, &bytes).unwrap();
@@ -225,7 +285,8 @@ mod tests {
         );
         write(&socket, Vec::new(), true).unwrap();
         let record = read(&socket, pid).unwrap().unwrap();
-        assert!(record.clean && record.checkpoint_deferred, "{record:?}");
+        assert!(record.clean, "{record:?}");
+        assert!(checkpoint_deferred(&socket, pid).unwrap());
         remove(&socket, pid).unwrap();
         remove(&socket, pid).unwrap();
         assert_eq!(
@@ -233,6 +294,7 @@ mod tests {
             None,
             "removed, and removing twice is fine"
         );
+        assert!(!checkpoint_deferred(&socket, pid).unwrap());
     }
 
     #[test]
@@ -250,9 +312,10 @@ mod tests {
         let old = std::time::SystemTime::now() - STALE_AFTER - Duration::from_secs(60);
         let file = std::fs::File::options().write(true).open(&alias).unwrap();
         file.set_modified(old).unwrap();
-        write(&socket, Vec::new(), false).unwrap();
+        write(&socket, Vec::new(), true).unwrap();
         clear_stale(&socket).unwrap();
         assert_eq!(read(&socket, std::process::id()).unwrap(), None);
+        assert!(!checkpoint_deferred(&socket, std::process::id()).unwrap());
         assert!(alias.exists(), "a stale alias is not a record");
         assert!(
             read(&socket, other).unwrap().is_some(),
@@ -278,17 +341,23 @@ mod tests {
         ];
         std::fs::write(&unrelated[0], b"{}").unwrap();
         std::fs::write(&unrelated[1], b"not a record").unwrap();
-        for path in unrelated.iter().chain([&path_for(&socket, stale)]) {
+        let deferred = deferred_path(&socket, stale);
+        write_record(&deferred, &DeferredCheckpointV1 { pid: stale }).unwrap();
+        for path in unrelated
+            .iter()
+            .chain([&path_for(&socket, stale), &deferred])
+        {
             let file = std::fs::File::options().write(true).open(path).unwrap();
             file.set_modified(old).unwrap();
         }
         clear_stale(&socket).unwrap();
         assert_eq!(read(&socket, stale).unwrap(), None, "a stale record goes");
+        assert!(!deferred.exists(), "a stale deferral record goes");
         for path in &unrelated {
             assert!(path.exists(), "{} is not ours to delete", path.display());
         }
-        assert_eq!(record_pid("a.stop.", "a.stop.12.json"), Some(12));
-        assert_eq!(record_pid("a.stop.", "a.stop.+12.json"), None);
-        assert_eq!(record_pid("a.stop.", "a.stop.012.json"), None);
+        assert_eq!(record_pid("a.stop.", "a.stop.12.json", ".json"), Some(12));
+        assert_eq!(record_pid("a.stop.", "a.stop.+12.json", ".json"), None);
+        assert_eq!(record_pid("a.stop.", "a.stop.012.json", ".json"), None);
     }
 }

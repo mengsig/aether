@@ -143,8 +143,7 @@ const WHEN_TO_ASK: &str = "Ask whenever the answer changes what gets built and i
      relay the answer.";
 
 const NOBODY_TO_ASK: &str = "Asking: nobody above you can answer a question. With a clear \
-    objective, keep acting. Otherwise decide and state your assumption visibly, or use the \
-    host's question tool if it provides one.";
+    objective, keep acting. Otherwise decide and state your assumption visibly.";
 
 /// Clarification guidance for the operator or parent available to the agent.
 pub fn asking_guidance(agent: &Agent, parent_record: Option<&Agent>) -> String {
@@ -984,6 +983,15 @@ mod tests {
             "{child}"
         );
         assert!(child.contains("always asks"), "{child}");
+    }
+
+    #[test]
+    fn a_headless_root_is_told_to_continue_on_an_assumption() {
+        let mut headless = agent(None, "assistant");
+        headless.config.interactive = Some(false);
+        let text = role_task(&headless, None, None);
+        assert!(text.contains("state your assumption visibly"), "{text}");
+        assert!(!text.contains("host's question tool"), "{text}");
     }
 
     fn child_text_with_parent_status(status: AgentStatus) -> String {

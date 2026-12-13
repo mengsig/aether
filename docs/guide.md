@@ -48,13 +48,18 @@ default socket selection, hints use plain `aether`. For paths that cannot
 be printed safely, hints ask you to reuse the original socket argument.
 
 `aether run` streams the root agent's reply and ends with the root's outcome;
-an agent it delegated to finishing does not end the command. Approval
-requests and questions from those agents (children, grandchildren and so on)
-are printed too, labelled with the agent that asked, with the command that
-answers them. `--yes` approves every request the root and its delegated agents
-make, and only theirs: a request from an agent another client placed in the
-same run is printed, never approved. A request that expired before `--yes`
-reached it is printed as already resolved, and the run goes on.
+an agent it delegated to finishing does not end the command. `aether run`
+starts a headless tree. Agents in it continue on a stated assumption when
+they would need to ask a question. Approval requests still appear with the
+requesting agent and the command to answer them. `--yes` approves requests
+from the root and its descendants. Requests from other agents in the same run
+are printed for manual approval. An expired request is shown as already
+resolved, and the run goes on.
+
+To answer questions while an agent works, start the root in the browser or
+TUI, or create it through the API with `config.interactive` set to `true`.
+Attaching later leaves the root's stored flag as it was at creation.
+See [interactive trees](protocol.md#interactive-trees).
 
 When the run delegates, it also prints the subtree usage including descendants;
 the JSON result adds `subtree_usage` alongside the root's own `usage`.

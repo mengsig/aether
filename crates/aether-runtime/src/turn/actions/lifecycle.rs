@@ -234,11 +234,8 @@ fn ask_user(
     effects: &mut ToolEffects,
     question: String,
 ) -> Result<ToolOutcome> {
-    if !has_operator(runtime, &ctx.agent)? {
-        return Ok(ToolOutcome::error(
-            "Nobody can answer in this headless run. Pick the most reasonable option, \
-             state the assumption in your result, and continue.",
-        ));
+    if !crate::commands::has_operator(runtime, &ctx.agent)? {
+        return Ok(ToolOutcome::error(crate::commands::HEADLESS_QUESTION_REPLY));
     }
     let seq = record_question(runtime, ctx, &question)?;
     debug_assert!(
@@ -280,17 +277,6 @@ fn ask_user(
         "Question recorded for the operator to see, as question {seq}.{alongside}{kept} \
          {TURN_ENDS_HERE} {ANSWER_WAKES}"
     )))
-}
-
-fn has_operator(runtime: &Runtime, agent: &Agent) -> Result<bool> {
-    let Some(parent) = agent.parent else {
-        return Ok(agent.config.interactive != Some(false));
-    };
-    let ancestors = runtime.store.ancestry(&[parent])?;
-    let mut roots = ancestors.iter().filter(|row| row.parent.is_none());
-    let root = roots.next();
-    debug_assert!(roots.next().is_none(), "a lineage has at most one root");
-    Ok(root.is_some_and(|root| root.config.interactive != Some(false)))
 }
 
 /// Record `question` as its own `question.asked`; its seq is its identity.

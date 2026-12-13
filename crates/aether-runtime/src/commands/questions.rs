@@ -6,7 +6,8 @@
 //! before answers were recorded has none: there, an operator's message closed
 //! every earlier question, and an untargeted message still means exactly that.
 
-use crate::Result;
+use crate::{Result, Runtime};
+use aether_core::agent::Agent;
 use aether_core::event::{Actor, Event, EventDraft, EventKind};
 use aether_core::id::{AgentId, MessageId, RunId};
 use aether_store::{EventFilter, Store};
@@ -14,6 +15,20 @@ use std::collections::{BTreeMap, HashSet};
 
 /// The custom event that closes one question.
 pub const QUESTION_ANSWERED: &str = "question.answered";
+
+pub(crate) const HEADLESS_QUESTION_REPLY: &str = "Nobody can answer in this headless run. Pick the most reasonable option, \
+     state the assumption in your result, and continue.";
+
+pub(crate) fn has_operator(runtime: &Runtime, agent: &Agent) -> Result<bool> {
+    let Some(parent) = agent.parent else {
+        return Ok(agent.config.interactive != Some(false));
+    };
+    let ancestors = runtime.store.ancestry(&[parent])?;
+    let mut roots = ancestors.iter().filter(|row| row.parent.is_none());
+    let root = roots.next();
+    debug_assert!(roots.next().is_none(), "a lineage has at most one root");
+    Ok(root.is_some_and(|root| root.config.interactive != Some(false)))
+}
 
 /// Events read per page while walking an agent's history back.
 const PAGE: usize = 128;

@@ -24,7 +24,9 @@ Released 2026-12-13. Unattended tasks finish with fewer unnecessary turns,
 and the daemon keeps saved results readable during a timed shutdown.
 Archon 1.7.2 recommends Aether 1.5.6.
 
-`astra` now resolves to GPT-6.3 Astra. `gpt-6.2-astra` remains available by ID.
+`astra` now resolves to GPT-6.3 Astra by default. `gpt-6.2-astra` remains
+available by ID, and existing provider overrides that explicitly give it the
+`astra` alias keep that choice.
 
 ### Before updating
 
@@ -39,12 +41,14 @@ Archon 1.7.2 recommends Aether 1.5.6.
 ### Fixed
 
 - Unattended agents get guidance to proceed with a stated assumption when
-  nobody can answer. A one-shot worker with no active children can finish with
-  its first written result, saving a follow-up turn.
+  nobody can answer. Native questions in headless trees get the same guidance
+  immediately, so `aether run` can continue. A one-shot worker with no active
+  children can finish with its first written result, saving a follow-up turn.
 - Agents receive instructions for keeping a service running after the task
   ends and for waiting on native background jobs.
 - If the daemon has already saved a result, a delayed SQLite checkpoint no
-  longer keeps shutdown waiting. The stop command reports deadline failures.
+  longer keeps shutdown waiting. The 1.5.6 stop command reports deferral and
+  deadline failures. A 1.5.5 CLI can still confirm a clean stop of a 1.5.6 daemon.
 
 ### Benchmark
 

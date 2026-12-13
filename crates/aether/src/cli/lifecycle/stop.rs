@@ -376,9 +376,9 @@ async fn await_exit(
     }
     exited(socket, stopping.exit.as_ref()).await?;
     let record = read_clean_stop(socket, stopping.pid, stopping.records)?;
-    let (outcome, line) = if record
-        .as_ref()
-        .is_some_and(|record| record.checkpoint_deferred)
+    let (outcome, line) = if let Some(record) = &record
+        && aether_daemon::stop_record::checkpoint_deferred(socket, record.pid)
+            .context("aetherd stopped, but its checkpoint status cannot be read")?
     {
         (
             StopOutcome::CheckpointDeferred,

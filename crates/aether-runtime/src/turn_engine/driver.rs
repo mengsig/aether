@@ -1,6 +1,8 @@
 //! Native engine driver.
 use std::collections::VecDeque;
 
+use crate::commands::has_operator;
+
 use super::{
     Arc, BACKGROUND_GRACE, BTreeSet, BusMessage, CancellationToken, Commit, ContentBlock, Crossed,
     DeltaKind, Engine, EngineEvent, EngineOutcome, EngineRequest, EngineTurn, EventKind,
@@ -742,6 +744,9 @@ pub(super) async fn drive(
                             answer: None,
                         }).await;
                     }
+                }
+                Some(EngineEvent::Question { request_id, .. }) if !has_operator(runtime, &ctx.agent)? => {
+                    super::steering::decline_headless_question(decisions.as_ref(), request_id, &engine_cancel).await?;
                 }
                 Some(EngineEvent::Question { request_id, prompt }) => {
                     // Shown as the agent asking; the person's reply is routed back below.

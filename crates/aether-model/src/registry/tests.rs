@@ -46,15 +46,15 @@ flow = "openrouter"
         .expect("openrouter oauth is not a subscription");
 }
 
-/// The builtin registry with `codex/gpt-6.3-astra` re-registered by an
-/// operator's `providers.toml` without a price; `openai/gpt-6.3-astra` keeps its.
+/// A 1.5.5 `providers.toml` that re-registered `codex/gpt-6.2-astra` without a price.
 fn registry_with_unpriced_codex_astra() -> Registry {
     let mut reg = Registry::builtin();
     let file: ProvidersFile = toml::from_str(
         r#"
 [[providers.codex.add_models]]
-id = "gpt-6.3-astra"
+id = "gpt-6.2-astra"
 aliases = ["astra"]
+name = "Pinned Astra"
 [providers.codex.add_models.capabilities]
 context_window = 272000
 max_output_tokens = 128000
@@ -72,15 +72,15 @@ fn an_unpriced_subscription_model_borrows_its_api_twins_price() {
     let reg = registry_with_unpriced_codex_astra();
     let resolve = |r: &str| reg.resolve(&ModelRef::parse(r).expect(r)).expect(r);
 
-    let astra = resolve("codex/gpt-6.3-astra");
+    let astra = resolve("codex/gpt-6.2-astra");
     assert_eq!(
         astra.model.capabilities.cost, None,
         "the operator's entry carries no price, which is why an estimate exists"
     );
     let twin = reg
         .api_equivalent(&astra)
-        .expect("openai lists gpt-6.3-astra");
-    assert_eq!(twin.id, "gpt-6.3-astra");
+        .expect("openai lists gpt-6.2-astra");
+    assert_eq!(twin.id, "gpt-6.2-astra");
     let price = reg
         .api_equivalent_price(&astra)
         .expect("and it carries a list price");
@@ -88,10 +88,14 @@ fn an_unpriced_subscription_model_borrows_its_api_twins_price() {
     assert_eq!(price.input_per_mtok, 10.0);
 
     // An alias resolves to the same model, so it estimates the same way.
-    assert_eq!(
-        reg.api_equivalent_price(&resolve("codex/astra")),
-        Some(price)
-    );
+    let alias = resolve("codex/astra");
+    assert_eq!(alias.model.id, "gpt-6.2-astra");
+    assert_eq!(alias.model.name, "Pinned Astra");
+    assert_eq!(alias.model.capabilities.context_window, 272_000);
+    assert_eq!(alias.model.capabilities.max_output_tokens, 128_000);
+    assert_eq!(reg.api_equivalent_price(&alias), Some(price));
+    assert_eq!(resolve("codex/gpt-6.3-astra").model.id, "gpt-6.3-astra");
+    assert_eq!(resolve("openai/astra").model.id, "gpt-6.3-astra");
 }
 
 /// The builtin registry plus an operator's `gpt-unpriced` on both `codex` and
@@ -273,9 +277,9 @@ fn a_session_model_without_a_price_is_estimated_from_its_twin() {
         .expect("codex/default");
     let twin = reg
         .provider("openai")
-        .and_then(|openai| openai.model("gpt-6.3-astra"))
+        .and_then(|openai| openai.model("gpt-6.2-astra"))
         .and_then(|astra| astra.capabilities.cost)
-        .expect("openai prices gpt-6.3-astra");
+        .expect("openai prices gpt-6.2-astra");
     assert_eq!(
         reg.session_model_price(&codex, "astra"),
         Some(ModelPrice::ApiEquivalent(twin))

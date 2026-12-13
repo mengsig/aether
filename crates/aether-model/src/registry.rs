@@ -761,6 +761,12 @@ fn apply_override(def: &mut ProviderDef, o: ProviderOverride) -> Result<(), Regi
     }
     if let Some(v) = o.models {
         def.models = v;
+    } else if o
+        .add_models
+        .iter()
+        .any(|model| model.id == "gpt-6.2-astra" && model.aliases.iter().any(|a| a == "astra"))
+    {
+        restore_legacy_astra_alias(def);
     }
     for added in o.add_models {
         let model = added_model(def, added)?;
@@ -788,6 +794,23 @@ fn apply_override(def: &mut ProviderDef, o: ProviderOverride) -> Result<(), Regi
         def.usage_probe = v;
     }
     Ok(())
+}
+
+/// Keep the 1.5.5 name binding while resolving a config that explicitly pins it.
+fn restore_legacy_astra_alias(def: &mut ProviderDef) {
+    let Some(legacy) = def.models.iter().position(|m| m.id == "gpt-6.2-astra") else {
+        return;
+    };
+    let Some(current) = def
+        .models
+        .iter_mut()
+        .find(|m| m.id == "gpt-6.3-astra" && m.matches("astra"))
+    else {
+        return;
+    };
+    current.aliases.retain(|alias| alias != "astra");
+    debug_assert!(!current.matches("astra"), "6.3 yields the built-in alias");
+    def.models[legacy].aliases.push("astra".into());
 }
 
 /// The model an `add_models` entry describes, its capabilities resolved

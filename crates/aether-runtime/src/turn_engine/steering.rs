@@ -91,6 +91,31 @@ pub(super) async fn steer(
 const REPLY_FOLLOWS: &str =
     "The person replied. Their reply follows as your next input; read it there.";
 
+pub(super) async fn decline_headless_question(
+    decisions: Option<&mpsc::Sender<PermissionDecision>>,
+    request_id: String,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let reply = crate::commands::HEADLESS_QUESTION_REPLY;
+    if let Some(tx) = decisions
+        && tx
+            .send(PermissionDecision {
+                request_id,
+                allow: false,
+                message: Some(reply.to_owned()),
+                answer: Some(reply.to_owned()),
+            })
+            .await
+            .is_ok()
+    {
+        return Ok(());
+    }
+    cancel.cancel();
+    Err(crate::RuntimeError::Internal(
+        "engine question has no live reply channel".into(),
+    ))
+}
+
 /// The person's reply to an engine question, consumed like any message.
 /// Consuming it past a steered item the engine may still refuse would skip
 /// that item, so while one is outstanding the reply follows it as input.

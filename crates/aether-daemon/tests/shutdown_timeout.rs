@@ -36,6 +36,23 @@ fn assert_visible(path: &std::path::Path, ids: &[aether_core::id::AgentId]) {
     }
 }
 
+fn assert_legacy_stop_is_clean(socket: &std::path::Path, pid: u32) {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ReleasedStopRecord {
+        pid: u32,
+        clean: bool,
+        problems: Vec<String>,
+    }
+
+    let path = aether_daemon::stop_record::path_for(socket, pid);
+    let bytes = std::fs::read(path).unwrap();
+    let record: ReleasedStopRecord = serde_json::from_slice(&bytes).expect("1.5.5 reads this stop");
+    assert_eq!(record.pid, pid);
+    assert!(record.clean);
+    assert!(record.problems.is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reader_delaying_final_sync_does_not_hold_up_shutdown_or_lose_commits() {
     let output = capture_logs();
@@ -65,8 +82,10 @@ async fn a_reader_delaying_final_sync_does_not_hold_up_shutdown_or_lose_commits(
     let record = aether_daemon::stop_record::read(&socket, std::process::id())
         .unwrap()
         .unwrap();
-    assert!(record.clean && record.checkpoint_deferred, "{record:?}");
+    assert!(record.clean, "{record:?}");
     assert!(record.problems.is_empty(), "{record:?}");
+    assert_legacy_stop_is_clean(&socket, std::process::id());
+    assert!(aether_daemon::stop_record::checkpoint_deferred(&socket, record.pid).unwrap());
     assert_visible(&path, &ids);
     reader.execute_batch("ROLLBACK").unwrap();
     drop(reader);

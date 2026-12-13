@@ -70,7 +70,7 @@ pub struct CreateAgentSpec {
 
 pub use aether_core::inbox::MessageDelivery;
 pub(crate) use messaging::{check_payload_size, check_text_size};
-pub(crate) use questions::replies_to_others;
+pub(crate) use questions::{HEADLESS_QUESTION_REPLY, has_operator, replies_to_others};
 pub use questions::{QUESTION_ANSWERED, pending_question, pending_questions, question_is_open};
 pub use reopen::Reopened;
 

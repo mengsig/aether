@@ -46,7 +46,9 @@ impl Engine for QuestionEngine {
                     () = cancel.cancelled() => return,
                 };
                 assert_eq!(answer.request_id, "question-1");
-                let text = format!("Selected {}", answer.answer.expect("answer text"));
+                assert_eq!(answer.allow, answer.message.is_none());
+                let action = if answer.allow { "Selected" } else { "Refused" };
+                let text = format!("{action}: {}", answer.answer.expect("answer text"));
                 events
                     .send(EngineEvent::Assistant {
                         content: vec![ContentBlock::text(&text)],
@@ -73,6 +75,54 @@ impl Engine for QuestionEngine {
             stop: None,
         })
     }
+}
+
+#[tokio::test]
+async fn a_native_question_in_a_headless_tree_continues_without_operator_input() {
+    let h = harness_with_engine(
+        Arc::new(QuestionEngine(QuestionChannel::Open)),
+        Arc::new(Mutex::new(Vec::new())),
+        Arc::new(Mutex::new(Vec::new())),
+    )
+    .await;
+    let mut parent = None;
+    for interactive in [false, true] {
+        let (agent, _) = h
+            .runtime
+            .create_agent(
+                CreateAgentSpec {
+                    role: "assistant".into(),
+                    parent,
+                    start: true,
+                    config: Some(AgentConfig {
+                        long_lived: true,
+                        interactive: Some(interactive),
+                        effort: Some(Effort::Medium),
+                        approval: ApprovalPolicy::none(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                Actor::user(),
+            )
+            .expect("create");
+        assert_eq!(agent.config.interactive, Some(interactive));
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            engine_turn(&h, agent.id, "Choose a colour"),
+        )
+        .await
+        .expect("headless questions do not wait for an answer");
+        let messages = spoken(h.store.as_ref(), agent.id);
+        assert!(messages.iter().any(|(role, text)| {
+            *role == MessageRole::Assistant
+                && text.starts_with("Refused: Nobody can answer")
+                && text.contains("state the assumption")
+        }));
+        assert!(!messages.iter().any(|(_, text)| text == "Which colour?"));
+        parent = Some(agent.id);
+    }
+    h.runtime.shutdown().await;
 }
 
 #[tokio::test]
