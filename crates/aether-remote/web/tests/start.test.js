@@ -9,6 +9,7 @@ test('new agent retains scope, model and approvals without splitting model slash
   assert.deepEqual(command.model,{provider:'openrouter',model:'openai/model'});
   assert.deepEqual(command.scope,{workspace_root:'/work/aether'});
   assert.deepEqual(command.approval,{require_for:['external']});
+  assert.deepEqual(command.config,{effort:'high',interactive:true});
 });
 test('task requires an explicit owner and objective; workspace remains host absolute',() => {
   assert.throws(() => startCommand({...base,task:true}),/Choose an agent/);

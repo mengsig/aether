@@ -45,25 +45,32 @@ async function settleTheme(page,theme) {
 export async function seedCaptureAttention(fixture) {
   const base={cmd:'create_agent',role:'worker',scope:{workspace_root:fixture.workspace,network:'allowed'},model:{provider:'mock',model:'mock-1'},approval:{require_for:['external']}};
   await fixture.request({...base,name:'Deployment review',objective:'Fetch the changelog page'});
-  await fixture.request({...base,name:'Release decision',objective:'live acceptance question'});
+  const decision=await fixture.request({...base,name:'Release decision',objective:'live acceptance question',config:{interactive:true}});
+  expect(decision.data.config.interactive).toBe(true);
   await until(()=>fixture.request({cmd:'get_attention'}),reply=>reply.data.approvals.length>0 && reply.data.questions.length>0,'pending decisions for capture');
 }
 
-/** @param {import('@playwright/test').Page} page @param {Fixture} fixture */
-export async function startAgent(page,fixture) {
+/** @param {import('@playwright/test').Page} page @param {Fixture} fixture @param {string} objective @param {string} name */
+export async function submitAgent(page,fixture,objective,name) {
   await page.goto(`${fixture.url}/#new`);
-  await page.getByLabel('Objective',{exact:true}).fill('hello');
+  await page.getByLabel('Objective',{exact:true}).fill(objective);
   await page.getByText('Options',{exact:true}).click();
-  await page.getByLabel('Name',{exact:true}).fill('Mobile acceptance');
+  await page.getByLabel('Name',{exact:true}).fill(name);
   await page.getByRole('button',{name:'Browse',exact:true}).click();
   await page.getByLabel('Host workspace',{exact:true}).fill(`${fixture.root}/work`);
   await page.getByRole('button',{name:new RegExp(`^Use ${fixture.workspace}/?$`)}).click();
   await expect(page.getByText(/Working tree clean/)).toBeVisible();
   await expect(page.getByRole('radio',{name:'Mock model',exact:true})).toBeChecked();
   await page.getByRole('button',{name:'Start agent',exact:true}).click();
-  await expect(page).toHaveURL(/#agent\/agt_/,{timeout:15000});
-  const id = new URL(page.url()).hash.slice('#agent/'.length);
+  await expect(page).toHaveURL(/#agent\/agt_[0-9A-Z]{26}$/,{timeout:15000});
+  return new URL(page.url()).hash.slice('#agent/'.length);
+}
+
+/** @param {import('@playwright/test').Page} page @param {Fixture} fixture */
+export async function startAgent(page,fixture) {
+  const id=await submitAgent(page,fixture,'hello','Mobile acceptance');
   expect(id).toMatch(/^agt_[0-9A-Z]{26}$/);
+  expect((await fixture.request({cmd:'get_agent',id})).data.config.interactive).toBe(true);
   await expect(page.locator('.conversation-message').filter({hasText:'Hello. I am a mock model'})).toBeVisible({timeout:20000});
   return id;
 }
