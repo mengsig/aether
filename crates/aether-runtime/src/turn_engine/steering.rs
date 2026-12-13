@@ -91,6 +91,30 @@ pub(super) async fn steer(
 const REPLY_FOLLOWS: &str =
     "The person replied. Their reply follows as your next input; read it there.";
 
+pub(super) fn decline_headless_question(
+    decisions: Option<&mpsc::Sender<PermissionDecision>>,
+    request_id: String,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let reply = crate::commands::HEADLESS_QUESTION_REPLY;
+    let failure = match decisions {
+        Some(tx) => match tx.try_send(PermissionDecision {
+            request_id,
+            allow: false,
+            message: Some(reply.to_owned()),
+            answer: Some(reply.to_owned()),
+        }) {
+            Ok(()) => return Ok(()),
+            Err(error) => error.to_string(),
+        },
+        None => "engine has no reply channel".into(),
+    };
+    cancel.cancel();
+    Err(crate::RuntimeError::Internal(format!(
+        "declining a headless engine question: {failure}"
+    )))
+}
+
 /// The person's reply to an engine question, consumed like any message.
 /// Consuming it past a steered item the engine may still refuse would skip
 /// that item, so while one is outstanding the reply follows it as input.
@@ -184,6 +208,8 @@ pub(super) fn record_consumed(
     ctx: &mut TurnCtx,
     pending: PendingInbox,
 ) -> Result<()> {
+    debug_assert!(!pending.ids.is_empty());
+    debug_assert!(pending.up_to > ctx.agent.inbox_cursor);
     // Acceptance orders the message after any text still arriving for the
     // previous input. A reply emitted before this point cannot answer it.
     crate::turn::reply_obligation::owe(ctx, pending.from_user);
@@ -209,5 +235,6 @@ pub(super) fn record_consumed(
         ));
     }
     runtime.apply_held(hold, commit)?;
+    ctx.prose_after_steer = Some(String::new());
     Ok(())
 }

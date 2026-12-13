@@ -547,8 +547,6 @@ async fn a_person_gets_a_turn_while_children_fill_the_slots() {
         Ok(slow),
         // parent turn 2: woken by the person while the child still runs
         ScriptedClient::text("The worker is still busy; I will report when it is done."),
-        // child turn 2: nudged to close its task
-        ScriptedClient::tool_call("complete_task", json!({"summary": "child finished"})),
         // parent turn 3: finish with the result
         ScriptedClient::tool_call("complete_task", json!({"summary": "parent done"})),
     ])

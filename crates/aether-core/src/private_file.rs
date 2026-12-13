@@ -55,6 +55,15 @@ fn open(path: &Path, exclusive: bool) -> io::Result<File> {
 
 /// Write `bytes` to `path`, readable by its owner only.
 pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_before_publish(path, bytes, |_| Ok(()))
+}
+
+/// Run `before_publish` on the synced file before replacing the destination.
+pub fn write_before_publish(
+    path: &Path,
+    bytes: &[u8],
+    before_publish: impl FnOnce(&File) -> io::Result<()>,
+) -> io::Result<()> {
     use io::Write as _;
     let original = match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
@@ -90,6 +99,7 @@ pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         #[cfg(not(unix))]
         let _ = original;
         file.sync_all()?;
+        before_publish(&file)?;
         std::fs::rename(&temporary, path)
     })();
     if let Err(error) = result {

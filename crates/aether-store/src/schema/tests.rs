@@ -23,6 +23,26 @@ pub(super) fn database_at(path: &std::path::Path, version: u32) -> Connection {
 }
 
 #[test]
+fn a_fresh_store_has_the_current_schema_and_snapshot_indexes() {
+    let directory = tempfile::tempdir().expect("directory");
+    let path = directory.path().join("aether.db");
+    drop(crate::SqliteStore::open(&path).expect("create store"));
+
+    let conn = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .expect("read store");
+    assert_eq!(version(&conn), SCHEMA_VERSION);
+    let indexes: u32 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema
+             WHERE type = 'index' AND name IN ('snapshots_task', 'snapshots_malformed')",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count snapshot indexes");
+    assert_eq!(indexes, 2);
+}
+
+#[test]
 fn migration_backup_preserves_wal_data_and_row_ids_before_upgrade() {
     let directory = tempfile::tempdir().expect("directory");
     let path = directory.path().join("aether.db");

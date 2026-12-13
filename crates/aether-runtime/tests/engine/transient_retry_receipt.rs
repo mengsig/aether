@@ -280,6 +280,38 @@ async fn a_message_start_after_a_proven_zero_reopens_the_gap() {
 }
 
 #[tokio::test]
+async fn a_retry_during_auth_cleanup_withdraws_the_proven_zero() {
+    let engine = failed_first_request(Some(401), super::super::auth_suspension::REFUSED);
+    let retry = json!({"type":"system","subtype":"api_retry","attempt":1,"max_retries":10,
+        "retry_delay_ms":600,"error_status":401,"error":"refused","session_id":"fresh"});
+    engine.runs.lock().unwrap().front_mut().unwrap().push(retry);
+    let h = harness_with_engine_config(engine.clone(), |config| {
+        config.engine_auth_retries = 0;
+    })
+    .await;
+    let (id, _) = engine_worker(&h, "reply with one word");
+    let agent = wait_for(h.store.as_ref(), id, |a| {
+        a.stats.turns > 0 && a.status.kind() != AgentStatusKind::Running
+    })
+    .await;
+    assert!(matches!(
+        agent.status,
+        AgentStatus::Blocked {
+            reason: BlockReason::Exhausted {
+                class: ExhaustionClass::Credentials,
+                ..
+            },
+        }
+    ));
+    assert_eq!(engine.turns.lock().unwrap().len(), 1);
+    let usage = agent.stats.usage;
+    assert_eq!((usage.total_tokens(), usage.cost_usd), (0, 0.0));
+    assert!(!usage.cost_complete, "{usage:?}");
+    assert_eq!(usage.cost_gap, Some(CostGap::Interrupted));
+    h.runtime.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_request_after_a_proven_zero_reopens_the_gap() {
     let background = json!({"type":"system","subtype":"task_started","task_id":"background"});
     let engine = failed_after(vec![background]);

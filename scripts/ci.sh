@@ -253,6 +253,7 @@ check_release_gates() {
   if command -v python3 >/dev/null; then
     step "mock end-to-end"
     scripts/e2e_mock.sh "$AETHER_CI_BINARY"
+    python3 scripts/check_parent_steer.py "$AETHER_CI_BINARY"
   else
     printf '\n\033[1;33m==> mock end-to-end skipped (needs python3)\033[0m\n'
   fi

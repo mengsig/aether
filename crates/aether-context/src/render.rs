@@ -46,6 +46,17 @@ pub fn tree_position(agent: &Agent) -> String {
 }
 
 pub fn role_task(agent: &Agent, task: Option<&Task>, parent: Option<&Agent>) -> String {
+    let operator_available =
+        parent.is_some_and(|p| p.parent.is_none() && p.config.interactive != Some(false));
+    role_task_with_operator(agent, task, parent, operator_available)
+}
+
+pub(crate) fn role_task_with_operator(
+    agent: &Agent,
+    task: Option<&Task>,
+    parent: Option<&Agent>,
+    operator_available: bool,
+) -> String {
     let mut out = assignment(agent, task, |task| {
         format!(
             "Task {} ({}, priority {:?}):",
@@ -54,17 +65,34 @@ pub fn role_task(agent: &Agent, task: Option<&Task>, parent: Option<&Agent>) -> 
             task.priority
         )
     });
-    let _ = write!(out, "\n\n{}", asking_guidance(agent, parent));
+    let _ = write!(
+        out,
+        "\n\n{}",
+        asking_guidance(agent, parent, operator_available)
+    );
     out
 }
 
-pub(super) fn role_task_prefix(agent: &Agent, task: Option<&Task>) -> String {
+pub(super) fn role_task_prefix(
+    agent: &Agent,
+    task: Option<&Task>,
+    operator_available: bool,
+) -> String {
     let mut out = assignment(agent, task, |task| format!("Task {}:", task.id));
     if agent.parent.is_none() {
-        let _ = write!(out, "\n\n{}", asking_guidance(agent, None));
+        let _ = write!(
+            out,
+            "\n\n{}",
+            asking_guidance(agent, None, operator_available)
+        );
     }
     out
 }
+
+const KEEP_SERVICE_GUIDANCE: &str = "On Linux, to leave a required service running, use \
+    `AETHER_KEEP_PROCESS=1 setsid -w sh -c './server </dev/null >server.log 2>&1 & echo $!'`.";
+const FINISH_GUIDANCE: &str = "When done, call `complete_task` with your summary as your last \
+    action, or `fail_task` if blocked. Skip the separate prose summary.";
 
 fn assignment(
     agent: &Agent,
@@ -81,6 +109,9 @@ fn assignment(
             let _ = writeln!(out, "{}", task_heading(t));
             let _ = writeln!(out, "{}", t.objective.trim());
             write_references(&mut out, &t.references);
+            if t.owner == Some(agent.id) && !t.status.is_terminal() {
+                let _ = writeln!(out, "{FINISH_GUIDANCE}");
+            }
         }
         None => {
             let _ = writeln!(out, "Task: none assigned.");
@@ -117,16 +148,13 @@ fn assignment(
             .collect();
         let _ = write!(scope_line, "; also allowed {}", paths.join(", "));
     }
-    let _ = write!(
-        scope_line,
-        "; network {}",
-        match scope.network {
-            NetworkPolicy::Allowed => "allowed",
-            NetworkPolicy::Denied => "denied",
-        }
-    );
-    let _ = writeln!(out, "\n{scope_line}");
-    out.trim_end().to_owned()
+    let network = match scope.network {
+        NetworkPolicy::Allowed => "allowed",
+        NetworkPolicy::Denied => "denied",
+    };
+    let _ = writeln!(out, "\n{scope_line}; network {network}");
+    out.push_str(KEEP_SERVICE_GUIDANCE);
+    out
 }
 
 /// Shared by both positions: what decides whether a question is worth asking.
@@ -137,10 +165,19 @@ const WHEN_TO_ASK: &str = "Ask whenever the answer changes what gets built and i
      an agent you started asks you something, answer from what you know or ask upward and \
      relay the answer.";
 
-/// When and how to ask. A root talks to a person; a delegated agent asks
-/// its parent, which answers or forwards the question upward.
-pub fn asking_guidance(agent: &Agent, parent_record: Option<&Agent>) -> String {
+const NOBODY_TO_ASK: &str = "Asking: nobody above you can answer a question. With a clear \
+    objective, keep acting. Otherwise decide and state your assumption visibly";
+
+/// Clarification guidance for the operator or parent available to the agent.
+fn asking_guidance(
+    agent: &Agent,
+    parent_record: Option<&Agent>,
+    operator_available: bool,
+) -> String {
     let Some(parent) = agent.parent else {
+        if !operator_available && agent.config.interactive == Some(false) {
+            return format!("{NOBODY_TO_ASK}.");
+        }
         return format!(
             "Asking: when a message opens a conversation or ends in a check-in (\"Ok?\", \
              \"sound good?\", \"what do you think?\") and its central choice (what to build, \
@@ -153,11 +190,12 @@ pub fn asking_guidance(agent: &Agent, parent_record: Option<&Agent>) -> String {
     debug_assert_ne!(parent, agent.id, "an agent is never its own parent");
     debug_assert!(parent_record.is_none_or(|record| record.id == parent));
     if why_agent_is_silent(parent_record).is_some() {
-        return "Asking: nobody above you can answer a question. With a clear objective, keep \
-                acting; otherwise decide, state your assumption visibly, and finish with \
-                `complete_task` or give up with `fail_task`, or use the host's question tool if \
-                it provides one."
-            .to_owned();
+        let suffix = if operator_available {
+            ", or use the host's question tool if it provides one."
+        } else {
+            "."
+        };
+        return format!("{NOBODY_TO_ASK}{suffix}");
     }
     format!(
         "Asking: your parent ({parent}) answers your questions. With a clear objective, keep \
@@ -191,7 +229,11 @@ pub(super) fn api_runtime_state(inputs: &ContextInputs<'_>) -> String {
         );
     }
     if inputs.agent.parent.is_some() {
-        let _ = write!(out, "\n\n{}", asking_guidance(inputs.agent, inputs.parent));
+        let _ = write!(
+            out,
+            "\n\n{}",
+            asking_guidance(inputs.agent, inputs.parent, inputs.operator_available)
+        );
     }
     out
 }
@@ -920,7 +962,7 @@ mod tests {
         let child = agent(Some(parent), "worker");
         assert!(role_task(&child, None, None).contains(&format!("Parent: {parent}.")));
 
-        let task = Task::new(
+        let mut task = Task::new(
             "write a file",
             aether_core::event::Actor::user(),
             RunId::new(),
@@ -929,11 +971,26 @@ mod tests {
         let text = role_task(&root, Some(&task), None);
         assert!(text.contains("write a file"));
         assert!(!text.contains("Task: none assigned."));
+        assert!(!text.contains("complete_task"));
+
+        task.owner = Some(root.id);
+        let text = role_task(&root, Some(&task), None);
+        assert_eq!(text.matches(FINISH_GUIDANCE).count(), 1);
+        assert_eq!(text.matches("`complete_task`").count(), 1);
+
+        task.status = TaskStatus::Completed {
+            result: aether_core::task::TaskResult::summary("written"),
+        };
+        let text = role_task(&root, Some(&task), None);
+        assert!(text.contains("completed"), "{text}");
+        assert!(!text.contains("complete_task"), "{text}");
     }
 
     #[test]
     fn a_root_gets_the_opener_rule_and_a_child_is_told_how_to_ask_its_parent() {
-        let root = role_task(&agent(None, "assistant"), None, None);
+        let mut watched = agent(None, "assistant");
+        watched.config.interactive = Some(true);
+        let root = role_task(&watched, None, None);
         assert!(
             root.contains("2-4 concrete options and one question"),
             "{root}"
@@ -964,6 +1021,27 @@ mod tests {
         assert!(child.contains("always asks"), "{child}");
     }
 
+    #[test]
+    fn a_headless_root_is_told_to_continue_on_an_assumption() {
+        let mut headless = agent(None, "assistant");
+        headless.config.interactive = Some(false);
+        let text = role_task(&headless, None, None);
+        assert!(text.contains("state your assumption visibly"), "{text}");
+        assert!(!text.contains("host's question tool"), "{text}");
+    }
+
+    #[test]
+    fn restored_browser_operator_gets_the_native_opener_guidance() {
+        let mut root = agent(None, "assistant");
+        root.config.interactive = Some(false);
+        let text = role_task_with_operator(&root, None, None, true);
+        assert!(
+            text.contains("2-4 concrete options and one question"),
+            "{text}"
+        );
+        assert!(!text.contains(NOBODY_TO_ASK), "{text}");
+    }
+
     fn child_text_with_parent_status(status: AgentStatus) -> String {
         let mut parent_record = agent(None, "lead");
         parent_record.status = status;
@@ -979,7 +1057,7 @@ mod tests {
         ] {
             let text = child_text_with_parent_status(status);
             assert!(text.contains("nobody above you can answer"), "{text}");
-            assert!(text.contains("`fail_task`"), "{text}");
+            assert!(text.contains("state your assumption visibly"), "{text}");
             assert!(!text.contains("send_message to"), "{text}");
             assert!(!text.contains("message_from"), "{text}");
         }

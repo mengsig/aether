@@ -235,11 +235,13 @@ fn invalid_reply_never_signals_the_peer() {
 #[test]
 fn a_daemon_that_stopped_unclean_fails_the_stop() {
     let mut fixture = Fixture::new("unclean");
-    let output = fixture.cli(&["stop"]);
+    let output = fixture.cli(&["stop", "--json"]);
     let error = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(error.contains("its stop was not clean"), "{error}");
     assert!(error.contains("fixture left a process"), "{error}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON report");
+    assert_eq!(report["outcome"], "infrastructure_error", "{report}");
     let pid = fixture.child.id();
     assert!(
         fixture.child.wait().unwrap().success(),

@@ -645,13 +645,17 @@ names a different scope than the checkout itself. Check the
 interactive client. The TUI sets it to `true` on every root it starts. A child
 inherits `true` from its parent. Creation stores `true` or `false` on every
 agent, so an agent reads `null` only when it was stored before the field
-existed. After a daemon restart (not a host reboot) or a lost turn cut a
-mutating tool call short, recovery parks an agent that is `true` or `null` as
-`blocked: inspection` until someone runs `aether resume`. An agent that is
-`false` is headless: after a daemon restart on Linux, where the start stops
-the commands the old daemon's agents left in flight, it resumes at once, told which
-calls have an unknown outcome and to check the state before repeating them,
-and its `agent.resumed` event says it resumed without inspection. Where the
+existed. Trees started from a paired browser on 1.5.5 can still ask the
+operator questions after an upgrade. The daemon recognizes those roots by
+the device origin on their creation event.
+
+When a daemon restart on the same boot or a lost turn cuts a mutating tool
+call short, recovery parks an agent marked `true` or `null` as
+`blocked: inspection` until someone runs `aether resume`. After a daemon
+restart on Linux, startup stops the old daemon's in-flight commands and resumes
+agents marked `false` at once. The agent learns which calls have an unknown
+outcome and should check the state before repeating them. Its `agent.resumed`
+event says it resumed without inspection. Where the
 command may still run (a turn a live daemon lost, or a restart elsewhere than
 Linux) it parks like any other agent. A server the agent detached is spared
 while the agent is live (but one its engine started in the engine process the

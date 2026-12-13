@@ -1,6 +1,44 @@
 use super::*;
 
 #[tokio::test]
+async fn wait_for_rejects_native_and_other_non_task_ids_with_guidance() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = ctx_in(dir.path());
+    for (id, native) in [
+        ("bigoplw09", true),
+        ("agt_example", false),
+        ("bogus", false),
+    ] {
+        let error = act(&WaitFor, &ctx, json!({"tasks": [id]}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("tasks takes Aether task IDs"), "{error}");
+        assert!(
+            error.contains("notifications arrive automatically"),
+            "{error}"
+        );
+        assert!(error.contains("poll with the native tool"), "{error}");
+        assert_eq!(
+            error.contains("looks like a native background job ID"),
+            native
+        );
+    }
+    let task = TaskId::new();
+    assert_eq!(
+        act(&WaitFor, &ctx, json!({"tasks": [task]})).await.unwrap(),
+        HarnessAction::WaitFor {
+            condition: WaitCondition::all_tasks([task])
+        }
+    );
+    assert!(
+        act(&WaitFor, &ctx, json!({"tasks": ["tsk_invalid"]}))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn wait_threshold_requires_tasks_and_a_positive_reachable_count() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = ctx_in(dir.path());

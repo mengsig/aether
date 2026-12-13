@@ -401,8 +401,9 @@ pub struct AddedModel {
     pub id: String,
     #[serde(default)]
     pub name: String,
+    /// Omission preserves the promoted Astra default. An explicit list replaces it.
     #[serde(default)]
-    pub aliases: Vec<String>,
+    pub aliases: Option<Vec<String>>,
     /// Id or alias of the listed model whose capabilities this entry copies.
     #[serde(default)]
     pub capabilities_from: Option<String>,
@@ -759,13 +760,7 @@ fn apply_override(def: &mut ProviderDef, o: ProviderOverride) -> Result<(), Regi
     if let Some(v) = o.headers {
         def.headers = v;
     }
-    if let Some(v) = o.models {
-        def.models = v;
-    }
-    for added in o.add_models {
-        let model = added_model(def, added)?;
-        add_model(def, model);
-    }
+    apply_model_overrides(def, o.models, o.add_models)?;
     if let Some(v) = o.default_capabilities {
         def.default_capabilities = Some(v);
     }
@@ -790,9 +785,165 @@ fn apply_override(def: &mut ProviderDef, o: ProviderOverride) -> Result<(), Regi
     Ok(())
 }
 
+const ASTRA_ALIAS: &str = "astra";
+const LEGACY_ASTRA: &str = "gpt-6.2-astra";
+const CURRENT_ASTRA: &str = "gpt-6.3-astra";
+
+fn apply_model_overrides(
+    def: &mut ProviderDef,
+    models: Option<Vec<ModelDef>>,
+    additions: Vec<AddedModel>,
+) -> Result<(), RegistryError> {
+    let mut promotion = if let Some(models) = models {
+        def.models = models;
+        None
+    } else if additions.is_empty() {
+        None
+    } else {
+        begin_astra_alias_replay(def)
+    };
+
+    let result = additions.into_iter().try_for_each(|added| {
+        let aliases_omitted = added.aliases.is_none();
+        let builtin = promotion.as_ref().map(|replay| &replay.promoted);
+        let model = added_model(def, added, builtin)?;
+        let target = model_override_target(def, &model.id);
+        if let Some(replay) = &mut promotion {
+            replay.add_override(def, model, target, aliases_omitted);
+        } else {
+            add_model(def, model, target);
+        }
+        Ok(())
+    });
+    if let Some(replay) = promotion {
+        replay.finish(def);
+    }
+    result
+}
+
+struct AstraAliasReplay {
+    promoted: ModelDef,
+    current_index: usize,
+    legacy_index: usize,
+    implicit_legacy_alias: bool,
+    keep_promoted_alias: bool,
+    legacy_before_floating_override: Option<ModelDef>,
+    floating_override: Option<ModelDef>,
+}
+
+// Replay using the 1.5.5 order. The new model is available by full ID for inheritance.
+fn begin_astra_alias_replay(def: &mut ProviderDef) -> Option<AstraAliasReplay> {
+    let current = def
+        .models
+        .iter()
+        .position(|m| m.id == CURRENT_ASTRA && m.matches(ASTRA_ALIAS))?;
+    let legacy = def
+        .models
+        .iter()
+        .enumerate()
+        .skip(current + 1)
+        .find(|(_, m)| m.id == LEGACY_ASTRA)?
+        .0;
+    def.models.swap(current, legacy);
+    let mut promoted = def.models.remove(legacy);
+    promoted.aliases.retain(|alias| alias != ASTRA_ALIAS);
+    def.models[current].aliases.push(ASTRA_ALIAS.into());
+    debug_assert_eq!(def.models[current].id, LEGACY_ASTRA);
+    debug_assert_eq!(promoted.id, CURRENT_ASTRA);
+    Some(AstraAliasReplay {
+        promoted,
+        current_index: current,
+        legacy_index: legacy,
+        implicit_legacy_alias: true,
+        keep_promoted_alias: true,
+        legacy_before_floating_override: None,
+        floating_override: None,
+    })
+}
+
+impl AstraAliasReplay {
+    fn add_override(
+        &mut self,
+        def: &mut ProviderDef,
+        model: ModelDef,
+        target: Option<usize>,
+        aliases_omitted: bool,
+    ) {
+        let legacy = &def.models[self.current_index];
+        debug_assert_eq!(legacy.id, LEGACY_ASTRA);
+        if model.id == LEGACY_ASTRA {
+            self.implicit_legacy_alias = false;
+        }
+        let targets_floating = self.implicit_legacy_alias && target == Some(self.current_index);
+        if targets_floating {
+            debug_assert!(legacy.matches(ASTRA_ALIAS));
+            self.legacy_before_floating_override
+                .get_or_insert_with(|| legacy.clone());
+        }
+        let target_id = target.map(|index| def.models[index].id.as_str());
+        let declares_promoted =
+            model.id == CURRENT_ASTRA && matches!(target_id, None | Some(CURRENT_ASTRA));
+        if declares_promoted {
+            self.keep_promoted_alias = aliases_omitted;
+        }
+        if declares_promoted || target_id == Some(CURRENT_ASTRA) {
+            self.floating_override = None;
+        }
+        add_model(def, model, target);
+        if targets_floating {
+            self.floating_override = Some(def.models[self.current_index].clone());
+        }
+    }
+
+    fn finish(self, def: &mut ProviderDef) {
+        let mut promoted =
+            if let Some(index) = def.models.iter().position(|m| m.id == CURRENT_ASTRA) {
+                def.models.remove(index)
+            } else if def.model(CURRENT_ASTRA).is_some() {
+                // An older configuration can already use the new full ID as an alias.
+                return;
+            } else {
+                self.promoted
+            };
+        let mut legacy = def.models.remove(self.current_index);
+        debug_assert_eq!(legacy.id, LEGACY_ASTRA);
+        debug_assert_eq!(promoted.id, CURRENT_ASTRA);
+        let explicit_legacy_claim = !self.implicit_legacy_alias && legacy.matches(ASTRA_ALIAS);
+        let promotes_alias = self.keep_promoted_alias || promoted.matches(ASTRA_ALIAS);
+        if promotes_alias && !explicit_legacy_claim && def.model(ASTRA_ALIAS).is_none() {
+            if let Some(mut model) = self.floating_override {
+                if self.implicit_legacy_alias {
+                    if let Some(original) = self.legacy_before_floating_override {
+                        legacy = original;
+                    }
+                    model.aliases.retain(|alias| alias != LEGACY_ASTRA);
+                } else {
+                    // The explicit 6.2 entry released these aliases for other models to claim.
+                    model
+                        .aliases
+                        .retain(|alias| !legacy.matches(alias) && def.model(alias).is_none());
+                }
+                replace_aliased_model(&mut promoted, model);
+            }
+            if self.implicit_legacy_alias {
+                legacy.aliases.retain(|alias| alias != ASTRA_ALIAS);
+            }
+            if !promoted.matches(ASTRA_ALIAS) {
+                promoted.aliases.push(ASTRA_ALIAS.into());
+            }
+        }
+        def.models.insert(self.current_index, promoted);
+        def.models.insert(self.legacy_index, legacy);
+    }
+}
+
 /// The model an `add_models` entry describes, its capabilities resolved
 /// against the models `def` lists so far.
-fn added_model(def: &ProviderDef, added: AddedModel) -> Result<ModelDef, RegistryError> {
+fn added_model(
+    def: &ProviderDef,
+    added: AddedModel,
+    builtin: Option<&ModelDef>,
+) -> Result<ModelDef, RegistryError> {
     let AddedModel {
         id,
         name,
@@ -808,7 +959,9 @@ fn added_model(def: &ProviderDef, added: AddedModel) -> Result<ModelDef, Registr
         (None, Some(stated)) => stated
             .try_into()
             .map_err(|e: toml::de::Error| format!("capabilities: {}", e.message())),
-        (Some(base), stated) => inherited_capabilities(def, &base, stated.unwrap_or_default()),
+        (Some(base), stated) => {
+            inherited_capabilities(def, &base, stated.unwrap_or_default(), builtin)
+        }
     }
     .map_err(|reason| RegistryError::Config {
         path: "providers.toml".into(),
@@ -817,7 +970,7 @@ fn added_model(def: &ProviderDef, added: AddedModel) -> Result<ModelDef, Registr
     Ok(ModelDef {
         id,
         name,
-        aliases,
+        aliases: aliases.unwrap_or_default(),
         capabilities,
         family,
         default_effort,
@@ -831,10 +984,14 @@ fn inherited_capabilities(
     def: &ProviderDef,
     base: &str,
     stated: toml::Table,
+    builtin: Option<&ModelDef>,
 ) -> Result<CapabilityProfile, String> {
-    let base = def.model(base).ok_or_else(|| {
-        format!("`capabilities_from` names `{base}`, which this provider does not list")
-    })?;
+    let base = def
+        .model(base)
+        .or_else(|| builtin.filter(|model| model.id == base))
+        .ok_or_else(|| {
+            format!("`capabilities_from` names `{base}`, which this provider does not list")
+        })?;
     let mut merged = toml::Table::try_from(&base.capabilities)
         .map_err(|e| format!("capabilities of `{}`: {e}", base.id))?;
     let stated_fields: Vec<String> = stated.keys().cloned().collect();
@@ -853,25 +1010,41 @@ fn inherited_capabilities(
     }
 }
 
-/// Replace the listed model `m` names, or append it as a new one.
-fn add_model(def: &mut ProviderDef, mut m: ModelDef) {
-    if let Some(existing) = def.models.iter_mut().find(|e| e.id == m.id) {
-        *existing = m;
-    } else if let Some(existing) = def.models.iter_mut().find(|e| e.matches(&m.id)) {
-        // An id that is now an alias (e.g. a pinned `sonnet`) overrides the model it
-        // names; appended, lookup would still hit the alias. Keep canonical id + aliases.
-        let mut aliases = std::mem::take(&mut existing.aliases);
-        for alias in std::mem::take(&mut m.aliases) {
-            if !aliases.contains(&alias) {
-                aliases.push(alias);
-            }
-        }
-        m.id = std::mem::take(&mut existing.id);
-        m.aliases = aliases;
-        *existing = m;
+fn model_override_target(def: &ProviderDef, id: &str) -> Option<usize> {
+    def.models
+        .iter()
+        .position(|existing| existing.id == id)
+        .or_else(|| def.models.iter().position(|existing| existing.matches(id)))
+}
+
+/// Replace the listed model `model` names, or append it as a new one.
+fn add_model(def: &mut ProviderDef, model: ModelDef, target: Option<usize>) {
+    let Some(target) = target else {
+        def.models.push(model);
+        return;
+    };
+    let existing = &mut def.models[target];
+    if existing.id == model.id {
+        *existing = model;
     } else {
-        def.models.push(m);
+        replace_aliased_model(existing, model);
     }
+}
+
+// An override through an alias keeps the target's canonical ID and aliases.
+fn replace_aliased_model(existing: &mut ModelDef, mut model: ModelDef) {
+    debug_assert_ne!(existing.id, model.id);
+    let mut aliases = std::mem::take(&mut existing.aliases);
+    let original_alias_count = aliases.len();
+    for alias in std::mem::take(&mut model.aliases) {
+        if !aliases.contains(&alias) {
+            aliases.push(alias);
+        }
+    }
+    debug_assert!(aliases.len() >= original_alias_count);
+    model.id = std::mem::take(&mut existing.id);
+    model.aliases = aliases;
+    *existing = model;
 }
 
 #[cfg(test)]

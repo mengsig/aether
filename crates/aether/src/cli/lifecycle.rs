@@ -7,6 +7,7 @@ mod stop;
 pub use stop::stop_endpoint;
 #[cfg(test)]
 pub(super) use stop::{StopBudget, is_version_skew, stop_unaskable_daemon};
+pub(super) use stop::{StopFailed, StopOutcome};
 pub(super) use stop::{UpdateStop, UpdateStopState, verify_stop_for_update};
 
 #[cfg(test)]

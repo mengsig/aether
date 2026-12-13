@@ -48,13 +48,18 @@ default socket selection, hints use plain `aether`. For paths that cannot
 be printed safely, hints ask you to reuse the original socket argument.
 
 `aether run` streams the root agent's reply and ends with the root's outcome;
-an agent it delegated to finishing does not end the command. Approval
-requests and questions from those agents (children, grandchildren and so on)
-are printed too, labelled with the agent that asked, with the command that
-answers them. `--yes` approves every request the root and its delegated agents
-make, and only theirs: a request from an agent another client placed in the
-same run is printed, never approved. A request that expired before `--yes`
-reached it is printed as already resolved, and the run goes on.
+an agent it delegated to finishing does not end the command. `aether run`
+starts a headless tree. Agents in it continue on a stated assumption when
+they would need to ask a question. Approval requests still appear with the
+requesting agent and the command to answer them. `--yes` approves requests
+from the root and its descendants. Requests from other agents in the same run
+are printed for manual approval. An expired request is shown as already
+resolved, and the run goes on.
+
+To answer questions while an agent works, start the root in the browser or
+TUI, or create it through the API with `config.interactive` set to `true`.
+Attaching later leaves the root's stored flag as it was at creation.
+See [interactive trees](protocol.md#interactive-trees).
 
 When the run delegates, it also prints the subtree usage including descendants;
 the JSON result adds `subtree_usage` alongside the root's own `usage`.
@@ -69,11 +74,11 @@ still selects Fable 5.1. Claude Code receives these explicit ids rather than
 its own floating aliases; `claude-code/default` leaves model selection to
 Claude Code itself.
 
-Built-in GPT models are GPT-6.2 Astra, GPT-6.1 Terra, GPT-6.2 Sol and GPT-6 Luna,
+Built-in GPT models are GPT-6.3 Astra, GPT-6.1 Terra, GPT-6.2 Sol and GPT-6 Luna,
 preferred in that order, on `codex` and on the OpenAI API providers: `astra`
-resolves to `gpt-6.2-astra`, `terra` to `gpt-6.1-terra`, `sol` to `gpt-6.2-sol` and
-`luna` to `gpt-6-luna`. The superseded `gpt-6-astra` and `gpt-6.1-sol` stay
-selectable by id. Choose capability first, then cost within the tier
+resolves to `gpt-6.3-astra`, `terra` to `gpt-6.1-terra`, `sol` to `gpt-6.2-sol` and
+`luna` to `gpt-6-luna`. The superseded `gpt-6.2-astra`, `gpt-6-astra` and
+`gpt-6.1-sol` stay selectable by id. Choose capability first, then cost within the tier
 suitable for the task. Terra is the balanced-tier choice and the Codex default,
 at half Sol's price. Terra and Sol run at high effort unless you pass
 `--effort` (Codex's own default is low); Sol stays selectable by name.
@@ -207,8 +212,10 @@ processes. It waits for a local daemon to exit and returns as soon as a remote
 daemon accepts the request. The command has `--timeout` seconds (10 by
 default) for all steps and exits with code 124 if it reaches that deadline.
 Use `--timeout 0` to allow 10 seconds for acceptance and skip waiting for
-local exit. It exits with code 1 if a local daemon exited but its stop left
-agent processes or unsynced writes behind. Run `aether doctor` in that case.
+local exit. A stop that leaves required shutdown work unfinished exits with
+code 1. Run `aether doctor` in that case. If only the final checkpoint is
+deferred, the stop succeeds and committed data remains in the WAL. See
+[agent processes](configuration.md#agent-processes) for the JSON outcomes.
 The next start retries interrupted turns whose tools are safe to retry. In a
 tree started from the TUI, turns with
 uncertain tool effects wait for inspection and `aether resume AGENT_ID`. A

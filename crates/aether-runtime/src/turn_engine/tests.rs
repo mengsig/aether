@@ -478,6 +478,7 @@ pub(super) async fn started_agent_ctx(runtime: &Arc<Runtime>) -> TurnCtx {
         recovery_checked_for: None,
         user_reply_pending: false,
         reply_given_unrecorded: false,
+        prose_after_steer: None,
         start_handoff: None,
         unanswered_tool_error: None,
         resume_since: 0,

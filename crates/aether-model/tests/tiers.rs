@@ -36,7 +36,7 @@ fn every_builtin_model_has_its_declared_tier() {
         }
     }
     let expected = [
-        ("gpt-6.2-astra", ModelTier::Strong),
+        ("gpt-6.3-astra", ModelTier::Strong),
         ("gpt-6.1-terra", ModelTier::Balanced),
         ("gpt-6.2-sol", ModelTier::Balanced),
         ("gpt-6-luna", ModelTier::Fast),
@@ -246,10 +246,9 @@ fn gpt_6_1_terra_is_the_first_balanced_model_on_every_gpt_provider() {
     }
 }
 
-/// Tier routing takes the first listed strong model, so GPT-6.2 Astra must
-/// precede the GPT-6 Astra it supersedes.
+/// Automatic Strong routing uses the current Astra.
 #[test]
-fn gpt_6_2_astra_is_the_first_strong_model_on_every_gpt_provider() {
+fn gpt_6_3_astra_is_the_strong_model_on_every_gpt_provider() {
     let models = load("", "");
     let list = models.list();
     for provider in ["codex", "openai", "openai-responses"] {
@@ -259,7 +258,7 @@ fn gpt_6_2_astra_is_the_first_strong_model_on_every_gpt_provider() {
             .filter(|info| info.tier == Some(ModelTier::Strong))
             .map(|info| info.model.model.as_str())
             .collect();
-        assert_eq!(strong, ["gpt-6.2-astra"], "{provider}");
+        assert_eq!(strong, ["gpt-6.3-astra"], "{provider}");
     }
 }
 
@@ -273,9 +272,11 @@ fn superseded_models_stay_unranked_even_with_an_operator_tier_override() {
     assert_eq!(models.tier(&old), None);
     assert!(models.resolve(&old).is_ok());
     assert_eq!(models.delegation_tier(&old), Some(ModelTier::Balanced));
-    let astra = ModelRef::new("codex", "gpt-6-astra");
-    assert_eq!(models.tier(&astra), None);
-    assert_eq!(models.delegation_tier(&astra), Some(ModelTier::Strong));
+    for model in ["gpt-6-astra", "gpt-6.2-astra"] {
+        let astra = ModelRef::new("codex", model);
+        assert_eq!(models.tier(&astra), None);
+        assert_eq!(models.delegation_tier(&astra), Some(ModelTier::Strong));
+    }
 }
 
 #[test]

@@ -124,8 +124,8 @@ async fn a_service_answer_is_recorded_as_an_event_and_resolves() {
 #[tokio::test]
 async fn an_answer_wakes_the_posting_agent_with_the_choice_in_its_inbox() {
     let h = harness(vec![
-        ScriptedClient::text("asked"),
-        ScriptedClient::text("shipping"),
+        ScriptedClient::tool_call("wait_for", json!({})),
+        ScriptedClient::tool_call("complete_task", json!({"summary": "shipping"})),
     ])
     .await;
     let (agent, _) = h

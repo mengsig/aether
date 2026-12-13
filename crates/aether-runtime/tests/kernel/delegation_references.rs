@@ -228,7 +228,7 @@ async fn assert_the_reference_outlasts(
     messages: Vec<Vec<aether_core::attachment::ImageAttachment>>,
 ) {
     let ws = workspace();
-    let replies = (0..=messages.len())
+    let replies = (0..messages.len() + 2)
         .map(|turn| ScriptedClient::text(&format!("turn {turn}")))
         .collect();
     let h = referencing_harness(&ws, replies).await;
@@ -308,7 +308,7 @@ async fn a_later_copy_of_the_reference_cannot_take_its_place_in_the_request() {
 #[tokio::test]
 async fn a_message_echoing_the_reference_intro_gets_no_place_ahead_of_newer_images() {
     let ws = workspace();
-    let replies = (0..4)
+    let replies = (0..5)
         .map(|turn| ScriptedClient::text(&format!("turn {turn}")))
         .collect();
     let h = referencing_harness(&ws, replies).await;

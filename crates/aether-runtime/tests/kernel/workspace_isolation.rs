@@ -190,7 +190,7 @@ async fn isolated_delegate_snapshots_dirty_parent_and_retains_child_result() {
 
     let (parent, _) = h
         .runtime
-        .create_agent(spec("delegate"), Actor::user())
+        .create_agent(interactive(spec("delegate")), Actor::user())
         .expect("parent");
     h.wait_for("isolated child", || {
         !h.store

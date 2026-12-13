@@ -15,7 +15,7 @@ async fn failing_a_task_after_asking_in_the_same_turn_is_refused() {
     .await;
     let (agent, task) = h
         .runtime
-        .create_agent(spec("paint it"), Actor::user())
+        .create_agent(interactive(spec("paint it")), Actor::user())
         .expect("create");
     let task = task.expect("task");
 
@@ -67,7 +67,7 @@ async fn asking_twice_in_the_same_turn_records_two_questions() {
     .await;
     let (agent, _) = h
         .runtime
-        .create_agent(spec("paint it"), Actor::user())
+        .create_agent(interactive(spec("paint it")), Actor::user())
         .expect("create");
 
     let events = wait_until_events(h.store.as_ref(), agent.id, |events| {
@@ -121,7 +121,7 @@ async fn asking_after_completing_in_the_same_turn_keeps_the_asker_for_the_answer
     .await;
     let (agent, _) = h
         .runtime
-        .create_agent(spec("paint it"), Actor::user())
+        .create_agent(interactive(spec("paint it")), Actor::user())
         .expect("create");
 
     let parked = h
@@ -171,7 +171,7 @@ async fn asking_beside_a_call_awaiting_approval_records_the_question() {
             .runtime
             .create_agent(
                 CreateAgentSpec {
-                    config: Some(AgentConfig::default()),
+                    config: Some(interactive_config()),
                     approval: Some(ApprovalPolicy::default()),
                     ..spec("paint it")
                 },
@@ -227,7 +227,7 @@ async fn asking_after_delegating_keeps_both_waits() {
     .await;
     let (parent, _) = h
         .runtime
-        .create_agent(spec("split the work"), Actor::user())
+        .create_agent(interactive(spec("split the work")), Actor::user())
         .expect("create");
 
     let parked = h

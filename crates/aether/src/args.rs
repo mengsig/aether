@@ -194,7 +194,7 @@ pub(crate) enum Cmd {
     /// accept the request. Agents resume when the daemon starts again. A turn
     /// with uncertain tool effects waits for `aether resume AGENT_ID`.
     #[command(
-        after_help = "Exit codes: 0 = local daemon exited or was already absent, or the request was accepted (remote or --timeout 0); 1 = the stop failed, or the local daemon exited but its stop left agent processes or unsynced writes behind; 124 = the command reached its deadline before confirming local exit or obtaining acceptance, as applicable. An accepted stop continues in the daemon after the command returns."
+        after_help = "Exit code 0 means the local daemon exited or was already absent, or the request was accepted (remote or --timeout 0). A deferred checkpoint leaves committed data in the WAL. Exit code 1 means the stop failed or left required shutdown work unfinished. Exit code 124 means the command reached its deadline before confirming local exit or obtaining acceptance, as applicable. An accepted stop continues in the daemon after the command returns."
     )]
     Stop {
         /// Print the result as JSON.

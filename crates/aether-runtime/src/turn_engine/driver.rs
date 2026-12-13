@@ -1,6 +1,10 @@
 //! Native engine driver.
 use std::collections::VecDeque;
 
+use aether_core::model::StreamEvent;
+
+use crate::commands::has_operator;
+
 use super::{
     Arc, BACKGROUND_GRACE, BTreeSet, BusMessage, CancellationToken, Commit, ContentBlock, Crossed,
     DeltaKind, Engine, EngineEvent, EngineOutcome, EngineRequest, EngineTurn, EventKind,
@@ -75,9 +79,20 @@ enum HeldResult {
     Quiet,
 }
 
-/// Model output or a tool call after a held result: the result was not final.
-fn continues_after_result(event: &EngineEvent) -> bool {
-    event_may_start_request(event) && !matches!(event, EngineEvent::BackgroundTask { .. })
+/// Discard a held result once new work supersedes it.
+fn continues_after_result(event: &EngineEvent, held: &EngineOutcome, receipt_seen: bool) -> bool {
+    match event {
+        EngineEvent::BackgroundTask { .. } => false,
+        // A bare start withdraws coverage. Preserve the reported zero until
+        // the new request produces output or usage.
+        EngineEvent::Delta(StreamEvent::MessageStart { .. }) if is_zero_refusal(held) => false,
+        EngineEvent::UsageRequest { .. } if is_zero_refusal(held) => !receipt_seen,
+        _ => event_may_start_request(event),
+    }
+}
+
+fn is_zero_refusal(outcome: &EngineOutcome) -> bool {
+    outcome.is_error && outcome.closing_accounting && outcome.cost_usd == Some(0.0)
 }
 
 /// The turn goes on past a held result: forget it and its deadline, so only
@@ -138,22 +153,22 @@ pub(super) fn is_cost_gap_only(usage: Usage) -> bool {
         && usage.estimated_cost_usd.is_none_or(|cost| cost == 0.0)
 }
 
-/// An unreported-cost marker after the held receipt names work that receipt cannot cover.
+/// An unreported-cost marker names work an earlier receipt cannot cover.
 fn uncovers_held_receipt(event: &EngineEvent) -> bool {
     matches!(event, EngineEvent::UsageDelta { usage } if is_cost_gap_only(*usage))
 }
 
 /// Only evidence of a possible new model request invalidates closing accounting.
-fn event_may_start_request(event: &EngineEvent) -> bool {
+pub(super) fn event_may_start_request(event: &EngineEvent) -> bool {
     matches!(
         event,
         EngineEvent::Assistant { .. }
             | EngineEvent::Delta(
-                aether_core::model::StreamEvent::MessageStart { .. }
-                    | aether_core::model::StreamEvent::TextDelta { .. }
-                    | aether_core::model::StreamEvent::ThinkingDelta { .. }
-                    | aether_core::model::StreamEvent::BlockStart { .. }
-                    | aether_core::model::StreamEvent::ToolInputDelta { .. }
+                StreamEvent::MessageStart { .. }
+                    | StreamEvent::TextDelta { .. }
+                    | StreamEvent::ThinkingDelta { .. }
+                    | StreamEvent::BlockStart { .. }
+                    | StreamEvent::ToolInputDelta { .. }
             )
             | EngineEvent::ToolResult { .. }
             | EngineEvent::Permission { .. }
@@ -575,7 +590,10 @@ pub(super) async fn drive(
                         receipt_seen = false;
                     }
                     request_after_stop |= starts_request && park.as_ref().is_some_and(|park| park.stop_requested);
-                    if continues_after_result(event) && park.is_none() && reap_grace.is_none() {
+                    if park.is_none()
+                        && reap_grace.is_none()
+                        && settled.as_ref().is_some_and(|held| continues_after_result(event, held, receipt_seen))
+                    {
                         reopen_held_result(&mut held_result, &mut settled, &mut settle_deadline, &mut answered_over_jobs);
                     }
                 }
@@ -733,15 +751,20 @@ pub(super) async fn drive(
                     }
                 }
                 Some(EngineEvent::Question { request_id, .. }) if park.is_some() => {
-                    // An inbox answer would be consumed by a process being stopped; it waits instead.
-                    if let Some(tx) = decisions.as_ref() {
-                        let _ = tx.send(PermissionDecision {
+                    // The park timer stops the engine if it cannot read the refusal.
+                    if let Some(tx) = decisions.as_ref()
+                        && let Err(error) = tx.try_send(PermissionDecision {
                             request_id,
                             allow: false,
                             message: Some(TURN_IS_OVER.to_owned()),
                             answer: None,
-                        }).await;
+                        })
+                    {
+                        tracing::debug!(agent = %ctx.agent.id, %error, "could not decline a question during wind-down");
                     }
+                }
+                Some(EngineEvent::Question { request_id, .. }) if !has_operator(runtime, &ctx.agent)? => {
+                    super::steering::decline_headless_question(decisions.as_ref(), request_id, &engine_cancel)?;
                 }
                 Some(EngineEvent::Question { request_id, prompt }) => {
                     // Shown as the agent asking; the person's reply is routed back below.
@@ -1109,7 +1132,8 @@ pub(super) async fn drive(
                     Some(event) => {
                         state.interruption = interruption_cause(runtime, ctx, cancel, park.as_ref(), budget_stop.as_ref());
                         let active = event_has_activity(&event, ctx);
-                        receipt_seen &= !event_may_start_request(&event);
+                        let zero_withdrawn = is_zero_refusal(&outcome) && uncovers_held_receipt(&event);
+                        receipt_seen &= !(event_may_start_request(&event) || zero_withdrawn);
                         activity_seen |= active;
                         let usage_before = ctx.agent.stats.usage;
                         handle_event(runtime, ctx, snapshot, event, &mut state)?;
@@ -1472,6 +1496,41 @@ fn interruption_cause(
 #[cfg(test)]
 mod receipt_tests {
     use super::*;
+
+    #[test]
+    fn a_request_start_preserves_a_zero_refusal_and_supersedes_a_success() {
+        let start = EngineEvent::Delta(StreamEvent::MessageStart {
+            provider_message_id: Some("next".into()),
+            model: None,
+        });
+        let failure = EngineOutcome {
+            is_error: true,
+            closing_accounting: true,
+            cost_usd: Some(0.0),
+            ..Default::default()
+        };
+        let success = EngineOutcome {
+            is_error: false,
+            cost_usd: Some(0.25),
+            ..failure.clone()
+        };
+        assert!(event_may_start_request(&start));
+        assert!(!continues_after_result(&start, &failure, false));
+        assert!(continues_after_result(&start, &success, false));
+
+        let usage = EngineEvent::UsageRequest {
+            request: aether_engine::RequestUsage {
+                id: aether_engine::UsageRequestId::Engine("next".into()),
+                previous: Usage::default(),
+                total: Usage {
+                    input_tokens: 1,
+                    ..Usage::default()
+                },
+            },
+        };
+        assert!(!continues_after_result(&usage, &failure, true));
+        assert!(continues_after_result(&usage, &failure, false));
+    }
 
     #[test]
     fn only_cost_gap_metadata_leaves_a_run_unanswered() {

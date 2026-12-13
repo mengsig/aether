@@ -115,6 +115,7 @@ fn inputs<'a>(
         agent,
         task,
         parent: None,
+        operator_available: false,
         children: &[],
         child_tasks: &[],
         pending_inbox: inbox,
@@ -880,7 +881,7 @@ fn recording_memory_ids_leaves_the_prompt_bytes_unchanged() {
     let system = system.join("\n\n");
     let request = serde_json::to_string(&assembled.request).expect("request");
     assert_eq!(system, FIXED_SYSTEM_PROMPT);
-    assert_eq!(request.len(), 2_027, "{request}");
+    assert_eq!(request.len(), 2_169, "{request}");
     let mut bare = assembled.snapshot.clone();
     for layer in &mut bare.layers {
         layer.memories.clear();
@@ -910,7 +911,8 @@ fn successive_turns_keep_stable_context_and_tools_before_runtime_state() {
     agent.parent = Some(parent.id);
     agent.config.token_budget = Some(9_000);
     agent.config.max_turns = Some(10);
-    let task = Task::new("Review the example", Actor::user(), agent.run, at);
+    let mut task = Task::new("Review the example", Actor::user(), agent.run, at);
+    task.owner = Some(agent.id);
     let checkpoint = cache_test_checkpoint(agent.id, at);
     let first = cache_test_turn(&agent, &parent, &task, &checkpoint, &[], &[], 1);
 
@@ -918,7 +920,6 @@ fn successive_turns_keep_stable_context_and_tools_before_runtime_state() {
     parent.status = AgentStatus::Completed { summary: None };
     agent.stats.turns = 1;
     agent.stats.usage.input_tokens = 300;
-    let mut task = task;
     task.status = aether_core::task::TaskStatus::Active;
     let mut checkpoint = checkpoint;
     checkpoint.version += 1;
@@ -1039,6 +1040,9 @@ fn cache_test_prefix(request: &ModelRequest) -> Vec<u8> {
             .contains("Preserved history")
     );
     assert_eq!(wire["tools"][0]["name"], "read_file");
+    assert!(system[2]["text"].as_str().unwrap().contains(
+        "When done, call `complete_task` with your summary as your last action, or `fail_task` if blocked. Skip the separate prose summary."
+    ));
     let bytes = serde_json::to_vec(&(&wire["tools"], &system[..=3])).unwrap();
     let text = std::str::from_utf8(&bytes).unwrap();
     for volatile in [
@@ -1061,6 +1065,7 @@ Model: mock/m
 Task: none assigned.
 
 Scope: workspace /repo; network denied
+On Linux, to leave a required service running, use `AETHER_KEEP_PROCESS=1 setsid -w sh -c './server </dev/null >server.log 2>&1 & echo $!'`.
 
 Asking: when a message opens a conversation or ends in a check-in (\"Ok?\", \"sound good?\", \
 \"what do you think?\") and its central choice (what to build, which direction) is still open and \

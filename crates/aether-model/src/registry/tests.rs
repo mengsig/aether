@@ -46,8 +46,7 @@ flow = "openrouter"
         .expect("openrouter oauth is not a subscription");
 }
 
-/// The builtin registry with `codex/gpt-6.2-astra` re-registered by an
-/// operator's `providers.toml` without a price; `openai/gpt-6.2-astra` keeps its.
+/// A 1.5.5 `providers.toml` that re-registered `codex/gpt-6.2-astra` without a price.
 fn registry_with_unpriced_codex_astra() -> Registry {
     let mut reg = Registry::builtin();
     let file: ProvidersFile = toml::from_str(
@@ -55,6 +54,7 @@ fn registry_with_unpriced_codex_astra() -> Registry {
 [[providers.codex.add_models]]
 id = "gpt-6.2-astra"
 aliases = ["astra"]
+name = "Pinned Astra"
 [providers.codex.add_models.capabilities]
 context_window = 272000
 max_output_tokens = 128000
@@ -88,9 +88,43 @@ fn an_unpriced_subscription_model_borrows_its_api_twins_price() {
     assert_eq!(price.input_per_mtok, 10.0);
 
     // An alias resolves to the same model, so it estimates the same way.
+    let alias = resolve("codex/astra");
+    assert_eq!(alias.model.id, "gpt-6.2-astra");
+    assert_eq!(alias.model.name, "Pinned Astra");
+    assert_eq!(alias.model.capabilities.context_window, 272_000);
+    assert_eq!(alias.model.capabilities.max_output_tokens, 128_000);
+    assert_eq!(reg.api_equivalent_price(&alias), Some(price));
+    assert_eq!(resolve("codex/gpt-6.3-astra").model.id, "gpt-6.3-astra");
+    assert_eq!(resolve("openai/astra").model.id, "gpt-6.3-astra");
+}
+
+#[test]
+fn an_astra_alias_retracted_by_a_later_override_keeps_the_default() {
+    let mut registry = Registry::builtin();
+    let file = toml::from_str(
+        r#"
+[[providers.codex.add_models]]
+id = "gpt-6.2-astra"
+aliases = ["astra"]
+capabilities = { context_window = 65536, max_output_tokens = 8192 }
+[[providers.codex.add_models]]
+id = "astra-copy"
+capabilities_from = "astra"
+[[providers.codex.add_models]]
+id = "gpt-6.2-astra"
+name = "Astra 6.2 by ID"
+"#,
+    )
+    .unwrap();
+    registry.apply_overrides(file).unwrap();
+    let codex = registry.provider("codex").unwrap();
+    let inherited = &codex.model("astra-copy").unwrap().capabilities;
+    assert_eq!(inherited.context_window, 65_536);
+    assert_eq!(inherited.max_output_tokens, 8_192);
+    assert_eq!(codex.model("astra").unwrap().id, "gpt-6.3-astra");
     assert_eq!(
-        reg.api_equivalent_price(&resolve("codex/astra")),
-        Some(price)
+        codex.model("gpt-6.2-astra").unwrap().name,
+        "Astra 6.2 by ID"
     );
 }
 
@@ -220,13 +254,13 @@ fn a_session_prices_the_default_model_the_engine_actually_picked() {
     // Codex is a subscription with no price of its own: the session model is
     // estimated from the OpenAI API list price, never billed.
     let codex = resolve("codex/default");
-    let astra = resolve("openai/gpt-6.2-astra")
+    let astra = resolve("openai/gpt-6.3-astra")
         .model
         .capabilities
         .cost
-        .expect("openai prices gpt-6.2-astra");
+        .expect("openai prices gpt-6.3-astra");
     assert_eq!(
-        reg.session_model_price(&codex, "gpt-6.2-astra"),
+        reg.session_model_price(&codex, "gpt-6.3-astra"),
         Some(ModelPrice::ApiEquivalent(astra)),
         "the session named a model with an API twin"
     );

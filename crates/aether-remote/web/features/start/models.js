@@ -26,5 +26,6 @@ export function startCommand(input) {
   invariant(['ask','yolo','writes'].includes(input.approval), 'Invalid approval selection');
   return {cmd:'create_agent',name:input.name.trim() || null,role:'worker',objective:input.objective.trim(),start:true,
     scope:{workspace_root:input.workspace},model:{provider:input.model.slice(0,split),model:input.model.slice(split+1)},
-    approval:{require_for:input.approval === 'yolo' ? [] : input.approval === 'writes' ? ['external','mutation','idempotent_mutation'] : ['external']},config:{effort:input.effort}};
+    approval:{require_for:input.approval === 'yolo' ? [] : input.approval === 'writes' ? ['external','mutation','idempotent_mutation'] : ['external']},
+    config:{effort:input.effort,interactive:true}};
 }

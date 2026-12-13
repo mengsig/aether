@@ -252,7 +252,8 @@ async fn a_resumed_turn_carries_only_what_changed() {
         "an unchanged assignment is already in the retained session: {resumed}"
     );
     assert!(
-        resumed.contains("Turn 2.") && resumed.contains("carry on"),
+        resumed.contains(&format!("Turn {}.", started.stats.turns + 1))
+            && resumed.contains("carry on"),
         "runtime status and the new message still go every turn: {resumed}"
     );
     assert!(
@@ -340,6 +341,7 @@ async fn asking_guidance_follows_the_parents_ability_to_answer() {
         model: Some(ModelRef::new("claude-code", "haiku")),
         config: Some(AgentConfig {
             long_lived: true,
+            interactive: Some(true),
             approval: ApprovalPolicy::none(),
             ..Default::default()
         }),
@@ -371,6 +373,10 @@ async fn asking_guidance_follows_the_parents_ability_to_answer() {
         "{node_prompt}"
     );
     assert!(!node_prompt.contains("send_message to"), "{node_prompt}");
+    assert!(
+        !node_prompt.contains("host's question tool"),
+        "{node_prompt}"
+    );
     let live_prompt = prompt_of("under-live");
     assert!(
         live_prompt.contains(&format!("send_message to {}", live.id)),
@@ -382,6 +388,7 @@ async fn asking_guidance_follows_the_parents_ability_to_answer() {
     h.store
         .commit(Commit::new().mutate(Mutation::UpsertAgent(finished)))
         .expect("finish the parent");
+    let turns_before = h.store.agent(under_live.id).unwrap().unwrap().stats.turns;
     let before = h.prompts.lock().unwrap().len();
     h.runtime
         .send_message(
@@ -390,7 +397,10 @@ async fn asking_guidance_follows_the_parents_ability_to_answer() {
             Actor::user(),
         )
         .expect("send");
-    wait_for(h.store.as_ref(), under_live.id, |a| a.stats.turns >= 2).await;
+    wait_for(h.store.as_ref(), under_live.id, |a| {
+        a.stats.turns > turns_before && a.status.kind() == AgentStatusKind::Waiting
+    })
+    .await;
     let resumed = h.prompts.lock().unwrap()[before..]
         .iter()
         .find(|p| p.contains("anyone there?"))
@@ -400,5 +410,6 @@ async fn asking_guidance_follows_the_parents_ability_to_answer() {
         resumed.contains("nobody above you can answer") && !resumed.contains("send_message to"),
         "a retained session is told its parent can no longer answer: {resumed}"
     );
+    assert!(resumed.contains("host's question tool"), "{resumed}");
     h.runtime.shutdown().await;
 }

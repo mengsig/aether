@@ -243,6 +243,177 @@ capabilities = { context_window = 300000, max_output_tokens = 32000 }
 }
 
 #[test]
+fn a_custom_model_can_claim_astra_after_the_legacy_model_releases_it() {
+    let models = load(
+        r#"
+[providers.codex]
+add_models = [
+    { id = "gpt-6.2-astra", aliases = [] },
+    { id = "custom-astra", aliases = ["astra"] },
+]
+"#,
+    );
+    let resolve = |id| models.resolve(&ModelRef::new("codex", id)).unwrap().model;
+    assert_eq!(resolve("astra").id, "custom-astra");
+    assert!(resolve("gpt-6.2-astra").aliases.is_empty());
+    assert!(resolve("gpt-6.3-astra").aliases.is_empty());
+}
+
+#[test]
+fn a_pre_registered_astra_inherits_legacy_capabilities_and_keeps_the_default_alias() {
+    let models = load(
+        r#"
+[providers.codex]
+add_models = [
+    { id = "gpt-6.2-astra", aliases = ["astra"], capabilities = { context_window = 65536, max_output_tokens = 8192 } },
+    { id = "gpt-6.3-astra", capabilities_from = "astra" },
+    { id = "gpt-6.2-astra", aliases = [] },
+]
+"#,
+    );
+    let resolve = |id| models.resolve(&ModelRef::new("codex", id)).unwrap().model;
+    let promoted = resolve("gpt-6.3-astra");
+    assert_eq!(resolve("astra").id, promoted.id);
+    assert_eq!(promoted.capabilities.context_window, 65_536);
+    assert_eq!(promoted.capabilities.max_output_tokens, 8_192);
+}
+
+#[test]
+fn explicit_aliases_on_a_pre_registered_astra_leave_the_legacy_short_name() {
+    for aliases in ["[]", r#"["preview"]"#] {
+        let models = load(&format!(
+            r#"
+[providers.codex]
+add_models = [{{ id = "gpt-6.3-astra", capabilities_from = "astra", aliases = {aliases} }}]
+"#,
+        ));
+        let resolve = |id| models.resolve(&ModelRef::new("codex", id)).unwrap().model;
+        assert_eq!(resolve("astra").id, "gpt-6.2-astra");
+        assert!(!resolve("gpt-6.3-astra").matches("astra"));
+    }
+}
+
+#[test]
+fn an_explicit_registration_can_keep_the_current_astra_alias() {
+    let models = load(
+        r#"
+[providers.codex]
+add_models = [{ id = "gpt-6.3-astra", aliases = ["astra"], capabilities_from = "gpt-6.3-astra" }]
+"#,
+    );
+    let astra = models.resolve(&ModelRef::new("codex", "astra")).unwrap();
+    assert_eq!(astra.model.id, "gpt-6.3-astra");
+    assert_eq!(astra.model.capabilities.context_window, 272_000);
+}
+
+#[test]
+fn a_pre_registered_astra_takes_its_declaration_order_during_replay() {
+    let models = load(
+        r#"
+[providers.codex]
+add_models = [
+    { id = "gpt-6.2-astra", aliases = [] },
+    { id = "custom-astra", aliases = ["astra"], capabilities = { context_window = 65536, max_output_tokens = 8192 } },
+    { id = "gpt-6.3-astra", aliases = ["astra"], capabilities = { context_window = 131072, max_output_tokens = 16384 } },
+    { id = "astra-copy", capabilities_from = "astra" },
+    { id = "custom-astra", aliases = [] },
+]
+"#,
+    );
+    let resolve = |id| models.resolve(&ModelRef::new("codex", id)).unwrap().model;
+    assert_eq!(resolve("astra-copy").capabilities.context_window, 65_536);
+    assert_eq!(resolve("astra").capabilities.context_window, 131_072);
+    assert_eq!(resolve("astra").id, "gpt-6.3-astra");
+}
+
+#[test]
+fn a_legacy_alias_matching_the_promoted_full_id_keeps_its_owner() {
+    let models = load(
+        r#"
+[providers.codex]
+add_models = [{ id = "custom-astra", aliases = ["gpt-6.3-astra"] }]
+"#,
+    );
+    let resolve = |id| models.resolve(&ModelRef::new("codex", id)).unwrap().model;
+    assert_eq!(resolve("gpt-6.3-astra").id, "custom-astra");
+    assert_eq!(resolve("astra").id, "gpt-6.2-astra");
+}
+
+#[test]
+fn an_override_by_the_floating_astra_alias_follows_the_default_after_replay() {
+    let models = load(
+        r#"
+[providers.codex]
+add_models = [
+    { id = "astra", aliases = ["local-astra"], capabilities_from = "astra", capabilities = { context_window = 65536 } },
+    { id = "astra-copy", capabilities_from = "astra" },
+]
+"#,
+    );
+    let resolve = |id| models.resolve(&ModelRef::new("codex", id)).unwrap().model;
+    let shortened = resolve("astra");
+    assert_eq!(shortened.id, "gpt-6.3-astra");
+    assert_eq!(resolve("local-astra").id, shortened.id);
+    assert_eq!(shortened.capabilities.context_window, 65_536);
+    assert_eq!(resolve("astra-copy").capabilities.context_window, 65_536);
+    assert_eq!(
+        resolve("gpt-6.2-astra").capabilities.context_window,
+        272_000
+    );
+}
+
+#[test]
+fn an_override_by_an_explicitly_pinned_astra_alias_stays_on_the_legacy_model() {
+    let models = load(
+        r#"
+[providers.codex]
+add_models = [
+    { id = "gpt-6.2-astra", aliases = ["astra"], capabilities_from = "astra" },
+    { id = "astra", capabilities_from = "astra", capabilities = { context_window = 65536 } },
+]
+"#,
+    );
+    let astra = models.resolve(&ModelRef::new("codex", "astra")).unwrap();
+    assert_eq!(astra.model.id, "gpt-6.2-astra");
+    assert_eq!(astra.model.capabilities.context_window, 65_536);
+}
+
+#[test]
+fn editing_the_legacy_id_preserves_the_floating_override_and_releases_its_other_aliases() {
+    let models = load(
+        r#"
+[providers.codex]
+add_models = [
+    { id = "astra", aliases = ["local-astra"], capabilities_from = "astra", capabilities = { context_window = 65536 } },
+    { id = "gpt-6.2-astra", aliases = [], capabilities_from = "sol" },
+    { id = "custom-astra", aliases = ["local-astra"] },
+]
+"#,
+    );
+    let resolve = |id| models.resolve(&ModelRef::new("codex", id)).unwrap().model;
+    assert_eq!(resolve("astra").id, "gpt-6.3-astra");
+    assert_eq!(resolve("astra").capabilities.context_window, 65_536);
+    assert_eq!(resolve("local-astra").id, "custom-astra");
+    assert_eq!(
+        resolve("gpt-6.2-astra").capabilities,
+        resolve("sol").capabilities
+    );
+}
+
+#[test]
+fn a_legacy_self_alias_does_not_move_with_a_floating_override() {
+    let models = load(
+        r#"
+[providers.codex]
+add_models = [{ id = "astra", aliases = ["gpt-6.2-astra"], capabilities_from = "astra" }]
+"#,
+    );
+    let resolve = |id| models.resolve(&ModelRef::new("codex", id)).unwrap().model;
+    assert_eq!(resolve("astra").id, "gpt-6.3-astra");
+    assert_eq!(resolve("gpt-6.2-astra").id, "gpt-6.2-astra");
+}
+
+#[test]
 fn a_malformed_entry_is_refused_naming_the_file_and_the_entry() {
     let entry = |body: &str| format!("[[providers.claude-code.add_models]]\n{body}\n");
     for (body, expected) in [

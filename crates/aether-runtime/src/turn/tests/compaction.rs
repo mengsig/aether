@@ -147,6 +147,7 @@ async fn explicit_requests_do_not_replace_a_pending_model_handoff() {
         recovery_checked_for: None,
         user_reply_pending: false,
         reply_given_unrecorded: false,
+        prose_after_steer: None,
         start_handoff: None,
         unanswered_tool_error: None,
         resume_since: 0,

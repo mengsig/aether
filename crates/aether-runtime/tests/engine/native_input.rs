@@ -61,5 +61,11 @@ async fn codex_receives_task_state_without_replacing_native_instructions() {
     assert!(prompt.contains("Scope:"));
     assert!(prompt.contains(&task.to_string()));
     assert_eq!(prompt.matches("audit the codex sentinel").count(), 1);
+    assert!(
+        prompt.contains(
+            "AETHER_KEEP_PROCESS=1 setsid -w sh -c './server </dev/null >server.log 2>&1 & echo $!'"
+        ),
+        "a one-shot agent gets the service launch recipe in its assignment"
+    );
     h.runtime.shutdown().await;
 }

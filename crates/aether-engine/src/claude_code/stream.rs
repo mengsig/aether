@@ -37,6 +37,8 @@ pub struct ParseState {
     /// bounded without evicting the message still being streamed.
     usage_order: VecDeque<UsageRequestId>,
     streaming_message: Option<UsageRequestId>,
+    /// The request whose start was last forwarded, including assistant-only streams.
+    announced_message: Option<String>,
     /// Keys minted here so far.
     minted: u64,
     /// The turn's prompt until the CLI echoes it. Before that echo, a result
@@ -111,6 +113,22 @@ impl ParseState {
             (None, Some(open @ UsageRequestId::Minted(_))) => open.clone(),
             (None, _) => self.mint(),
         }
+    }
+
+    /// Real stream starts and assistant-only blocks identify the same model request.
+    fn message_start(&mut self, message: &Value) -> Option<EngineEvent> {
+        let id = message.get("id").and_then(Value::as_str);
+        if id.is_some() && id == self.announced_message.as_deref() {
+            return None;
+        }
+        self.announced_message = id.map(str::to_owned);
+        Some(EngineEvent::Delta(StreamEvent::MessageStart {
+            provider_message_id: self.announced_message.clone(),
+            model: message
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        }))
     }
 
     /// The key the open message's own events belong to. A stream whose
@@ -243,6 +261,8 @@ pub fn parse_line(line: &str, state: &mut ParseState) -> Vec<EngineEvent> {
                 None => Vec::new(),
             };
             state.tool_names.clear();
+            // Without stream starts the first committed block identifies its request.
+            events.extend(state.message_start(message));
             events.push(EngineEvent::Assistant {
                 content,
                 usage: None,
@@ -459,12 +479,16 @@ fn stream_deltas(event: &Value, state: &mut ParseState) -> Vec<EngineEvent> {
                 None => state.mint(),
             };
             state.streaming_message = Some(key.clone());
-            match message.get("usage") {
-                Some(usage) => {
-                    state.account_usage(key, usage, message.get("model").and_then(Value::as_str))
-                }
-                None => Vec::new(),
+            let mut events = Vec::new();
+            events.extend(state.message_start(message));
+            if let Some(usage) = message.get("usage") {
+                events.extend(state.account_usage(
+                    key,
+                    usage,
+                    message.get("model").and_then(Value::as_str),
+                ));
             }
+            events
         }
         // The final output count. Keyed off the open message, or - when its
         // `message_start` never arrived - off a key of its own, so the count

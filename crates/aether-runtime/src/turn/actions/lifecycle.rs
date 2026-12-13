@@ -234,8 +234,16 @@ fn ask_user(
     effects: &mut ToolEffects,
     question: String,
 ) -> Result<ToolOutcome> {
-    // Every question is recorded: none is refused for what else the turn did.
+    if !crate::commands::has_operator(runtime, &ctx.agent)? {
+        return Ok(ToolOutcome::error(crate::commands::HEADLESS_QUESTION_REPLY));
+    }
     let seq = record_question(runtime, ctx, &question)?;
+    debug_assert!(
+        effects
+            .asked
+            .last()
+            .is_none_or(|(previous, _)| *previous < seq)
+    );
     let earlier = effects.asked.len();
     effects.record_question(seq, question);
     let alongside = match earlier {

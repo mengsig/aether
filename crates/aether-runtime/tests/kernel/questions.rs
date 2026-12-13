@@ -1,5 +1,64 @@
 //! questions scenarios and fixtures.
 use super::*;
+use aether_core::event::OperatorOrigin;
+
+#[tokio::test]
+async fn ask_user_refuses_without_parking_in_a_headless_tree() {
+    for delegated in [false, true] {
+        let operator = Actor::connected_user(OperatorOrigin::LocalSocket {
+            connection: "cli".into(),
+        });
+        let answer = "I assumed blue and painted it.";
+        let h = harness(vec![
+            ScriptedClient::tool_call("ask_user", json!({"question": "which colour?"})),
+            ScriptedClient::text(answer),
+        ])
+        .await;
+        let mut worker = spec("paint it");
+        if delegated {
+            let (root, _) = h
+                .runtime
+                .create_agent(CreateAgentSpec::default(), operator.clone())
+                .expect("headless root");
+            assert_eq!(root.config.interactive, Some(false));
+            worker.parent = Some(root.id);
+            worker.config.as_mut().unwrap().interactive = Some(true);
+        }
+        let (agent, task) = h.runtime.create_agent(worker, operator).expect("create");
+        assert_eq!(agent.config.interactive, Some(delegated));
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            h.wait_until(agent.id, |status| status.is_terminal()),
+        )
+        .await
+        .expect("refused question should not park the agent");
+        let events = h
+            .store
+            .events(0, 1000, &EventFilter::own_events(agent.id))
+            .unwrap();
+        let outcome = settled_outcome(&events, "ask_user");
+        assert!(outcome.is_error, "{outcome:?}");
+        assert!(outcome.content.contains("Nobody can answer"), "{outcome:?}");
+        assert!(
+            outcome
+                .content
+                .contains("state the assumption in your result"),
+            "{outcome:?}"
+        );
+        assert!(!events.iter().any(|e| e.type_name() == "question.asked"));
+        assert!(!events.iter().any(|e| e.type_name() == "agent.waiting"));
+        let requests = h.client.requests();
+        let system = &requests[0].system;
+        assert!(system.iter().any(|block| {
+            block
+                .text
+                .contains("nobody above you can answer a question")
+        }));
+        let task = h.store.task(task.unwrap().id).unwrap().unwrap();
+        assert_eq!(task.result().expect("completed").summary, answer);
+        h.runtime.shutdown().await;
+    }
+}
 
 /// `ask_user` must actually reach the operator: the question is recorded as
 /// its own durable event (so a client can show it), the tool's reply is
@@ -16,7 +75,7 @@ async fn ask_user_records_the_question_and_wakes_on_the_operators_reply() {
     let (agent, task) = h
         .runtime
         .create_agent(
-            CreateAgentSpec {
+            interactive(CreateAgentSpec {
                 role: "assistant".into(),
                 start: true,
                 config: Some(AgentConfig {
@@ -24,7 +83,7 @@ async fn ask_user_records_the_question_and_wakes_on_the_operators_reply() {
                     ..Default::default()
                 }),
                 ..Default::default()
-            },
+            }),
             Actor::user(),
         )
         .expect("create");
@@ -139,7 +198,7 @@ async fn completing_a_task_after_asking_in_the_same_turn_is_refused() {
     .await;
     let (agent, task) = h
         .runtime
-        .create_agent(spec("paint it"), Actor::user())
+        .create_agent(interactive(spec("paint it")), Actor::user())
         .expect("create");
     let task = task.expect("task");
 
@@ -212,7 +271,7 @@ async fn completing_a_task_after_asking_is_allowed_for_a_long_lived_agent() {
         None,
     )])
     .await;
-    let mut s = spec("paint it");
+    let mut s = interactive(spec("paint it"));
     s.config.as_mut().expect("config").long_lived = true;
     let (agent, task) = h.runtime.create_agent(s, Actor::user()).expect("create");
     let task = task.expect("task");
@@ -277,7 +336,7 @@ async fn failing_a_task_after_asking_is_allowed_for_a_long_lived_agent() {
         None,
     )])
     .await;
-    let mut s = spec("paint it");
+    let mut s = interactive(spec("paint it"));
     s.config.as_mut().expect("config").long_lived = true;
     let (agent, task) = h.runtime.create_agent(s, Actor::user()).expect("create");
     let task = task.expect("task");
@@ -335,7 +394,7 @@ async fn asking_after_completing_in_the_same_batch_is_allowed_for_a_long_lived_a
         None,
     )])
     .await;
-    let mut s = spec("paint it");
+    let mut s = interactive(spec("paint it"));
     s.config.as_mut().expect("config").long_lived = true;
     let (agent, task) = h.runtime.create_agent(s, Actor::user()).expect("create");
     let task = task.expect("task");

@@ -13,6 +13,14 @@ const DRAIN_DEADLINE: Duration = Duration::from_secs(3);
 const STORE_DEADLINE: Duration = Duration::from_secs(2);
 const CLEANUP_DEADLINE: Duration = Duration::from_secs(2);
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum StoreOutcome {
+    Synced,
+    CheckpointDeferred,
+    Skipped,
+    OwnersTimedOut,
+}
+
 /// A timed-out phase keeps these until it actually finishes.
 #[derive(Clone)]
 pub(crate) struct Locks {
@@ -104,7 +112,7 @@ pub(crate) async fn store(
     store: Arc<SqliteStore>,
     checkpoint: bool,
     locks: Locks,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<StoreOutcome> {
     if !checkpoint {
         tracing::warn!("skipping final WAL sync because an earlier shutdown phase did not finish");
     }
@@ -120,7 +128,7 @@ async fn store_with(
     deadline: Duration,
     guard: impl Send + 'static,
     sync: impl FnOnce(&SqliteStore) -> aether_store::Result<bool> + Send + 'static,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<StoreOutcome> {
     assert!(!deadline.is_zero());
     let (quiesced, ready) = tokio::sync::oneshot::channel();
     let (start, proceed) = std::sync::mpsc::channel();
@@ -162,36 +170,40 @@ async fn store_with(
                 ?deadline,
                 "shutdown phase exceeded its deadline; committed data remains in the WAL"
             );
-            return Ok(false);
+            return Ok(StoreOutcome::OwnersTimedOut);
         }
     }
     start
         .send(checkpoint)
         .map_err(|error| anyhow::anyhow!("starting final store sync: {error}"))?;
-    store_result(receive, deadline).await
+    store_result(receive, deadline, checkpoint).await
 }
 
 async fn store_result(
     receive: tokio::sync::oneshot::Receiver<aether_store::Result<Option<bool>>>,
     deadline: Duration,
-) -> anyhow::Result<bool> {
+    checkpoint: bool,
+) -> anyhow::Result<StoreOutcome> {
     match tokio::time::timeout(deadline, receive).await {
-        Ok(Ok(Ok(Some(true)))) => Ok(true),
+        Ok(Ok(Ok(Some(true)))) => Ok(StoreOutcome::Synced),
         Ok(Ok(Ok(Some(false)))) => {
             tracing::warn!("final WAL sync left frames for a reader; they stay in the WAL");
-            Ok(true)
+            Ok(StoreOutcome::CheckpointDeferred)
         }
-        Ok(Ok(Ok(None))) => Ok(false),
+        Ok(Ok(Ok(None))) => Ok(StoreOutcome::Skipped),
         Ok(Ok(Err(error))) => Err(anyhow::Error::new(error).context("final store sync")),
         Ok(Err(error)) => Err(anyhow::Error::new(error).context("final store sync thread")),
-        Err(_) => {
+        Err(_) if checkpoint => {
             tracing::warn!(
                 phase = "final store sync",
                 ?deadline,
                 "shutdown phase exceeded its deadline; committed data remains in the WAL"
             );
-            Ok(false)
+            Ok(StoreOutcome::CheckpointDeferred)
         }
+        Err(error) => Err(anyhow::Error::new(error).context(format!(
+            "closing the store without a checkpoint exceeded its {deadline:?} deadline"
+        ))),
     }
 }
 
@@ -203,6 +215,7 @@ pub(crate) struct Cleanup {
     pub bridge: Option<crate::bridge::Bridge>,
     pub store_path: std::path::PathBuf,
     pub clear_crash_marker: bool,
+    pub checkpoint_deferred: bool,
     /// What the phases before cleanup left unfinished.
     pub problems: Vec<String>,
 }
@@ -241,7 +254,9 @@ impl Cleanup {
             &self.socket,
             problems,
             remove_pid_file,
-            crate::stop_record::write,
+            |socket, problems| {
+                crate::stop_record::write(socket, problems, self.checkpoint_deferred)
+            },
         );
         result.and(pid)
     }
@@ -278,25 +293,29 @@ fn record_stop(
 }
 
 pub(crate) async fn cleanup(cleanup: Cleanup, locks: Locks) -> anyhow::Result<()> {
+    cleanup_with(locks, CLEANUP_DEADLINE, || cleanup.run()).await
+}
+
+async fn cleanup_with(
+    guard: impl Send + 'static,
+    deadline: Duration,
+    cleanup: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
+) -> anyhow::Result<()> {
+    assert!(!deadline.is_zero());
     let (send, receive) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("daemon-cleanup".into())
         .spawn(move || {
-            let _locks = locks;
-            if let Err(Err(error)) = send.send(cleanup.run()) {
+            let _guard = guard;
+            if let Err(Err(error)) = send.send(cleanup()) {
                 tracing::error!(%error, "daemon cleanup failed after its deadline");
             }
         })?;
-    match tokio::time::timeout(CLEANUP_DEADLINE, receive).await {
+    match tokio::time::timeout(deadline, receive).await {
         Ok(Ok(result)) => result,
         Ok(Err(error)) => Err(anyhow::Error::new(error).context("daemon cleanup thread")),
-        Err(_) => {
-            tracing::warn!(
-                phase = "daemon cleanup",
-                "shutdown phase exceeded its deadline"
-            );
-            Ok(())
-        }
+        Err(error) => Err(anyhow::Error::new(error)
+            .context(format!("daemon cleanup exceeded its {deadline:?} deadline"))),
     }
 }
 
@@ -356,7 +375,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(!outcome, "an active owner must delay the checkpoint");
+        assert_eq!(outcome, StoreOutcome::OwnersTimedOut);
         let log = String::from_utf8(output.lock().unwrap().clone()).unwrap();
         assert!(
             log.contains("store readers and writers") && log.contains("exceeded its deadline"),
@@ -399,13 +418,11 @@ mod tests {
             store,
             true,
             Duration::from_millis(100),
-            (),
+            OnDrop(Some(finished_tx)),
             move |store| {
                 started_tx.send(()).unwrap();
-                release_rx.recv().unwrap();
-                let result = store.sync();
-                finished_tx.send(()).unwrap();
-                result
+                release_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                store.sync()
             },
         ));
         tokio::time::timeout(Duration::from_secs(3), started_rx)
@@ -417,7 +434,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
-        assert!(!outcome, "the stalled checkpoint must exceed its deadline");
+        assert_eq!(outcome, StoreOutcome::CheckpointDeferred);
         let log = String::from_utf8(output.lock().unwrap().clone()).unwrap();
         assert!(
             log.contains("final store sync") && log.contains("exceeded its deadline"),
@@ -467,6 +484,37 @@ mod tests {
             .unwrap();
     }
 
+    #[tokio::test]
+    async fn a_stalled_cleanup_returns_a_timeout_error() {
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let result = cleanup_with(
+            OnDrop(Some(done_tx)),
+            Duration::from_millis(100),
+            move || Ok(release_rx.recv_timeout(Duration::from_secs(3))?),
+        )
+        .await;
+        let error = result.unwrap_err();
+        assert!(error.is::<tokio::time::error::Elapsed>(), "{error:#}");
+        assert!(error.to_string().contains("daemon cleanup"));
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), done_rx)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn timing_out_while_closing_without_a_checkpoint_is_an_error() {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let error = store_result(receive, Duration::from_millis(100), false)
+            .await
+            .unwrap_err();
+        assert!(error.is::<tokio::time::error::Elapsed>(), "{error:#}");
+        assert!(error.to_string().contains("without a checkpoint"));
+        assert!(send.is_closed());
+    }
+
     fn cleanup_in(dir: &std::path::Path, pid_published: Option<std::fs::File>) -> Cleanup {
         Cleanup {
             socket: dir.join("aetherd.sock"),
@@ -476,6 +524,7 @@ mod tests {
             bridge: None,
             store_path: dir.join("store"),
             clear_crash_marker: false,
+            checkpoint_deferred: false,
             problems: Vec::new(),
         }
     }
@@ -525,7 +574,7 @@ mod tests {
                 if writes > 1 {
                     return Err(std::io::Error::other("disk full"));
                 }
-                crate::stop_record::write(socket, problems)
+                crate::stop_record::write(socket, problems, false)
             };
             let remove = || {
                 anyhow::ensure!(!pid_removal_fails, "pid file replaced");

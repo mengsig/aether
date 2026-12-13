@@ -26,7 +26,7 @@ import warnings
 from . import protocol
 
 CLIENT_NAME = "aether-python"
-CLIENT_VERSION = "1.5.5"
+CLIENT_VERSION = "1.5.6"
 
 # Command fields an older daemon ignores, keyed to the feature that announces them.
 FEATURE_FIELDS = {

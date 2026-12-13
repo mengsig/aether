@@ -14,7 +14,7 @@ async fn a_background_process_is_polled_and_dies_with_its_agent() {
             }),
         ),
         ScriptedClient::tool_call("shell_processes", json!({})),
-        ScriptedClient::text("it is running in the background"),
+        ScriptedClient::tool_call("wait_for", json!({})),
     ])
     .await;
     let mut s = spec("start a server");
@@ -76,7 +76,7 @@ async fn a_background_process_is_polled_and_dies_with_its_agent() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn an_engine_descendant_that_left_its_group_dies_with_its_agent() {
-    let h = harness(vec![ScriptedClient::text("waiting")]).await;
+    let h = harness(vec![ScriptedClient::tool_call("wait_for", json!({}))]).await;
     let mut s = spec("wait");
     s.config = Some(AgentConfig {
         long_lived: true,
@@ -141,9 +141,17 @@ impl Sibling {
 
     /// A detached process carrying `agent`'s tag, as one its engine left would.
     pub(super) fn tagged(agent: AgentId) -> Self {
+        Self::tagged_with_keep(agent, false)
+    }
+
+    fn tagged_with_keep(agent: AgentId, keep: bool) -> Self {
+        use aether_core::agent::{PROCESS_AGENT_ENV, PROCESS_GENERATION_ENV, PROCESS_KEEP_ENV};
+
         let child = std::process::Command::new("setsid")
             .args(["sleep", "300"])
-            .env("AETHER_ENGINE_AGENT", agent.to_string())
+            .env(PROCESS_AGENT_ENV, agent.to_string())
+            .env_remove(PROCESS_GENERATION_ENV)
+            .env(PROCESS_KEEP_ENV, if keep { "1" } else { "0" })
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -222,6 +230,55 @@ async fn a_process_detached_from_an_agent_shell_dies_with_the_agent_alone() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_kept_service_outlives_task_completion_and_daemon_shutdown() {
+    let h = harness(vec![ScriptedClient::tool_call(
+        "complete_task",
+        json!({ "summary": "the service is running" }),
+    )])
+    .await;
+    let release = h.client.hold_next_response().drop_guard();
+    let mut headless = spec("start the service and leave it running");
+    headless.config.as_mut().unwrap().interactive = Some(false);
+    let (agent, task) = h
+        .runtime
+        .create_agent(headless, Actor::user())
+        .expect("create a headless agent");
+    let task = task.expect("task assigned to the one-shot agent");
+    let service = Sibling::tagged_with_keep(agent.id, true);
+    let stray = Sibling::tagged(agent.id);
+    assert!(service.alive() && stray.alive(), "both processes started");
+    drop(release);
+
+    let timeout = Duration::from_secs(10);
+    let reaped = tokio::time::timeout(
+        timeout,
+        wait_custom_event(&h, agent.id, "agent.processes_reaped"),
+    )
+    .await
+    .expect("task settlement finished");
+    assert_eq!(reaped["pids"], json!([stray.pid()]));
+    assert_eq!(
+        h.store.task(task.id).unwrap().unwrap().status.kind(),
+        TaskStatusKind::Completed
+    );
+    assert!(!stray.alive(), "the task sweep stopped the stray");
+    assert!(service.alive(), "the service survived task settlement");
+
+    let shutdown_stray = Sibling::tagged(agent.id);
+    assert!(
+        shutdown_stray.alive(),
+        "another stray is present for shutdown"
+    );
+    let outcome = tokio::time::timeout(timeout, h.runtime.shutdown())
+        .await
+        .expect("daemon shutdown finished");
+    assert!(outcome.surviving_agent_processes.is_empty());
+    assert!(!shutdown_stray.alive(), "shutdown stopped the stray");
+    assert!(service.alive(), "the service survived daemon shutdown");
+}
+
 /// The payload of `agent`'s first custom event `name`, if recorded yet.
 #[cfg(target_os = "linux")]
 pub(super) fn custom_event(h: &Harness, agent: AgentId, name: &str) -> Option<serde_json::Value> {
@@ -263,7 +320,7 @@ async fn a_daemon_stop_reaps_what_its_waiting_agents_detached() {
     let marker_name = "detached-at-stop.pid";
     let h = harness(vec![
         ScriptedClient::tool_call("bash", json!({ "command": detach_sleep(marker_name) })),
-        ScriptedClient::text("started it"),
+        ScriptedClient::tool_call("wait_for", json!({})),
     ])
     .await;
     let sibling = Sibling::start();
@@ -437,7 +494,7 @@ async fn a_budget_stop_takes_the_agent_s_background_processes_with_it() {
                 "background": true
             }),
         ),
-        ScriptedClient::text("it is running in the background"),
+        ScriptedClient::tool_call("wait_for", json!({})),
     ])
     .await;
     let mut s = spec("start a server, then idle");

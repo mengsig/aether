@@ -126,7 +126,7 @@ async fn a_cancelled_childs_server_stops_with_it() {
     let marker_name = "cancelled-child.pid";
     let h = harness(vec![
         ScriptedClient::tool_call("bash", json!({ "command": detach_sleep(marker_name) })),
-        ScriptedClient::text("server is up"),
+        ScriptedClient::tool_call("wait_for", json!({})),
     ])
     .await;
     let sibling = Sibling::start();

@@ -280,6 +280,7 @@ fn chat_agent(h: &Harness) -> AgentId {
                 start: true,
                 config: Some(AgentConfig {
                     long_lived: true,
+                    interactive: Some(true),
                     approval: ApprovalPolicy::none(),
                     ..Default::default()
                 }),

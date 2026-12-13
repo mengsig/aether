@@ -3,6 +3,7 @@ use super::*;
 #[derive(Clone, Copy, Debug)]
 enum QuestionChannel {
     Open,
+    Full,
     Closed,
     Missing,
 }
@@ -25,8 +26,13 @@ impl Engine for QuestionEngine {
         cancel: CancellationToken,
     ) -> Result<EngineRun, EngineError> {
         let (events, rx) = mpsc::channel(8);
-        let (decisions, answers) = mpsc::channel::<aether_engine::PermissionDecision>(1);
-        let mut answers = if matches!(self.0, QuestionChannel::Open) {
+        let full = matches!(self.0, QuestionChannel::Full);
+        let (decisions, answers) = if full {
+            full_question_channel()
+        } else {
+            mpsc::channel(1)
+        };
+        let mut answers = if matches!(self.0, QuestionChannel::Open | QuestionChannel::Full) {
             Some(answers)
         } else {
             drop(answers);
@@ -40,13 +46,20 @@ impl Engine for QuestionEngine {
                 })
                 .await
                 .expect("question delivered");
+            if full {
+                cancel.cancelled().await;
+                drop(answers);
+                return;
+            }
             if let Some(answers) = answers.as_mut() {
                 let answer = tokio::select! {
                     answer = answers.recv() => answer.expect("answer delivered"),
                     () = cancel.cancelled() => return,
                 };
                 assert_eq!(answer.request_id, "question-1");
-                let text = format!("Selected {}", answer.answer.expect("answer text"));
+                assert_eq!(answer.allow, answer.message.is_none());
+                let action = if answer.allow { "Selected" } else { "Refused" };
+                let text = format!("{action}: {}", answer.answer.expect("answer text"));
                 events
                     .send(EngineEvent::Assistant {
                         content: vec![ContentBlock::text(&text)],
@@ -73,6 +86,299 @@ impl Engine for QuestionEngine {
             stop: None,
         })
     }
+}
+
+#[tokio::test]
+async fn a_native_question_in_a_headless_tree_continues_without_operator_input() {
+    let h = harness_with_engine(
+        Arc::new(QuestionEngine(QuestionChannel::Open)),
+        Arc::new(Mutex::new(Vec::new())),
+        Arc::new(Mutex::new(Vec::new())),
+    )
+    .await;
+    let mut parent = None;
+    for interactive in [false, true] {
+        let (agent, _) = h
+            .runtime
+            .create_agent(
+                CreateAgentSpec {
+                    role: "assistant".into(),
+                    parent,
+                    start: true,
+                    config: Some(AgentConfig {
+                        long_lived: true,
+                        interactive: Some(interactive),
+                        effort: Some(Effort::Medium),
+                        approval: ApprovalPolicy::none(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                Actor::user(),
+            )
+            .expect("create");
+        assert_eq!(agent.config.interactive, Some(interactive));
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            engine_turn(&h, agent.id, "Choose a colour"),
+        )
+        .await
+        .expect("headless questions do not wait for an answer");
+        let messages = spoken(h.store.as_ref(), agent.id);
+        assert!(messages.iter().any(|(role, text)| {
+            *role == MessageRole::Assistant
+                && text.starts_with("Refused: Nobody can answer")
+                && text.contains("state the assumption")
+        }));
+        assert!(!messages.iter().any(|(_, text)| text == "Which colour?"));
+        parent = Some(agent.id);
+    }
+    h.runtime.shutdown().await;
+}
+
+fn legacy_browser_child(h: &Harness) -> (AgentId, Actor) {
+    use aether_core::event::{DeviceRole, OperatorOrigin};
+    let operator = Actor::connected_user(OperatorOrigin::Device {
+        device: aether_core::id::DeviceId::new(),
+        name: "Browser".into(),
+        connection: "paired".into(),
+        role: Some(DeviceRole::Operator),
+    });
+    let (root, _) = h
+        .runtime
+        .create_agent(
+            CreateAgentSpec {
+                role: "worker".into(),
+                start: true,
+                ..Default::default()
+            },
+            operator.clone(),
+        )
+        .expect("legacy browser root");
+    let (child, _) = h
+        .runtime
+        .create_agent(
+            CreateAgentSpec {
+                role: "worker".into(),
+                parent: Some(root.id),
+                objective: Some("Choose a colour".into()),
+                start: true,
+                config: Some(AgentConfig {
+                    effort: Some(Effort::Medium),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            Actor::agent(root.id),
+        )
+        .expect("child");
+    assert_eq!(root.config.interactive, Some(false));
+    assert_eq!(child.config.interactive, Some(false));
+    (child.id, operator)
+}
+
+#[tokio::test]
+async fn a_native_question_from_a_legacy_browser_roots_child_reaches_the_operator() {
+    let h = harness_with_engine(
+        Arc::new(QuestionEngine(QuestionChannel::Open)),
+        Arc::default(),
+        Arc::default(),
+    )
+    .await;
+    let (child, operator) = legacy_browser_child(&h);
+    let prompt = tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_until("native question", || {
+            spoken(h.store.as_ref(), child)
+                .into_iter()
+                .find_map(|(role, text)| (role == MessageRole::Assistant).then_some(text))
+        }),
+    )
+    .await
+    .expect("question or refusal arrived");
+    assert_eq!(prompt, "Which colour?");
+    h.runtime
+        .send_message(child, vec![ContentBlock::text("blue")], operator)
+        .expect("answer");
+    let done = tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_for(h.store.as_ref(), child, |a| a.status.is_terminal()),
+    )
+    .await
+    .expect("native turn settled");
+    let AgentStatus::Completed {
+        summary: Some(summary),
+    } = done.status
+    else {
+        panic!("native question did not complete: {:?}", done.status);
+    };
+    assert!(summary.starts_with("Selected: "), "{summary}");
+    assert_eq!(summary.lines().last(), Some("blue"));
+    h.runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_full_native_question_reply_channel_cannot_stall_a_headless_turn() {
+    let h = harness_with_engine(
+        Arc::new(QuestionEngine(QuestionChannel::Full)),
+        Arc::new(Mutex::new(Vec::new())),
+        Arc::new(Mutex::new(Vec::new())),
+    )
+    .await;
+    let (agent, _) = h
+        .runtime
+        .create_agent(
+            CreateAgentSpec {
+                role: "assistant".into(),
+                objective: Some("Choose a colour".into()),
+                start: true,
+                ..Default::default()
+            },
+            Actor::user(),
+        )
+        .expect("create headless root");
+    assert_eq!(agent.config.interactive, Some(false));
+    let failed = tokio::time::timeout(
+        Duration::from_secs(3),
+        wait_for(h.store.as_ref(), agent.id, |a| {
+            a.status.kind() == AgentStatusKind::Failed
+        }),
+    )
+    .await
+    .expect("a full decision channel must not hold the turn open");
+    assert!(format!("{:?}", failed.status).contains("declining a headless engine question"));
+    h.runtime.shutdown().await;
+}
+
+struct ParkedQuestionEngine {
+    handover: Mutex<Option<BridgeHandover>>,
+    run: Mutex<Option<EngineRun>>,
+}
+
+#[async_trait::async_trait]
+impl Engine for ParkedQuestionEngine {
+    fn kind(&self) -> EngineKind {
+        EngineKind::CLAUDE_CODE
+    }
+
+    fn adapter(&self) -> String {
+        "parked-question-test/1".into()
+    }
+
+    async fn run(
+        &self,
+        turn: EngineTurn,
+        _cancel: CancellationToken,
+    ) -> Result<EngineRun, EngineError> {
+        let args = &turn.mcp.as_ref().expect("the turn carries a bridge").args;
+        let after = |flag: &str| {
+            let at = args
+                .iter()
+                .position(|arg| arg == flag)
+                .expect("bridge flag");
+            args[at + 1].clone()
+        };
+        let agent = after("--agent").parse().expect("agent ID");
+        let handover = self.handover.lock().unwrap().take().expect("one turn");
+        handover
+            .send((agent, after("--token")))
+            .expect("bridge credentials");
+        Ok(self.run.lock().unwrap().take().expect("one engine run"))
+    }
+}
+
+fn full_question_channel() -> (
+    mpsc::Sender<aether_engine::PermissionDecision>,
+    mpsc::Receiver<aether_engine::PermissionDecision>,
+) {
+    let (decisions, answers) = mpsc::channel(1);
+    decisions
+        .try_send(aether_engine::PermissionDecision {
+            request_id: "earlier-question".into(),
+            allow: false,
+            message: None,
+            answer: None,
+        })
+        .expect("prefill the decision channel");
+    (decisions, answers)
+}
+
+async fn complete_parked_question_task(
+    h: &Harness,
+    expected: AgentId,
+    credentials: (AgentId, String),
+) {
+    let (id, token) = credentials;
+    assert_eq!(id, expected);
+    let (reply, is_error) = h
+        .runtime
+        .engine_tool(
+            id,
+            &token,
+            "complete_task".into(),
+            serde_json::json!({"summary": "done"}),
+        )
+        .await
+        .unwrap();
+    assert!(!is_error, "{reply}");
+}
+
+#[tokio::test]
+async fn a_full_question_channel_during_park_preserves_the_committed_task_outcome() {
+    let (decisions, mut answers) = full_question_channel();
+    let (handover, ready) = tokio::sync::oneshot::channel();
+    let (input, mut inputs) = mpsc::channel(1);
+    let (events, rx) = mpsc::channel(1);
+    let engine = Arc::new(ParkedQuestionEngine {
+        handover: Mutex::new(Some(handover)),
+        run: Mutex::new(Some(EngineRun {
+            events: rx,
+            input: Some(input),
+            decisions: Some(decisions),
+            stop: None,
+        })),
+    });
+    let h = harness_with_engine(engine, Arc::default(), Arc::default()).await;
+    let (agent, task) = h
+        .runtime
+        .create_agent(
+            CreateAgentSpec {
+                role: "worker".into(),
+                objective: Some("complete before the question".into()),
+                start: true,
+                ..Default::default()
+            },
+            Actor::user(),
+        )
+        .unwrap();
+    let task = task.expect("worker task").id;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        complete_parked_question_task(&h, agent.id, ready.await.expect("bridge credentials")).await;
+        // The driver closes engine input when it starts parking.
+        assert!(inputs.recv().await.is_none(), "unexpected steered input");
+        events
+            .send(EngineEvent::Question {
+                request_id: "late-question".into(),
+                prompt: "Which colour?".into(),
+            })
+            .await
+            .expect("question delivered");
+        drop(events);
+        let ended = wait_for(h.store.as_ref(), agent.id, |agent| {
+            agent.status.is_terminal()
+        })
+        .await;
+        assert_eq!(ended.status.kind(), AgentStatusKind::Completed);
+        h.runtime.shutdown().await;
+    })
+    .await
+    .expect("wind-down must finish while the decision channel remains full");
+    let stored_task = h.store.task(task).unwrap().unwrap();
+    let aether_core::task::TaskStatus::Completed { result } = stored_task.status else {
+        panic!("expected completed task, got {:?}", stored_task.status);
+    };
+    assert_eq!(result.summary, "done");
+    assert_eq!(answers.try_recv().unwrap().request_id, "earlier-question");
 }
 
 #[tokio::test]

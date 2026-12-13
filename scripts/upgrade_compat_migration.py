@@ -93,6 +93,15 @@ def agent_ids(store):
         return {row[0] for row in conn.execute("SELECT id FROM agents")}
 
 
+def event_history(store):
+    """Read the fixture's durable event records, including their payloads."""
+    require(store.is_file(), f"no store at {store}")
+    with sqlite3.connect(f"file:{store}?mode=ro", uri=True) as conn:
+        events = set(conn.execute("SELECT * FROM events"))
+    require(events, f"{store} has no events to carry across")
+    return events
+
+
 def rewind(store, target):
     """Leave `store` one schema version below `target` when it is not already
     below it, so the new daemon has a migration to run; the version it is at."""

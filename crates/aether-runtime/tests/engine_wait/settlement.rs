@@ -1,5 +1,47 @@
 use super::*;
 
+#[tokio::test]
+async fn headless_ask_user_refuses_without_stopping_the_engine_turn() {
+    let mut h = harness(Duration::from_secs(5)).await;
+    let worker = start_agent(
+        &h,
+        CreateAgentSpec {
+            objective: Some("pick a colour".into()),
+            start: true,
+            config: Some(AgentConfig {
+                approval: ApprovalPolicy::none(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+    let turn = turn_of(&mut h, worker).await;
+    let (reply, is_error) = tokio::time::timeout(
+        Duration::from_secs(3),
+        raw_call(&h, &turn, "ask_user", json!({"question": "which one?"})),
+    )
+    .await
+    .expect("headless request got a tool reply");
+    assert!(is_error && reply.contains("Nobody can answer"), "{reply}");
+    assert!(!turn.observed.stdin_closed());
+    assert!(
+        !events(h.store.as_ref())
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::QuestionAsked { .. }))
+    );
+
+    let (reply, is_error) = call(
+        &h,
+        &turn,
+        "complete_task",
+        json!({"summary": "I assumed blue."}),
+    )
+    .await;
+    assert!(!is_error, "{reply}");
+    turn.end.send(()).expect("engine still running");
+    h.runtime.shutdown().await;
+}
+
 /// `ask_user` parks the same way: the person's answer arrives in the next
 /// turn, so this one is over.
 #[tokio::test]
@@ -39,6 +81,7 @@ async fn completing_after_ask_user_in_one_engine_turn_is_refused() {
             objective: Some("paint it".into()),
             start: true,
             config: Some(AgentConfig {
+                interactive: Some(true),
                 approval: ApprovalPolicy::none(),
                 ..Default::default()
             }),
@@ -103,6 +146,7 @@ async fn asking_after_complete_task_in_one_engine_turn_keeps_the_asker() {
             objective: Some("paint it".into()),
             start: true,
             config: Some(AgentConfig {
+                interactive: Some(true),
                 approval: ApprovalPolicy::none(),
                 ..Default::default()
             }),
@@ -160,6 +204,7 @@ async fn a_refusal_quoting_the_open_question_is_masked() {
             objective: Some("rotate it".into()),
             start: true,
             config: Some(AgentConfig {
+                interactive: Some(true),
                 approval: ApprovalPolicy::none(),
                 ..Default::default()
             }),
@@ -200,6 +245,7 @@ async fn completing_after_ask_user_on_the_engine_bridge_is_admitted_for_a_long_l
             objective: Some("paint it".into()),
             start: true,
             config: Some(AgentConfig {
+                interactive: Some(true),
                 approval: ApprovalPolicy::none(),
                 long_lived: true,
                 ..Default::default()
@@ -267,6 +313,7 @@ async fn failing_after_ask_user_on_the_engine_bridge_is_admitted_for_a_long_live
             objective: Some("paint it".into()),
             start: true,
             config: Some(AgentConfig {
+                interactive: Some(true),
                 approval: ApprovalPolicy::none(),
                 long_lived: true,
                 ..Default::default()
@@ -408,6 +455,7 @@ async fn asking_after_a_long_lived_settle_on_the_engine_bridge_is_admitted() {
             objective: Some("paint it".into()),
             start: true,
             config: Some(AgentConfig {
+                interactive: Some(true),
                 approval: ApprovalPolicy::none(),
                 long_lived: true,
                 ..Default::default()

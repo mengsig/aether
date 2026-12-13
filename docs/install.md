@@ -41,14 +41,14 @@ sh install.sh
 
 | Variable | Meaning | Default |
 | --- | --- | --- |
-| `AETHER_VERSION` | Release tag to install, such as `v1.5.5` | the latest release |
+| `AETHER_VERSION` | Release tag to install, such as `v1.5.6` | the latest release |
 | `AETHER_INSTALL_DIR` | Directory the binary goes into (an absolute path) | `$HOME/.local/bin` |
 | `AETHER_INSTALL_BASE_URL` | Download base, for a mirror | `https://github.com/mengsig/aether/releases` |
 
 A variable goes on the `sh` side of the pipe:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mengsig/aether/main/install.sh | AETHER_VERSION=v1.5.5 sh
+curl -fsSL https://raw.githubusercontent.com/mengsig/aether/main/install.sh | AETHER_VERSION=v1.5.6 sh
 curl -fsSL https://raw.githubusercontent.com/mengsig/aether/main/install.sh | AETHER_INSTALL_DIR="$HOME/bin" sh
 ```
 
@@ -134,6 +134,14 @@ refuse a store that a newer one has already migrated; the snapshot taken
 before that migration is described in
 [Migration backups](migration-backups.md). An older build also refuses a
 config that sets a key it does not know, and its daemon does not start.
+
+Aether 1.5.6 and 1.5.5 both use store schema 35. To roll back, stop the
+1.5.6 daemon, install 1.5.5 with `aether update --version v1.5.5`, then
+start the daemon with its usual launcher. No store restore is needed.
+To resume agents saved on `codex/gpt-6.3-astra`, switch them to a model
+supported by 1.5.5 before rolling back, or register the full model ID in
+`providers.toml` for the 1.5.5 daemon.
+
 Before rolling back from 1.5.4 to 1.5.3, which share store schema 33, remove
 these settings from `config.toml`:
 
