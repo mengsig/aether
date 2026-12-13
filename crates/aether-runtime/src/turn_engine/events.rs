@@ -374,7 +374,7 @@ impl ProseCursors {
 
     fn start_request(&mut self, id: Option<String>, inbox_cursor: u64) {
         // A commit may supply the first request id after its deltas have already arrived.
-        let start = self.block.unwrap_or(inbox_cursor);
+        let start = *self.block.get_or_insert(inbox_cursor);
         debug_assert!(start <= inbox_cursor);
         // After an anonymous block, a newly seen id could name that earlier request.
         let can_track = !self.unidentified && self.by_id.len() < Self::MAX_REQUESTS;
@@ -462,20 +462,20 @@ pub(super) fn handle_event(
                 )?;
             }
         }
+        EngineEvent::AssistantRequest {
+            provider_message_id,
+        }
+        | EngineEvent::Delta(StreamEvent::MessageStart {
+            provider_message_id,
+            ..
+        }) => state
+            .prose_cursors
+            .start_request(provider_message_id, ctx.agent.inbox_cursor),
         EngineEvent::Delta(se) => {
             if let StreamEvent::BlockStart { index, .. } = &se {
                 state.block_started(*index);
             }
             let delta = match se {
-                StreamEvent::MessageStart {
-                    provider_message_id,
-                    ..
-                } => {
-                    state
-                        .prose_cursors
-                        .start_request(provider_message_id, ctx.agent.inbox_cursor);
-                    None
-                }
                 StreamEvent::TextDelta { text, .. } => {
                     if !text.trim().is_empty() {
                         crate::turn::reply_obligation::answer(ctx);
@@ -973,6 +973,7 @@ pub(super) fn writes_record(event: &EngineEvent) -> bool {
     !matches!(
         event,
         EngineEvent::Delta(_)
+            | EngineEvent::AssistantRequest { .. }
             | EngineEvent::UsageDelta { .. }
             | EngineEvent::UsageRequest { .. }
             | EngineEvent::ContextUsage { .. }

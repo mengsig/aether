@@ -553,10 +553,9 @@ fn parses_observed_assistant_and_tool_results() {
     let events = parse_line(assistant, &mut st);
     assert!(matches!(
         events[0],
-        EngineEvent::Delta(StreamEvent::MessageStart {
+        EngineEvent::AssistantRequest {
             provider_message_id: None,
-            ..
-        })
+        }
     ));
     match &events[1] {
         EngineEvent::Assistant {

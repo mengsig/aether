@@ -102,6 +102,7 @@ fn reopen_held_result(
 fn event_has_activity(event: &EngineEvent, ctx: &TurnCtx) -> bool {
     match event {
         EngineEvent::Session { .. }
+        | EngineEvent::AssistantRequest { .. }
         | EngineEvent::ContextUsage { .. }
         | EngineEvent::RateLimit { .. }
         | EngineEvent::Note(_)
