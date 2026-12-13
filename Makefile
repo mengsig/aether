@@ -1,4 +1,4 @@
-.PHONY: pr-test release-test ci ci-checks fmt lint test build install bench-release bench-calibrate bench-memory
+.PHONY: pr-test release-test ci ci-checks fmt fmt-check lint doc test build install bench-release bench-calibrate bench-memory
 # Two test tiers (docs/ci.md#test-tiers). `pr-test` is what every change and merge into
 # next runs: lint plus the fast unit tests. `release-test` is the full loop, run before a
 # release (next into main); `ci` is its old name. Both use scripts/ci_slot.sh's host policy.
@@ -8,7 +8,9 @@ ci:           release-test
 # `ci-checks` runs the release tier without a slot.
 ci-checks: ; ./scripts/ci.sh
 fmt:     ; cargo fmt --all
+fmt-check: ; cargo fmt --all --check
 lint:    ; cargo clippy --workspace --all-targets -- -D warnings
+doc:     ; cargo doc --workspace --no-deps
 test:    ; ./scripts/ci.sh fast
 build:   ; cargo build --release -p aether
 install: ; cargo install --path crates/aether --locked

@@ -588,6 +588,7 @@ pub async fn run(config: DaemonConfig, shutdown: CancellationToken) -> anyhow::R
     let (stopped, drained) = shutdown::services(runtime.clone(), connections, locks.clone()).await;
     drop(runtime);
     let store_sync = shutdown::store(store, stopped && drained, locks.clone()).await;
+    let checkpoint_deferred = matches!(store_sync, Ok(shutdown::StoreOutcome::CheckpointDeferred));
     let cleanup = shutdown::Cleanup {
         socket: socket.to_path_buf(),
         socket_published,
@@ -595,7 +596,9 @@ pub async fn run(config: DaemonConfig, shutdown: CancellationToken) -> anyhow::R
         pid_published,
         bridge,
         store_path,
-        clear_crash_marker: result.is_ok() && matches!(store_sync, Ok(true)),
+        clear_crash_marker: result.is_ok()
+            && (checkpoint_deferred || matches!(store_sync, Ok(shutdown::StoreOutcome::Synced))),
+        checkpoint_deferred,
         problems: stop_problems(stopped, drained, &store_sync),
     };
     let cleanup_result = shutdown::cleanup(cleanup, locks).await;
@@ -604,7 +607,12 @@ pub async fn run(config: DaemonConfig, shutdown: CancellationToken) -> anyhow::R
 
 /// What the shutdown phases before cleanup left unfinished, for the stop
 /// record that cleanup writes last.
-fn stop_problems(stopped: bool, drained: bool, store_sync: &anyhow::Result<bool>) -> Vec<String> {
+fn stop_problems(
+    stopped: bool,
+    drained: bool,
+    store_sync: &anyhow::Result<shutdown::StoreOutcome>,
+) -> Vec<String> {
+    use shutdown::StoreOutcome;
     let mut problems = Vec::new();
     if !stopped {
         problems.push("the runtime or its agents' processes did not stop within the shutdown deadline; the daemon log names what survived".to_owned());
@@ -613,10 +621,18 @@ fn stop_problems(stopped: bool, drained: bool, store_sync: &anyhow::Result<bool>
         problems.push("client connections did not close within the shutdown deadline".to_owned());
     }
     match store_sync {
-        Ok(true) => {}
-        Ok(false) => problems.push(
-            "the final store sync was skipped or timed out; recent writes stay in the WAL"
-                .to_owned(),
+        Ok(StoreOutcome::Synced | StoreOutcome::CheckpointDeferred) => {
+            debug_assert!(stopped && drained, "checkpoint requires stopped services");
+        }
+        Ok(StoreOutcome::Skipped) => {
+            debug_assert!(
+                !stopped || !drained,
+                "skip only when services are unfinished"
+            );
+            problems.push("the final store sync was skipped".to_owned());
+        }
+        Ok(StoreOutcome::OwnersTimedOut) => problems.push(
+            "store readers and writers did not finish within the shutdown deadline".to_owned(),
         ),
         Err(error) => problems.push(format!("the final store sync failed: {error:#}")),
     }
