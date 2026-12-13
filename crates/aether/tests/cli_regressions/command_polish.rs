@@ -60,7 +60,7 @@ fn stopping_an_absent_daemon_is_idempotent_in_text_and_json() {
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(
         value,
-        serde_json::json!({"stopping": false, "running": false})
+        serde_json::json!({"stopping": false, "running": false, "outcome": "not_running"})
     );
     let socket = root.path().join("a.sock");
     drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
