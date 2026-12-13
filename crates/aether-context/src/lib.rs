@@ -46,7 +46,7 @@ pub struct ContextInputs<'a> {
     /// The stored record of `agent.parent`; `None` when it has no parent or
     /// the record is gone.
     pub parent: Option<&'a Agent>,
-    /// Whether a child with a silent parent can ask the operator.
+    /// Whether a root or a child with a silent parent can ask the operator.
     pub operator_available: bool,
     pub children: &'a [Agent],
     /// Tasks owned by children or created by this agent.
@@ -246,7 +246,7 @@ impl ContextManager {
                 inputs.operator_available,
             )
         } else {
-            render::role_task_prefix(inputs.agent, inputs.task)
+            render::role_task_prefix(inputs.agent, inputs.task, inputs.operator_available)
         };
         let checkpoint = if native {
             render::checkpoint_summary

@@ -1,9 +1,13 @@
 //! questions scenarios and fixtures.
 use super::*;
+use aether_core::event::OperatorOrigin;
 
 #[tokio::test]
 async fn ask_user_refuses_without_parking_in_a_headless_tree() {
     for delegated in [false, true] {
+        let operator = Actor::connected_user(OperatorOrigin::LocalSocket {
+            connection: "cli".into(),
+        });
         let answer = "I assumed blue and painted it.";
         let h = harness(vec![
             ScriptedClient::tool_call("ask_user", json!({"question": "which colour?"})),
@@ -14,16 +18,13 @@ async fn ask_user_refuses_without_parking_in_a_headless_tree() {
         if delegated {
             let (root, _) = h
                 .runtime
-                .create_agent(CreateAgentSpec::default(), Actor::user())
+                .create_agent(CreateAgentSpec::default(), operator.clone())
                 .expect("headless root");
             assert_eq!(root.config.interactive, Some(false));
             worker.parent = Some(root.id);
             worker.config.as_mut().unwrap().interactive = Some(true);
         }
-        let (agent, task) = h
-            .runtime
-            .create_agent(worker, Actor::user())
-            .expect("create");
+        let (agent, task) = h.runtime.create_agent(worker, operator).expect("create");
         assert_eq!(agent.config.interactive, Some(delegated));
         tokio::time::timeout(
             Duration::from_secs(3),
@@ -46,6 +47,13 @@ async fn ask_user_refuses_without_parking_in_a_headless_tree() {
         );
         assert!(!events.iter().any(|e| e.type_name() == "question.asked"));
         assert!(!events.iter().any(|e| e.type_name() == "agent.waiting"));
+        let requests = h.client.requests();
+        let system = &requests[0].system;
+        assert!(system.iter().any(|block| {
+            block
+                .text
+                .contains("nobody above you can answer a question")
+        }));
         let task = h.store.task(task.unwrap().id).unwrap().unwrap();
         assert_eq!(task.result().expect("completed").summary, answer);
         h.runtime.shutdown().await;

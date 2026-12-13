@@ -160,6 +160,17 @@ async fn a_legacy_browser_root_can_ask_the_operator_after_restart() {
     assert!(pending_seqs(&h, agent).is_empty());
     let requests = h.client.requests();
     assert_eq!(requests.len(), 2);
+    let system = &requests[0].system;
+    assert!(
+        system
+            .iter()
+            .any(|block| block.text.contains("2-4 concrete options and one question"))
+    );
+    assert!(system.iter().all(|block| {
+        !block
+            .text
+            .contains("nobody above you can answer a question")
+    }));
     let messages = &requests[1].messages;
     assert!(messages.iter().any(|m| m.text().contains("blue")));
 }

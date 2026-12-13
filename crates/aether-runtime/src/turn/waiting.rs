@@ -213,10 +213,10 @@ fn silent_parent_note(runtime: &Runtime, agent: &Agent) -> Result<String> {
     )
 }
 
-/// The stored parent and whether a silent parent leaves an operator available.
+/// The stored parent and whether the operator can answer a question.
 pub(crate) fn asking_context(runtime: &Runtime, agent: &Agent) -> Result<(Option<Agent>, bool)> {
     let Some(parent_id) = agent.parent else {
-        return Ok((None, false));
+        return Ok((None, crate::commands::has_operator(runtime, agent)?));
     };
     debug_assert_ne!(parent_id, agent.id, "an agent is never its own parent");
     let parent = runtime.store.agent(parent_id)?;

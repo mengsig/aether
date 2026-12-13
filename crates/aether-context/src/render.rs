@@ -73,10 +73,18 @@ pub(crate) fn role_task_with_operator(
     out
 }
 
-pub(super) fn role_task_prefix(agent: &Agent, task: Option<&Task>) -> String {
+pub(super) fn role_task_prefix(
+    agent: &Agent,
+    task: Option<&Task>,
+    operator_available: bool,
+) -> String {
     let mut out = assignment(agent, task, |task| format!("Task {}:", task.id));
     if agent.parent.is_none() {
-        let _ = write!(out, "\n\n{}", asking_guidance(agent, None, false));
+        let _ = write!(
+            out,
+            "\n\n{}",
+            asking_guidance(agent, None, operator_available)
+        );
     }
     out
 }
@@ -167,7 +175,7 @@ fn asking_guidance(
     operator_available: bool,
 ) -> String {
     let Some(parent) = agent.parent else {
-        if agent.config.interactive == Some(false) {
+        if !operator_available && agent.config.interactive == Some(false) {
             return format!("{NOBODY_TO_ASK}.");
         }
         return format!(
@@ -1020,6 +1028,18 @@ mod tests {
         let text = role_task(&headless, None, None);
         assert!(text.contains("state your assumption visibly"), "{text}");
         assert!(!text.contains("host's question tool"), "{text}");
+    }
+
+    #[test]
+    fn restored_browser_operator_gets_the_native_opener_guidance() {
+        let mut root = agent(None, "assistant");
+        root.config.interactive = Some(false);
+        let text = role_task_with_operator(&root, None, None, true);
+        assert!(
+            text.contains("2-4 concrete options and one question"),
+            "{text}"
+        );
+        assert!(!text.contains(NOBODY_TO_ASK), "{text}");
     }
 
     fn child_text_with_parent_status(status: AgentStatus) -> String {

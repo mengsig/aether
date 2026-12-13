@@ -56,6 +56,14 @@ pub(super) fn consume_batch(runtime: &Runtime, ctx: &mut TurnCtx) -> String {
     let up_to = up_to.expect("delivery cursor");
     assert!(up_to > ctx.agent.inbox_cursor);
     ctx.agent.inbox_cursor = up_to;
+    let hold = runtime.hold();
+    let agent = agent_row(runtime, ctx, &hold).expect("stored turn agent");
+    let commit = Commit::new()
+        .event(ctx.draft(EventKind::InboxConsumed { up_to, items: ids }))
+        .mutate(Mutation::UpsertAgent(agent));
+    runtime
+        .apply_held(hold, commit)
+        .expect("persist inbox delivery");
     message.expect("rendered batch").text()
 }
 
