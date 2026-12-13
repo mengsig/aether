@@ -143,7 +143,7 @@ async fn an_external_trigger_wakes_a_waiting_parent() {
     .await;
     let (parent, _) = h
         .runtime
-        .create_agent(spec("split the work"), Actor::user())
+        .create_agent(interactive(spec("split the work")), Actor::user())
         .expect("create");
     let parked = h
         .wait_until(parent.id, |s| matches!(s, AgentStatus::Waiting { .. }))

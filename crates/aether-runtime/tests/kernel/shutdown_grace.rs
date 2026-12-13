@@ -39,7 +39,7 @@ async fn a_stop_kills_a_process_that_ignores_sigterm_after_the_grace() {
     let marker_name = "hung-server.pid";
     let h = harness(vec![
         ScriptedClient::tool_call("bash", json!({ "command": detach_hung_sleep(marker_name) })),
-        ScriptedClient::text("started it"),
+        ScriptedClient::tool_call("wait_for", json!({})),
     ])
     .await;
     let agent = waiting_agent(&h, "start a server, then wait");

@@ -17,7 +17,24 @@ async fn an_ask_user_turn_waits_for_the_reply_rather_than_counting_as_silent() {
         Arc::new(Mutex::new(Vec::new())),
     )
     .await;
-    let (id, task) = engine_worker(&h, "pick a colour");
+    let (agent, task) = h
+        .runtime
+        .create_agent(
+            CreateAgentSpec {
+                objective: Some("pick a colour".into()),
+                start: true,
+                config: Some(AgentConfig {
+                    interactive: Some(true),
+                    approval: ApprovalPolicy::none(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            Actor::user(),
+        )
+        .expect("create");
+    let id = agent.id;
+    let task = task.expect("task").id;
     let (agent, token) = tokio::time::timeout(Duration::from_secs(20), ready)
         .await
         .expect("the turn started")

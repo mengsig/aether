@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test]
-async fn a_long_lived_native_agent_keeps_its_task_open_after_a_reply() {
+async fn a_long_lived_native_agent_gets_one_reminder_and_keeps_its_task_open() {
     let h = harness(Reply::OneTurn).await;
     let (agent, task) = h
         .runtime
@@ -20,10 +20,14 @@ async fn a_long_lived_native_agent_keeps_its_task_open_after_a_reply() {
             Actor::user(),
         )
         .expect("create");
-    wait_for(h.store.as_ref(), agent.id, |a| {
-        a.stats.turns == 1 && a.status.kind() == AgentStatusKind::Waiting
-    })
-    .await;
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        wait_for(h.store.as_ref(), agent.id, |a| {
+            a.stats.turns >= 2 && a.status.kind() == AgentStatusKind::Waiting
+        }),
+    )
+    .await
+    .expect("the reminder turn ended");
     assert!(
         !h.store
             .task(task.expect("task").id)
@@ -32,15 +36,17 @@ async fn a_long_lived_native_agent_keeps_its_task_open_after_a_reply() {
             .status
             .is_terminal()
     );
-    assert_eq!(h.prompts.lock().unwrap().len(), 1);
+    let prompts = h.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert!(prompts[1].contains("you have not completed it"));
+    assert!(!prompts[1].contains("records your final answer as the result"));
     assert_eq!(count(h.store.as_ref(), agent.id, "task.completed"), 0);
     h.runtime.shutdown().await;
 }
 
-/// A native turn that ends in prose without `complete_task` is reminded once,
-/// and only its next prose-only end completes the task, marked implicit.
+/// A leaf worker's prose completes its task in one engine invocation.
 #[tokio::test]
-async fn a_native_prose_end_is_nudged_once_then_completes_implicitly() {
+async fn a_native_leaf_prose_end_completes_in_one_invocation() {
     for provider in ["claude-code", "codex"] {
         let h = harness(Reply::OneTurn).await;
         let (agent, task) = h
@@ -66,19 +72,24 @@ async fn a_native_prose_end_is_nudged_once_then_completes_implicitly() {
             a.status.kind() == AgentStatusKind::Completed
         })
         .await;
-        assert_eq!(completed.stats.turns, 2, "{provider}");
+        assert_eq!(completed.stats.turns, 1, "{provider}");
         let prompts = h.prompts.lock().unwrap().clone();
-        assert_eq!(prompts.len(), 2, "{provider}: {prompts:?}");
+        assert_eq!(prompts.len(), 1, "{provider}: {prompts:?}");
         assert!(
-            !prompts[0].contains("you have not completed it"),
+            prompts[0].contains("nobody above you can answer"),
+            "{provider}"
+        );
+        assert!(
+            !prompts[0].contains("When in doubt about importance, ask"),
             "{provider}"
         );
         assert_eq!(
-            prompts[1].matches("you have not completed it").count(),
+            prompts[0].matches("`complete_task`").count(),
             1,
             "{provider}: {}",
-            prompts[1]
+            prompts[0]
         );
+        assert!(h.store.inbox(agent.id, 0).unwrap().is_empty(), "{provider}");
         assert_eq!(count(h.store.as_ref(), agent.id, "task.completed"), 1);
         let task = h.store.task(task.expect("task").id).unwrap().unwrap();
         let result = task.result().expect("completed");
@@ -142,28 +153,20 @@ async fn native_completion_preserves_a_prose_answer_on_the_last_allowed_turn() {
 }
 
 #[tokio::test]
-async fn a_woken_native_worker_uses_the_same_session_as_its_completion_reminder() {
+async fn waking_a_native_worker_after_a_prose_result_uses_the_same_session() {
     let mut first = vec![EngineEvent::Session {
         id: "original-session".into(),
         model: None,
         tools: vec![],
     }];
-    first.extend(answered("Still working."));
-    let engine = QueuedEngine::new(vec![
-        first,
-        answered("Stopped early."),
-        answered("I can continue from here."),
-        answered("Continued and stopped."),
-    ]);
+    first.extend(answered("Stopped early."));
+    let engine = QueuedEngine::new(vec![first, answered("Continued and stopped.")]);
     let h = harness_with_engine(engine.clone(), Arc::default(), Arc::default()).await;
     let (id, task) = engine_worker(&h, "Finish the task");
     let done = wait_for(h.store.as_ref(), id, |a| a.status.is_terminal()).await;
     assert_eq!(done.status.kind(), AgentStatusKind::Completed);
     assert_eq!(done.engine_session.as_deref(), Some("original-session"));
-    assert_eq!(
-        *engine.sessions.lock().unwrap(),
-        [None, Some("original-session".into())],
-    );
+    assert_eq!(*engine.sessions.lock().unwrap(), [None]);
     let original = h.store.task(task).unwrap().unwrap();
     assert!(
         original
@@ -175,11 +178,11 @@ async fn a_woken_native_worker_uses_the_same_session_as_its_completion_reminder(
     assert_eq!(woken.id, id);
     assert_eq!(woken.generation, 1);
     assert_eq!(woken.engine_session.as_deref(), Some("original-session"));
-    // The wake opens a new task, which is nudged once like the first.
+    // The wake opens a new task in the same conversation.
     let follow_up = woken.current_task.expect("a new task");
     assert_ne!(follow_up, task);
     wait_for(h.store.as_ref(), id, |a| {
-        a.stats.turns == 4 && a.status.kind() == AgentStatusKind::Completed
+        a.stats.turns == 2 && a.status.kind() == AgentStatusKind::Completed
     })
     .await;
     let reopened = h.store.task(follow_up).unwrap().unwrap();
@@ -189,12 +192,7 @@ async fn a_woken_native_worker_uses_the_same_session_as_its_completion_reminder(
     );
     assert_eq!(
         *engine.sessions.lock().unwrap(),
-        [
-            None,
-            Some("original-session".into()),
-            Some("original-session".into()),
-            Some("original-session".into())
-        ],
+        [None, Some("original-session".into())],
     );
     assert_eq!(h.store.task(task).unwrap().unwrap(), original);
     h.runtime.shutdown().await;

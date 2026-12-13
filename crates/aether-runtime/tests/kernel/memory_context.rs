@@ -147,7 +147,7 @@ async fn finished_task(h: &Harness, objective: &str) -> (AgentId, TaskId) {
 
 fn scripted_task() -> Vec<aether_model::testing::ScriptedResponse> {
     vec![
-        ScriptedClient::text("Checking the release notes."),
+        ScriptedClient::tool_call("list_tasks", json!({})),
         ScriptedClient::tool_call("complete_task", json!({"summary": "done"})),
     ]
 }

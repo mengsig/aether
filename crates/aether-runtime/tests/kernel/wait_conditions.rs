@@ -27,7 +27,7 @@ async fn a_wait_deadline_wakes_the_agent_with_what_is_still_open() {
     .await;
     let (parent, _) = h
         .runtime
-        .create_agent(spec("split the work"), Actor::user())
+        .create_agent(interactive(spec("split the work")), Actor::user())
         .expect("parent");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     let note = loop {

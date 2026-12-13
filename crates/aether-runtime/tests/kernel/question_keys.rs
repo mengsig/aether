@@ -8,7 +8,7 @@ use aether_runtime::{QUESTION_ANSWERED, pending_questions};
 async fn asker(h: &Harness) -> (AgentId, aether_core::id::RunId, u64) {
     let (agent, _) = h
         .runtime
-        .create_agent(spec("paint it"), Actor::user())
+        .create_agent(interactive(spec("paint it")), Actor::user())
         .expect("create");
     h.wait_until(agent.id, |s| matches!(s, AgentStatus::Waiting { .. }))
         .await;
@@ -198,7 +198,7 @@ async fn the_twenty_first_and_later_questions_still_go_through() {
     let h = harness(waits_again(vec![ScriptedClient::tool_calls(&calls, None)])).await;
     let (agent, _) = h
         .runtime
-        .create_agent(spec("paint it"), Actor::user())
+        .create_agent(interactive(spec("paint it")), Actor::user())
         .expect("create");
     let events = wait_until_events(h.store.as_ref(), agent.id, |events| {
         events
