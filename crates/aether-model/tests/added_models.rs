@@ -379,6 +379,41 @@ add_models = [
 }
 
 #[test]
+fn editing_the_legacy_id_preserves_the_floating_override_and_releases_its_other_aliases() {
+    let models = load(
+        r#"
+[providers.codex]
+add_models = [
+    { id = "astra", aliases = ["local-astra"], capabilities_from = "astra", capabilities = { context_window = 65536 } },
+    { id = "gpt-6.2-astra", aliases = [], capabilities_from = "sol" },
+    { id = "custom-astra", aliases = ["local-astra"] },
+]
+"#,
+    );
+    let resolve = |id| models.resolve(&ModelRef::new("codex", id)).unwrap().model;
+    assert_eq!(resolve("astra").id, "gpt-6.3-astra");
+    assert_eq!(resolve("astra").capabilities.context_window, 65_536);
+    assert_eq!(resolve("local-astra").id, "custom-astra");
+    assert_eq!(
+        resolve("gpt-6.2-astra").capabilities,
+        resolve("sol").capabilities
+    );
+}
+
+#[test]
+fn a_legacy_self_alias_does_not_move_with_a_floating_override() {
+    let models = load(
+        r#"
+[providers.codex]
+add_models = [{ id = "astra", aliases = ["gpt-6.2-astra"], capabilities_from = "astra" }]
+"#,
+    );
+    let resolve = |id| models.resolve(&ModelRef::new("codex", id)).unwrap().model;
+    assert_eq!(resolve("astra").id, "gpt-6.3-astra");
+    assert_eq!(resolve("gpt-6.2-astra").id, "gpt-6.2-astra");
+}
+
+#[test]
 fn a_malformed_entry_is_refused_naming_the_file_and_the_entry() {
     let entry = |body: &str| format!("[[providers.claude-code.add_models]]\n{body}\n");
     for (body, expected) in [

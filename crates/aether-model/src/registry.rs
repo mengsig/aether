@@ -809,9 +809,10 @@ fn apply_model_overrides(
         let model = added_model(def, added, builtin)?;
         let target = model_override_target(def, &model.id);
         if let Some(replay) = &mut promotion {
-            replay.record_override(def, &model.id, target, aliases_omitted);
+            replay.add_override(def, model, target, aliases_omitted);
+        } else {
+            add_model(def, model, target);
         }
-        add_model(def, model, target);
         Ok(())
     });
     if let Some(replay) = promotion {
@@ -827,7 +828,7 @@ struct AstraAliasReplay {
     implicit_legacy_alias: bool,
     keep_promoted_alias: bool,
     legacy_before_floating_override: Option<ModelDef>,
-    floating_override_is_latest: bool,
+    floating_override: Option<ModelDef>,
 }
 
 // Replay using the 1.5.5 order. The new model is available by full ID for inheritance.
@@ -856,38 +857,41 @@ fn begin_astra_alias_replay(def: &mut ProviderDef) -> Option<AstraAliasReplay> {
         implicit_legacy_alias: true,
         keep_promoted_alias: true,
         legacy_before_floating_override: None,
-        floating_override_is_latest: false,
+        floating_override: None,
     })
 }
 
 impl AstraAliasReplay {
-    fn record_override(
+    fn add_override(
         &mut self,
-        def: &ProviderDef,
-        id: &str,
+        def: &mut ProviderDef,
+        model: ModelDef,
         target: Option<usize>,
         aliases_omitted: bool,
     ) {
         let legacy = &def.models[self.current_index];
         debug_assert_eq!(legacy.id, LEGACY_ASTRA);
-        if id == LEGACY_ASTRA {
+        if model.id == LEGACY_ASTRA {
             self.implicit_legacy_alias = false;
-            return;
         }
-        let target = target.map(|index| def.models[index].id.as_str());
-        match target {
-            Some(LEGACY_ASTRA) if self.implicit_legacy_alias => {
-                debug_assert!(legacy.matches(ASTRA_ALIAS));
-                self.legacy_before_floating_override
-                    .get_or_insert_with(|| legacy.clone());
-                self.floating_override_is_latest = true;
-            }
-            Some(CURRENT_ASTRA) | None if id == CURRENT_ASTRA => {
-                self.keep_promoted_alias = aliases_omitted;
-                self.floating_override_is_latest = false;
-            }
-            Some(CURRENT_ASTRA) => self.floating_override_is_latest = false,
-            _ => {}
+        let targets_floating = self.implicit_legacy_alias && target == Some(self.current_index);
+        if targets_floating {
+            debug_assert!(legacy.matches(ASTRA_ALIAS));
+            self.legacy_before_floating_override
+                .get_or_insert_with(|| legacy.clone());
+        }
+        let target_id = target.map(|index| def.models[index].id.as_str());
+        let declares_promoted =
+            model.id == CURRENT_ASTRA && matches!(target_id, None | Some(CURRENT_ASTRA));
+        if declares_promoted {
+            self.keep_promoted_alias = aliases_omitted;
+        }
+        if declares_promoted || target_id == Some(CURRENT_ASTRA) {
+            self.floating_override = None;
+        }
+        add_model(def, model, target);
+        if targets_floating {
+            self.floating_override = Some(def.models[self.current_index].clone());
         }
     }
 
@@ -904,28 +908,29 @@ impl AstraAliasReplay {
         let mut legacy = def.models.remove(self.current_index);
         debug_assert_eq!(legacy.id, LEGACY_ASTRA);
         debug_assert_eq!(promoted.id, CURRENT_ASTRA);
-        let other_claims_astra = def.model(ASTRA_ALIAS).is_some();
-        let promoted_claims_astra = promoted.matches(ASTRA_ALIAS);
-        // Preserve the legacy default if 6.3 has other explicit aliases.
-        if self.implicit_legacy_alias
-            && !other_claims_astra
-            && (self.keep_promoted_alias || promoted_claims_astra)
-        {
-            // An override keyed by the floating alias follows the default model.
-            if self.floating_override_is_latest
-                && let Some(original) = self.legacy_before_floating_override
-            {
-                let override_model = std::mem::replace(&mut legacy, original);
-                replace_aliased_model(&mut promoted, override_model);
+        let explicit_legacy_claim = !self.implicit_legacy_alias && legacy.matches(ASTRA_ALIAS);
+        let promotes_alias = self.keep_promoted_alias || promoted.matches(ASTRA_ALIAS);
+        if promotes_alias && !explicit_legacy_claim && def.model(ASTRA_ALIAS).is_none() {
+            if let Some(mut model) = self.floating_override {
+                if self.implicit_legacy_alias {
+                    if let Some(original) = self.legacy_before_floating_override {
+                        legacy = original;
+                    }
+                    model.aliases.retain(|alias| alias != LEGACY_ASTRA);
+                } else {
+                    // The explicit 6.2 entry released these aliases for other models to claim.
+                    model
+                        .aliases
+                        .retain(|alias| !legacy.matches(alias) && def.model(alias).is_none());
+                }
+                replace_aliased_model(&mut promoted, model);
             }
-            legacy.aliases.retain(|alias| alias != ASTRA_ALIAS);
-        }
-        if self.keep_promoted_alias
-            && !other_claims_astra
-            && !legacy.matches(ASTRA_ALIAS)
-            && !promoted.matches(ASTRA_ALIAS)
-        {
-            promoted.aliases.push(ASTRA_ALIAS.into());
+            if self.implicit_legacy_alias {
+                legacy.aliases.retain(|alias| alias != ASTRA_ALIAS);
+            }
+            if !promoted.matches(ASTRA_ALIAS) {
+                promoted.aliases.push(ASTRA_ALIAS.into());
+            }
         }
         def.models.insert(self.current_index, promoted);
         def.models.insert(self.legacy_index, legacy);
