@@ -1,4 +1,5 @@
 import {expect} from '@playwright/test';
+import {submitAgent} from './browser.js';
 import {until} from './host.js';
 
 /** @typedef {import('@playwright/test').Page} Page */
@@ -12,9 +13,10 @@ async function seedAgent(fixture,objective,name) {
   expect(objective.length).toBeGreaterThan(0);
   const reply=await fixture.request({cmd:'create_agent',name,role:'chat',objective,
     model:{provider:'mock',model:'mock-1'},scope:{workspace_root:fixture.workspace,network:'allowed'},
-    config:{long_lived:true,effort:'low'},approval:{require_for:['external']}});
+    config:{long_lived:true,effort:'low',interactive:true},approval:{require_for:['external']}});
   expect(reply.reply).toBe('agent');
   expect(reply.data.id).toMatch(/^agt_[0-9A-Z]{26}$/);
+  expect(reply.data.config.interactive).toBe(true);
   return /** @type {string} */ (reply.data.id);
 }
 
@@ -57,9 +59,9 @@ async function checkApproval(page,fixture,decision) {
 
 /** @param {Page} page @param {Fixture} fixture */
 async function checkQuestion(page,fixture) {
-  const agent=await seedAgent(fixture,'live acceptance question','Live question');
+  const agent=await submitAgent(page,fixture,'live acceptance question','Live question');
   const attention=await until(()=>fixture.request({cmd:'get_attention'}),
-    value=>value.data.questions.some((/** @type {Question} */ item)=>item.agent===agent),'ask_user question');
+    value=>value.data.questions.some((/** @type {Question} */ item)=>item.agent===agent),'ask_user question from browser-started root',5000);
   const question=/** @type {Question} */ (attention.data.questions.find((/** @type {Question} */ item)=>item.agent===agent));
   expect(question.question_seq).toBeGreaterThan(0);
   expect(question.question).toBe('Which acceptance color should I use?');
