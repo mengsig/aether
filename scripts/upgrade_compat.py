@@ -15,8 +15,9 @@ It downloads the previous release (scripts/upgrade_compat_release.py), then:
    SSH, and checks a command the daemon is too old for is refused cleanly;
 3. upgrades the previous release's store, killing the new daemon mid-upgrade
    (scripts/upgrade_compat_migration.py);
-4. starts this build's daemon on the upgraded store and replaces the installed
-   binary mid-session again: the bridge must stay the daemon's own build.
+4. starts this build's daemon and replaces the installed binary mid-session
+   again: the bridge must stay the daemon's own build. If both builds use the
+   same schema, uses the untouched store and then reopens it with the old build.
 
 Linux only. docs/ci.md describes the lane and its workflow.
 """
@@ -33,7 +34,10 @@ import tempfile
 import time
 
 from upgrade_compat_fixture import Daemon, Fixture, LaneFailure, require
-from upgrade_compat_migration import check_interrupted_migration
+from upgrade_compat_migration import (
+    STORE_FILE, agent_ids, backup_written, check_interrupted_migration, event_history,
+    schema_version, stamp,
+)
 import upgrade_compat_release as release
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -174,8 +178,8 @@ def previous_daemon_cases(fixture, binaries):
 
 
 def new_daemon_case(fixture, binaries, store):
-    """Case 4: this build's daemon keeps its own bridge across a replaced binary."""
-    step("this build's daemon on the upgraded store, a session across a replaced binary")
+    """This build's daemon keeps its own bridge across a replaced binary."""
+    step("this build's daemon opens the previous release's store and keeps its bridge")
     fixture.data = store
     fixture.install(binaries.new)
     daemon = Daemon(fixture, fixture.installed, "new-daemon")
@@ -191,6 +195,34 @@ def new_daemon_case(fixture, binaries, store):
     daemon.stop(binaries.new)
     print(f"  both bridges ran {command.name}, the daemon's own build")
     print("  the previous release's bridge, now installed, reached this build's daemon")
+
+
+def check_same_schema_round_trip(fixture, binaries, pristine):
+    """Open the untouched store with both builds and keep their history."""
+    store = pristine / STORE_FILE
+    version = stamp(store)
+    before_agents = agent_ids(store)
+    before_events = event_history(store)
+    require(before_agents, "the previous release's store has no agents")
+    new_daemon_case(fixture, binaries, pristine)
+
+    after_agents = agent_ids(store)
+    after_events = event_history(store)
+    require(before_agents < after_agents and before_events < after_events,
+            "the new build did not keep the previous history and add its own")
+    require(stamp(store) == version and not backup_written(pristine),
+            f"opening the schema {version} store changed its version or took a migration backup")
+
+    step(f"the previous release reopens the candidate-written schema {version} store")
+    daemon = Daemon(fixture, binaries.previous, "previous-after-downgrade")
+    welcome = daemon.wait_ready(binaries.negotiate)
+    require(welcome is not None and welcome["schema_version"] == version,
+            f"the previous release did not reopen schema {version}:\n{daemon.log_tail()}")
+    daemon.stop(binaries.previous)
+    require(stamp(store) == version, "the downgrade changed the stored schema version")
+    require(after_agents <= agent_ids(store) and after_events <= event_history(store),
+            "the downgrade lost agents or event history")
+    print(f"  both builds kept schema {version} and preserved prior agents and event records")
 
 
 def resolve_binaries(args, scratch):
@@ -237,7 +269,10 @@ def main(argv):
         pristine = previous_daemon_cases(fixture, binaries)
         step("an interrupted upgrade of the previous release's store")
         upgraded = check_interrupted_migration(fixture, binaries, pristine)
-        new_daemon_case(fixture, binaries, upgraded)
+        if stamp(pristine / STORE_FILE) == schema_version():
+            check_same_schema_round_trip(fixture, binaries, pristine)
+        else:
+            new_daemon_case(fixture, binaries, upgraded)
     except LaneFailure as failure:
         print(f"\nupgrade lane FAILED: {failure}\nsandbox kept in {root}", file=sys.stderr)
         return 1

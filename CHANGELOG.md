@@ -4,6 +4,64 @@ What each release of Aether brings, newest first. Aether follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The section of a
 release is also the text of its GitHub release.
 
+## Unreleased
+
+### Fixed
+
+- **A woken Codex agent keeps its thread (#565).** A turn was reported over
+  before its app-server exited, and the server holds the thread's writer
+  lock until it does, so an immediate wake such as the completion reminder
+  met "thread … already has an active writer" and started a fresh thread
+  holding only the task. A turn now ends once the server's process group is
+  gone. When a session is lost after all, on Codex or Claude Code, an
+  `engine.session_lost` event records the engine's error, and the fresh
+  session is sent the transcript since the checkpoint, so the agent
+  continues instead of starting over.
+
+## 1.5.6
+
+Released 2026-12-13. Unattended tasks finish with fewer unnecessary turns,
+and the daemon keeps saved results readable during a timed shutdown.
+Archon 1.7.2 recommends Aether 1.5.6.
+
+### Before updating
+
+- **A 1.5.5 store opens as is.** Both versions use schema 35. Updating from
+  1.5.5 runs no migration and takes no migration backup. A fresh installation
+  creates a schema 35 store.
+- **1.5.5 can reopen a store written by 1.5.6.** Stop the 1.5.6 daemon before
+  starting 1.5.5. No backup restore is needed.
+- Stores from 1.5.4 and earlier still migrate to schema 35. See the 1.5.5
+  upgrade notes below.
+
+### Fixed
+
+- Unattended agents get guidance to proceed with a stated assumption when
+  nobody can answer. A one-shot worker with no active children can finish with
+  its first written result, saving a follow-up turn.
+- Agents receive instructions for keeping a service running after the task
+  ends and for waiting on native background jobs.
+- If the daemon has already saved a result, a delayed SQLite checkpoint no
+  longer keeps shutdown waiting. The stop command reports deadline failures.
+
+### Benchmark
+
+Terminal-Bench 4 used Claude Sonnet 5.5 at high effort on the 12-task
+`seed-20261201` subset, with one trial per task and arm.
+
+| Arm | Passed | Cost per task | Median wall time |
+| --- | ---: | ---: | ---: |
+| Archon 1.7.2 | 5/12 | $1.30 | 10.6 min |
+| Aether 1.5.6 | 4/12 | $0.52 | 5.3 min |
+| Native Claude Code | 3/12 | $0.56 | 5.8 min |
+| Archon, vendor prompt removed | 3/12 | $1.15 | 9.7 min |
+| Aether, vendor prompt removed | 2/12 | $0.54 | 5.8 min |
+
+All paired sign tests had p ≥ 0.5. This 12-task sample did not establish
+statistical significance. Costs are notional subscription-equivalent
+dollars. Infrastructure failures were excluded and rerun. Store compatibility
+is the only runtime code difference from the benchmarked build.
+
 ## 1.5.5
 
 Released 2026-12-11. Event reads are faster on large stores, old finished runs
