@@ -98,8 +98,7 @@ pub(super) struct StreamState {
     /// The in-flight assistant message's deltas, under the id it is recorded
     /// under, so a client can retire the live text once it commits.
     pub(super) deltas: DeltaStream,
-    /// Inbox cursor at the first output delta of the in-flight assistant message.
-    message_cursor: Option<u64>,
+    prose_cursors: ProseCursors,
     /// Thinking streamed for the in-flight message. Codex streams reasoning
     /// only as deltas, so its commit carries none unless folded in from here.
     pub(super) thinking: String,
@@ -227,7 +226,7 @@ impl StreamState {
             protocol_notes: 0,
             invocation_since: tokio::time::Instant::now(),
             deltas: DeltaStream::new(InvocationId::new()),
-            message_cursor: None,
+            prose_cursors: ProseCursors::default(),
             thinking: String::new(),
             thinking_truncated: false,
             text: String::new(),
@@ -361,6 +360,41 @@ pub(super) struct PendingCall {
     pub(super) started: Instant,
 }
 
+/// A native request may commit several assistant blocks, even across a steer acknowledgement.
+#[derive(Default)]
+struct ProseCursors {
+    block: Option<u64>,
+    request: Option<u64>,
+    by_id: BTreeMap<String, u64>,
+    unidentified: bool,
+}
+
+impl ProseCursors {
+    const MAX_REQUESTS: usize = 256;
+
+    fn start_request(&mut self, id: Option<String>, inbox_cursor: u64) {
+        // A commit may supply the first request id after its deltas have already arrived.
+        let start = self.block.unwrap_or(inbox_cursor);
+        debug_assert!(start <= inbox_cursor);
+        // After an anonymous block, a newly seen id could name that earlier request.
+        let can_track = !self.unidentified && self.by_id.len() < Self::MAX_REQUESTS;
+        self.request = Some(match id.filter(|id| !id.is_empty()) {
+            Some(id) if can_track => *self.by_id.entry(id).or_insert(start),
+            Some(id) => self.by_id.get(&id).copied().unwrap_or(0),
+            None => {
+                self.unidentified = true;
+                0
+            }
+        });
+        debug_assert!(self.by_id.len() <= Self::MAX_REQUESTS);
+    }
+
+    fn commit_block(&mut self, inbox_cursor: u64) -> u64 {
+        let block = self.block.take().unwrap_or(inbox_cursor);
+        self.request.unwrap_or(block).min(block)
+    }
+}
+
 pub(super) fn handle_event(
     runtime: &Arc<Runtime>,
     ctx: &mut TurnCtx,
@@ -373,7 +407,10 @@ pub(super) fn handle_event(
         flush_accounting(runtime, ctx, &mut state.accounting)?;
     }
     if matches!(event, EngineEvent::Delta(_)) && super::driver::event_may_start_request(&event) {
-        state.message_cursor.get_or_insert(ctx.agent.inbox_cursor);
+        state
+            .prose_cursors
+            .block
+            .get_or_insert(ctx.agent.inbox_cursor);
     }
     match event {
         EngineEvent::Session { id, model, tools } => {
@@ -430,6 +467,15 @@ pub(super) fn handle_event(
                 state.block_started(*index);
             }
             let delta = match se {
+                StreamEvent::MessageStart {
+                    provider_message_id,
+                    ..
+                } => {
+                    state
+                        .prose_cursors
+                        .start_request(provider_message_id, ctx.agent.inbox_cursor);
+                    None
+                }
                 StreamEvent::TextDelta { text, .. } => {
                     if !text.trim().is_empty() {
                         crate::turn::reply_obligation::answer(ctx);
@@ -659,10 +705,7 @@ pub(super) fn handle_event(
                 at,
             )?;
             runtime.apply_held_through_lock(hold, commit, ctx.agent.id, "the engine's message")?;
-            let started_at_cursor = state
-                .message_cursor
-                .take()
-                .unwrap_or(ctx.agent.inbox_cursor);
+            let started_at_cursor = state.prose_cursors.commit_block(ctx.agent.inbox_cursor);
             if has_text
                 && started_at_cursor == ctx.agent.inbox_cursor
                 && model.as_deref() != Some(SYNTHETIC_ERROR_MODEL)

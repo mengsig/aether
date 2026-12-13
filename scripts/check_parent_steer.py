@@ -24,7 +24,8 @@ CORRECTION = "Check the release build instead."
 NEW = "The release build passes."
 IN_FLIGHT = "Only the debug artifact passed."
 TIMEOUT = 8
-EXPECTED_TURNS = {"stale": 2, "stale-after-reply": 2, "in-flight": 2, "fresh": 1}
+EXPECTED_TURNS = {"stale": 2, "stale-after-reply": 2, "in-flight": 2,
+                  "split": 2, "late-id": 2, "replayed-block": 2, "start-only": 2, "fresh": 1}
 
 
 def call(bridge, tool, **arguments):
@@ -82,9 +83,50 @@ def parent(args, state):
         bridge.close()
 
 
-def assistant(text):
-    emit({"type": "assistant", "message": {"id": uuid.uuid4().hex, "role": "assistant", "model": "mock",
-                                          "content": [{"type": "text", "text": text}]}})
+def assistant_block(block, message_id):
+    emit({"type": "assistant", "message": {"id": message_id, "role": "assistant", "model": "mock",
+                                          "content": [block]}})
+
+
+def assistant(text, message_id=None):
+    assistant_block({"type": "text", "text": text}, message_id or uuid.uuid4().hex)
+
+
+def delta(index, kind, value):
+    emit({"type": "stream_event", "event": {"type": "content_block_delta", "index": index,
+          "delta": {"type": f"{kind}_delta", kind: value}}})
+
+
+def child_receipt(state, case):
+    assistant(OLD)
+    request_id = uuid.uuid4().hex
+    split = case in ("split", "late-id", "replayed-block")
+    if case == "in-flight":
+        delta(0, "text", IN_FLIGHT)
+    elif split:
+        delta(0, "thinking", "Inspect the debug output")
+        assistant_block({"type": "thinking", "thinking": "Inspect the debug output"},
+                        None if case == "late-id" else request_id)
+    elif case == "start-only":
+        emit({"type": "stream_event", "event": {"type": "message_start",
+              "message": {"id": request_id, "model": "mock"}}})
+    steer = json.loads(input())
+    assert steer["type"] == "user" and CORRECTION in str(steer["message"]), steer
+    emit(dict(steer, isReplay=True))
+    deadline = time.monotonic() + TIMEOUT
+    while not (state / "consumed").is_file():
+        assert time.monotonic() < deadline, "the daemon never recorded the acknowledgement"
+        time.sleep(0.02)
+    if case == "replayed-block":
+        assistant(NEW)
+    if split or case in ("in-flight", "start-only"):
+        if split:
+            delta(1, "text", IN_FLIGHT)
+        assistant(IN_FLIGHT, request_id)
+        return IN_FLIGHT
+    if case != "stale":
+        assistant(NEW)
+    return NEW if case == "fresh" else OLD
 
 
 def mock_claude(args, state, case):
@@ -106,25 +148,7 @@ def mock_claude(args, state, case):
         answer = NEW
         assistant(answer)
     else:
-        answer = OLD
-        assistant(answer)
-        if case == "in-flight":
-            emit({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0,
-                  "delta": {"type": "text_delta", "text": IN_FLIGHT}}})
-        steer = json.loads(input())
-        assert steer["type"] == "user" and CORRECTION in str(steer["message"]), steer
-        emit(dict(steer, isReplay=True))
-        deadline = time.monotonic() + TIMEOUT
-        while not (state / "consumed").is_file():
-            assert time.monotonic() < deadline, "the daemon never recorded the acknowledgement"
-            time.sleep(0.02)
-        if case == "in-flight":
-            answer = IN_FLIGHT
-            assistant(answer)
-        elif case != "stale":
-            assistant(NEW)
-        if case == "fresh":
-            answer = NEW
+        answer = child_receipt(state, case)
     emit({"type": "result", "subtype": "success", "session_id": session, "result": answer,
           "is_error": False, "usage": {"input_tokens": 3, "output_tokens": 1}})
 

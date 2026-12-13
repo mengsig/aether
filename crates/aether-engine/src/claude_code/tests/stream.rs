@@ -551,7 +551,14 @@ fn parses_observed_assistant_and_tool_results() {
     let mut st = ParseState::default();
     let assistant = r#"{"type":"assistant","message":{"model":"claude-sonnet-5","content":[{"type":"text","text":"I'll run it."},{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"echo hi"}}],"usage":{"input_tokens":2,"cache_creation_input_tokens":12495,"cache_read_input_tokens":18534,"output_tokens":8}}}"#;
     let events = parse_line(assistant, &mut st);
-    match &events[0] {
+    assert!(matches!(
+        events[0],
+        EngineEvent::Delta(StreamEvent::MessageStart {
+            provider_message_id: None,
+            ..
+        })
+    ));
+    match &events[1] {
         EngineEvent::Assistant {
             content,
             usage,
