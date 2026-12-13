@@ -276,8 +276,6 @@ pub enum EngineEvent {
     },
     /// Live streaming delta, same shape as the model adapters produce.
     Delta(StreamEvent),
-    /// Associates subsequent assistant blocks with a provider request, including replays.
-    AssistantRequest { provider_message_id: Option<String> },
     /// One complete assistant message (one model call inside the engine).
     Assistant {
         content: Vec<ContentBlock>,

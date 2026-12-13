@@ -37,7 +37,7 @@ pub struct ParseState {
     /// bounded without evicting the message still being streamed.
     usage_order: VecDeque<UsageRequestId>,
     streaming_message: Option<UsageRequestId>,
-    /// The last request identity forwarded, including assistant-only streams.
+    /// The request whose start was last forwarded, including assistant-only streams.
     announced_message: Option<String>,
     /// Keys minted here so far.
     minted: u64,
@@ -116,15 +116,19 @@ impl ParseState {
     }
 
     /// Real stream starts and assistant-only blocks identify the same model request.
-    fn request_identity(&mut self, message: &Value) -> Option<EngineEvent> {
+    fn message_start(&mut self, message: &Value) -> Option<EngineEvent> {
         let id = message.get("id").and_then(Value::as_str);
         if id.is_some() && id == self.announced_message.as_deref() {
             return None;
         }
         self.announced_message = id.map(str::to_owned);
-        Some(EngineEvent::AssistantRequest {
+        Some(EngineEvent::Delta(StreamEvent::MessageStart {
             provider_message_id: self.announced_message.clone(),
-        })
+            model: message
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        }))
     }
 
     /// The key the open message's own events belong to. A stream whose
@@ -258,7 +262,7 @@ pub fn parse_line(line: &str, state: &mut ParseState) -> Vec<EngineEvent> {
             };
             state.tool_names.clear();
             // Without stream starts the first committed block identifies its request.
-            events.extend(state.request_identity(message));
+            events.extend(state.message_start(message));
             events.push(EngineEvent::Assistant {
                 content,
                 usage: None,
@@ -476,7 +480,7 @@ fn stream_deltas(event: &Value, state: &mut ParseState) -> Vec<EngineEvent> {
             };
             state.streaming_message = Some(key.clone());
             let mut events = Vec::new();
-            events.extend(state.request_identity(message));
+            events.extend(state.message_start(message));
             if let Some(usage) = message.get("usage") {
                 events.extend(state.account_usage(
                     key,

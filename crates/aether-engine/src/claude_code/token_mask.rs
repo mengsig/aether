@@ -162,7 +162,6 @@ impl HeldDeltas {
                     | StreamEvent::MessageStop
                     | StreamEvent::Stop { .. },
                 )
-                | EngineEvent::AssistantRequest { .. }
                 | EngineEvent::Assistant { .. }
                 | EngineEvent::Done(_) => self.flush_all(token, &mut out),
                 // Notes, usage and background tasks arrive between the deltas
