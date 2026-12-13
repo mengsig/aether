@@ -764,7 +764,8 @@ fn apply_override(def: &mut ProviderDef, o: ProviderOverride) -> Result<(), Regi
     } else if o
         .add_models
         .iter()
-        .any(|model| model.id == "gpt-6.2-astra" && model.aliases.iter().any(|a| a == "astra"))
+        .rfind(|model| model.id == "gpt-6.2-astra")
+        .is_some_and(|model| model.aliases.iter().any(|alias| alias == "astra"))
     {
         restore_legacy_astra_alias(def);
     }

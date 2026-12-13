@@ -213,14 +213,26 @@ fn silent_parent_note(runtime: &Runtime, agent: &Agent) -> Result<String> {
     )
 }
 
-/// The stored record of the agent's parent, `None` for a root or a parent
-/// whose record is gone.
-pub(crate) fn load_parent(runtime: &Runtime, agent: &Agent) -> Result<Option<Agent>> {
-    let Some(parent) = agent.parent else {
-        return Ok(None);
+/// The stored parent and whether a silent parent leaves an operator available.
+pub(crate) fn asking_context(runtime: &Runtime, agent: &Agent) -> Result<(Option<Agent>, bool)> {
+    let Some(parent_id) = agent.parent else {
+        return Ok((None, false));
     };
-    debug_assert_ne!(parent, agent.id, "an agent is never its own parent");
-    Ok(runtime.store.agent(parent)?)
+    debug_assert_ne!(parent_id, agent.id, "an agent is never its own parent");
+    let parent = runtime.store.agent(parent_id)?;
+    debug_assert!(parent.as_ref().is_none_or(|parent| parent.id == parent_id));
+    let operator_available = match parent.as_ref() {
+        Some(parent) if aether_core::agent::why_agent_is_silent(Some(parent)).is_some() => {
+            let lineage = if parent.parent.is_none() {
+                parent
+            } else {
+                agent
+            };
+            crate::commands::has_operator(runtime, lineage)?
+        }
+        _ => false,
+    };
+    Ok((parent, operator_available))
 }
 
 /// What to do when the agent you would ask cannot answer.

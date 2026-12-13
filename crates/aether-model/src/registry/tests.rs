@@ -98,6 +98,29 @@ fn an_unpriced_subscription_model_borrows_its_api_twins_price() {
     assert_eq!(resolve("openai/astra").model.id, "gpt-6.3-astra");
 }
 
+#[test]
+fn an_astra_alias_retracted_by_a_later_override_keeps_the_default() {
+    let mut registry = Registry::builtin();
+    let file = toml::from_str(
+        r#"
+[[providers.codex.add_models]]
+id = "gpt-6.2-astra"
+aliases = ["astra"]
+[[providers.codex.add_models]]
+id = "gpt-6.2-astra"
+name = "Astra 6.2 by ID"
+"#,
+    )
+    .unwrap();
+    registry.apply_overrides(file).unwrap();
+    let codex = registry.provider("codex").unwrap();
+    assert_eq!(codex.model("astra").unwrap().id, "gpt-6.3-astra");
+    assert_eq!(
+        codex.model("gpt-6.2-astra").unwrap().name,
+        "Astra 6.2 by ID"
+    );
+}
+
 /// The builtin registry plus an operator's `gpt-unpriced` on both `codex` and
 /// `openai`, neither with a price: a twin that publishes no per-token rate.
 fn registry_with_an_unpriced_twin() -> Registry {

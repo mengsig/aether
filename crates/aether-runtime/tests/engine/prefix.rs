@@ -341,6 +341,7 @@ async fn asking_guidance_follows_the_parents_ability_to_answer() {
         model: Some(ModelRef::new("claude-code", "haiku")),
         config: Some(AgentConfig {
             long_lived: true,
+            interactive: Some(true),
             approval: ApprovalPolicy::none(),
             ..Default::default()
         }),
@@ -372,6 +373,10 @@ async fn asking_guidance_follows_the_parents_ability_to_answer() {
         "{node_prompt}"
     );
     assert!(!node_prompt.contains("send_message to"), "{node_prompt}");
+    assert!(
+        !node_prompt.contains("host's question tool"),
+        "{node_prompt}"
+    );
     let live_prompt = prompt_of("under-live");
     assert!(
         live_prompt.contains(&format!("send_message to {}", live.id)),
@@ -405,5 +410,6 @@ async fn asking_guidance_follows_the_parents_ability_to_answer() {
         resumed.contains("nobody above you can answer") && !resumed.contains("send_message to"),
         "a retained session is told its parent can no longer answer: {resumed}"
     );
+    assert!(resumed.contains("host's question tool"), "{resumed}");
     h.runtime.shutdown().await;
 }

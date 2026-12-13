@@ -746,7 +746,7 @@ pub(super) async fn drive(
                     }
                 }
                 Some(EngineEvent::Question { request_id, .. }) if !has_operator(runtime, &ctx.agent)? => {
-                    super::steering::decline_headless_question(decisions.as_ref(), request_id, &engine_cancel).await?;
+                    super::steering::decline_headless_question(decisions.as_ref(), request_id, &engine_cancel)?;
                 }
                 Some(EngineEvent::Question { request_id, prompt }) => {
                     // Shown as the agent asking; the person's reply is routed back below.

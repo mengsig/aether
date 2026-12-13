@@ -46,6 +46,17 @@ pub fn tree_position(agent: &Agent) -> String {
 }
 
 pub fn role_task(agent: &Agent, task: Option<&Task>, parent: Option<&Agent>) -> String {
+    let operator_available =
+        parent.is_some_and(|p| p.parent.is_none() && p.config.interactive != Some(false));
+    role_task_with_operator(agent, task, parent, operator_available)
+}
+
+pub(crate) fn role_task_with_operator(
+    agent: &Agent,
+    task: Option<&Task>,
+    parent: Option<&Agent>,
+    operator_available: bool,
+) -> String {
     let mut out = assignment(agent, task, |task| {
         format!(
             "Task {} ({}, priority {:?}):",
@@ -54,14 +65,18 @@ pub fn role_task(agent: &Agent, task: Option<&Task>, parent: Option<&Agent>) -> 
             task.priority
         )
     });
-    let _ = write!(out, "\n\n{}", asking_guidance(agent, parent));
+    let _ = write!(
+        out,
+        "\n\n{}",
+        asking_guidance(agent, parent, operator_available)
+    );
     out
 }
 
 pub(super) fn role_task_prefix(agent: &Agent, task: Option<&Task>) -> String {
     let mut out = assignment(agent, task, |task| format!("Task {}:", task.id));
     if agent.parent.is_none() {
-        let _ = write!(out, "\n\n{}", asking_guidance(agent, None));
+        let _ = write!(out, "\n\n{}", asking_guidance(agent, None, false));
     }
     out
 }
@@ -143,13 +158,17 @@ const WHEN_TO_ASK: &str = "Ask whenever the answer changes what gets built and i
      relay the answer.";
 
 const NOBODY_TO_ASK: &str = "Asking: nobody above you can answer a question. With a clear \
-    objective, keep acting. Otherwise decide and state your assumption visibly.";
+    objective, keep acting. Otherwise decide and state your assumption visibly";
 
 /// Clarification guidance for the operator or parent available to the agent.
-pub fn asking_guidance(agent: &Agent, parent_record: Option<&Agent>) -> String {
+fn asking_guidance(
+    agent: &Agent,
+    parent_record: Option<&Agent>,
+    operator_available: bool,
+) -> String {
     let Some(parent) = agent.parent else {
         if agent.config.interactive == Some(false) {
-            return NOBODY_TO_ASK.to_owned();
+            return format!("{NOBODY_TO_ASK}.");
         }
         return format!(
             "Asking: when a message opens a conversation or ends in a check-in (\"Ok?\", \
@@ -163,7 +182,12 @@ pub fn asking_guidance(agent: &Agent, parent_record: Option<&Agent>) -> String {
     debug_assert_ne!(parent, agent.id, "an agent is never its own parent");
     debug_assert!(parent_record.is_none_or(|record| record.id == parent));
     if why_agent_is_silent(parent_record).is_some() {
-        return NOBODY_TO_ASK.to_owned();
+        let suffix = if operator_available {
+            ", or use the host's question tool if it provides one."
+        } else {
+            "."
+        };
+        return format!("{NOBODY_TO_ASK}{suffix}");
     }
     format!(
         "Asking: your parent ({parent}) answers your questions. With a clear objective, keep \
@@ -197,7 +221,11 @@ pub(super) fn api_runtime_state(inputs: &ContextInputs<'_>) -> String {
         );
     }
     if inputs.agent.parent.is_some() {
-        let _ = write!(out, "\n\n{}", asking_guidance(inputs.agent, inputs.parent));
+        let _ = write!(
+            out,
+            "\n\n{}",
+            asking_guidance(inputs.agent, inputs.parent, inputs.operator_available)
+        );
     }
     out
 }

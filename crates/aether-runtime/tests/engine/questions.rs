@@ -3,6 +3,7 @@ use super::*;
 #[derive(Clone, Copy, Debug)]
 enum QuestionChannel {
     Open,
+    Full,
     Closed,
     Missing,
 }
@@ -26,7 +27,18 @@ impl Engine for QuestionEngine {
     ) -> Result<EngineRun, EngineError> {
         let (events, rx) = mpsc::channel(8);
         let (decisions, answers) = mpsc::channel::<aether_engine::PermissionDecision>(1);
-        let mut answers = if matches!(self.0, QuestionChannel::Open) {
+        let full = matches!(self.0, QuestionChannel::Full);
+        if full {
+            decisions
+                .try_send(aether_engine::PermissionDecision {
+                    request_id: "earlier-question".into(),
+                    allow: false,
+                    message: None,
+                    answer: None,
+                })
+                .expect("prefill the decision channel");
+        }
+        let mut answers = if matches!(self.0, QuestionChannel::Open | QuestionChannel::Full) {
             Some(answers)
         } else {
             drop(answers);
@@ -40,6 +52,11 @@ impl Engine for QuestionEngine {
                 })
                 .await
                 .expect("question delivered");
+            if full {
+                cancel.cancelled().await;
+                drop(answers);
+                return;
+            }
             if let Some(answers) = answers.as_mut() {
                 let answer = tokio::select! {
                     answer = answers.recv() => answer.expect("answer delivered"),
@@ -122,6 +139,39 @@ async fn a_native_question_in_a_headless_tree_continues_without_operator_input()
         assert!(!messages.iter().any(|(_, text)| text == "Which colour?"));
         parent = Some(agent.id);
     }
+    h.runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_full_native_question_reply_channel_cannot_stall_a_headless_turn() {
+    let h = harness_with_engine(
+        Arc::new(QuestionEngine(QuestionChannel::Full)),
+        Arc::new(Mutex::new(Vec::new())),
+        Arc::new(Mutex::new(Vec::new())),
+    )
+    .await;
+    let (agent, _) = h
+        .runtime
+        .create_agent(
+            CreateAgentSpec {
+                role: "assistant".into(),
+                objective: Some("Choose a colour".into()),
+                start: true,
+                ..Default::default()
+            },
+            Actor::user(),
+        )
+        .expect("create headless root");
+    assert_eq!(agent.config.interactive, Some(false));
+    let failed = tokio::time::timeout(
+        Duration::from_secs(3),
+        wait_for(h.store.as_ref(), agent.id, |a| {
+            a.status.kind() == AgentStatusKind::Failed
+        }),
+    )
+    .await
+    .expect("a full decision channel must not hold the turn open");
+    assert!(format!("{:?}", failed.status).contains("declining a headless engine question"));
     h.runtime.shutdown().await;
 }
 

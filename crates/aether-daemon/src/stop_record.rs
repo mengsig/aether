@@ -4,8 +4,9 @@
 //! Each daemon writes its own file, named by its pid, so a replacement that
 //! starts on the same socket never touches the record of the one it replaced.
 
-use std::fs::OpenOptions;
+use std::fs::{Metadata, OpenOptions};
 use std::io::{ErrorKind, Read};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -34,6 +35,25 @@ pub struct StopRecord {
 #[serde(deny_unknown_fields)]
 struct DeferredCheckpointV1 {
     pid: u32,
+    stop_file: StopFileIdentity,
+}
+
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StopFileIdentity {
+    device: u64,
+    inode: u64,
+    modified: (i64, i64),
+}
+
+impl From<&Metadata> for StopFileIdentity {
+    fn from(file: &Metadata) -> Self {
+        Self {
+            device: file.dev(),
+            inode: file.ino(),
+            modified: (file.mtime(), file.mtime_nsec()),
+        }
+    }
 }
 
 /// `<socket>.stop.<pid>.json`, beside the socket.
@@ -67,23 +87,29 @@ pub(crate) fn write(
         problems,
     };
     assert!(record.pid > 0, "a daemon has a process id");
+    let path = path_for(socket, record.pid);
+    let bytes = record_bytes(&record)?;
     if checkpoint_deferred && record.clean {
-        // Publish the detail before confirming a clean stop in the original format.
-        write_record(
-            &deferred_path(socket, record.pid),
-            &DeferredCheckpointV1 { pid: record.pid },
-        )?;
+        // Tie the detail to the staged record, even if a later daemon reuses the PID.
+        return aether_core::private_file::write_before_publish(&path, &bytes, |file| {
+            let detail = DeferredCheckpointV1 {
+                pid: record.pid,
+                stop_file: (&file.metadata()?).into(),
+            };
+            let bytes = record_bytes(&detail)?;
+            aether_core::private_file::write(&deferred_path(socket, record.pid), &bytes)
+        });
     }
-    write_record(&path_for(socket, record.pid), &record)
+    aether_core::private_file::write(&path, &bytes)
 }
 
-fn write_record(path: &Path, record: &impl Serialize) -> std::io::Result<()> {
+fn record_bytes(record: &impl Serialize) -> std::io::Result<Vec<u8>> {
     let bytes = serde_json::to_vec(record)?;
     assert!(
         bytes.len() as u64 <= MAX_RECORD_BYTES,
         "a stop record stays small"
     );
-    aether_core::private_file::write(path, &bytes)
+    Ok(bytes)
 }
 
 /// The stop the daemon with `pid` recorded beside `socket`, if any.
@@ -98,12 +124,27 @@ pub fn read(socket: &Path, pid: u32) -> anyhow::Result<Option<StopRecord>> {
 
 /// Whether a clean stop left its final WAL checkpoint deferred.
 pub fn checkpoint_deferred(socket: &Path, pid: u32) -> anyhow::Result<bool> {
-    let path = deferred_path(socket, pid);
-    let Some(record): Option<DeferredCheckpointV1> = read_record(&path)? else {
+    use anyhow::Context as _;
+    let Some(detail) = read_deferral(socket, pid)? else {
         return Ok(false);
     };
+    let path = path_for(socket, pid);
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => Ok(metadata.is_file() && detail.stop_file == (&metadata).into()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => {
+            Err(error).with_context(|| format!("checking the stop record {}", path.display()))
+        }
+    }
+}
+
+fn read_deferral(socket: &Path, pid: u32) -> anyhow::Result<Option<DeferredCheckpointV1>> {
+    let path = deferred_path(socket, pid);
+    let Some(record): Option<DeferredCheckpointV1> = read_record(&path)? else {
+        return Ok(None);
+    };
     check_pid(&path, record.pid, pid)?;
-    Ok(true)
+    Ok(Some(record))
 }
 
 fn read_record<T: serde::de::DeserializeOwned>(path: &Path) -> anyhow::Result<Option<T>> {
@@ -200,7 +241,7 @@ pub(crate) fn clear_stale(socket: &Path) -> std::io::Result<()> {
         }
         // Only a file that parses as this pid's record is ours to delete.
         let owned = if deferred {
-            matches!(checkpoint_deferred(socket, pid), Ok(true))
+            matches!(read_deferral(socket, pid), Ok(Some(_)))
         } else {
             matches!(read(socket, pid), Ok(Some(_)))
         };
@@ -298,6 +339,26 @@ mod tests {
     }
 
     #[test]
+    fn a_legacy_daemon_reusing_the_pid_does_not_inherit_deferral() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("aetherd.sock");
+        let pid = std::process::id();
+        write(&socket, Vec::new(), true).unwrap();
+        assert!(checkpoint_deferred(&socket, pid).unwrap());
+
+        // 1.5.5 replaces the original record and leaves the other file alone.
+        let path = path_for(&socket, pid);
+        aether_core::private_file::write(
+            &path,
+            format!(r#"{{"pid":{pid},"clean":true,"problems":[]}}"#).as_bytes(),
+        )
+        .unwrap();
+        assert!(deferred_path(&socket, pid).exists());
+        assert!(read(&socket, pid).unwrap().unwrap().clean);
+        assert!(!checkpoint_deferred(&socket, pid).unwrap());
+    }
+
+    #[test]
     fn startup_clears_its_own_pid_and_keeps_a_fresh_record_of_another() {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("aetherd.sock");
@@ -342,7 +403,11 @@ mod tests {
         std::fs::write(&unrelated[0], b"{}").unwrap();
         std::fs::write(&unrelated[1], b"not a record").unwrap();
         let deferred = deferred_path(&socket, stale);
-        write_record(&deferred, &DeferredCheckpointV1 { pid: stale }).unwrap();
+        let detail = DeferredCheckpointV1 {
+            pid: stale,
+            stop_file: (&std::fs::metadata(path_for(&socket, stale)).unwrap()).into(),
+        };
+        std::fs::write(&deferred, record_bytes(&detail).unwrap()).unwrap();
         for path in unrelated
             .iter()
             .chain([&path_for(&socket, stale), &deferred])

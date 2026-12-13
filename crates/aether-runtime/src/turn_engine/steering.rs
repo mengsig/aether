@@ -91,29 +91,28 @@ pub(super) async fn steer(
 const REPLY_FOLLOWS: &str =
     "The person replied. Their reply follows as your next input; read it there.";
 
-pub(super) async fn decline_headless_question(
+pub(super) fn decline_headless_question(
     decisions: Option<&mpsc::Sender<PermissionDecision>>,
     request_id: String,
     cancel: &CancellationToken,
 ) -> Result<()> {
     let reply = crate::commands::HEADLESS_QUESTION_REPLY;
-    if let Some(tx) = decisions
-        && tx
-            .send(PermissionDecision {
-                request_id,
-                allow: false,
-                message: Some(reply.to_owned()),
-                answer: Some(reply.to_owned()),
-            })
-            .await
-            .is_ok()
-    {
-        return Ok(());
-    }
+    let failure = match decisions {
+        Some(tx) => match tx.try_send(PermissionDecision {
+            request_id,
+            allow: false,
+            message: Some(reply.to_owned()),
+            answer: Some(reply.to_owned()),
+        }) {
+            Ok(()) => return Ok(()),
+            Err(error) => error.to_string(),
+        },
+        None => "engine has no reply channel".into(),
+    };
     cancel.cancel();
-    Err(crate::RuntimeError::Internal(
-        "engine question has no live reply channel".into(),
-    ))
+    Err(crate::RuntimeError::Internal(format!(
+        "declining a headless engine question: {failure}"
+    )))
 }
 
 /// The person's reply to an engine question, consumed like any message.

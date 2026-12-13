@@ -115,6 +115,7 @@ fn inputs<'a>(
         agent,
         task,
         parent: None,
+        operator_available: false,
         children: &[],
         child_tasks: &[],
         pending_inbox: inbox,

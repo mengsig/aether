@@ -46,6 +46,8 @@ pub struct ContextInputs<'a> {
     /// The stored record of `agent.parent`; `None` when it has no parent or
     /// the record is gone.
     pub parent: Option<&'a Agent>,
+    /// Whether a child with a silent parent can ask the operator.
+    pub operator_available: bool,
     pub children: &'a [Agent],
     /// Tasks owned by children or created by this agent.
     pub child_tasks: &'a [Task],
@@ -237,7 +239,12 @@ impl ContextManager {
         let policy = self.policy_text(inputs.engine_policy);
         let policy_items = u32::from(policy.is_some());
         let role = if native {
-            render::role_task(inputs.agent, inputs.task, inputs.parent)
+            render::role_task_with_operator(
+                inputs.agent,
+                inputs.task,
+                inputs.parent,
+                inputs.operator_available,
+            )
         } else {
             render::role_task_prefix(inputs.agent, inputs.task)
         };
