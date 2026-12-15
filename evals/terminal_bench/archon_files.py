@@ -1,0 +1,598 @@
+"""Carry benchmark filesystem state across Archon's linked Git worktrees."""
+
+import hashlib
+import os
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+
+MARKER = "terminal-bench-files-hydrated"
+
+
+class WorkspaceError(Exception):
+    """An Archon worktree could not be prepared or recovered."""
+
+
+class WorkspaceConflict(WorkspaceError):
+    """The run and the original workspace changed the same filesystem state."""
+
+
+@dataclass(frozen=True)
+class Entry:
+    kind: str
+    mode: int
+    content: bytes | str | None = None
+
+
+def git(root, env, *args, allowed=(0,)):
+    assert root.is_absolute() and args
+    assert allowed
+    try:
+        result = subprocess.run(
+            ("git", *args),
+            cwd=root,
+            env=env,
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise WorkspaceError(f"Git {args[0]} timed out in {root}") from error
+    if result.returncode not in allowed:
+        detail = os.fsdecode(result.stderr).strip()
+        raise WorkspaceError(f"Git {args[0]} failed in {root}: {detail}")
+    return os.fsdecode(result.stdout)
+
+
+def entry_at(path):
+    try:
+        mode = path.lstat().st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    if stat.S_ISDIR(mode):
+        return Entry("dir", stat.S_IMODE(mode))
+    if stat.S_ISLNK(mode):
+        return Entry("link", 0, os.readlink(path))
+    if stat.S_ISREG(mode):
+        with path.open("rb") as stream:
+            return Entry(
+                "file",
+                stat.S_IMODE(mode),
+                hashlib.file_digest(stream, "sha256").digest(),
+            )
+    raise WorkspaceError(f"Unsupported filesystem entry in benchmark workspace: {path}")
+
+
+def scan(root):
+    assert root.is_absolute() and root.is_dir()
+    entries = {}
+    pending = [Path(".")]
+    while pending:
+        parent = pending.pop()
+        for child in (root / parent).iterdir():
+            if child.name == ".git" and parent == Path("."):
+                continue
+            name = parent / child.name
+            entry = entry_at(child)
+            assert name not in entries and not name.is_absolute()
+            if entry is None:
+                raise WorkspaceError(
+                    f"Filesystem entry disappeared during scan: {child}"
+                )
+            entries[name] = entry
+            if entry.kind == "dir":
+                pending.append(name)
+    return entries
+
+
+def tracked_leaves(root, env, ref):
+    assert ref and root.is_absolute()
+    entries = set()
+    for record in git(root, env, "ls-tree", "-rz", ref).split("\0"):
+        if record:
+            meta, name = record.split("\t", 1)
+            if meta.split()[1] == "blob":
+                path = Path(name)
+                assert not path.is_absolute() and ".." not in path.parts
+                entries.add(path)
+    return entries
+
+
+def git_paths(root, env, *revisions):
+    paths = git(
+        root, env, "diff", "--name-only", "--no-renames", "-z", *revisions, "--"
+    )
+    return {Path(name) for name in paths.split("\0") if name}
+
+
+def copy_leaf(source, target, entry):
+    assert entry.kind in {"link", "file"}
+    assert target.parent.is_dir() and not target.parent.is_symlink()
+    if entry.kind == "link":
+        assert isinstance(entry.content, str)
+        target.symlink_to(entry.content)
+    else:
+        shutil.copy2(source, target, follow_symlinks=False)
+        target.chmod(entry.mode)
+
+
+def stage_baseline(workspace, payload, entries, tracked):
+    assert payload.is_dir() and payload != workspace
+    assert all(path in entries for path in tracked)
+    modes = []
+    for path, entry in sorted(entries.items(), key=lambda item: len(item[0].parts)):
+        target = payload / path
+        if entry.kind == "dir":
+            target.mkdir()
+            modes.append((entry.kind, entry.mode, path))
+        elif path not in tracked:
+            copy_leaf(workspace / path, target, entry)
+        elif entry.kind == "file":
+            modes.append((entry.kind, entry.mode, path))
+    # Store modes separately so even read-only source directories stay traversable.
+    manifest = payload.with_name("modes")
+    manifest.write_bytes(
+        b"".join(
+            f"{kind} {mode} ".encode("ascii") + os.fsencode(path) + b"\0"
+            for kind, mode, path in reversed(modes)
+        )
+    )
+
+
+def hydrate(worktree, payload):
+    assert worktree.is_absolute() and (worktree / ".git").is_file()
+    assert payload.is_dir() and not payload.is_relative_to(worktree)
+    pending = [(payload, worktree)]
+    while pending:
+        source, target = pending.pop()
+        for child in source.iterdir():
+            destination = target / child.name
+            if not child.is_symlink() and child.is_dir():
+                if not destination.is_symlink() and destination.is_dir():
+                    pending.append((child, destination))
+                elif not os.path.lexists(destination):
+                    destination.mkdir()
+                    pending.append((child, destination))
+            elif not os.path.lexists(destination):
+                shutil.copy2(child, destination, follow_symlinks=False)
+    restore_modes(worktree, payload.with_name("modes"))
+    git_dir = Path(git(worktree, None, "rev-parse", "--absolute-git-dir").rstrip("\n"))
+    (git_dir / MARKER).touch()
+
+
+def restore_modes(worktree, manifest):
+    assert worktree.is_dir() and manifest.is_file()
+    for record in manifest.read_bytes().split(b"\0"):
+        if not record:
+            continue
+        kind, mode, name = record.split(b" ", 2)
+        relative = Path(os.fsdecode(name))
+        assert not relative.is_absolute() and ".." not in relative.parts
+        path = worktree / relative
+        if any((worktree / parent).is_symlink() for parent in relative.parents):
+            continue
+        if not path.is_symlink() and (
+            (kind == b"dir" and path.is_dir()) or (kind == b"file" and path.is_file())
+        ):
+            path.chmod(int(mode))
+
+
+def install_hook(workspace, state, payload, hooks):
+    assert state.is_dir() and hooks.is_absolute()
+    assert not state.is_relative_to(workspace)
+    private = state / "hooks"
+    private.mkdir()
+    if hooks.is_dir():
+        for hook in hooks.iterdir():
+            if hook.name != "post-checkout":
+                (private / hook.name).symlink_to(hook)
+    old = shlex.quote(str(hooks / "post-checkout"))
+    origin = shlex.quote(str(workspace))
+    command = shlex.join((sys.executable, str(Path(__file__).resolve()), str(payload)))
+    shim = private / "post-checkout"
+    shim.write_text(
+        "#!/bin/sh\n"
+        f'if [ "$#" -eq 3 ] && [ "$PWD" != {origin} ] && [ "$3" = 1 ]; then\n'
+        '  case "$1" in *[!0]*) ;; *) '
+        f"{command} || exit $? ;; esac\n"
+        "fi\n"
+        f'if [ -x {old} ]; then exec {old} "$@"; fi\n',
+        encoding="utf-8",
+    )
+    shim.chmod(0o755)
+    return private
+
+
+READ_TREE_COMMAND = """read_tree_checkout() {
+    checkout_root="$PWD"
+    explicit_worktree=
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            -c|--git-dir) [ "$#" -ge 2 ] || return 1; shift 2 ;;
+            --git-dir=*) shift ;;
+            --work-tree)
+                [ "$#" -ge 2 ] || return 1
+                explicit_worktree="$2"
+                shift 2 ;;
+            --work-tree=*) explicit_worktree="${1#--work-tree=}"; shift ;;
+            -C)
+                [ "$#" -ge 2 ] || return 1
+                case "$2" in
+                    /*) checkout_root="$2" ;;
+                    ?*) checkout_root="$checkout_root/$2" ;;
+                esac
+                shift 2 ;;
+            read-tree)
+                [ "$2" = "-m" ] && [ "$3" = "-u" ] || return 1
+                case "$explicit_worktree" in
+                    /*) checkout_root="$explicit_worktree" ;;
+                    ?*) checkout_root="$checkout_root/$explicit_worktree" ;;
+                esac
+                return 0 ;;
+            *) return 1 ;;
+        esac
+    done
+    return 1
+}
+"""
+
+
+@contextmanager
+def read_tree_shim(workspace, env, directory, payload):
+    """Hydrate Archon checkouts populated by read-tree, which runs no Git hook."""
+    path = env.get("PATH")
+    real_git = shutil.which("git", path=path or os.defpath)
+    if real_git is None:
+        raise WorkspaceError("Git is unavailable in the trial PATH")
+    common = git(
+        workspace, env, "rev-parse", "--path-format=absolute", "--git-common-dir"
+    ).rstrip("\n")
+    assert Path(common).is_absolute()
+    shim = directory / "git"
+    real = shlex.quote(real_git)
+    command = shlex.join(
+        (
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "read-tree",
+            common,
+            str(payload),
+        )
+    )
+    shim.write_text(
+        "#!/bin/sh\n" + READ_TREE_COMMAND + 'if read_tree_checkout "$@"; then\n'
+        f'  {real} "$@" || exit $?\n'
+        f'  exec {command} "$checkout_root"\n'
+        "fi\n"
+        f'exec {real} "$@"\n',
+        encoding="utf-8",
+    )
+    shim.chmod(0o755)
+    env["PATH"] = f"{directory}{os.pathsep}{path or os.defpath}"
+    try:
+        yield
+    finally:
+        if path is None:
+            del env["PATH"]
+        else:
+            env["PATH"] = path
+
+
+def hydrate_after_read_tree(worktree, common, payload):
+    assert worktree.is_absolute() and common.is_absolute()
+    assert payload.is_dir()
+    if not (worktree / ".git").is_file():
+        return
+    actual = git(
+        worktree, None, "rev-parse", "--path-format=absolute", "--git-common-dir"
+    ).rstrip("\n")
+    if Path(actual).resolve() != common.resolve():
+        return
+    git_dir = Path(git(worktree, None, "rev-parse", "--absolute-git-dir").rstrip("\n"))
+    if not (git_dir / MARKER).exists():
+        hydrate(worktree, payload)
+
+
+@contextmanager
+def workspace_files(workspace, state, env):
+    """Snapshot the prepared baseline and hydrate new linked worktrees."""
+    assert workspace.is_absolute() and workspace.is_dir()
+    assert state.is_absolute() and not state.is_relative_to(workspace)
+    baseline = git(workspace, env, "rev-parse", "--verify", "HEAD").strip()
+    entries = scan(workspace)
+    tracked = tracked_leaves(workspace, env, baseline)
+    hooks = Path(git(workspace, env, "rev-parse", "--git-path", "hooks").rstrip("\n"))
+    previous = git(
+        workspace,
+        env,
+        "config",
+        "--local",
+        "--null",
+        "--get-all",
+        "core.hooksPath",
+        allowed=(0, 1),
+    )
+    with tempfile.TemporaryDirectory(prefix="workspace-files-", dir=state) as directory:
+        directory = Path(directory)
+        payload = directory / "inputs"
+        payload.mkdir()
+        stage_baseline(workspace, payload, entries, tracked)
+        private = install_hook(workspace, directory, payload, workspace / hooks)
+        git(
+            workspace,
+            env,
+            "config",
+            "--local",
+            "--replace-all",
+            "core.hooksPath",
+            str(private),
+        )
+        try:
+            with read_tree_shim(workspace, env, directory, payload):
+                yield WorkspaceFiles(workspace, env, baseline, entries, tracked)
+        finally:
+            git(workspace, env, "config", "--local", "--unset-all", "core.hooksPath")
+            for value in previous.split("\0")[:-1]:
+                git(
+                    workspace,
+                    env,
+                    "config",
+                    "--local",
+                    "--add",
+                    "core.hooksPath",
+                    value,
+                )
+
+
+def worktree_branches(workspace, env):
+    assert workspace.is_absolute() and workspace.is_dir()
+    records = git(workspace, env, "worktree", "list", "--porcelain", "-z")
+    for record in records.split("\0\0"):
+        fields = record.split("\0")
+        for field in fields[1:]:
+            if not field.startswith("branch refs/heads/"):
+                continue
+            assert fields[0].startswith("worktree ")
+            path = Path(fields[0].removeprefix("worktree "))
+            branch = field.removeprefix("branch refs/heads/")
+            if path != workspace and path.is_dir() and not path.is_symlink():
+                yield branch, path
+
+
+def run_worktree(workspace, env, branch):
+    assert branch and branch != "HEAD"
+    return next(
+        (path for ref, path in worktree_branches(workspace, env) if ref == branch), None
+    )
+
+
+def latest_run_branch(workspace, env, worktrees):
+    assert worktrees.is_absolute() and worktrees != workspace
+    choices = []
+    for branch, path in worktree_branches(workspace, env):
+        if not branch.startswith("archon/") or not path.resolve().is_relative_to(
+            worktrees
+        ):
+            continue
+        git_dir = Path(git(path, env, "rev-parse", "--absolute-git-dir").rstrip("\n"))
+        marker = git_dir / MARKER
+        if not marker.is_file():
+            raise WorkspaceError(
+                f"Incomplete Archon worktree before verification: {path}"
+            )
+        choices.append((marker.stat().st_mtime_ns, branch))
+    return max(choices)[1] if choices else None
+
+
+def conflict(path):
+    return WorkspaceConflict(
+        f"Archon run files conflict with edits in the original workspace: {path}"
+    )
+
+
+def check_ref_only_conflicts(base, original, committed, tracked):
+    assert committed
+    assert all(not path.is_absolute() for path in committed)
+    touched_dirs = {parent for path in committed for parent in path.parents}
+    for path in (base.keys() | original.keys()) - tracked:
+        if base.get(path) == original.get(path):
+            continue
+        if (
+            path in committed
+            or path in touched_dirs
+            or committed.intersection(path.parents)
+        ):
+            raise conflict(path)
+
+
+def merge_plan(base, original, run, committed, dirty, tracked):
+    desired = {}
+    git_merges = set()
+    for path in base.keys() | original.keys() | run.keys():
+        before, absolute, relative = base.get(path), original.get(path), run.get(path)
+        if relative == absolute or absolute == before:
+            update = relative
+        elif relative == before and path not in committed:
+            update = absolute
+        elif (
+            path in committed
+            and path not in dirty
+            and path in tracked
+            and before is not None
+            and absolute is not None
+            and relative is not None
+            and before.kind == absolute.kind == relative.kind == "file"
+        ):
+            git_merges.add(path)
+            update = absolute
+        else:
+            raise conflict(path)
+        if update is not None:
+            desired[path] = update
+    for path in desired:
+        if len(path.parts) > 1:
+            parent = desired.get(path.parent)
+            if parent is None or parent.kind != "dir":
+                raise conflict(path)
+    assert git_merges <= desired.keys()
+    assert all(desired[path].kind == "file" for path in git_merges)
+    return desired, git_merges
+
+
+def apply_files(workspace, worktree, desired, git_merges, original, run, committed):
+    assert workspace != worktree and workspace.is_dir() and worktree.is_dir()
+    assert git_merges <= desired.keys()
+    current = scan(workspace)
+    planned = original.keys() | run.keys() | committed
+    for path in sorted(current.keys() & planned, key=lambda path: -len(path.parts)):
+        if path in git_merges:
+            continue
+        old, new = current[path], desired.get(path)
+        if new is None or new.kind != old.kind:
+            target = workspace / path
+            if old.kind == "dir":
+                target.rmdir()
+            else:
+                target.unlink()
+    apply_entries(workspace, worktree, desired, current, git_merges, original, run)
+
+
+def apply_entries(workspace, worktree, desired, current, git_merges, original, run):
+    modes = []
+    for path in sorted(desired, key=lambda path: len(path.parts)):
+        entry, target = desired[path], workspace / path
+        if path in git_merges or current.get(path) == entry:
+            continue
+        if entry.kind == "dir":
+            target.mkdir(exist_ok=True)
+            modes.append((target, entry.mode))
+        else:
+            assert entry == run.get(path) or entry == original.get(path)
+            if entry != run.get(path):
+                raise WorkspaceError(
+                    f"Git displaced an original workspace edit: {path}"
+                )
+            with tempfile.TemporaryDirectory(
+                prefix=".tb-file-", dir=target.parent
+            ) as temp:
+                staged = Path(temp) / "entry"
+                copy_leaf(worktree / path, staged, entry)
+                staged.replace(target)
+    for target, mode in reversed(modes):
+        assert target.is_dir() and not target.is_symlink()
+        target.chmod(mode)
+
+
+@dataclass
+class WorkspaceFiles:
+    workspace: Path
+    env: dict
+    baseline: str
+    entries: dict
+    tracked: set
+
+    def checkpoint(self):
+        assert self.tracked <= self.entries.keys()
+        assert self.baseline
+        return {
+            "baseline": self.baseline,
+            "entries": {
+                str(path): [
+                    entry.kind,
+                    entry.mode,
+                    entry.content.hex()
+                    if isinstance(entry.content, bytes)
+                    else entry.content,
+                ]
+                for path, entry in self.entries.items()
+            },
+            "tracked": sorted(str(path) for path in self.tracked),
+        }
+
+    def apply(self, branch, apply_commits):
+        """Apply the selected branch's Git changes and its remaining filesystem changes."""
+        assert branch and callable(apply_commits)
+        assert self.workspace.is_absolute() and self.baseline
+        worktree = run_worktree(self.workspace, self.env, branch)
+        ref = git(
+            self.workspace,
+            self.env,
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            f"refs/heads/{branch}",
+            allowed=(0, 1),
+        ).strip()
+        committed = (
+            git_paths(self.workspace, self.env, self.baseline, ref) if ref else set()
+        )
+        if worktree is None:
+            if committed:
+                check_ref_only_conflicts(
+                    self.entries, scan(self.workspace), committed, self.tracked
+                )
+            apply_commits()
+            return False
+        git_dir = Path(
+            git(worktree, self.env, "rev-parse", "--absolute-git-dir").rstrip("\n")
+        )
+        if not (git_dir / MARKER).is_file():
+            raise WorkspaceError(
+                f"Archon worktree was created without baseline filesystem inputs: {worktree}"
+            )
+        dirty = git_paths(worktree, self.env, ref) if ref else set()
+        original, run = scan(self.workspace), scan(worktree)
+        desired, git_merges = merge_plan(
+            self.entries, original, run, committed, dirty, self.tracked
+        )
+        apply_commits()
+        apply_files(
+            self.workspace, worktree, desired, git_merges, original, run, committed
+        )
+        return True
+
+
+def restore_workspace_files(workspace, env, data):
+    baseline = data["baseline"]
+    if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", baseline):
+        raise WorkspaceError("Invalid workspace baseline commit")
+    tracked = {Path(name) for name in data["tracked"]}
+    entries = {}
+    for name, (kind, mode, content) in data["entries"].items():
+        path = Path(name)
+        if (
+            path.is_absolute()
+            or not path.parts
+            or ".." in path.parts
+            or path.parts[0] == ".git"
+        ):
+            raise WorkspaceError("Invalid path in the baseline snapshot")
+        if (
+            type(mode) is not int
+            or not 0 <= mode <= 0o7777
+            or kind not in ("dir", "link", "file")
+        ):
+            raise WorkspaceError("Invalid entry in the baseline snapshot")
+        entries[path] = Entry(
+            kind, mode, bytes.fromhex(content) if kind == "file" else content
+        )
+    if not tracked <= entries.keys():
+        raise WorkspaceError("Baseline snapshot omitted a tracked path")
+    return WorkspaceFiles(workspace, env, baseline, entries, tracked)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 2:
+        hydrate(Path.cwd(), Path(sys.argv[1]))
+    else:
+        assert len(sys.argv) == 5 and sys.argv[1] == "read-tree"
+        hydrate_after_read_tree(
+            Path(sys.argv[4]).resolve(), Path(sys.argv[2]), Path(sys.argv[3])
+        )
